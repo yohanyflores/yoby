@@ -1,0 +1,31 @@
+schema: spec-driven
+
+context: |
+  Language: Español
+  All artifacts must be written in Español.
+  Keep OpenSpec structural headings (Purpose, Requirements, Requirement:, Scenario:, ADDED/MODIFIED/REMOVED/RENAMED Requirements) and SHALL/MUST keywords in English.
+  Read AGENTS.md, docs/ARCHITECTURE.md, and relevant files in docs/adr/ before proposing or designing changes.
+  Fast-track rule: only changes that add, modify, or remove requirements in openspec/specs/ (including brand-new capabilities) use openspec/changes/; bugfixes and internal refactors that preserve existing specs go directly as a commit, with a covering test whenever executable code changes.
+
+rules:
+  proposal:
+    - 'Mantener la propuesta concisa (máximo ~250 palabras, media página), directa al problema y al impacto.'
+    - 'Declarar explícitamente qué queda fuera de alcance (Non-goals).'
+  specs:
+    - 'Expresar requisitos claros y verificables sin detalles internos de implementación.'
+  design:
+    - 'design.md es opcional: crearlo solo si hay varias alternativas viables, migración de datos, un cambio que cruza módulos o un riesgo que deba explicarse.'
+    - 'Documentar aquí únicamente decisiones cuya relevancia termina cuando se archiva el cambio.'
+    - 'Si una decisión sigue vigente después de archivar (librerías, forma de datos, autenticación, límites entre módulos), registrarla en docs/adr/NNNN-*.md y solo enlazarla desde design.md sin duplicar la explicación.'
+  tasks:
+    - 'Si el cambio incluye código ejecutable, incluir ítems de pruebas con rutas reales usando el formato exacto "- [ ] Tests: ruta/al/test".'
+    - 'Incluir al final el chequeo obligatorio "- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar".'
+
+operations:
+  apply:
+    guidance:
+      - 'Ejecutar y verificar los tests indicados en las líneas "Tests:" de tasks.md antes de marcar la tarea como completada.'
+  archive:
+    guidance:
+      - 'Verificar que todas las rutas declaradas en ítems "Tests:" de tasks.md existen realmente en el repositorio.'
+      - 'Verificar si el cambio alteró módulos, límites o flujos y confirmar que docs/ARCHITECTURE.md esté actualizado (máx. 1-2 páginas) antes de mover el cambio a archive/.'
