@@ -1,0 +1,30 @@
+# --- Go ---
+# Binario compilado en la raíz (go build ./cmd/yoby) y carpetas de salida
+/yoby
+/bin/
+/dist/
+# Binarios de test y perfiles
+*.test
+*.out
+coverage.*
+# Workspace de Go: es configuración local de cada máquina
+go.work
+go.work.sum
+
+# --- Python (scripts de los skills) ---
+__pycache__/
+*.py[cod]
+
+# --- Agentes ---
+# Ajustes locales de Claude Code; los skills de .claude/skills sí se versionan
+.claude/settings.local.json
+
+# --- Secretos y entorno local ---
+.env
+.env.*
+
+# --- Editores y sistema operativo ---
+*.swp
+*~
+.DS_Store
+.idea/

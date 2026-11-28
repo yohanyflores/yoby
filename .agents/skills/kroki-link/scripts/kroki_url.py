@@ -37,8 +37,12 @@ LIMITE_URI = 4096
 
 
 def codificar(codigo: str) -> str:
-    """Comprime con zlib (nivel 9) y codifica en base64 url-safe, como pide Kroki."""
-    return base64.urlsafe_b64encode(zlib.compress(codigo.encode("utf-8"), 9)).decode("ascii")
+    """Comprime con zlib (nivel 9) y codifica en base64 url-safe sin padding '='.
+
+    Se elimina '=' porque clientes como VS Code / Antigravity percent-encodean
+    '=' a '%3D' al abrir enlaces externos y el decodificador de Kroki falla con 400.
+    """
+    return base64.urlsafe_b64encode(zlib.compress(codigo.encode("utf-8"), 9)).decode("ascii").rstrip("=")
 
 
 def main() -> int:
