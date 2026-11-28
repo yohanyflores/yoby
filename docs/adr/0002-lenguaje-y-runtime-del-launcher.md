@@ -1,6 +1,6 @@
 # ADR-0002: Lenguaje y runtime del launcher
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-11-27
 
 ## Contexto

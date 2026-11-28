@@ -4,16 +4,16 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 
 ## 1. Resumen y Comandos Base
 
-- **Proyecto:** `yoby`, plataforma de gestión de workspaces *terminal-first* con una experiencia homologada en local y en remoto. Propósito, principios y alcance: [`docs/adr/0001-proposito-y-alcance.md`](docs/adr/0001-proposito-y-alcance.md). Lenguaje/runtime: por definir en `docs/adr/0002-*.md`. Arquitectura base: por definir en `docs/adr/0003-*.md`.
+- **Proyecto:** `yoby`, plataforma de gestión de workspaces *terminal-first* con una experiencia homologada en local y en remoto. Propósito, principios y alcance: [`docs/adr/0001-proposito-y-alcance.md`](docs/adr/0001-proposito-y-alcance.md). Lenguaje y runtime (Go + Bubble Tea, binario estático único): [`docs/adr/0002-lenguaje-y-runtime-del-launcher.md`](docs/adr/0002-lenguaje-y-runtime-del-launcher.md). Arquitectura base: por definir en `docs/adr/0003-*.md`.
 - **Idioma:** Documentación, ADRs, propuestas, diseños y especificaciones en **Español** *(manteniendo en inglés únicamente los encabezados estructurales de OpenSpec —`## Purpose`, `## Requirements`, `### Requirement:`, `#### Scenario:`, `## ADDED/MODIFIED/REMOVED/RENAMED Requirements`— y las palabras clave `SHALL`/`MUST`)*.
 - **Diagramas:** siempre como **código de diagrama**, en un bloque etiquetado con su lenguaje y listo para copiar y renderizar. Está prohibido el **arte ASCII**: cajas y flechas dibujadas con caracteres para leerse tal cual.
   - **En respuestas al usuario:** elegir el lenguaje que mejor exprese el caso, entre Mermaid, D2, PlantUML, Structurizr DSL, Graphviz (DOT), Pikchr y nomnoml.
   - **En documentos del repositorio:** Mermaid por defecto, porque se renderiza sin herramientas extra en GitHub, GitLab y los IDEs. Usar otro lenguaje solo si es claramente mejor para ese diagrama.
   - Si ningún lenguaje de diagramas alcanza (por ejemplo, mockups de terminal o UI), usar **SVG** o **HTML autocontenido**.
-- **Comandos del proyecto** *(actualizar al definir el stack)*:
-  - Build: `pendiente`
-  - Test: `pendiente`
-  - Lint / Typecheck: `pendiente`
+- **Comandos del proyecto** *(Go; aplican cuando exista el módulo `go.mod`)*:
+  - Build: `CGO_ENABLED=0 go build ./...`
+  - Test: `go test ./...`
+  - Lint / Typecheck: `gofmt -l .` (no debe listar archivos) y `go vet ./...`
 
 ## 2. Mapa de Fuentes de Verdad
 
