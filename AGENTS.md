@@ -6,7 +6,10 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 
 - **Proyecto:** `yoby`, plataforma de gestión de workspaces *terminal-first* con una experiencia homologada en local y en remoto. Propósito, principios y alcance: [`docs/adr/0001-proposito-y-alcance.md`](docs/adr/0001-proposito-y-alcance.md). Lenguaje/runtime: por definir en `docs/adr/0002-*.md`. Arquitectura base: por definir en `docs/adr/0003-*.md`.
 - **Idioma:** Documentación, ADRs, propuestas, diseños y especificaciones en **Español** *(manteniendo en inglés únicamente los encabezados estructurales de OpenSpec —`## Purpose`, `## Requirements`, `### Requirement:`, `#### Scenario:`, `## ADDED/MODIFIED/REMOVED/RENAMED Requirements`— y las palabras clave `SHALL`/`MUST`)*.
-- **Visualizaciones y diagramas:** Tanto en documentación como en conversación con el usuario, usar bloques **Mermaid** (`mermaid`) siempre que sea representable en él, prohibiendo diagramas en texto ASCII. Cuando Mermaid no alcance (ej. mockups de terminal/UI o gráficos libres), usar formatos visuales listos para abrir o pegar (como **SVG** o **HTML autocontenido**).
+- **Diagramas:** siempre como **código de diagrama**, en un bloque etiquetado con su lenguaje y listo para copiar y renderizar. Está prohibido el **arte ASCII**: cajas y flechas dibujadas con caracteres para leerse tal cual.
+  - **En respuestas al usuario:** elegir el lenguaje que mejor exprese el caso, entre Mermaid, D2, PlantUML, Structurizr DSL, Graphviz (DOT) y Pikchr.
+  - **En documentos del repositorio:** Mermaid por defecto, porque se renderiza sin herramientas extra en GitHub, GitLab y los IDEs. Usar otro lenguaje solo si es claramente mejor para ese diagrama.
+  - Si ningún lenguaje de diagramas alcanza (por ejemplo, mockups de terminal o UI), usar **SVG** o **HTML autocontenido**.
 - **Comandos del proyecto** *(actualizar al definir el stack)*:
   - Build: `pendiente`
   - Test: `pendiente`
