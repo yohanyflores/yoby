@@ -18,7 +18,7 @@ El launcher de yoby ([ADR-0001](./0001-proposito-y-alcance.md)) es un CLI/TUI pa
 Elegimos **Go**, con **Bubble Tea** (Charm) para la TUI.
 
 - **Distribución:** un único binario estático (`CGO_ENABLED=0`), sin runtime. El mismo binario sirve en el host personal y, si hace falta, dentro del contenedor del workspace.
-- **TUI sobre el CLI:** la TUI invoca los mismos comandos que el CLI y consume su salida estructurada (`--json`). No tiene lógica propia; así hay una sola fuente de verdad.
+- **TUI sobre el CLI:** la TUI llama, en el mismo proceso, a la misma capa de comandos que usa el CLI, y consume el mismo resultado estructurado que el CLI serializa con `--json`. No ejecuta el CLI como subproceso ni tiene lógica propia; así hay una sola fuente de verdad.
 - **Procesos externos:** yoby usa los binarios del sistema (`ssh`, `docker`, etc.) en lugar de reimplementar sus protocolos, para respetar la configuración existente del usuario (por ejemplo, `~/.ssh/config`).
 
 Las librerías menores (flags, parsers de YAML y TOML, etc.) se eligen durante la implementación. Las dependencias del target (Node y el CLI de devcontainer) se deciden en el ADR de arquitectura base.

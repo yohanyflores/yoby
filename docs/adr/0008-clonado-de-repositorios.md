@@ -19,11 +19,11 @@ Elegimos la **opción 2**.
 
 - **Cuándo:** al crear el workspace, o al abrirlo si falta algún repositorio declarado. Yoby nunca hace `pull`, `reset` ni cambios de rama sobre un repositorio que ya existe; el repositorio es del usuario.
 - **Dónde:** en `workspaces/<workspace>/repositories/<repo>/` del target, fuera del contenedor, con el usuario del target.
-- **Con qué credenciales:** solo con el agente SSH del perfil de identidad del workspace. En el target local, `git` usa directamente ese agente. En un target remoto, yoby ejecuta el clonado por SSH reenviando ese agente (`ssh -A`) en una conexión propia (`ControlPath=none`) que dura lo que dura el clonado.
-- **Rama:** se hace checkout de la rama inicial declarada en el workspace ([ADR-0007](./0007-formato-del-catalogo.md)). Es una intención de creación; después el usuario cambia de rama con git normalmente.
+- **Con qué credenciales:** solo con el agente SSH del perfil de identidad del workspace, publicado en `identities/<perfil>/agent/` como define el [ADR-0006](./0006-interaccion-entre-host-y-workspace.md). Yoby asegura esa publicación (el clonado suma una referencia mientras dura) y ejecuta `git clone` en el target con `SSH_AUTH_SOCK` apuntando a `identities/<perfil>/agent/agent.sock`. En un target remoto, la conexión SSH al servidor se autentica con la configuración normal del usuario y **nunca** se usa `ssh -A`, de modo que la llave de acceso al servidor y la identidad de git no se mezclan, y el agente principal del usuario nunca se reenvía.
+- **Rama:** la rama inicial declarada en el workspace ([ADR-0007](./0007-formato-del-catalogo.md)) aplica al **repositorio principal**; los repositorios auxiliares quedan en su rama base salvo que el workspace indique otra. Si la rama todavía no existe en el remoto (el caso normal al empezar una rama nueva), yoby la crea localmente desde la rama base, sin hacer push. Es una intención de creación; después el usuario cambia de rama con git normalmente.
 - **Verificación de host keys:** el servidor git se verifica con el `known_hosts` del usuario en el target. Yoby no la desactiva.
 
 ## Consecuencias
 
 - **Positivas:** Los repositorios existen antes del contenedor y sobreviven a recrearlo. Cada repositorio se clona con la identidad que corresponde, sin dejar llaves en el target. Los archivos tienen el dueño correcto desde el inicio.
-- **Negativas / Trade-offs:** El target necesita acceso de red al servidor git. En un target remoto, el clonado requiere que el host personal esté conectado, porque usa su agente. Durante el clonado, el target puede pedir firmas al agente del perfil.
+- **Negativas / Trade-offs:** El target necesita acceso de red al servidor git. En un target remoto, el clonado requiere que el host personal esté conectado, porque usa el agente del perfil publicado desde ahí. Durante el clonado, el target puede pedir firmas al agente del perfil.

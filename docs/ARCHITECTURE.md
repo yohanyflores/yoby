@@ -53,7 +53,7 @@ flowchart LR
 | Launcher (`yoby`, CLI) | Host personal | Comandos, generación de configuración y orquestación de targets (directa en local, por SSH en remoto); salida `--json` | `ssh`, `git`, catálogo |
 | TUI | Host personal (mismo binario) | Interfaz interactiva; solo invoca comandos del CLI | CLI |
 | Adaptadores del host | Host personal | Abrir la terminal con la identidad del workspace, portapapeles, atajos e integración de escritorio | SO y escritorio |
-| Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, publicado una vez por (target, perfil): montando su socket (local) o con `ssh -R` (remoto) | `ssh-agent` |
+| Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, publicado una vez por (target, perfil) en la carpeta `agent/`: con `ssh-agent -a` dentro de ella (local) o con `ssh -R` (remoto) | `ssh-agent` |
 | Runtime del target | Target, `user/runtime/` | Node y CLI de devcontainer en versiones fijadas por yoby | — |
 | Motor (CLI de devcontainer) | Target | Crear y recrear contenedores con la configuración de `.yoby/` | Docker |
 | Experiencia | Registro OCI → target | Imagen versionada con herramientas, defaults y `config.kdl` de zellij | — |
@@ -63,7 +63,7 @@ flowchart LR
 
 ## 4. Límites e Invariantes Globales
 
-- **Transporte según target:** en el local, yoby actúa directo (`devcontainer`, `cp`, socket del agente montado, IP del contenedor); en los remotos, por SSH (`ssh`, `scp`, `ssh -R`, `ssh -L`). La capacidad es la misma; cambia solo el transporte.
+- **Transporte según target:** en el local, yoby actúa directo (`devcontainer`, `cp`, agente del perfil en la carpeta `agent/` montada, IP del contenedor); en los remotos, por SSH (`ssh`, `scp`, `ssh -R`, `ssh -L`). La capacidad es la misma; cambia solo el transporte.
 - **Clonado de repositorios:** al crear el workspace, yoby clona sus repositorios en `workspaces/<workspace>/repositories/` **en el target, fuera del contenedor**, con el agente del perfil de identidad del workspace. Los archivos quedan con el UID del usuario del target.
 - **Una fuente de verdad por tema:** el catálogo guarda el estado deseado; el estado observado se consulta en los targets (Docker y etiquetas) y nunca se guarda.
 - **La TUI no tiene lógica propia:** llama, en el mismo proceso, a la capa de comandos del CLI y usa su resultado estructurado.
