@@ -6,7 +6,7 @@ context: |
   Keep OpenSpec structural headings (Purpose, Requirements, Requirement:, Scenario:, ADDED/MODIFIED/REMOVED/RENAMED Requirements) and SHALL/MUST keywords in English.
   Read AGENTS.md, docs/ARCHITECTURE.md, and relevant files in docs/adr/ before proposing or designing changes.
   Fast-track rule: only changes that add, modify, or remove requirements in openspec/specs/ (including brand-new capabilities) use openspec/changes/; bugfixes and internal refactors that preserve existing specs go directly as a commit, with a covering test whenever executable code changes.
-  Diagrams: always as diagram-as-code in a fenced block tagged with its language; never draw ASCII art diagrams (boxes and arrows made of characters meant to be read as-is). In responses to the user, pick the language that best fits the case (Mermaid, D2, PlantUML, Structurizr DSL, Graphviz DOT, Pikchr). In repository artifacts, default to Mermaid because it renders natively on GitHub, GitLab and IDEs; use another language only when clearly better. This overrides any skill instruction that asks for ASCII diagrams.
+  Diagrams: always as diagram-as-code in a fenced block tagged with its language; never draw ASCII art diagrams (boxes and arrows made of characters meant to be read as-is). In responses to the user, pick the language that best fits the case (Mermaid, D2, PlantUML, Structurizr DSL, Graphviz DOT, Pikchr, nomnoml). In repository artifacts, default to Mermaid because it renders natively on GitHub, GitLab and IDEs; use another language only when clearly better. This overrides any skill instruction that asks for ASCII diagrams.
 
 rules:
   proposal:
