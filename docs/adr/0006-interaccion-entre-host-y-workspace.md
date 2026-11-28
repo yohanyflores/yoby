@@ -73,7 +73,7 @@ flowchart LR
 
 ### Port forwarding
 
-- `yoby forward` abre `ssh -L 127.0.0.1:<puerto local>:<IP del contenedor>:<puerto>` en una conexión propia. Escucha solo en loopback, detecta conflictos de puerto y no recrea el contenedor.
+- En un target remoto, `yoby forward` abre `ssh -L 127.0.0.1:<puerto local>:<IP del contenedor>:<puerto>` en una conexión propia. En el target local no hay SSH de por medio (el host personal no necesita sshd): yoby hace un proxy TCP directo de `127.0.0.1:<puerto local>` a `<IP del contenedor>:<puerto>`. En ambos casos escucha solo en loopback, detecta conflictos de puerto y no recrea el contenedor.
 - Para un servicio de compose, el destino es la IP de ese servicio.
 - Las aplicaciones que escuchan solo en `127.0.0.1` dentro del contenedor quedan fuera de la v0.1. El camino futuro ya probado es un puente con `docker exec -i` por el mismo SSH.
 
@@ -87,9 +87,11 @@ flowchart LR
 ### Agente SSH y credenciales por perfil de identidad
 
 - En el host personal, yoby usa un `ssh-agent` dedicado por perfil de identidad, que solo contiene las llaves de ese perfil. Las llaves nunca salen del host.
-- Cada conexión publica el agente con `ssh -R <identities/<perfil>/agent>/agent-N.sock:<agente local>`. `agent.sock` es un symlink relativo que yoby cambia de forma atómica, y después limpia los sockets viejos.
+- **Una sola publicación por (target, perfil):** todos los workspaces de un perfil en un target comparten la carpeta `identities/<perfil>/agent/` ([ADR-0004](./0004-persistencia-y-montaje.md)), así que el agente se publica una sola vez por par (target, perfil), no una vez por workspace ni por ventana. Un proceso de yoby en el host personal mantiene esa publicación mientras haya al menos un workspace abierto de ese perfil en ese target (con un conteo de referencias), y la cierra con el último.
+- **Target remoto:** el proceso publica el agente con `ssh -R <identities/<perfil>/agent>/agent-N.sock:<agente local>` en una conexión propia. `agent.sock` es un symlink relativo a la publicación vigente. Si la conexión se corta, el mismo proceso reconecta con `agent-N+1.sock`, cambia el symlink de forma atómica y recién entonces borra el socket anterior. Como hay un único dueño por (target, perfil), ninguna otra sesión puede dejar el symlink apuntando a un socket muerto.
+- **Target local:** no hay SSH de por medio. `agent.sock` apunta directamente al socket del `ssh-agent` del perfil en el host personal.
 - El contenedor monta la carpeta `agent/`, no el socket, y usa `SSH_AUTH_SOCK=/run/yoby/agent/agent.sock`. Si la conexión se corta, el agente falla de forma limpia, y al reconectar vuelve a funcionar sin recrear el contenedor.
-- **Almacenamiento de credenciales por perfil:** `disk` (por defecto, en `identities/<perfil>/`) o `memory` (en una carpeta del usuario en el tmpfs del target, `700`). Con `memory`, las credenciales sobreviven a recrear el contenedor pero no a reiniciar el target, que exige un nuevo login. Esto complementa el [ADR-0004](./0004-persistencia-y-montaje.md).
+- **Almacenamiento de credenciales por perfil:** `disk` (por defecto, en `identities/<perfil>/`) o `memory` (en una carpeta del usuario en el tmpfs del target, `700`). Con `memory`, las credenciales sobreviven a recrear el contenedor pero no a reiniciar el target, que exige un nuevo login. Las carpetas de ambos modos están definidas en el [ADR-0004](./0004-persistencia-y-montaje.md).
 
 ### Regla de conexiones
 
@@ -98,4 +100,4 @@ flowchart LR
 ## Consecuencias
 
 - **Positivas:** Ningún servidor ni protocolo nuevo, y todo viaja por el SSH que el usuario ya configuró. Las llaves privadas nunca salen del host personal. Las reconexiones no obligan a recrear el workspace. Las cuentas con políticas estrictas pueden mantener sus credenciales fuera del disco del target.
-- **Negativas / Trade-offs:** Cada terminal y cada escritorio necesitan su adaptador, y los atajos de kitty y de Hyprland están verificados solo en la documentación. Un túnel que usa el agente reenviado depende de que la laptop esté conectada. Dentro de un workspace, cualquier proceso puede pedir firmas al agente de su perfil mientras la conexión está activa. El modo `memory` no protege contra el root del target.
+- **Negativas / Trade-offs:** Hay un proceso de yoby en el host personal por cada par (target, perfil) con workspaces abiertos. Cada terminal y cada escritorio necesitan su adaptador, y los atajos de kitty y de Hyprland están verificados solo en la documentación. Un túnel que usa el agente reenviado depende de que la laptop esté conectada. Dentro de un workspace, cualquier proceso puede pedir firmas al agente de su perfil mientras la conexión está activa. El modo `memory` no protege contra el root del target.

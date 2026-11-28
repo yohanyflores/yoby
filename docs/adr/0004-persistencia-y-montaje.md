@@ -25,6 +25,7 @@ flowchart LR
             UM["mise/"]
             UA["agents/"]
             UR["runtime/"]
+            UB["bin/"]
             UI["identities/&lt;perfil&gt;/"]
         end
         subgraph P["projects/&lt;proyecto&gt;/"]
@@ -36,6 +37,7 @@ flowchart LR
             WI["inbox/"]
             WB["sandbox/"]
             WT["state/"]
+            WM["mise/"]
             WS["services/"]
         end
     end
@@ -48,6 +50,8 @@ flowchart LR
         CIN["/workspace/inbox"]
         CS["/workspace/sandbox"]
         CT["/persistent/state"]
+        CB["/opt/yoby/bin (solo lectura)"]
+        CMS["/workspace/.mise (solo lectura)"]
     end
     UP --> CP
     UM --> CM
@@ -57,6 +61,8 @@ flowchart LR
     WI --> CIN
     WB --> CS
     WT --> CT
+    UB --> CB
+    WM --> CMS
     WS -. "servicios de compose" .-> SV["Contenedores de servicios"]
     PS -. "shared: project" .-> SV
     UR -. "lo usa yoby en el target" .-> WY
@@ -70,7 +76,8 @@ flowchart LR
   - `mise/`: instalaciones y caché de mise. Las herramientas no se vuelven a descargar al recrear el contenedor.
   - `agents/`: binarios de los agentes, sin secretos. Al actualizar un agente cambia para todos los workspaces de ese target. La estructura debe permitir separarlos más adelante por arquitectura y base de la experiencia.
   - `runtime/`: Node y el CLI de devcontainer que yoby instala en el target ([ADR-0003](./0003-arquitectura-base-y-motor-de-ejecucion.md)). No se monta en los contenedores.
-  - `identities/<perfil>/`: credenciales de los agentes por perfil de identidad. Un workspace solo monta las identidades que su proyecto permite, y el agente usa la que corresponda mediante su variable de configuración (por ejemplo, `CLAUDE_CONFIG_DIR` o `CODEX_HOME`). Así se cambia de cuenta sin recrear el contenedor.
+  - `bin/`: el binario de yoby para la arquitectura del target (`yoby-linux-<arch>`, según `uname -m`), en la **misma versión que el launcher del host**. Se monta en solo lectura en `/opt/yoby/bin/` y lo usan los procesos de yoby dentro del contenedor, como el supervisor de túneles ([ADR-0006](./0006-interaccion-entre-host-y-workspace.md)). No depende de la versión de la experiencia.
+  - `identities/<perfil>/`: credenciales de los agentes por perfil de identidad. Un workspace solo monta las identidades que su proyecto permite, y el agente usa la que corresponda mediante su variable de configuración (por ejemplo, `CLAUDE_CONFIG_DIR` o `CODEX_HOME`). Así se cambia de cuenta sin recrear el contenedor. Cada perfil tiene además `agent/`, donde se publica su agente SSH ([ADR-0006](./0006-interaccion-entre-host-y-workspace.md)). Si el perfil usa el modo `memory`, sus credenciales viven en una carpeta del usuario en el tmpfs del target, con permisos `700`, en lugar de en disco.
 - **`projects/<proyecto>/services/`:** datos de los servicios marcados como compartidos (`shared: project`).
 - **`workspaces/<workspace>/`:**
   - `.yoby/`: `devcontainer.json`, compose y metadatos generados por yoby. **No se monta** en el contenedor.
@@ -78,11 +85,13 @@ flowchart LR
   - `inbox/`: archivos recibidos con `yoby send`.
   - `sandbox/`: espacio descartable que sobrevive a recrear el contenedor y se limpia solo con una acción explícita.
   - `state/`: historial de la shell y estado de las aplicaciones del workspace.
+  - `mise/`: configuración de capas del proyecto y del workspace generada por yoby ([ADR-0005](./0005-mise-como-motor-de-capas.md)). Se monta en solo lectura en `/workspace/.mise/`.
   - `services/`: datos de los servicios auxiliares del workspace, separados del contenedor de experiencia.
 
 ### Reglas
 
 - **`~` no se persiste.** Se genera en cada arranque a partir de la experiencia y el perfil.
+- **Antes de cada arranque**, yoby verifica y crea, con el usuario y los permisos correctos, toda la estructura de carpetas del workspace, incluidas las de tmpfs del modo `memory`, que desaparecen al reiniciar el target. Docker nunca debe crear un punto de montaje por su cuenta, porque lo crearía como root.
 - **La imagen de experiencia crea de antemano**, con el usuario correcto, todos los directorios padres de los puntos de montaje.
 - **Nunca se montan** el home del host, `~/.ssh`, el socket de Docker ni carpetas de otros workspaces.
 - **Borrar un workspace** elimina por defecto el contenedor, no sus datos. Borrar `repositories/`, `state/` o `services/` exige una acción explícita, cada una por separado.

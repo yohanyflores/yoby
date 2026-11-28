@@ -27,7 +27,7 @@ Elegimos la **opción 3**.
 | Ruta | Contiene |
 | :--- | :--- |
 | `yoby.toml` | Versión del formato del catálogo, para validarlo y migrarlo |
-| `profile/` | El perfil del usuario: `config.toml` en formato mise ([ADR-0005](./0005-mise-como-motor-de-capas.md)) y sus archivos fuente (por ejemplo, la config de nvim) |
+| `profile/` | El perfil del usuario: `config.toml` en formato mise ([ADR-0005](./0005-mise-como-motor-de-capas.md)), el lockfile de sus herramientas personales y sus archivos fuente (por ejemplo, la config de nvim) |
 | `identities/<id>.toml` | Un perfil de identidad: qué cuenta usa cada agente y en qué modo se guardan sus credenciales (`disk` o `memory`) |
 | `targets/<id>.toml` | Un target: alias de SSH, raíz de yoby y tipo de runtime |
 | `projects/<id>/` | Un directorio por proyecto: `project.toml` (repos, herramientas, identidades permitidas, identidad visual, túneles), el lockfile de herramientas y los fragmentos de compose de sus servicios |

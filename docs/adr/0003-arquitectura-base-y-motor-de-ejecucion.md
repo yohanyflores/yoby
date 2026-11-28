@@ -20,6 +20,7 @@ Elegimos la **opción 2**:
 - **Transporte:** SSH del sistema, respetando `~/.ssh/config` (alias, `ProxyJump`, agente). ControlMaster para reutilizar conexiones, con sockets en rutas cortas (por ejemplo, `$XDG_RUNTIME_DIR`).
 - **Motor:** el CLI de devcontainer se ejecuta **donde está Docker**: en el host personal para el target local y en el servidor para los remotos. Yoby genera su propio `devcontainer.json` (y compose, si hay servicios) en la carpeta administrativa del workspace, y lo pasa con `--override-config`. Nunca lee el de los repositorios.
 - **Identidad del workspace:** etiquetas (`--id-label`) con workspace, proyecto y dueño. El estado se consulta en Docker y no se guarda en el catálogo.
+- **Sin política de reinicio:** los contenedores de workspace nunca llevan `--restart`; solo yoby los arranca, después de verificar sus carpetas ([ADR-0004](./0004-persistencia-y-montaje.md)).
 - **Contenedor desechable:** el contenedor del workspace se puede recrear en cualquier momento. Todo lo que debe sobrevivir vive en carpetas del target montadas como bind mounts ([ADR-0004](./0004-persistencia-y-montaje.md)).
 - **Sesión:** zellij corre dentro del contenedor y mantiene la sesión aunque se cierre la terminal o se corte la red. La experiencia incluye un `config.kdl` completo.
 - **Distribución de la experiencia:** la imagen se publica en un registro OCI configurable, con GHCR como primera opción. Los targets la descargan con `docker pull`, versionada por tag y verificada por digest.

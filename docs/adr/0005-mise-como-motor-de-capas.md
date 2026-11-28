@@ -27,7 +27,7 @@ Elegimos la **opción 3**, con la versión de mise fijada por la experiencia.
 | Proyecto | `/workspace/.mise/config.toml` (solo lectura) | Generado por yoby | Herramientas, entorno e identidad visual base del proyecto |
 | Workspace | `/workspace/.mise/config.local.toml` (solo lectura) | Generado por yoby | Identidad visual y ajustes propios del workspace |
 
-Esto **complementa el ADR-0004**: se agrega `workspaces/<workspace>/mise/`, generado por yoby y montado en solo lectura en `/workspace/.mise/`. Es distinto de `.yoby/`, que sigue sin montarse.
+La configuración del proyecto y del workspace vive en `workspaces/<workspace>/mise/`, definida en el [ADR-0004](./0004-persistencia-y-montaje.md).
 
 ### Reglas
 
@@ -42,10 +42,11 @@ Esto **complementa el ADR-0004**: se agrega `workspaces/<workspace>/mise/`, gene
 - **Nunca** se combinan `copy` o `template` con `merge` sobre el mismo archivo.
 - **zellij** se personaliza solo a través de las `vars` que expone la experiencia y no admite reemplazo completo, porque yoby depende de su configuración (sesión, copiar al seleccionar, `write-chars`).
 - **Configuración de los repositorios ignorada:** la experiencia define `ignored_config_paths = ["/workspace/repositories"]`.
-- **Autoactualización de agentes:** la experiencia la desactiva con `merge = "missing"` en sus archivos de configuración ([ADR-0001](./0001-proposito-y-alcance.md), principio 2). El perfil puede reactivarla.
-- **Arranque:** como `~` no persiste, cada inicio del contenedor aplica las capas desde cero: `mise install --locked` y `mise dot apply`. Los archivos generados por yoby se marcan como confiables con `MISE_TRUSTED_CONFIG_PATHS=/workspace/.mise`.
+- **Autoactualización de agentes:** la experiencia la desactiva con `merge = "missing"` en sus archivos de configuración ([ADR-0001](./0001-proposito-y-alcance.md), principio 2). El perfil puede reactivarla. Como cada agente lee su configuración de la carpeta de su perfil de identidad (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, etc.), esas entradas apuntan a `/persistent/identities/<perfil>/...`, no a `~`.
+- **Arranque:** como `~` no persiste, cada inicio del contenedor aplica las capas desde cero: `mise install --locked` y `mise dot apply`, ejecutados desde `/workspace` para que mise lea `/workspace/.mise/`. Los archivos generados por yoby se marcan como confiables con `MISE_TRUSTED_CONFIG_PATHS=/workspace/.mise`.
+- **Directorio de trabajo:** las herramientas del proyecto solo están activas debajo de `/workspace`. Por eso las shells de zellij abren en el repositorio principal del workspace, no en `~`.
 - **Actualizar la experiencia:** antes de cambiar de versión, yoby levanta la nueva experiencia con el perfil del usuario, ejecuta `mise dot diff` y `mise upgrade --dry-run`, y muestra qué cambia y qué personalizaciones chocan.
-- **Lockfile:** las versiones resueltas de las herramientas del proyecto se guardan con la definición del proyecto en el catálogo. Yoby solo las cambia cuando el usuario actualiza.
+- **Lockfiles:** `mise install --locked` falla si una herramienta no tiene entrada en el lockfile, así que hay uno por cada capa que declara herramientas. Las del proyecto se guardan con la definición del proyecto en el catálogo, y las herramientas personales del perfil, en `profile/` del catálogo ([ADR-0007](./0007-formato-del-catalogo.md)). Yoby solo los cambia cuando el usuario actualiza.
 - **Funciones de mise que no se usan:** el historial con captura automática de dotfiles y su sincronización entre máquinas, porque publican cambios sin acción del usuario.
 - **Construcción de la experiencia:** usar Features de devcontainer para construir la imagen de la experiencia queda abierto. Es una decisión de cómo se construye la imagen, no de las capas.
 
