@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** diseño aceptado (ADR-0001 a ADR-0005); todavía no hay implementación.
+> **Estado:** diseño aceptado (ADR-0001 a ADR-0006); todavía no hay implementación.
 
 ## 1. Visión del Sistema
 
@@ -52,13 +52,14 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | Launcher (`yoby`, CLI) | Host personal | Comandos, generación de configuración y orquestación por SSH; salida `--json` | `ssh`, `git`, catálogo |
 | TUI | Host personal (mismo binario) | Interfaz interactiva; solo invoca comandos del CLI | CLI |
-| Adaptadores del host | Host personal | Abrir la terminal, portapapeles, atajos e integración de escritorio | SO y escritorio |
+| Adaptadores del host | Host personal | Abrir la terminal con la identidad del workspace, portapapeles, atajos e integración de escritorio | SO y escritorio |
+| Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, reenviado al workspace con `ssh -R` | `ssh-agent` |
 | Runtime del target | Target, `user/runtime/` | Node y CLI de devcontainer en versiones fijadas por yoby | — |
 | Motor (CLI de devcontainer) | Target | Crear y recrear contenedores con la configuración de `.yoby/` | Docker |
 | Experiencia | Registro OCI → target | Imagen versionada con herramientas, defaults y `config.kdl` de zellij | — |
 | Contenedor del workspace | Target | Entorno aislado y desechable; mantiene la sesión de zellij | Experiencia, carpetas del target |
 | Servicios auxiliares | Target (compose) | Bases de datos y almacenamiento; datos en `services/` | Motor |
-| Túneles | Dentro del contenedor | Presets del proyecto, supervisados y operados por yoby | `ssh`, perfil de identidad |
+| Supervisor de túneles | Dentro del contenedor (mismo binario de yoby) | Mantener los túneles de salida del proyecto, reconectarlos y recordar cuáles estaban activos | `ssh`, perfil de identidad |
 
 ## 4. Límites e Invariantes Globales
 
@@ -102,6 +103,7 @@ sequenceDiagram
 - [ADR-0003: Arquitectura base y motor de ejecución](adr/0003-arquitectura-base-y-motor-de-ejecucion.md): SSH del sistema, CLI de devcontainer en el target, contenedor desechable con zellij y distribución por registro OCI.
 - [ADR-0004: Persistencia y montaje](adr/0004-persistencia-y-montaje.md): carpetas del target por categoría en dos niveles (usuario y workspace), `~` generado y perfil en solo lectura.
 - [ADR-0005: mise como motor de capas](adr/0005-mise-como-motor-de-capas.md): experiencia, perfil, proyecto y workspace combinados por mise dentro del contenedor, con reglas de personalización.
+- [ADR-0006: Interacción entre el host personal y el workspace](adr/0006-interaccion-entre-host-y-workspace.md): portapapeles por OSC 52, `yoby send`/`receive`, port forwarding, túneles supervisados y agente SSH por perfil de identidad.
 - Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
 
-**Pendientes:** ADR-0006 (interacción: `yoby send`, forwarding y túneles) y ADR-0007 (formato del catálogo).
+**Pendientes:** ADR-0007 (formato del catálogo).
