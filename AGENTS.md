@@ -54,3 +54,30 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 - **TUI:** llama, en el mismo proceso, a la misma capa de comandos que usa el CLI y consume el mismo resultado estructurado que serializa `--json`. Nunca llama a paquetes internos directamente ni tiene lógica propia ([ADR-0002](docs/adr/0002-lenguaje-y-runtime-del-launcher.md)).
 - **Conexiones SSH de larga vida** (agente reenviado, port forwards): siempre en una conexión propia con `ControlPath=none` ([ADR-0006](docs/adr/0006-interaccion-entre-host-y-workspace.md)).
 - Antes de un cambio que cruce componentes, leer los invariantes de [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4.
+
+### 3.6 Continuidad entre agentes
+Una sesión puede cortarse de golpe (tokens, cuota, caída) o el usuario puede cambiar de agente a mitad de una tarea. El estado del trabajo en curso **no** puede vivir solo en la sesión ni en la memoria privada de una herramienta. Se sigue el skill [`handoff`](.agents/skills/handoff/SKILL.md).
+- **Dónde:** `openspec/changes/<cambio>/handoff.md`, dentro del cambio activo; se archiva con él. **El agente que planifica el cambio lo crea** al terminar la planificación. Un fast-track que se corta a la mitad usa un `HANDOFF.md` temporal en la raíz, que se borra al terminar.
+- **Rama por cambio:** la implementación ocurre en `change/<cambio>`, nunca directamente en `main`. Al archivar: si `main` avanzó, `git merge main` en la rama y tests; commit `chore(<cambio>): archivar cambio` en la rama, integración en `main` con un solo commit (*squash*) y borrado de la rama.
+- **En cada subpaso** se actualiza el handoff **en disco** (estado y próximo paso). **Al terminar cada tarea** de `tasks.md`, con sus tests pasando, se hace un commit en la rama con el código y el handoff juntos: `wip(<cambio>): <tarea> … [<agente>]`. El handoff dice *dónde estábamos*; el último commit marca *desde dónde se puede confiar*. Cada hallazgo se anota en el momento en que aparece.
+- **Al retomar** (el mismo agente u otro), antes de tocar nada: leer este archivo, el `handoff.md` y el `tasks.md` del cambio; revisar `git log --oneline main..HEAD`; si `git status` muestra cambios sin commitear, el agente anterior se cortó a mitad de "Próximo paso": revisar `git diff` y decidir si terminarlo o volver al último commit; **correr los tests** para confirmar el punto de partida; seguir desde "Próximo paso". Nunca rehacer una tarea marcada `[x]` sin leer antes por qué está así.
+- **Deshacer** (solo en la rama del cambio, nunca en `main`): el agente puede descartar por su cuenta lo que quedó sin commitear tras un corte, **conservando el `handoff.md`**. `git reset --hard` sobre commits y `git branch -D` requieren **confirmación explícita del usuario**, salvo el borrado de la rama al archivar, después de comprobar que el *squash* está en `main`. Ver el skill `handoff`.
+- **Al archivar:** los hallazgos durables se promueven: trampas transversales a §4 de este archivo; trampas de un módulo, a un test que las reproduzca; decisiones, a un ADR; estructura, a `docs/ARCHITECTURE.md`.
+
+## 4. Trampas conocidas
+
+Solo trampas **transversales** de entorno y herramientas, con un tope de unas 20 líneas, porque este archivo se carga en cada turno. Las trampas propias de un módulo no van aquí: se protegen con un test que las reproduce. Antes de "arreglar" algo relacionado, leer esto.
+
+- **`openspec` no está en el PATH** de las shells no interactivas: está instalado con mise. Usar `mise exec -- openspec …`.
+- **`pkill -f <patrón>` puede matar la propia shell** si el patrón aparece en su línea de comandos. Usar el truco del corchete: `pkill -f '[a]gent-1.sock'`.
+- **zsh no separa en palabras una variable** (`$SSH` con espacios no se expande como varios argumentos). Usar arrays o un script de bash.
+- **`docker exec` sin `-i` no pasa la entrada estándar** al contenedor.
+- **SSH con una conexión maestra viva** (`ControlMaster`): un `-R` o `-L` pasa por la maestra **aunque se use `ControlMaster=no`**, y muere con ella. Para reenvíos de larga vida, `ControlPath=none`.
+- **Las rutas de sockets Unix tienen como máximo 108 bytes** (`ControlPath`, sockets del agente). Una ruta larga falla con "path too long".
+- **sshd no borra los sockets viejos** de `ssh -R`; hay que limpiarlos.
+- **Un bind mount crea como root los directorios padres que falten.** La imagen y yoby deben crearlos antes, con el usuario correcto.
+- **Un symlink con ruta absoluta fuera de la carpeta montada da ENOENT** dentro del contenedor; usar symlinks relativos dentro de la misma carpeta.
+- **El CLI de devcontainer ajusta el UID a la máquina donde corre**: ejecutado localmente contra un Docker remoto, rompe los permisos si los UID no coinciden ([ADR-0003](docs/adr/0003-arquitectura-base-y-motor-de-ejecucion.md)).
+- **zellij:** `action write-chars` necesita un cliente conectado a la sesión, y con un `config.kdl` incompleto abre su asistente de configuración, que captura el texto.
+- **mise:** `install --locked` falla si una herramienta no tiene entrada en el lockfile; `copy` o `template` combinados con `merge` sobre el mismo archivo nunca se estabilizan; dos `merge = true` sobre la misma clave dan error; `merge = "missing"` deja defaults viejos si `~` persiste; y el `mise.toml` de un repo gana sobre el workspace salvo que se use `ignored_config_paths` ([ADR-0005](docs/adr/0005-mise-como-motor-de-capas.md)).
+- **`kitty <cmd>` y `kitty +kitten <cmd>` abren una ventana nueva** en el escritorio del usuario. La ayuda de launch se lee con `kitty @ launch --help`.

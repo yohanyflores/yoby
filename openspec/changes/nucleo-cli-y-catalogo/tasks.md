@@ -59,6 +59,7 @@
 - [ ] Tests: internal/cli/testdata/script/validate-roto.txtar
 - [ ] 6.2 Quitar de `AGENTS.md` la nota "aplican cuando exista el módulo `go.mod`" y verificar que los comandos de build, test y lint documentados ahí corren tal como están escritos.
 - [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
 
 ## Workflow follow-up
 
