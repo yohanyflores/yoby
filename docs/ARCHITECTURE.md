@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** diseño aceptado (ADR-0001 a ADR-0004); todavía no hay implementación.
+> **Estado:** diseño aceptado (ADR-0001 a ADR-0005); todavía no hay implementación.
 
 ## 1. Visión del Sistema
 
@@ -66,7 +66,7 @@ flowchart LR
 - **La TUI no tiene lógica propia:** todo pasa por los comandos del CLI.
 - **Yoby nunca lee** el `devcontainer.json` ni la configuración de mise de los repositorios.
 - **El CLI de devcontainer corre donde está Docker**, nunca desde el host contra un Docker remoto.
-- **El contenedor es desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
+- **El contenedor es desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)). La configuración de capas del proyecto y del workspace la genera yoby en `workspaces/<workspace>/mise/` y se monta en solo lectura en `/workspace/.mise/` ([ADR-0005](adr/0005-mise-como-motor-de-capas.md)).
 - **Secretos:** nunca en el catálogo ni en la imagen. Un workspace solo accede a las identidades que su proyecto permite.
 - **Nunca se montan** el home del host, `~/.ssh` ni el socket de Docker.
 - **Un solo dueño por cosa:** la experiencia fija herramientas y versiones; el proyecto, las suyas; el perfil, la configuración personal; el workspace, su identidad visual.
@@ -101,6 +101,7 @@ sequenceDiagram
 - [ADR-0002: Lenguaje y runtime del launcher](adr/0002-lenguaje-y-runtime-del-launcher.md): Go + Bubble Tea, binario estático único y uso de los binarios del sistema.
 - [ADR-0003: Arquitectura base y motor de ejecución](adr/0003-arquitectura-base-y-motor-de-ejecucion.md): SSH del sistema, CLI de devcontainer en el target, contenedor desechable con zellij y distribución por registro OCI.
 - [ADR-0004: Persistencia y montaje](adr/0004-persistencia-y-montaje.md): carpetas del target por categoría en dos niveles (usuario y workspace), `~` generado y perfil en solo lectura.
+- [ADR-0005: mise como motor de capas](adr/0005-mise-como-motor-de-capas.md): experiencia, perfil, proyecto y workspace combinados por mise dentro del contenedor, con reglas de personalización.
 - Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
 
-**Pendientes:** ADR-0005 (mise como motor de capas), ADR-0006 (interacción: `yoby send`, forwarding y túneles) y ADR-0007 (formato del catálogo).
+**Pendientes:** ADR-0006 (interacción: `yoby send`, forwarding y túneles) y ADR-0007 (formato del catálogo).
