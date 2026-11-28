@@ -27,4 +27,6 @@ flowchart LR
 
 - [ADR-0001: Propósito y alcance de yoby](adr/0001-proposito-y-alcance.md): principios, alcance de la v0.1 y fronteras del producto.
 - [ADR-0002: Lenguaje y runtime del launcher](adr/0002-lenguaje-y-runtime-del-launcher.md): Go + Bubble Tea, binario estático único y uso de los binarios del sistema.
+- [ADR-0003: Arquitectura base y motor de ejecución](adr/0003-arquitectura-base-y-motor-de-ejecucion.md): SSH del sistema, CLI de devcontainer en el target, contenedor desechable con zellij y distribución por registro OCI.
+- [ADR-0004: Persistencia y montaje](adr/0004-persistencia-y-montaje.md): carpetas del target por categoría en dos niveles (usuario y workspace), `~` generado y perfil en solo lectura.
 - Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
