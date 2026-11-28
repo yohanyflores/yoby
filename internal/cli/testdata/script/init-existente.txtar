@@ -1,0 +1,23 @@
+# Inicializar por primera vez funciona.
+exec yoby init
+
+# Agregar un archivo marcador para comprobar que repetir init no toca nada.
+cp marcador.txt $XDG_CONFIG_HOME/yoby/catalog/marcador.txt
+
+# Repetir yoby init falla con código 1 indicando la ruta existente.
+exitcode 1 yoby init
+! stdout .
+stderr 'catalog'
+
+# Con --json también falla con código 1 y error estructurado.
+exitcode 1 yoby init --json
+! stderr .
+stdout '"code":"catalog.exists"'
+
+# El contenido existente no cambió y sigue habiendo 1 commit.
+cmp $XDG_CONFIG_HOME/yoby/catalog/marcador.txt marcador.txt
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-list --count HEAD
+stdout '^1$'
+
+-- marcador.txt --
+contenido intacto

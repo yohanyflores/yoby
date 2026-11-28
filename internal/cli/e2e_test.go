@@ -1,0 +1,121 @@
+package cli_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/rogpeppe/go-internal/testscript"
+)
+
+func TestE2E(t *testing.T) {
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "yoby")
+
+	modRoot := findModuleRoot(t)
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/yoby")
+	buildCmd.Dir = modRoot
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("falló la compilación del binario yoby: %v\n%s", err, out)
+	}
+
+	testscript.Run(t, testscript.Params{
+		Dir: "testdata/script",
+		Setup: func(env *testscript.Env) error {
+			xdgDir := filepath.Join(env.WorkDir, "xdg")
+			homeDir := filepath.Join(env.WorkDir, "home")
+			if err := os.MkdirAll(xdgDir, 0o755); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(homeDir, 0o755); err != nil {
+				return err
+			}
+
+			gitCfgPath := filepath.Join(env.WorkDir, "gitconfig")
+			gitCfg := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+			if err := os.WriteFile(gitCfgPath, []byte(gitCfg), 0o600); err != nil {
+				return err
+			}
+
+			// Quitar variables de identidad de git que pudieran pisar gitconfig.
+			filtered := make([]string, 0, len(env.Vars)+6)
+			for _, kv := range env.Vars {
+				k, _, _ := strings.Cut(kv, "=")
+				switch k {
+				case "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
+					"XDG_CONFIG_HOME", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH":
+					continue
+				default:
+					filtered = append(filtered, kv)
+				}
+			}
+
+			pathVal := binDir
+			if hostPath := os.Getenv("PATH"); hostPath != "" {
+				pathVal = binDir + string(os.PathListSeparator) + hostPath
+			}
+
+			filtered = append(filtered,
+				"PATH="+pathVal,
+				"HOME="+homeDir,
+				"XDG_CONFIG_HOME="+xdgDir,
+				"GIT_CONFIG_GLOBAL="+gitCfgPath,
+				"GIT_CONFIG_NOSYSTEM=1",
+			)
+			env.Vars = filtered
+			return nil
+		},
+		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
+			"exitcode": cmdExitCode,
+		},
+	})
+}
+
+func cmdExitCode(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("exitcode no admite negación (!)")
+	}
+	if len(args) < 2 {
+		ts.Fatalf("uso: exitcode <código> <comando> [args...]")
+	}
+	want, err := strconv.Atoi(args[0])
+	if err != nil {
+		ts.Fatalf("código de salida inválido %q: %v", args[0], err)
+	}
+
+	err = ts.Exec(args[1], args[2:]...)
+	got := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			ts.Fatalf("error ejecutando %s: %v", args[1], err)
+		}
+		got = exitErr.ExitCode()
+	}
+	if got != want {
+		ts.Fatalf("código de salida de %v = %d, esperaba %d", args[1:], got, want)
+	}
+}
+
+func findModuleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("no se encontró go.mod")
+		}
+		dir = parent
+	}
+}

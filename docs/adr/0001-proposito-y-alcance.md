@@ -57,6 +57,7 @@ Elegimos la **opción 3**. Yoby es una plataforma de gestión de workspaces *ter
 - **Kubernetes** como otro tipo de target.
 - **macOS como host personal.** Lo que depende del sistema operativo (portapapeles, apertura de la terminal, atajos e integración de escritorio) va detrás de adaptadores.
 - **Ejecutar Docker desde dentro del workspace** (por ejemplo, para construir imágenes o levantar el compose de un repo).
+- **Orquestación de agentes:** ejecutar y supervisar varios agentes de código dentro de un mismo workspace, cada uno en su propio git worktree de los repositorios del workspace. Los worktrees se crean con rutas relativas y dentro de carpetas montadas, para que funcionen igual desde el target y desde el contenedor. Es una fase posterior, y el diseño no debe impedirla.
 
 ## Consecuencias
 

@@ -15,6 +15,10 @@ Dos herramientas, dos preguntas:
 
 El agente que planifica (por ejemplo, con `openspec-propose`) crea `handoff.md` con la plantilla de abajo antes de terminar. En **Decisiones menores** deja las decisiones de la planificación que no quedaron en los artefactos, y en **Próximo paso**, la primera tarea.
 
+## Roles
+
+El trabajo de un cambio tiene **roles**: quien planifica, quien implementa y quien revisa. El handoff y `tasks.md` nombran los pasos **por rol** ("el revisor"), nunca por herramienta ni por modelo ("Claude"), porque puede haber varios agentes de la misma marca. La sección **Roles** del handoff registra qué agente asignó el usuario a cada rol. Si un paso le toca a un rol que no es el tuyo, o no sabes cuál es tu rol, **no lo asumas**: déjalo constar en el handoff y detente.
+
 ## Al empezar o retomar la implementación
 
 Antes de tocar código:
@@ -24,14 +28,16 @@ Antes de tocar código:
 3. Ejecuta `git log --oneline main..HEAD` para ver las tareas ya cerradas en la rama y qué agente cerró cada una, y después `git status`. **Si hay cambios sin commitear**, el agente anterior se cortó a mitad de **Próximo paso** (o los describió en *Dejo sin commitear*, si el cambio de agente fue voluntario). Revisa `git diff` y corre los tests para decidir si terminar ese trabajo o descartarlo (ver *Cómo deshacer*).
 4. **Corre los tests** (`go test ./...`) para confirmar el punto de partida real. No confíes solo en lo escrito.
 5. Continúa desde **Próximo paso**. No rehagas una tarea marcada `[x]` sin leer antes **Decisiones menores** y **Descartado**.
-6. Actualiza **Estado** con tu nombre de agente y la fecha.
+6. Actualiza **Estado** con tu etiqueta de agente y la fecha (`date +%F`).
+7. **Si no hay nada que retomar** (todas las tareas cerradas, el árbol limpio y el próximo paso le toca a otro rol o al usuario): corre los tests, deja constancia en **Estado** de lo que verificaste y detente. No inventes trabajo.
 
 ## Durante el trabajo
 
 - **En cada subpaso:** actualiza **Estado** y **Próximo paso** en disco. Es barato y es lo que sobrevive a un corte.
 - **Al terminar una tarea de `tasks.md`** (con sus tests pasando): márcala `[x]`, actualiza **Último punto verde** (sin hash: no se puede conocer antes de crear el commit) y haz un commit en la rama con el código y el `handoff.md` juntos:
-  `wip(<cambio>): <id de la tarea> <qué se hizo> [<agente>]`
-  El agente entre corchetes permite saber después quién hizo qué y hasta dónde volver.
+  `wip(<cambio>): <id de la tarea> <qué se hizo> [<herramienta>/<modelo>:<rol>]`
+  La etiqueta (por ejemplo, `[antigravity/gemini:implementador]` o `[claude-code/opus:revisor]`) permite saber después quién hizo qué, con qué rol y hasta dónde volver. El rol hace falta porque dos agentes del mismo modelo pueden tener roles distintos; para ver solo los commits de un rol: `git log --oneline --grep=':revisor]' main..HEAD`. Un commit que no cierra una tarea (una revisión, un ajuste del handoff) usa `wip(<cambio>): revisión …` o `wip(<cambio>): handoff …`.
+- **Si escribes un test que `tasks.md` no lista**, agrega su línea `- [ ] Tests: <ruta>` en la tarea correspondiente y anótalo en **Decisiones menores**.
 - **Antes de un paso riesgoso** (refactor grande, experimento): escribe en **Próximo paso** qué vas a intentar.
 - **Al descubrir algo** (un comportamiento inesperado, una trampa, un límite): agrégalo a **Hallazgos y trampas** en ese momento.
 - **Al decidir algo menor** que el resto del trabajo da por hecho: agrégalo a **Decisiones menores** con su razón. Si la decisión sigue vigente después de archivar, va en un ADR (`AGENTS.md` §3.2).
@@ -57,7 +63,7 @@ El descarte sin commitear excluye el `handoff.md` a propósito: puede tener hall
   - **Trampas transversales de entorno o herramientas** → `AGENTS.md` §4 (respetando su tope).
   - **Trampas propias de un módulo** → un test que la reproduzca, más un comentario corto en el código que remita a ese test.
   - **Decisiones durables** → un ADR. **Cambios de estructura** → `docs/ARCHITECTURE.md`.
-- Antes de archivar, si `main` avanzó desde que se creó la rama (por ejemplo, por un fast-track), tráelo a la rama con `git merge main` y corre `go test ./...`. Usa `merge` y no `rebase`: el rebase reescribe los commits `wip` y su `[<agente>]`. Así la integración se prueba en la rama y la comprobación del paso 3 no muestra diferencias.
+- Antes de archivar, si `main` avanzó desde que se creó la rama (por ejemplo, por un fast-track), tráelo a la rama con `git merge main` y corre `go test ./...`. Usa `merge` y no `rebase`: el rebase reescribe los commits `wip` y su etiqueta. Así la integración se prueba en la rama y la comprobación del paso 3 no muestra diferencias.
 - Integra la rama en `main`, en este orden:
   1. Commit final en la rama con lo que dejó el archivado, que no hace commit por su cuenta: `git add -A && git commit -m "chore(<cambio>): archivar cambio"`. Hace falta `add -A` y no `commit -a`, porque el archivado **mueve** el cambio a una ruta nueva en `archive/` y `-a` no incluye archivos nuevos. Verifica con `git status` que no queda nada pendiente.
   2. `git switch main && git merge --squash change/<cambio> && git commit -m "<tipo>(<cambio>): <resumen>"`.
@@ -71,6 +77,8 @@ El descarte sin commitear excluye el `handoff.md` a propósito: puede tener hall
   - Un hallazgo ya promovido se reduce a una línea con su destino.
   - Las entradas antiguas se pueden resumir, conservando la decisión o el descarte.
 - **Próximo paso** es una acción concreta y verificable, no "seguir con la tarea".
+- **No guardes datos que caducan** (cantidad de líneas, tamaños, conteos): anota cómo medirlos (por ejemplo, `wc -w docs/ARCHITECTURE.md`), no el valor.
+- **Sin un humano disponible:** si un paso requiere confirmación del usuario y no hay nadie que la dé, no lo hagas: déjalo constar en el handoff y detente.
 
 ## Plantilla
 
@@ -79,7 +87,11 @@ El descarte sin commitear excluye el `handoff.md` a propósito: puede tener hall
 
 ## Estado
 - **Tarea:** <id de tasks.md, por ejemplo 5.3> — <subpaso>
-- **Agente y fecha:** <agente>, <AAAA-MM-DD>
+- **Agente y fecha:** <herramienta>/<modelo>:<rol>, <AAAA-MM-DD>
+
+## Roles
+- **Implementador:** <herramienta>/<modelo asignado por el usuario>
+- **Revisor:** <herramienta>/<modelo asignado por el usuario>
 
 ## Próximo paso
 <una acción concreta y verificable>

@@ -1,10 +1,10 @@
-# Spec Delta
+# catalogo Specification
 
 ## Purpose
 
 Gestiona el catálogo del usuario: el repositorio git con sus definiciones (perfil, identidades, targets, proyectos y workspaces) en TOML, su validación, la configuración propia de cada máquina y el registro de los cambios que hace yoby.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Ubicación del catálogo
 El catálogo SHALL vivir en `$XDG_CONFIG_HOME/yoby/catalog/`, o en `~/.config/yoby/catalog/` si `XDG_CONFIG_HOME` no está definida.
@@ -33,6 +33,10 @@ El catálogo SHALL vivir en `$XDG_CONFIG_HOME/yoby/catalog/`, o en `~/.config/yo
 - **WHEN** el usuario ejecuta `yoby init <url>` con la URL de un catálogo válido
 - **THEN** el catálogo queda clonado en su ubicación y el comando termina con código 0
 
+#### Scenario: URL con credenciales
+- **WHEN** el usuario ejecuta `yoby init <url>` con una URL que incluye credenciales, en la autoridad (por ejemplo, `https://usuario:token@host/repo.git`) o en la consulta (por ejemplo, `https://host/repo.git?access_token=token`), y el clonado falla
+- **THEN** ningún mensaje, ni en texto ni en `--json`, contiene la contraseña o el token de la URL
+
 #### Scenario: Clonado de un catálogo sin entidades
 - **WHEN** el usuario clona con `yoby init <url>` un catálogo recién creado por `yoby init`, sin ninguna entidad
 - **THEN** el clon tiene los cinco directorios y el comando termina con código 0
@@ -40,6 +44,30 @@ El catálogo SHALL vivir en `$XDG_CONFIG_HOME/yoby/catalog/`, o en `~/.config/yo
 #### Scenario: Clonado de un catálogo inválido
 - **WHEN** el repositorio clonado no es un catálogo válido
 - **THEN** el comando termina con código 3 e informa los errores de validación
+- **AND** el clon se elimina y la ubicación del catálogo queda como estaba antes del comando
+- **AND** un nuevo `yoby init <url>` con la URL de un catálogo válido termina con código 0
+
+### Requirement: Sin catálogos a medio crear
+Si `yoby init` (nuevo o clonado) falla en cualquier paso, MUST dejar la ubicación del catálogo como estaba antes del comando: inexistente o vacía. Antes de modificar el disco SHALL verificar lo que ya puede saber que va a fallar, como la falta de identidad de git. Si un paso falla después, SHALL eliminar lo que creó en esa ejecución y MUST NOT eliminar nada que existiera antes.
+
+#### Scenario: Falta la identidad de git
+- **WHEN** git no tiene `user.name` ni `user.email` y el usuario ejecuta `yoby init`
+- **THEN** el comando falla con código 1 y explica cómo configurar la identidad
+- **AND** la ubicación del catálogo no existe, o sigue vacía si ya existía vacía
+
+#### Scenario: Reintento después de corregir el problema
+- **WHEN** el usuario configura la identidad de git después del fallo anterior y vuelve a ejecutar `yoby init`
+- **THEN** el comando termina con código 0 y crea el catálogo completo, con su primer commit
+
+#### Scenario: Fallo en un paso posterior
+- **WHEN** falla un paso de `yoby init` después de haber creado archivos
+- **THEN** yoby elimina lo que creó en esa ejecución y la ubicación queda como estaba antes del comando
+- **AND** el mensaje explica la causa en términos del usuario (por ejemplo, que no se pudo crear el primer commit y por qué), sin detalles internos del plan, e indica que no quedó nada creado
+
+#### Scenario: La limpieza también falla
+- **WHEN** falla un paso de `yoby init` y después falla la eliminación de lo creado
+- **THEN** el comando falla con código 1 e informa las dos cosas: la causa original y la ruta que quedó a medias, con la indicación de borrarla a mano
+- **AND** esto vale también cuando el clon era inválido: el código es 1 y no 3, porque lo urgente es la ruta que quedó a medias
 
 ### Requirement: No sobrescribir un catálogo existente
 `yoby init` MUST fallar sin modificar nada si la ubicación del catálogo ya existe y no está vacía.
@@ -48,6 +76,14 @@ El catálogo SHALL vivir en `$XDG_CONFIG_HOME/yoby/catalog/`, o en `~/.config/yo
 - **WHEN** ya existe un catálogo y el usuario ejecuta `yoby init`
 - **THEN** el comando falla con código 1 e indica la ruta existente
 - **AND** el contenido de esa ruta no cambia
+
+### Requirement: Catálogo inexistente
+Si la ubicación del catálogo no existe, `yoby catalog validate` MUST fallar con código 1 y el código de error `catalog.not_found`, indicar la ruta esperada y sugerir `yoby init`. Un directorio que existe pero no tiene `yoby.toml` es un catálogo inválido, no inexistente.
+
+#### Scenario: Sin catálogo
+- **WHEN** la ubicación del catálogo no existe y el usuario ejecuta `yoby catalog validate --json`
+- **THEN** el comando termina con código 1 y `error.code` vale `catalog.not_found`
+- **AND** el mensaje indica la ruta esperada y sugiere ejecutar `yoby init`
 
 ### Requirement: Validar el formato de los archivos
 `yoby catalog validate` SHALL rechazar un catálogo cuyo `yoby.toml` falte, declare una versión de formato no soportada, o en el que algún archivo TOML tenga errores de sintaxis. Cada error SHALL indicar el archivo y, cuando aplique, la línea.

@@ -1,0 +1,19 @@
+# yoby init crea el catálogo en $XDG_CONFIG_HOME/yoby/catalog/ con sus 5 directorios y 1 commit.
+exec yoby init
+stdout 'Catálogo inicializado'
+! stderr .
+
+exists $XDG_CONFIG_HOME/yoby/catalog/yoby.toml
+exists $XDG_CONFIG_HOME/yoby/catalog/profile/.gitkeep
+exists $XDG_CONFIG_HOME/yoby/catalog/identities/.gitkeep
+exists $XDG_CONFIG_HOME/yoby/catalog/targets/.gitkeep
+exists $XDG_CONFIG_HOME/yoby/catalog/projects/.gitkeep
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/.gitkeep
+
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-list --count HEAD
+stdout '^1$'
+
+# El catálogo recién creado es válido.
+exec yoby catalog validate
+stdout 'Catálogo válido'
+! stderr .

@@ -1,0 +1,630 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+)
+
+func setupIsolatedEnv(t *testing.T) (xdgDir string) {
+	t.Helper()
+
+	cfgDir := t.TempDir()
+	globalGitCfg := filepath.Join(cfgDir, "gitconfig")
+	content := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+	if err := os.WriteFile(globalGitCfg, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xdgDir = filepath.Join(cfgDir, "xdg")
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("HOME", cfgDir)
+
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
+		prev, had := os.LookupEnv(k)
+		_ = os.Unsetenv(k)
+		key := k
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, prev)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+	return xdgDir
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v falló: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestInitCatalogNewAndExisting(t *testing.T) {
+	t.Run("crea catálogo nuevo con estructura, primer commit y pasa validación", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		res, err := InitCatalog(ctx, "")
+		if err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+
+		wantPath := filepath.Join(xdg, "yoby", "catalog")
+		if res.Path != wantPath || res.Cloned {
+			t.Fatalf("InitResult inesperado: %+v", res)
+		}
+
+		if _, err := os.Stat(filepath.Join(wantPath, "yoby.toml")); err != nil {
+			t.Fatalf("falta yoby.toml: %v", err)
+		}
+		for _, d := range catalog.EntityDirs {
+			keep := filepath.Join(wantPath, d, ".gitkeep")
+			if _, err := os.Stat(keep); err != nil {
+				t.Errorf("falta %s: %v", keep, err)
+			}
+		}
+
+		if count := runGit(t, wantPath, "rev-list", "--count", "HEAD"); count != "1" {
+			t.Errorf("commits = %s, esperaba 1", count)
+		}
+
+		valRes, err := ValidateCatalog()
+		if err != nil {
+			t.Fatalf("ValidateCatalog tras init falló: %v", err)
+		}
+		if !valRes.Valid || valRes.Format != 1 {
+			t.Errorf("ValidateResult inesperado: %+v", valRes)
+		}
+	})
+
+	t.Run("rechaza ubicación existente no vacía sin modificarla", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(catDir, "existente.txt")
+		if err := os.WriteFile(sentinel, []byte("no tocar\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := InitCatalog(ctx, "")
+		if err == nil {
+			t.Fatal("esperaba error cuando el catálogo ya existe")
+		}
+		if !IsCategory(err, CategoryGeneral) {
+			t.Errorf("categoría = %q, esperaba %q", CategoryOf(err), CategoryGeneral)
+		}
+		if !strings.Contains(err.Error(), catDir) {
+			t.Errorf("el error %q debe indicar la ruta existente %s", err.Error(), catDir)
+		}
+
+		// Verificar que no se modificó el contenido ni se creó yoby.toml.
+		data, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(data) != "no tocar\n" {
+			t.Errorf("el archivo existente se modificó: err=%v data=%q", readErr, string(data))
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "yoby.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse yoby.toml en una ubicación existente")
+		}
+	})
+}
+
+func TestInitCatalogCloneScenarios(t *testing.T) {
+	t.Run("clonado de catálogo recién creado sin entidades conserva los cinco directorios", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		src := filepath.Join(t.TempDir(), "origen")
+		if _, err := InitCatalogAt(ctx, src, ""); err != nil {
+			t.Fatalf("InitCatalogAt origen falló: %v", err)
+		}
+
+		dst := filepath.Join(t.TempDir(), "clon")
+		res, err := InitCatalogAt(ctx, dst, src)
+		if err != nil {
+			t.Fatalf("InitCatalogAt clone falló: %v", err)
+		}
+		if !res.Cloned || res.URL != src || res.Path != dst {
+			t.Errorf("InitResult inesperado: %+v", res)
+		}
+
+		for _, d := range catalog.EntityDirs {
+			info, err := os.Stat(filepath.Join(dst, d))
+			if err != nil || !info.IsDir() {
+				t.Errorf("falta directorio %s en el clon: %v", d, err)
+			}
+		}
+	})
+
+	t.Run("clonado de catálogo válido con entidades", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		src := filepath.Join(t.TempDir(), "origen-con-entidades")
+		if _, err := InitCatalogAt(ctx, src, ""); err != nil {
+			t.Fatalf("InitCatalogAt origen falló: %v", err)
+		}
+		writeFiles := map[string]string{
+			"identities/personal.toml":  "",
+			"targets/dev-01.toml":       "",
+			"projects/api/project.toml": "identities = [\"personal\"]\n",
+			"workspaces/api-main.toml":  "project = \"api\"\ntarget = \"dev-01\"\nidentity = \"personal\"\nbranch = \"main\"\n",
+		}
+		for rel, content := range writeFiles {
+			full := filepath.Join(src, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGit(t, src, "add", ".")
+		runGit(t, src, "commit", "-m", "feat: agregar entidades")
+
+		dst := filepath.Join(t.TempDir(), "clon-valido")
+		if _, err := InitCatalogAt(ctx, dst, src); err != nil {
+			t.Fatalf("InitCatalogAt clone válido falló: %v", err)
+		}
+
+		val, err := ValidateCatalogAt(dst, filepath.Join(t.TempDir(), "local.toml"))
+		if err != nil {
+			t.Fatalf("ValidateCatalogAt falló: %v", err)
+		}
+		if val.Counts.Workspaces != 1 || val.Counts.Projects != 1 {
+			t.Errorf("conteos inesperados: %+v", val.Counts)
+		}
+	})
+
+	t.Run("clonado de catálogo inválido falla con categoría CategoryCatalogInvalid, limpia el clon y permite reintentar", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		validSrc := filepath.Join(t.TempDir(), "origen-valido")
+		if _, err := InitCatalogAt(ctx, validSrc, ""); err != nil {
+			t.Fatalf("InitCatalogAt origen válido falló: %v", err)
+		}
+
+		src := filepath.Join(t.TempDir(), "origen-invalido")
+		if _, err := InitCatalogAt(ctx, src, ""); err != nil {
+			t.Fatalf("InitCatalogAt origen falló: %v", err)
+		}
+		broken := filepath.Join(src, "workspaces", "roto.toml")
+		if err := os.WriteFile(broken, []byte("project = \"inexistente\"\ntarget = \"t\"\nidentity = \"i\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, src, "add", "workspaces/roto.toml")
+		runGit(t, src, "commit", "-m", "chore: agregar workspace roto")
+
+		// Caso 1: destino inexistente -> tras el fallo vuelve a no existir y reintento válido funciona.
+		dst := filepath.Join(t.TempDir(), "clon-invalido")
+		_, err := InitCatalogAt(ctx, dst, src)
+		if err == nil {
+			t.Fatal("esperaba error de validación tras clonar catálogo inválido")
+		}
+		if !IsCategory(err, CategoryCatalogInvalid) {
+			t.Errorf("categoría = %q, esperaba %q (err=%v)", CategoryOf(err), CategoryCatalogInvalid, err)
+		}
+		if !strings.Contains(err.Error(), "workspaces/roto.toml") {
+			t.Errorf("el error %q debe informar workspaces/roto.toml", err.Error())
+		}
+		if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+			t.Fatalf("el clon inválido %s debió eliminarse (stat=%v)", dst, statErr)
+		}
+		if _, err := InitCatalogAt(ctx, dst, validSrc); err != nil {
+			t.Fatalf("reintento con URL válida tras clon inválido falló: %v", err)
+		}
+
+		// Caso 2: destino existente vacío -> tras el fallo sigue existiendo vacío y reintento válido funciona.
+		emptyDst := filepath.Join(t.TempDir(), "clon-vacio")
+		if err := os.MkdirAll(emptyDst, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InitCatalogAt(ctx, emptyDst, src); !IsCategory(err, CategoryCatalogInvalid) {
+			t.Fatalf("esperaba CategoryCatalogInvalid sobre destino vacío, obtuvo: %v", err)
+		}
+		entries, readErr := os.ReadDir(emptyDst)
+		if readErr != nil {
+			t.Fatalf("el directorio vacío previo %s no debió eliminarse: %v", emptyDst, readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("el directorio %s debía quedar vacío, contiene %d entradas", emptyDst, len(entries))
+		}
+		if _, err := InitCatalogAt(ctx, emptyDst, validSrc); err != nil {
+			t.Fatalf("reintento válido sobre destino vacío falló: %v", err)
+		}
+	})
+}
+
+func TestValidateCatalogLocalToml(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatalf("InitCatalog falló: %v", err)
+	}
+
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+	if err := os.WriteFile(localFile, []byte("terminal = \"kitty\"\nmal = [sin cerrar\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ValidateCatalog()
+	if err == nil {
+		t.Fatal("esperaba error por local.toml inválido")
+	}
+	if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), ":2:") {
+		t.Errorf("el error %q debe indicar local.toml y la línea 2", err.Error())
+	}
+}
+
+func TestInitCatalogMissingGitIdentityLeavesTargetUntouched(t *testing.T) {
+	setupWithoutIdentity := func(t *testing.T) (xdgDir, globalGitCfg string) {
+		t.Helper()
+		cfgDir := t.TempDir()
+		globalGitCfg = filepath.Join(cfgDir, "gitconfig")
+		if err := os.WriteFile(globalGitCfg, []byte("[init]\n\tdefaultBranch = main\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		xdgDir = filepath.Join(cfgDir, "xdg")
+		t.Setenv("XDG_CONFIG_HOME", xdgDir)
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("HOME", cfgDir)
+		for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
+			prev, had := os.LookupEnv(k)
+			_ = os.Unsetenv(k)
+			key := k
+			t.Cleanup(func() {
+				if had {
+					_ = os.Setenv(key, prev)
+				} else {
+					_ = os.Unsetenv(key)
+				}
+			})
+		}
+		return xdgDir, globalGitCfg
+	}
+
+	t.Run("ubicación inexistente permanece inexistente y reintento tras configurar funciona", func(t *testing.T) {
+		xdg, globalGitCfg := setupWithoutIdentity(t)
+		ctx := context.Background()
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+
+		_, err := InitCatalog(ctx, "")
+		if err == nil {
+			t.Fatal("esperaba error por falta de identidad git")
+		}
+		if !IsCategory(err, CategoryGeneral) {
+			t.Errorf("categoría = %q, esperaba %q", CategoryOf(err), CategoryGeneral)
+		}
+		if !strings.Contains(err.Error(), "git config --global user.name") || !strings.Contains(err.Error(), "git config --global user.email") {
+			t.Errorf("el error %q debe explicar cómo configurar la identidad", err.Error())
+		}
+		if _, statErr := os.Stat(catDir); !os.IsNotExist(statErr) {
+			t.Fatalf("la ubicación %s no debía crearse al faltar la identidad git (stat=%v)", catDir, statErr)
+		}
+
+		// Configurar identidad y reintentar: debe crear el catálogo completo con 1 commit.
+		cfgWithIdent := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+		if err := os.WriteFile(globalGitCfg, []byte(cfgWithIdent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("reintento de InitCatalog falló: %v", err)
+		}
+		if count := runGit(t, catDir, "rev-list", "--count", "HEAD"); count != "1" {
+			t.Errorf("commits = %s, esperaba 1", count)
+		}
+	})
+
+	t.Run("ubicación existente vacía permanece vacía", func(t *testing.T) {
+		xdg, _ := setupWithoutIdentity(t)
+		ctx := context.Background()
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := InitCatalog(ctx, "")
+		if err == nil {
+			t.Fatal("esperaba error por falta de identidad git")
+		}
+		entries, readErr := os.ReadDir(catDir)
+		if readErr != nil {
+			t.Fatalf("ReadDir(%s): %v", catDir, readErr)
+		}
+		if len(entries) != 0 {
+			t.Errorf("la ubicación %s debía seguir vacía, contiene %d entradas", catDir, len(entries))
+		}
+	})
+}
+
+type failOnCommitApplier struct {
+	real *local.Executor
+}
+
+func (f failOnCommitApplier) Apply(ctx context.Context, p plan.Plan) error {
+	for _, s := range p.Steps {
+		if s.Kind() == plan.KindGitCommit {
+			return errors.New("fallo simulado en paso de commit")
+		}
+		if err := f.real.Apply(ctx, plan.Plan{Steps: []plan.Step{s}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestInitCatalogCleansUpOnMidStepFailure(t *testing.T) {
+	t.Run("ubicación inexistente se limpia por completo tras fallo posterior", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		catDir := filepath.Join(t.TempDir(), "yoby", "catalog")
+		_, err := initCatalogAt(ctx, catDir, "", failOnCommitApplier{real: local.NewExecutor()})
+		if err == nil {
+			t.Fatal("esperaba error en el paso de commit")
+		}
+		if _, statErr := os.Stat(catDir); !os.IsNotExist(statErr) {
+			t.Fatalf("tras el fallo posterior, %s no debe existir (stat=%v)", catDir, statErr)
+		}
+
+		// Reintentar con el ejecutor normal funciona sin residuos.
+		if _, err := InitCatalogAt(ctx, catDir, ""); err != nil {
+			t.Fatalf("reintento tras fallo posterior falló: %v", err)
+		}
+	})
+
+	t.Run("ubicación existente vacía vuelve a quedar vacía tras fallo posterior", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		catDir := filepath.Join(t.TempDir(), "yoby", "catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := initCatalogAt(ctx, catDir, "", failOnCommitApplier{real: local.NewExecutor()})
+		if err == nil {
+			t.Fatal("esperaba error en el paso de commit")
+		}
+		entries, readErr := os.ReadDir(catDir)
+		if readErr != nil {
+			t.Fatalf("el directorio %s que existía vacío no debió borrarse: %v", catDir, readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("el directorio %s debía quedar vacío tras el fallo, tiene %d entradas", catDir, len(entries))
+		}
+
+		if _, err := InitCatalogAt(ctx, catDir, ""); err != nil {
+			t.Fatalf("reintento sobre directorio vacío falló: %v", err)
+		}
+	})
+}
+
+func TestInitCatalogFailureMessageIsUserFacing(t *testing.T) {
+	setupIsolatedEnv(t)
+	ctx := context.Background()
+
+	catDir := filepath.Join(t.TempDir(), "yoby", "catalog")
+	_, err := initCatalogAt(ctx, catDir, "", failOnCommitApplier{real: local.NewExecutor()})
+	if err == nil {
+		t.Fatal("esperaba error en el paso de commit")
+	}
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Code != "catalog.init_failed" || cmdErr.Category != CategoryGeneral {
+		t.Fatalf("error = %#v, esperaba catalog.init_failed de categoría general", err)
+	}
+	msg := cmdErr.Message
+	// El fallo simulado no es un *StepError; con uno real el mensaje no debe exponer el plan.
+	if !strings.Contains(msg, "fallo simulado en paso de commit") || !strings.Contains(msg, "No quedó nada creado en "+catDir) {
+		t.Errorf("mensaje sin causa o sin la indicación de que no quedó nada: %q", msg)
+	}
+
+	// Con un fallo real del ejecutor (StepError), el mensaje habla en términos del usuario.
+	stepErr := &local.StepError{Index: 13, Step: plan.GitCommitStep{Dir: catDir, Files: []string{"yoby.toml"}, Message: "m"}, Err: errors.New("git commit: exit status 1: hook falló")}
+	got := describeFailedStep(stepErr, "inicializar el catálogo")
+	if !strings.Contains(got, "no se pudo crear el primer commit del catálogo") || !strings.Contains(got, "hook falló") {
+		t.Errorf("describeFailedStep = %q", got)
+	}
+	for _, internal := range []string{"paso 14", "git_commit"} {
+		if strings.Contains(got, internal) {
+			t.Errorf("el mensaje expone detalles internos (%q): %q", internal, got)
+		}
+	}
+}
+
+// failAfterMkdirApplier crea el directorio del catálogo y su padre queda sin permiso de
+// escritura, de modo que la limpieza posterior no puede eliminar nada.
+type failAfterMkdirApplier struct {
+	parent string
+}
+
+func (f failAfterMkdirApplier) Apply(ctx context.Context, p plan.Plan) error {
+	if err := local.NewExecutor().Apply(ctx, plan.Plan{Steps: p.Steps[:1]}); err != nil {
+		return err
+	}
+	if err := os.Chmod(f.parent, 0o500); err != nil {
+		return err
+	}
+	return errors.New("fallo simulado después de crear la ubicación")
+}
+
+func TestInitCatalogReportsCleanupFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("como root los permisos de directorio no impiden borrar")
+	}
+	setupIsolatedEnv(t)
+	ctx := context.Background()
+
+	parent := filepath.Join(t.TempDir(), "yoby")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+	catDir := filepath.Join(parent, "catalog")
+
+	_, err := initCatalogAt(ctx, catDir, "", failAfterMkdirApplier{parent: parent})
+	if err == nil {
+		t.Fatal("esperaba error")
+	}
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Category != CategoryGeneral {
+		t.Fatalf("error = %#v, esperaba categoría general (código 1)", err)
+	}
+	for _, want := range []string{"fallo simulado después de crear la ubicación", catDir, "bórrala a mano"} {
+		if !strings.Contains(cmdErr.Message, want) {
+			t.Errorf("el mensaje no contiene %q: %q", want, cmdErr.Message)
+		}
+	}
+	if strings.Contains(cmdErr.Message, "No quedó nada creado") {
+		t.Errorf("no debe afirmar que no quedó nada si la limpieza falló: %q", cmdErr.Message)
+	}
+}
+
+func TestValidateCatalogNotFoundVsMissingYobyToml(t *testing.T) {
+	t.Run("catálogo inexistente devuelve catalog.not_found con categoría general (código 1)", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		wantPath := filepath.Join(xdg, "yoby", "catalog")
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error cuando el catálogo no existe")
+		}
+		if !IsCategory(err, CategoryGeneral) {
+			t.Errorf("categoría = %q, esperaba %q", CategoryOf(err), CategoryGeneral)
+		}
+		cmdErr, ok := AsError(err)
+		if !ok {
+			t.Fatalf("esperaba *commands.Error, obtuvo %T", err)
+		}
+		if cmdErr.Code != "catalog.not_found" {
+			t.Errorf("Code = %q, esperaba catalog.not_found", cmdErr.Code)
+		}
+		if !strings.Contains(cmdErr.Message, wantPath) || !strings.Contains(cmdErr.Message, "yoby init") {
+			t.Errorf("Message = %q debe indicar la ruta %s y sugerir yoby init", cmdErr.Message, wantPath)
+		}
+	})
+
+	t.Run("directorio existente sin yoby.toml sigue devolviendo catalog.invalid (código 3)", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error cuando falta yoby.toml")
+		}
+		if !IsCategory(err, CategoryCatalogInvalid) {
+			t.Errorf("categoría = %q, esperaba %q", CategoryOf(err), CategoryCatalogInvalid)
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "catalog.invalid" {
+			t.Errorf("esperaba Code=catalog.invalid, obtuvo %+v", cmdErr)
+		}
+	})
+}
+
+// lockParentAfterApplier aplica el plan de verdad y después deja sin permiso de escritura
+// el directorio padre, de modo que la limpieza posterior no puede eliminar la ubicación.
+type lockParentAfterApplier struct {
+	parent string
+}
+
+func (l lockParentAfterApplier) Apply(ctx context.Context, p plan.Plan) error {
+	if err := local.NewExecutor().Apply(ctx, p); err != nil {
+		return err
+	}
+	return os.Chmod(l.parent, 0o500)
+}
+
+func TestInitCatalogInvalidCloneAndCleanupFailureIsGeneralError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("como root los permisos de directorio no impiden borrar")
+	}
+	setupIsolatedEnv(t)
+	ctx := context.Background()
+
+	src := filepath.Join(t.TempDir(), "origen-invalido")
+	if _, err := InitCatalogAt(ctx, src, ""); err != nil {
+		t.Fatalf("InitCatalogAt origen falló: %v", err)
+	}
+	broken := filepath.Join(src, "workspaces", "roto.toml")
+	if err := os.WriteFile(broken, []byte("project = \"inexistente\"\ntarget = \"t\"\nidentity = \"i\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, src, "add", "workspaces/roto.toml")
+	runGit(t, src, "commit", "-m", "chore: agregar workspace roto")
+
+	parent := filepath.Join(t.TempDir(), "yoby")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+	catDir := filepath.Join(parent, "catalog")
+
+	_, err := initCatalogAt(ctx, catDir, src, lockParentAfterApplier{parent: parent})
+	if err == nil {
+		t.Fatal("esperaba error")
+	}
+	cmdErr, ok := AsError(err)
+	if !ok {
+		t.Fatalf("error = %#v, esperaba *Error", err)
+	}
+	if cmdErr.Category != CategoryGeneral || cmdErr.Code != "catalog.init_failed" {
+		t.Errorf("categoría/código = %q/%q, esperaba general (código 1) y catalog.init_failed, no catalog.invalid (código 3)", cmdErr.Category, cmdErr.Code)
+	}
+	for _, want := range []string{"workspaces/roto.toml", catDir, "bórrala a mano"} {
+		if !strings.Contains(cmdErr.Message, want) {
+			t.Errorf("el mensaje no contiene %q: %q", want, cmdErr.Message)
+		}
+	}
+}
+
+func TestInitCatalogCloneFailureDoesNotLeakCredentials(t *testing.T) {
+	setupIsolatedEnv(t)
+	ctx := context.Background()
+
+	// Puerto 9 (discard) cerrado: el clonado falla sin salir a la red.
+	const url = "https://usuario:s3cr3t-token@127.0.0.1:9/repo.git"
+	catDir := filepath.Join(t.TempDir(), "yoby", "catalog")
+	_, err := InitCatalogAt(ctx, catDir, url)
+	if err == nil {
+		t.Fatal("esperaba error al clonar de un puerto cerrado")
+	}
+	cmdErr, ok := AsError(err)
+	if !ok {
+		t.Fatalf("error = %#v, esperaba *Error", err)
+	}
+	if cmdErr.Code != "catalog.clone_failed" || cmdErr.Category != CategoryGeneral {
+		t.Errorf("código/categoría = %q/%q, esperaba catalog.clone_failed y general", cmdErr.Code, cmdErr.Category)
+	}
+	for _, secret := range []string{"s3cr3t-token", "usuario"} {
+		if strings.Contains(cmdErr.Message, secret) {
+			t.Errorf("el mensaje filtra %q: %q", secret, cmdErr.Message)
+		}
+	}
+}

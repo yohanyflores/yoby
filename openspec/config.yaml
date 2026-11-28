@@ -23,16 +23,18 @@ rules:
     - 'Si el cambio incluye código ejecutable, incluir ítems de pruebas con rutas reales usando el formato exacto "- [ ] Tests: ruta/al/test".'
     - 'Incluir al final el chequeo obligatorio "- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar".'
     - 'Incluir al final el chequeo obligatorio "- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar".'
+    - 'Incluir al final el chequeo obligatorio "- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí".'
 
 operations:
   apply:
     guidance:
       - 'Ejecutar y verificar los tests indicados en las líneas "Tests:" de tasks.md antes de marcar la tarea como completada.'
       - 'Antes de empezar, seguir el protocolo de retomar del skill handoff (AGENTS.md §3.6) y trabajar en la rama change/<cambio>, nunca en main.'
-      - 'Actualizar handoff.md en disco en cada subpaso. Al terminar cada tarea con sus tests pasando, hacer un commit wip(<cambio>): <tarea> ... [<agente>] con el código y el handoff juntos.'
+      - 'Actualizar handoff.md en disco en cada subpaso. Al terminar cada tarea con sus tests pasando, hacer un commit wip(<cambio>): <tarea> ... [<herramienta>/<modelo>:<rol>] con el código y el handoff juntos.'
   archive:
     guidance:
       - 'Verificar que todas las rutas declaradas en ítems "Tests:" de tasks.md existen realmente en el repositorio.'
       - 'Verificar que los hallazgos durables de handoff.md ya están en AGENTS.md §4, en un ADR o en docs/ARCHITECTURE.md.'
+      - 'Verificar que el ítem de revisión independiente de tasks.md está marcado y que handoff.md registra quién la hizo y con qué resultado.'
       - 'Verificar si el cambio alteró módulos, límites o flujos y confirmar que docs/ARCHITECTURE.md esté actualizado (máx. 1-2 páginas) antes de mover el cambio a archive/.'
       - 'Después de archivar, y antes de cambiar de rama: commit chore(<cambio>): archivar cambio en change/<cambio>, porque el archivado no hace commit. Luego integrar en main con git merge --squash, comprobar que el commit está en main y recién entonces borrar la rama.'

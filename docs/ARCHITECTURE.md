@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** diseño aceptado (ADR-0001 a ADR-0009); todavía no hay implementación.
+> **Estado:** núcleo CLI y catálogo implementados (ADR-0001 a ADR-0009); targets, workspaces y TUI pendientes.
 
 ## 1. Visión del Sistema
 
@@ -35,16 +35,7 @@ flowchart LR
 
 ## 2. Glosario
 
-| Término | Significado |
-| :--- | :--- |
-| **Host personal** | La máquina del usuario, donde corren el launcher y la terminal (kitty o ghostty). |
-| **Catálogo** | Repositorio git en `~/.config/yoby/catalog/` con las definiciones del usuario en TOML: perfil, identidades, targets, proyectos y workspaces. Sin secretos ni estado. Lo propio de cada máquina va aparte, en `~/.config/yoby/local.toml`. |
-| **Experiencia** | Versión opinada y versionada de yoby: una imagen OCI (Debian, herramientas, defaults, zellij) más la configuración de terminal del host que la acompaña. |
-| **Perfil** | Personalización del usuario sobre la experiencia, común a todo yoby: configuración de herramientas, tema y herramientas personales. |
-| **Proyecto** (*project* en el CLI y el código) | Definición de lo que se trabaja: repositorios, herramientas, servicios, túneles, identidades permitidas e identidad visual base. |
-| **Workspace** | Un proyecto materializado en un target: contenedor, carpetas, rama y sesión. Un proyecto puede tener varios. |
-| **Target** | Dónde corre un workspace: el host local o un servidor accesible por SSH, con Docker. |
-| **Perfil de identidad** | Conjunto de cuentas (por ejemplo, de cliente o personales) que usan los agentes de un workspace. |
+Los términos del dominio (host personal, catálogo, experiencia, perfil, proyecto, workspace, target y perfil de identidad) están definidos en [`GLOSARIO.md`](GLOSARIO.md).
 
 ## 3. Mapa de Componentes y Responsabilidades
 
@@ -61,20 +52,31 @@ flowchart LR
 | Servicios auxiliares | Target (compose) | Bases de datos y almacenamiento; datos en `services/` | Motor |
 | Supervisor de túneles | Dentro del contenedor (binario de yoby desde `user/bin/`, montado en `/opt/yoby/bin`) | Mantener los túneles de salida del proyecto, reconectarlos y recordar cuáles estaban activos | `ssh`, perfil de identidad |
 
+### Paquetes del launcher (`go.mod`)
+
+| Paquete | Tipo (ADR-0009) | Responsabilidad | Puede importar |
+| :--- | :--- | :--- | :--- |
+| `cmd/yoby` | Entrada | Arma y ejecuta el CLI | `internal/cli` |
+| `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
+| `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
+| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/plan`, `internal/sys/local` |
+| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga y planes del catálogo | `internal/config`, `internal/plan` |
+| `internal/config` | Base compartida | Rutas XDG y carga opcional de `local.toml` | — |
+| `internal/plan` | Base compartida | Pasos de plan como datos serializables | — |
+| `internal/sys/local` | Adaptador | Ejecutor local del plan | `internal/plan`, `internal/sys/git` |
+| `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `commit --only`) por `os/exec` | — |
+| `internal/archtest` | Pruebas | Verifica fronteras de importación, `os/exec` solo en `internal/sys/*` y paquetes prohibidos | — |
+
 ## 4. Límites e Invariantes Globales
 
-- **Transporte según target:** en el local, yoby actúa directo (`devcontainer`, `cp`, agente del perfil en la carpeta `agent/` montada, IP del contenedor); en los remotos, por SSH (`ssh`, `scp`, `ssh -R`, `ssh -L`). La capacidad es la misma; cambia solo el transporte.
-- **Clonado de repositorios:** al crear el workspace, yoby clona sus repositorios en `workspaces/<workspace>/repositories/` **en el target, fuera del contenedor**, con el agente del perfil de identidad del workspace. Los archivos quedan con el UID del usuario del target.
-- **Una fuente de verdad por tema:** el catálogo guarda el estado deseado; el estado observado se consulta en los targets (Docker y etiquetas) y nunca se guarda.
-- **La TUI no tiene lógica propia:** llama, en el mismo proceso, a la capa de comandos del CLI y usa su resultado estructurado.
-- **Binarios del sistema:** yoby invoca `ssh`, `scp`, `docker`, `devcontainer` y `git`; no usa sus SDKs ni reimplementa sus protocolos.
-- **Yoby nunca lee** el `devcontainer.json` ni la configuración de mise de los repositorios.
-- **El CLI de devcontainer corre donde está Docker**, nunca desde el host contra un Docker remoto.
-- **El contenedor es desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)). La configuración de capas del proyecto y del workspace la genera yoby en `workspaces/<workspace>/mise/` y se monta en solo lectura en `/workspace/.mise/` ([ADR-0005](adr/0005-mise-como-motor-de-capas.md)).
-- **Secretos:** nunca en el catálogo ni en la imagen. Un workspace solo accede a las identidades que su proyecto permite.
-- **Nunca se montan** el home del host, `~/.ssh` ni el socket de Docker.
-- **Un solo dueño por cosa:** la experiencia fija herramientas y versiones; el proyecto, las suyas; el perfil, la configuración personal; el workspace, su identidad visual.
-- **Nada se actualiza solo:** experiencia, herramientas, agentes y runtime del target cambian solo por acción del usuario.
+- **Transporte según target:** el local se opera directo y los remotos por SSH; la capacidad es la misma ([ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md)).
+- **Clonado:** en el target, fuera del contenedor, con el agente del perfil del workspace ([ADR-0008](adr/0008-clonado-de-repositorios.md)).
+- **Fuente de verdad:** el catálogo guarda lo deseado; lo observado se consulta en los targets y nunca se guarda.
+- **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
+- **Ejecución:** el CLI de devcontainer corre donde está Docker, y yoby nunca lee el `devcontainer.json` ni la configuración de mise de los repositorios.
+- **Contenedor desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
+- **Secretos:** nunca en el catálogo ni en la imagen; cada workspace accede solo a las identidades que su proyecto permite; nunca se montan el home del host, `~/.ssh` ni el socket de Docker.
+- **Un solo dueño por cosa** y **nada se actualiza solo** ([ADR-0001](adr/0001-proposito-y-alcance.md)).
 - **Lo que depende del SO del host** va detrás de adaptadores.
 
 ## 5. Flujos Principales
@@ -105,13 +107,16 @@ sequenceDiagram
 
 ## 6. Decisiones Fundacionales (ADRs Vigentes)
 
-- [ADR-0001: Propósito y alcance de yoby](adr/0001-proposito-y-alcance.md): principios, alcance de la v0.1 y fronteras del producto.
-- [ADR-0002: Lenguaje y runtime del launcher](adr/0002-lenguaje-y-runtime-del-launcher.md): Go + Bubble Tea, binario estático único y uso de los binarios del sistema.
-- [ADR-0003: Arquitectura base y motor de ejecución](adr/0003-arquitectura-base-y-motor-de-ejecucion.md): SSH del sistema, CLI de devcontainer en el target, contenedor desechable con zellij y distribución por registro OCI.
-- [ADR-0004: Persistencia y montaje](adr/0004-persistencia-y-montaje.md): carpetas del target por categoría en dos niveles (usuario y workspace), `~` generado y perfil en solo lectura.
-- [ADR-0005: mise como motor de capas](adr/0005-mise-como-motor-de-capas.md): experiencia, perfil, proyecto y workspace combinados por mise dentro del contenedor, con reglas de personalización.
-- [ADR-0006: Interacción entre el host personal y el workspace](adr/0006-interaccion-entre-host-y-workspace.md): portapapeles por OSC 52, `yoby send`/`receive`, port forwarding, túneles supervisados y agente SSH por perfil de identidad.
-- [ADR-0007: Formato del catálogo](adr/0007-formato-del-catalogo.md): TOML, un archivo por entidad en un repositorio git, `local.toml` por máquina y commits locales sin push automático.
-- [ADR-0008: Clonado de repositorios](adr/0008-clonado-de-repositorios.md): en el target, fuera del contenedor, con el agente del perfil del workspace.
-- [ADR-0009: Organización del código y dependencias base](adr/0009-organizacion-del-codigo-y-dependencias-base.md): monolito modular por slices, núcleo funcional que produce planes, adaptadores en `internal/sys`, *parse, don't validate*; cobra, go-toml/v2 y testscript.
-- Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
+Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
+
+| ADR | Decisión |
+| :--- | :--- |
+| [0001](adr/0001-proposito-y-alcance.md) | Propósito, principios y alcance de la v0.1 |
+| [0002](adr/0002-lenguaje-y-runtime-del-launcher.md) | Go + Bubble Tea, binario estático único |
+| [0003](adr/0003-arquitectura-base-y-motor-de-ejecucion.md) | SSH, CLI de devcontainer en el target, contenedor desechable con zellij |
+| [0004](adr/0004-persistencia-y-montaje.md) | Carpetas del target por categoría, `~` generado |
+| [0005](adr/0005-mise-como-motor-de-capas.md) | mise como motor de capas y reglas de personalización |
+| [0006](adr/0006-interaccion-entre-host-y-workspace.md) | Portapapeles, archivos, forwarding, túneles y agente SSH |
+| [0007](adr/0007-formato-del-catalogo.md) | Catálogo en TOML, un archivo por entidad, en git |
+| [0008](adr/0008-clonado-de-repositorios.md) | Clonado en el target con el agente del perfil |
+| [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |

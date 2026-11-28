@@ -1,0 +1,9 @@
+# yoby version sin --json muestra texto legible con código 0.
+exec yoby version
+stdout '^yoby dev$'
+! stderr .
+
+# yoby version --json produce un único objeto JSON con version y nada más.
+exec yoby version --json
+stdout '^\{"version":"dev"\}$'
+! stderr .

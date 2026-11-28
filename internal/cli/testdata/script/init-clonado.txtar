@@ -1,0 +1,26 @@
+# Crear un catálogo origen recién inicializado sin entidades.
+env XDG_CONFIG_HOME=$WORK/xdg-origen
+exec yoby init
+
+# Clonar ese catálogo en otra ubicación XDG.
+env XDG_CONFIG_HOME=$WORK/xdg-clon
+exec yoby init $WORK/xdg-origen/yoby/catalog
+stdout 'Catálogo clonado'
+! stderr .
+
+# El clon conserva los cinco directorios y pasa la validación.
+exists $WORK/xdg-clon/yoby/catalog/yoby.toml
+exists $WORK/xdg-clon/yoby/catalog/profile/.gitkeep
+exists $WORK/xdg-clon/yoby/catalog/identities/.gitkeep
+exists $WORK/xdg-clon/yoby/catalog/targets/.gitkeep
+exists $WORK/xdg-clon/yoby/catalog/projects/.gitkeep
+exists $WORK/xdg-clon/yoby/catalog/workspaces/.gitkeep
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# También funciona con --json.
+env XDG_CONFIG_HOME=$WORK/xdg-clon-json
+exec yoby init $WORK/xdg-origen/yoby/catalog --json
+stdout '"cloned":true'
+! stderr .

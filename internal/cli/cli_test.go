@@ -1,0 +1,376 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"github.com/yohanyflores/yoby/internal/commands"
+)
+
+type dummyResult struct {
+	Greeting string `json:"greeting"`
+}
+
+func (r dummyResult) Text() string {
+	return r.Greeting
+}
+
+func newTestApp(stdout, stderr *bytes.Buffer) *App {
+	app := NewApp(stdout, stderr, "dev")
+	app.root.AddCommand(
+		&cobra.Command{
+			Use:  "ok",
+			Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return app.runResult(func() (commands.Result, error) {
+					return dummyResult{Greeting: "hola mundo"}, nil
+				})
+			},
+		},
+		&cobra.Command{
+			Use:  "fail-general",
+			Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return app.runResult(func() (commands.Result, error) {
+					return nil, commands.NewError(commands.CategoryGeneral, "op.failed", "falló la operación")
+				})
+			},
+		},
+		&cobra.Command{
+			Use:  "fail-plain",
+			Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return app.runResult(func() (commands.Result, error) {
+					return nil, errors.New("error sin envolver")
+				})
+			},
+		},
+		&cobra.Command{
+			Use:  "fail-usage",
+			Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return app.runResult(func() (commands.Result, error) {
+					return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "argumento inválido")
+				})
+			},
+		},
+		&cobra.Command{
+			Use:  "fail-catalog",
+			Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return app.runResult(func() (commands.Result, error) {
+					return nil, commands.NewError(commands.CategoryCatalogInvalid, "catalog.invalid", "catálogo con errores")
+				})
+			},
+		},
+	)
+	return app
+}
+
+func TestOutputTextAndJSON(t *testing.T) {
+	t.Run("texto por defecto", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		app := newTestApp(&stdout, &stderr)
+
+		code := app.Execute([]string{"ok"})
+		if code != ExitOK {
+			t.Fatalf("código = %d, esperaba %d", code, ExitOK)
+		}
+		if stdout.String() != "hola mundo\n" {
+			t.Errorf("stdout = %q, esperaba %q", stdout.String(), "hola mundo\n")
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("stderr inesperado: %q", stderr.String())
+		}
+	})
+
+	t.Run("salida estructurada con --json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		app := newTestApp(&stdout, &stderr)
+
+		code := app.Execute([]string{"ok", "--json"})
+		if code != ExitOK {
+			t.Fatalf("código = %d, esperaba %d", code, ExitOK)
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("stderr inesperado: %q", stderr.String())
+		}
+
+		var decoded map[string]any
+		dec := json.NewDecoder(&stdout)
+		if err := dec.Decode(&decoded); err != nil {
+			t.Fatalf("stdout no es JSON válido: %v (raw=%q)", err, stdout.String())
+		}
+		if decoded["greeting"] != "hola mundo" {
+			t.Errorf("greeting = %v, esperaba %q", decoded["greeting"], "hola mundo")
+		}
+		// Verificar que no queda nada después del único documento JSON.
+		var extra any
+		if err := dec.Decode(&extra); err == nil {
+			t.Fatalf("stdout contiene más de un documento JSON: extra=%v", extra)
+		}
+	})
+}
+
+func TestExitCodesAndErrorFormatting(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "comando inexistente",
+			args:     []string{"no-existe"},
+			wantCode: ExitUsage,
+			wantErr:  "cli.usage",
+		},
+		{
+			name:     "opción desconocida",
+			args:     []string{"ok", "--bandera-falsa"},
+			wantCode: ExitUsage,
+			wantErr:  "cli.usage",
+		},
+		{
+			name:     "argumentos de más",
+			args:     []string{"ok", "extra"},
+			wantCode: ExitUsage,
+			wantErr:  "cli.usage",
+		},
+		{
+			name:     "error de uso desde comando",
+			args:     []string{"fail-usage"},
+			wantCode: ExitUsage,
+			wantErr:  "cli.usage",
+		},
+		{
+			name:     "error general tipado",
+			args:     []string{"fail-general"},
+			wantCode: ExitError,
+			wantErr:  "op.failed",
+		},
+		{
+			name:     "error general sin envolver",
+			args:     []string{"fail-plain"},
+			wantCode: ExitError,
+			wantErr:  "internal.error",
+		},
+		{
+			name:     "catálogo inválido",
+			args:     []string{"fail-catalog"},
+			wantCode: ExitCatalogInvalid,
+			wantErr:  "catalog.invalid",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" sin --json", func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := newTestApp(&stdout, &stderr)
+
+			code := app.Execute(tc.args)
+			if code != tc.wantCode {
+				t.Fatalf("código = %d, esperaba %d (stderr=%q)", code, tc.wantCode, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout debe estar vacío ante un error sin --json, obtuvo %q", stdout.String())
+			}
+			if strings.TrimSpace(stderr.String()) == "" {
+				t.Errorf("stderr no debe estar vacío ante un error sin --json")
+			}
+		})
+
+		t.Run(tc.name+" con --json", func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := newTestApp(&stdout, &stderr)
+
+			args := append(append([]string{}, tc.args...), "--json")
+			code := app.Execute(args)
+			if code != tc.wantCode {
+				t.Fatalf("código = %d, esperaba %d (stdout=%q stderr=%q)", code, tc.wantCode, stdout.String(), stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr debe estar vacío con --json, obtuvo %q", stderr.String())
+			}
+
+			var env struct {
+				Error *struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+				t.Fatalf("stdout no es JSON válido: %v (raw=%q)", err, stdout.String())
+			}
+			if env.Error == nil {
+				t.Fatalf("falta campo error en JSON: %q", stdout.String())
+			}
+			if env.Error.Code != tc.wantErr {
+				t.Errorf("error.code = %q, esperaba %q", env.Error.Code, tc.wantErr)
+			}
+			if env.Error.Message == "" {
+				t.Errorf("error.message no debe estar vacío")
+			}
+		})
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	t.Run("por defecto dev en texto", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"version"}, &stdout, &stderr, "")
+		if code != ExitOK {
+			t.Fatalf("código = %d, esperaba %d (stderr=%q)", code, ExitOK, stderr.String())
+		}
+		if stdout.String() != "yoby dev\n" {
+			t.Errorf("stdout = %q, esperaba %q", stdout.String(), "yoby dev\n")
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("stderr inesperado: %q", stderr.String())
+		}
+	})
+
+	t.Run("con --json produce un único objeto con version", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"version", "--json"}, &stdout, &stderr, "1.2.3")
+		if code != ExitOK {
+			t.Fatalf("código = %d, esperaba %d (stderr=%q)", code, ExitOK, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("stderr inesperado: %q", stderr.String())
+		}
+
+		raw := strings.TrimSpace(stdout.String())
+		if raw != `{"version":"1.2.3"}` {
+			t.Errorf("stdout = %q, esperaba exactamente %q", raw, `{"version":"1.2.3"}`)
+		}
+
+		dec := json.NewDecoder(&stdout)
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
+			t.Fatalf("JSON inválido: %v", err)
+		}
+		if len(obj) != 1 || obj["version"] != "1.2.3" {
+			t.Errorf("objeto JSON = %v, esperaba solo version=1.2.3", obj)
+		}
+		var extra any
+		if err := dec.Decode(&extra); err == nil {
+			t.Errorf("se encontró contenido adicional tras el objeto JSON: %v", extra)
+		}
+	})
+}
+
+func setupIsolatedCLIEnv(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	globalCfg := filepath.Join(base, "gitconfig")
+	content := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+	if err := os.WriteFile(globalCfg, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	xdg := filepath.Join(base, "xdg")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("HOME", base)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
+		prev, had := os.LookupEnv(k)
+		_ = os.Unsetenv(k)
+		key := k
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, prev)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+	return xdg
+}
+
+func TestInitAndCatalogValidateCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+
+	// 1. yoby init --json
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"init", "--json"}, &stdout, &stderr, "dev")
+	if code != ExitOK {
+		t.Fatalf("init --json código = %d, esperaba 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var initObj map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &initObj); err != nil {
+		t.Fatalf("init --json no devolvió JSON válido: %v", err)
+	}
+	wantCat := filepath.Join(xdg, "yoby", "catalog")
+	if initObj["path"] != wantCat {
+		t.Errorf("path = %v, esperaba %q", initObj["path"], wantCat)
+	}
+
+	// 2. yoby catalog validate (texto)
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"catalog", "validate"}, &stdout, &stderr, "dev")
+	if code != ExitOK {
+		t.Fatalf("validate código = %d, esperaba 0 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), wantCat) {
+		t.Errorf("stdout de validate = %q, esperaba ruta %q", stdout.String(), wantCat)
+	}
+
+	// 3. Introducir dos problemas distintos en el catálogo y validar (código 3 y lista completa).
+	if err := os.WriteFile(filepath.Join(wantCat, "targets", "README.md"), []byte("hola\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wantCat, "workspaces", "api-fix.toml"), []byte("project = \"api\"\ntarget = \"t\"\nidentity = \"i\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Texto (stderr)
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"catalog", "validate"}, &stdout, &stderr, "dev")
+	if code != ExitCatalogInvalid {
+		t.Fatalf("validate roto código = %d, esperaba %d", code, ExitCatalogInvalid)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout debe estar vacío ante error sin --json, obtuvo %q", stdout.String())
+	}
+	errText := stderr.String()
+	if !strings.Contains(errText, "targets/README.md") || !strings.Contains(errText, "workspaces/api-fix.toml") {
+		t.Errorf("stderr debe listar todos los problemas, obtuvo:\n%s", errText)
+	}
+
+	// JSON (stdout)
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"catalog", "validate", "--json"}, &stdout, &stderr, "dev")
+	if code != ExitCatalogInvalid {
+		t.Fatalf("validate roto --json código = %d, esperaba %d", code, ExitCatalogInvalid)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr debe estar vacío con --json, obtuvo %q", stderr.String())
+	}
+	var errEnv struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Details []any  `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &errEnv); err != nil {
+		t.Fatalf("JSON de error inválido: %v (raw=%q)", err, stdout.String())
+	}
+	if errEnv.Error.Code != "catalog.invalid" {
+		t.Errorf("error.code = %q, esperaba catalog.invalid", errEnv.Error.Code)
+	}
+	if len(errEnv.Error.Details) < 2 {
+		t.Errorf("esperaba al menos 2 detalles en error.details, obtuvo %d", len(errEnv.Error.Details))
+	}
+}

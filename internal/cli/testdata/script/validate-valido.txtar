@@ -1,0 +1,27 @@
+# Catálogo válido con entidades consistentes y sin local.toml.
+exec yoby init
+cp identities-siriux.toml $XDG_CONFIG_HOME/yoby/catalog/identities/siriux.toml
+cp targets-dev-01.toml $XDG_CONFIG_HOME/yoby/catalog/targets/dev-01.toml
+mkdir $XDG_CONFIG_HOME/yoby/catalog/projects/sgaweb
+cp project-sgaweb.toml $XDG_CONFIG_HOME/yoby/catalog/projects/sgaweb/project.toml
+cp workspace-142.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/sgaweb-142.toml
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+! stderr .
+
+exec yoby catalog validate --json
+stdout '"valid":true'
+stdout '"format":1'
+stdout '"workspaces":1'
+! stderr .
+
+-- identities-siriux.toml --
+-- targets-dev-01.toml --
+-- project-sgaweb.toml --
+identities = ["siriux"]
+-- workspace-142.toml --
+project = "sgaweb"
+target = "dev-01"
+identity = "siriux"
+branch = "issue-142"

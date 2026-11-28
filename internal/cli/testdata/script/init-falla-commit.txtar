@@ -1,0 +1,36 @@
+# Si falla el primer commit (aquí, por un hook pre-commit que termina con error), yoby init
+# falla con código 1, explica la causa sin detalles internos del plan, dice que no quedó
+# nada creado y deja la ubicación como estaba.
+chmod 755 $WORK/hooks/pre-commit
+env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=$WORK/hooks
+exitcode 1 yoby init
+! stdout .
+stderr 'no se pudo crear el primer commit del catálogo'
+stderr 'No quedó nada creado'
+! stderr 'paso [0-9]'
+! stderr 'git_commit'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+# Con --json, el error conserva el código estable y el mensaje explicativo.
+exitcode 1 yoby init --json
+! stderr .
+stdout '"code":"catalog.init_failed"'
+stdout 'No quedó nada creado'
+
+# Si la ubicación ya existía vacía, sigue vacía después del fallo.
+mkdir $XDG_CONFIG_HOME/yoby/catalog
+exitcode 1 yoby init
+exists $XDG_CONFIG_HOME/yoby/catalog
+! exists $XDG_CONFIG_HOME/yoby/catalog/yoby.toml
+! exists $XDG_CONFIG_HOME/yoby/catalog/.git
+
+# Tras corregir el problema (sin el hook), el reintento funciona.
+env GIT_CONFIG_COUNT=0
+exec yoby init
+stdout 'Catálogo inicializado'
+exec yoby catalog validate
+
+-- hooks/pre-commit --
+#!/bin/sh
+echo "pre-commit: rechazado a propósito" >&2
+exit 1

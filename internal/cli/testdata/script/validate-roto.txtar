@@ -1,0 +1,44 @@
+# Catálogo con múltiples errores: identificador inválido, archivo inesperado,
+# referencia rota e identidad no permitida.
+exec yoby init
+cp empty.toml $XDG_CONFIG_HOME/yoby/catalog/identities/siriux.toml
+cp empty.toml $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+cp empty.toml $XDG_CONFIG_HOME/yoby/catalog/targets/dev-01.toml
+cp empty.toml $XDG_CONFIG_HOME/yoby/catalog/targets/Dev_01.toml
+cp readme.md $XDG_CONFIG_HOME/yoby/catalog/targets/README.md
+mkdir $XDG_CONFIG_HOME/yoby/catalog/projects/sgaweb
+cp project-sgaweb.toml $XDG_CONFIG_HOME/yoby/catalog/projects/sgaweb/project.toml
+cp ws-broken-ref.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp ws-disallowed.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/sgaweb-bad.toml
+
+# En texto termina con código 3 y lista todos los problemas en stderr.
+exitcode 3 yoby catalog validate
+! stdout .
+stderr 'targets/Dev_01.toml'
+stderr 'kebab-case'
+stderr 'targets/README.md'
+stderr 'workspaces/api-fix.toml'
+stderr 'workspaces/sgaweb-bad.toml'
+
+# Con --json termina con código 3 y escribe el error estructurado en stdout.
+exitcode 3 yoby catalog validate --json
+! stderr .
+stdout '"code":"catalog.invalid"'
+stdout 'targets/Dev_01.toml'
+stdout 'targets/README.md'
+stdout 'workspaces/api-fix.toml'
+stdout 'workspaces/sgaweb-bad.toml'
+
+-- empty.toml --
+-- readme.md --
+no es una entidad
+-- project-sgaweb.toml --
+identities = ["siriux"]
+-- ws-broken-ref.toml --
+project = "api"
+target = "dev-01"
+identity = "personal"
+-- ws-disallowed.toml --
+project = "sgaweb"
+target = "dev-01"
+identity = "personal"

@@ -1,0 +1,10 @@
+# Comando inexistente termina con código 2 y error en stderr sin stdout.
+exitcode 2 yoby no-existe
+! stdout .
+stderr 'unknown command'
+
+# Con --json escribe el error estructurado en stdout y nada en stderr.
+exitcode 2 yoby no-existe --json
+! stderr .
+stdout '"code":"cli.usage"'
+stdout '"message":'

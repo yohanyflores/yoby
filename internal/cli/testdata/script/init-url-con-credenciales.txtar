@@ -1,0 +1,28 @@
+# Si el clonado de una URL con credenciales falla, ningún mensaje (texto ni --json) contiene
+# la contraseña ni el token, estén en la autoridad o en la consulta. El puerto 9 local está cerrado, así que no hay red de por medio.
+exitcode 1 yoby init https://usuario:s3cr3t-token@127.0.0.1:9/repo.git
+! stdout .
+stderr 'catalog.clone_failed|no se pudo'
+! stderr 's3cr3t-token'
+! stderr 'usuario'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init --json https://usuario:s3cr3t-token@127.0.0.1:9/repo.git
+! stderr .
+stdout '"code":"catalog.clone_failed"'
+! stdout 's3cr3t-token'
+! stdout 'usuario'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+# Token en la consulta.
+exitcode 1 yoby init https://127.0.0.1:9/repo.git?access_token=s3cr3t-query
+! stdout .
+stderr 'catalog.clone_failed|no se pudo'
+! stderr 's3cr3t-query'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init --json https://127.0.0.1:9/repo.git?access_token=s3cr3t-query
+! stderr .
+stdout '"code":"catalog.clone_failed"'
+! stdout 's3cr3t-query'
+! exists $XDG_CONFIG_HOME/yoby/catalog

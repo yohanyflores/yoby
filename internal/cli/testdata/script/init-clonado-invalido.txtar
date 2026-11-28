@@ -1,0 +1,39 @@
+# Preparar un catálogo origen válido y uno inválido.
+env XDG_CONFIG_HOME=$WORK/xdg-valido
+exec yoby init
+
+env XDG_CONFIG_HOME=$WORK/xdg-invalido
+exec yoby init
+cp ws-roto.toml $WORK/xdg-invalido/yoby/catalog/workspaces/roto.toml
+exec git -C $WORK/xdg-invalido/yoby/catalog add workspaces/roto.toml
+exec git -C $WORK/xdg-invalido/yoby/catalog commit -m 'chore: agregar workspace roto'
+
+# Clonar el catálogo inválido en una ubicación inexistente falla con código 3 y elimina el clon.
+env XDG_CONFIG_HOME=$WORK/xdg-destino
+exitcode 3 yoby init $WORK/xdg-invalido/yoby/catalog
+! stdout .
+stderr 'workspaces/roto.toml'
+! exists $WORK/xdg-destino/yoby/catalog
+
+# Un nuevo yoby init con una URL válida en la misma ubicación termina con código 0.
+exec yoby init $WORK/xdg-valido/yoby/catalog
+stdout 'Catálogo clonado'
+! stderr .
+exists $WORK/xdg-destino/yoby/catalog/yoby.toml
+exec yoby catalog validate
+
+# Si la ubicación ya existía vacía, el clon inválido la deja vacía y el reintento válido funciona.
+env XDG_CONFIG_HOME=$WORK/xdg-vacio
+mkdir $WORK/xdg-vacio/yoby/catalog
+exitcode 3 yoby init $WORK/xdg-invalido/yoby/catalog --json
+! stderr .
+stdout '"code":"catalog.invalid"'
+! exists $WORK/xdg-vacio/yoby/catalog/yoby.toml
+! exists $WORK/xdg-vacio/yoby/catalog/.git
+exec yoby init $WORK/xdg-valido/yoby/catalog
+exec yoby catalog validate
+
+-- ws-roto.toml --
+project = "inexistente"
+target = "t"
+identity = "i"

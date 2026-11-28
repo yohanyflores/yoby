@@ -1,0 +1,28 @@
+# Sin user.name ni user.email, yoby init falla con código 1, explica cómo configurarlos
+# y no deja nada en disco.
+env GIT_CONFIG_GLOBAL=$WORK/gitconfig-vacio
+exitcode 1 yoby init
+! stdout .
+stderr 'git config --global user.name'
+stderr 'git config --global user.email'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+# Si la ubicación ya existía vacía, sigue vacía después del fallo.
+mkdir $XDG_CONFIG_HOME/yoby/catalog
+exitcode 1 yoby init
+! exists $XDG_CONFIG_HOME/yoby/catalog/yoby.toml
+! exists $XDG_CONFIG_HOME/yoby/catalog/.git
+
+# Tras configurar la identidad de git, volver a ejecutar yoby init funciona.
+env GIT_CONFIG_GLOBAL=$WORK/gitconfig
+exec yoby init
+stdout 'Catálogo inicializado'
+! stderr .
+exists $XDG_CONFIG_HOME/yoby/catalog/yoby.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-list --count HEAD
+stdout '^1$'
+exec yoby catalog validate
+
+-- gitconfig-vacio --
+[init]
+	defaultBranch = main

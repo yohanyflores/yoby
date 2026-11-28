@@ -1,0 +1,165 @@
+package cli
+
+import (
+	"encoding/json"
+	"io"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/yohanyflores/yoby/internal/commands"
+)
+
+const (
+	// ExitOK indica ejecución exitosa.
+	ExitOK = 0
+	// ExitError indica un error general.
+	ExitError = 1
+	// ExitUsage indica uso inválido del CLI (comando, opción o argumentos).
+	ExitUsage = 2
+	// ExitCatalogInvalid indica errores de validación en el catálogo.
+	ExitCatalogInvalid = 3
+)
+
+// App encapsula el comando raíz y los flujos de salida del CLI.
+type App struct {
+	root       *cobra.Command
+	stdout     io.Writer
+	stderr     io.Writer
+	version    string
+	jsonOutput bool
+	ranCommand bool
+}
+
+// NewApp construye una instancia del CLI lista para ejecutar argumentos.
+func NewApp(stdout, stderr io.Writer, version string) *App {
+	app := &App{
+		stdout:  stdout,
+		stderr:  stderr,
+		version: version,
+	}
+
+	root := &cobra.Command{
+		Use:           "yoby",
+		Short:         "Gestor terminal-first de workspaces",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	root.PersistentFlags().BoolVar(&app.jsonOutput, "json", false, "Emitir la salida en formato JSON")
+
+	app.root = root
+	app.root.AddCommand(
+		app.newVersionCmd(),
+		app.newInitCmd(),
+		app.newCatalogCmd(),
+	)
+	return app
+}
+
+// Run ejecuta el CLI con los argumentos indicados y devuelve el código de salida.
+func Run(args []string, stdout, stderr io.Writer, version string) int {
+	return NewApp(stdout, stderr, version).Execute(args)
+}
+
+// Execute corre el comando raíz con args y devuelve el código de salida (0, 1, 2 o 3).
+func (a *App) Execute(args []string) int {
+	a.ranCommand = false
+	a.jsonOutput = false
+	a.root.SetArgs(args)
+
+	err := a.root.Execute()
+	if err == nil {
+		return ExitOK
+	}
+
+	useJSON := a.jsonOutput || hasJSONFlag(args)
+	cmdErr := a.normalizeError(err)
+	a.writeError(cmdErr, useJSON)
+	return exitCodeFor(cmdErr)
+}
+
+// runResult ejecuta un caso de uso de internal/commands y escribe su resultado.
+func (a *App) runResult(fn func() (commands.Result, error)) error {
+	a.ranCommand = true
+	res, err := fn()
+	if err != nil {
+		return err
+	}
+	return a.writeResult(res)
+}
+
+func (a *App) writeResult(res commands.Result) error {
+	if res == nil {
+		return nil
+	}
+	if a.jsonOutput {
+		enc := json.NewEncoder(a.stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(res)
+	}
+	text := res.Text()
+	if text == "" {
+		return nil
+	}
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	_, err := io.WriteString(a.stdout, text)
+	return err
+}
+
+func (a *App) writeError(err *commands.Error, useJSON bool) {
+	if useJSON {
+		enc := json.NewEncoder(a.stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(commands.ErrorEnvelope{Error: err})
+		return
+	}
+	msg := err.Message
+	if !strings.HasSuffix(msg, "\n") {
+		msg += "\n"
+	}
+	_, _ = io.WriteString(a.stderr, msg)
+}
+
+func (a *App) normalizeError(err error) *commands.Error {
+	if cmdErr, ok := commands.AsError(err); ok {
+		return cmdErr
+	}
+	if !a.ranCommand {
+		return commands.WrapError(commands.CategoryUsage, "cli.usage", err.Error(), err)
+	}
+	return commands.WrapError(commands.CategoryGeneral, "internal.error", err.Error(), err)
+}
+
+func exitCodeFor(err error) int {
+	switch commands.CategoryOf(err) {
+	case "":
+		return ExitOK
+	case commands.CategoryUsage:
+		return ExitUsage
+	case commands.CategoryCatalogInvalid:
+		return ExitCatalogInvalid
+	default:
+		return ExitError
+	}
+}
+
+// hasJSONFlag detecta --json en los argumentos previos a "--" incluso cuando
+// cobra falla antes de parsear las banderas (por ejemplo, comando inexistente).
+func hasJSONFlag(args []string) bool {
+	found := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" || arg == "--json=true" {
+			found = true
+		} else if arg == "--json=false" {
+			found = false
+		}
+	}
+	return found
+}

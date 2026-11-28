@@ -1,0 +1,571 @@
+package catalog
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+type rawCatalogMeta struct {
+	Format *int `toml:"format"`
+}
+
+type rawIdentity struct {
+	ID string `toml:"id"`
+}
+
+type rawTarget struct {
+	ID string `toml:"id"`
+}
+
+type rawProject struct {
+	ID         string   `toml:"id"`
+	Identities []string `toml:"identities"`
+}
+
+type rawWorkspace struct {
+	ID       string `toml:"id"`
+	Project  string `toml:"project"`
+	Target   string `toml:"target"`
+	Identity string `toml:"identity"`
+	Branch   string `toml:"branch"`
+}
+
+type parsedProject struct {
+	file          string
+	id            ID
+	identities    []string
+	syntaxInvalid bool
+}
+
+type parsedWorkspace struct {
+	file     string
+	id       ID
+	project  string
+	target   string
+	identity string
+	branch   string
+}
+
+// Load lee el catálogo desde dir y devuelve un Catalog válido por construcción,
+// o un *ValidationError con todos los problemas encontrados.
+func Load(dir string) (Catalog, error) {
+	var problems []Problem
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Catalog{}, &NotFoundError{Path: dir}
+		}
+		return Catalog{}, &ValidationError{
+			Problems: []Problem{{
+				File:    dir,
+				Message: err.Error(),
+			}},
+		}
+	}
+	if !info.IsDir() {
+		return Catalog{}, &ValidationError{
+			Problems: []Problem{{
+				File:    dir,
+				Message: "la ubicación del catálogo no es un directorio",
+			}},
+		}
+	}
+
+	// 1. Validar yoby.toml y versión de formato.
+	formatVersion, metaProblems := loadMeta(dir)
+	problems = append(problems, metaProblems...)
+
+	// 2. Verificar directorio opcional profile/.
+	if p := checkOptionalDir(dir, "profile"); p != nil {
+		problems = append(problems, *p)
+	}
+
+	// 3. Cargar identities/, targets/, projects/ y workspaces/.
+	identities, idProblems := loadFlatEntities(dir, "identities", func(relFile string, data []byte, expectedID string) (ID, []Problem) {
+		var raw rawIdentity
+		probs := decodeStrictTOML(relFile, data, &raw)
+		id, idProbs := resolveEntityID(relFile, expectedID, raw.ID, "archivo")
+		probs = append(probs, idProbs...)
+		return id, probs
+	})
+	problems = append(problems, idProblems...)
+
+	targets, targetProblems := loadFlatEntities(dir, "targets", func(relFile string, data []byte, expectedID string) (ID, []Problem) {
+		var raw rawTarget
+		probs := decodeStrictTOML(relFile, data, &raw)
+		id, idProbs := resolveEntityID(relFile, expectedID, raw.ID, "archivo")
+		probs = append(probs, idProbs...)
+		return id, probs
+	})
+	problems = append(problems, targetProblems...)
+
+	rawProjects, projProblems := loadProjects(dir)
+	problems = append(problems, projProblems...)
+
+	rawWorkspaces, wsProblems := loadWorkspaces(dir)
+	problems = append(problems, wsProblems...)
+
+	// 4. Construir mapas de identidades y targets.
+	identityMap := make(map[ID]Identity, len(identities))
+	for _, id := range identities {
+		identityMap[id] = Identity{id: id}
+	}
+	targetMap := make(map[ID]Target, len(targets))
+	for _, id := range targets {
+		targetMap[id] = Target{id: id}
+	}
+
+	// 5. Validar referencias de proyectos (identities).
+	projectMap := make(map[ID]Project, len(rawProjects))
+	projectSyntaxInvalid := make(map[ID]bool)
+	for _, rp := range rawProjects {
+		if rp.syntaxInvalid {
+			if rp.id.String() != "" {
+				projectSyntaxInvalid[rp.id] = true
+			}
+			continue
+		}
+		allowed := make([]ID, 0, len(rp.identities))
+		for _, ref := range rp.identities {
+			refID, err := ParseID(ref)
+			if err != nil {
+				problems = append(problems, Problem{
+					File:    rp.file,
+					Field:   "identities",
+					Message: fmt.Sprintf("referencia a identidad inexistente %q", ref),
+				})
+				continue
+			}
+			if _, ok := identityMap[refID]; !ok {
+				problems = append(problems, Problem{
+					File:    rp.file,
+					Field:   "identities",
+					Message: fmt.Sprintf("referencia a identidad inexistente %q", ref),
+				})
+				continue
+			}
+			allowed = append(allowed, refID)
+		}
+		if rp.id.String() != "" {
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed}
+		}
+	}
+
+	// 6. Validar referencias de workspaces (project, target, identity) y permiso del proyecto.
+	workspaceMap := make(map[ID]Workspace, len(rawWorkspaces))
+	for _, rw := range rawWorkspaces {
+		var projID, targetID, identID ID
+		var proj Project
+		hasProj := false
+		hasIdent := false
+
+		if rw.project == "" {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "project",
+				Message: "falta la referencia al proyecto",
+			})
+		} else if id, err := ParseID(rw.project); err != nil {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "project",
+				Message: fmt.Sprintf("referencia a proyecto inexistente %q", rw.project),
+			})
+		} else if p, ok := projectMap[id]; !ok {
+			if !projectSyntaxInvalid[id] {
+				problems = append(problems, Problem{
+					File:    rw.file,
+					Field:   "project",
+					Message: fmt.Sprintf("referencia a proyecto inexistente %q", rw.project),
+				})
+			}
+		} else {
+			projID = id
+			proj = p
+			hasProj = true
+		}
+
+		if rw.target == "" {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "target",
+				Message: "falta la referencia al target",
+			})
+		} else if id, err := ParseID(rw.target); err != nil {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "target",
+				Message: fmt.Sprintf("referencia a target inexistente %q", rw.target),
+			})
+		} else if _, ok := targetMap[id]; !ok {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "target",
+				Message: fmt.Sprintf("referencia a target inexistente %q", rw.target),
+			})
+		} else {
+			targetID = id
+		}
+
+		if rw.identity == "" {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "identity",
+				Message: "falta la referencia a la identidad",
+			})
+		} else if id, err := ParseID(rw.identity); err != nil {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "identity",
+				Message: fmt.Sprintf("referencia a identidad inexistente %q", rw.identity),
+			})
+		} else if _, ok := identityMap[id]; !ok {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "identity",
+				Message: fmt.Sprintf("referencia a identidad inexistente %q", rw.identity),
+			})
+		} else {
+			identID = id
+			hasIdent = true
+		}
+
+		if hasProj && hasIdent && !proj.AllowsIdentity(identID) {
+			problems = append(problems, Problem{
+				File:    rw.file,
+				Field:   "identity",
+				Message: fmt.Sprintf("la identidad %q no está permitida por el proyecto %q", identID, projID),
+			})
+		}
+
+		if rw.id.String() != "" && len(problems) == 0 {
+			workspaceMap[rw.id] = Workspace{
+				id:       rw.id,
+				project:  projID,
+				target:   targetID,
+				identity: identID,
+				branch:   rw.branch,
+			}
+		}
+	}
+
+	if len(problems) > 0 {
+		sortProblems(problems)
+		return Catalog{}, &ValidationError{Problems: problems}
+	}
+
+	return Catalog{
+		format:     formatVersion,
+		identities: identityMap,
+		targets:    targetMap,
+		projects:   projectMap,
+		workspaces: workspaceMap,
+	}, nil
+}
+
+func loadMeta(dir string) (int, []Problem) {
+	relFile := "yoby.toml"
+	data, err := os.ReadFile(filepath.Join(dir, relFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, []Problem{{
+				File:    relFile,
+				Message: "falta el archivo yoby.toml",
+			}}
+		}
+		return 0, []Problem{{
+			File:    relFile,
+			Message: err.Error(),
+		}}
+	}
+
+	var meta rawCatalogMeta
+	probs := decodeStrictTOML(relFile, data, &meta)
+	if len(probs) > 0 {
+		return 0, probs
+	}
+
+	if meta.Format == nil {
+		return 0, []Problem{{
+			File:    relFile,
+			Field:   "format",
+			Message: "falta el campo obligatorio format",
+		}}
+	}
+
+	if !slices.Contains(SupportedFormats, *meta.Format) {
+		supported := make([]string, len(SupportedFormats))
+		for i, v := range SupportedFormats {
+			supported[i] = strconv.Itoa(v)
+		}
+		return 0, []Problem{{
+			File:    relFile,
+			Field:   "format",
+			Message: fmt.Sprintf("versión de formato %d no soportada (versiones soportadas: %s)", *meta.Format, strings.Join(supported, ", ")),
+		}}
+	}
+
+	return *meta.Format, nil
+}
+
+func checkOptionalDir(root, name string) *Problem {
+	full := filepath.Join(root, name)
+	info, err := os.Stat(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return &Problem{File: name, Message: err.Error()}
+	}
+	if !info.IsDir() {
+		return &Problem{File: name, Message: "se esperaba un directorio"}
+	}
+	return nil
+}
+
+func loadFlatEntities(
+	root, dirName string,
+	parse func(relFile string, data []byte, expectedID string) (ID, []Problem),
+) ([]ID, []Problem) {
+	fullDir := filepath.Join(root, dirName)
+	entries, err := os.ReadDir(fullDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []Problem{{File: dirName, Message: err.Error()}}
+	}
+
+	var ids []ID
+	var problems []Problem
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		relPath := filepath.ToSlash(filepath.Join(dirName, name))
+		if entry.IsDir() || !strings.HasSuffix(name, ".toml") {
+			problems = append(problems, Problem{
+				File:    relPath,
+				Message: "archivo inesperado en el directorio de entidades (solo se permiten archivos .toml)",
+			})
+			continue
+		}
+
+		data, err := os.ReadFile(filepath.Join(fullDir, name))
+		if err != nil {
+			problems = append(problems, Problem{File: relPath, Message: err.Error()})
+			continue
+		}
+
+		stem := strings.TrimSuffix(name, ".toml")
+		id, probs := parse(relPath, data, stem)
+		problems = append(problems, probs...)
+		if id.String() != "" {
+			ids = append(ids, id)
+		}
+	}
+
+	return ids, problems
+}
+
+func loadProjects(root string) ([]parsedProject, []Problem) {
+	dirName := "projects"
+	fullDir := filepath.Join(root, dirName)
+	entries, err := os.ReadDir(fullDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []Problem{{File: dirName, Message: err.Error()}}
+	}
+
+	var projects []parsedProject
+	var problems []Problem
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		relDir := filepath.ToSlash(filepath.Join(dirName, name))
+		if !entry.IsDir() {
+			problems = append(problems, Problem{
+				File:    relDir,
+				Message: "archivo inesperado en projects/ (cada proyecto debe ser un directorio)",
+			})
+			continue
+		}
+
+		relFile := relDir + "/project.toml"
+		data, err := os.ReadFile(filepath.Join(fullDir, name, "project.toml"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// También validar el identificador del directorio aunque falte project.toml.
+				if _, idErr := ParseID(name); idErr != nil {
+					problems = append(problems, Problem{File: relDir, Message: idErr.Error()})
+				}
+				problems = append(problems, Problem{
+					File:    relFile,
+					Message: "falta el archivo project.toml del proyecto",
+				})
+				continue
+			}
+			problems = append(problems, Problem{File: relFile, Message: err.Error()})
+			continue
+		}
+
+		var raw rawProject
+		probs := decodeStrictTOML(relFile, data, &raw)
+		id, idProbs := resolveEntityID(relFile, name, raw.ID, "directorio")
+		probs = append(probs, idProbs...)
+		problems = append(problems, probs...)
+
+		if len(probs) == 0 || id.String() != "" {
+			projects = append(projects, parsedProject{
+				file:          relFile,
+				id:            id,
+				identities:    raw.Identities,
+				syntaxInvalid: hasTOMLSyntaxError(probs),
+			})
+		}
+	}
+
+	return projects, problems
+}
+
+func loadWorkspaces(root string) ([]parsedWorkspace, []Problem) {
+	dirName := "workspaces"
+	fullDir := filepath.Join(root, dirName)
+	entries, err := os.ReadDir(fullDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []Problem{{File: dirName, Message: err.Error()}}
+	}
+
+	var workspaces []parsedWorkspace
+	var problems []Problem
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		relPath := filepath.ToSlash(filepath.Join(dirName, name))
+		if entry.IsDir() || !strings.HasSuffix(name, ".toml") {
+			problems = append(problems, Problem{
+				File:    relPath,
+				Message: "archivo inesperado en el directorio de entidades (solo se permiten archivos .toml)",
+			})
+			continue
+		}
+
+		data, err := os.ReadFile(filepath.Join(fullDir, name))
+		if err != nil {
+			problems = append(problems, Problem{File: relPath, Message: err.Error()})
+			continue
+		}
+
+		var raw rawWorkspace
+		probs := decodeStrictTOML(relPath, data, &raw)
+		stem := strings.TrimSuffix(name, ".toml")
+		id, idProbs := resolveEntityID(relPath, stem, raw.ID, "archivo")
+		probs = append(probs, idProbs...)
+		problems = append(problems, probs...)
+
+		// Si hubo error de sintaxis TOML no validamos campos vacíos ficticios sobre el struct parcial.
+		if !hasTOMLSyntaxError(probs) {
+			workspaces = append(workspaces, parsedWorkspace{
+				file:     relPath,
+				id:       id,
+				project:  raw.Project,
+				target:   raw.Target,
+				identity: raw.Identity,
+				branch:   raw.Branch,
+			})
+		}
+	}
+
+	return workspaces, problems
+}
+
+func hasTOMLSyntaxError(probs []Problem) bool {
+	for _, p := range probs {
+		if p.Field == "" && p.Line > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveEntityID(relFile, expectedName, declaredID, kindLabel string) (ID, []Problem) {
+	var probs []Problem
+	id, err := ParseID(expectedName)
+	if err != nil {
+		probs = append(probs, Problem{
+			File:    relFile,
+			Message: err.Error(),
+		})
+	}
+	if declaredID != "" && declaredID != expectedName {
+		probs = append(probs, Problem{
+			File:    relFile,
+			Field:   "id",
+			Message: fmt.Sprintf("el identificador %q no coincide con el nombre del %s %q", declaredID, kindLabel, expectedName),
+		})
+	}
+	return id, probs
+}
+
+func decodeStrictTOML(relFile string, data []byte, dst any) []Problem {
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	err := dec.Decode(dst)
+	if err == nil {
+		return nil
+	}
+
+	var strictErr *toml.StrictMissingError
+	if errors.As(err, &strictErr) {
+		probs := make([]Problem, 0, len(strictErr.Errors))
+		for _, de := range strictErr.Errors {
+			line, _ := de.Position()
+			field := strings.Join(de.Key(), ".")
+			probs = append(probs, Problem{
+				File:    relFile,
+				Line:    line,
+				Field:   field,
+				Message: fmt.Sprintf("campo desconocido %q", field),
+			})
+		}
+		return probs
+	}
+
+	var decodeErr *toml.DecodeError
+	if errors.As(err, &decodeErr) {
+		line, _ := decodeErr.Position()
+		return []Problem{{
+			File:    relFile,
+			Line:    line,
+			Message: decodeErr.Error(),
+		}}
+	}
+
+	return []Problem{{
+		File:    relFile,
+		Message: err.Error(),
+	}}
+}
