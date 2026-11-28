@@ -25,4 +25,5 @@ flowchart LR
 
 ## 5. Decisiones Fundacionales (ADRs Vigentes)
 
+- [ADR-0001: Propósito y alcance de yoby](adr/0001-proposito-y-alcance.md): principios, alcance de la v0.1 y fronteras del producto.
 - Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
