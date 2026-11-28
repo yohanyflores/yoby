@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** diseño aceptado (ADR-0001 a ADR-0008); todavía no hay implementación.
+> **Estado:** diseño aceptado (ADR-0001 a ADR-0009); todavía no hay implementación.
 
 ## 1. Visión del Sistema
 
@@ -113,4 +113,5 @@ sequenceDiagram
 - [ADR-0006: Interacción entre el host personal y el workspace](adr/0006-interaccion-entre-host-y-workspace.md): portapapeles por OSC 52, `yoby send`/`receive`, port forwarding, túneles supervisados y agente SSH por perfil de identidad.
 - [ADR-0007: Formato del catálogo](adr/0007-formato-del-catalogo.md): TOML, un archivo por entidad en un repositorio git, `local.toml` por máquina y commits locales sin push automático.
 - [ADR-0008: Clonado de repositorios](adr/0008-clonado-de-repositorios.md): en el target, fuera del contenedor, con el agente del perfil del workspace.
+- [ADR-0009: Organización del código y dependencias base](adr/0009-organizacion-del-codigo-y-dependencias-base.md): monolito modular por slices, núcleo funcional que produce planes, adaptadores en `internal/sys`, *parse, don't validate*; cobra, go-toml/v2 y testscript.
 - Consultar el detalle y *trade-offs* en `docs/adr/` (plantilla en `docs/adr/0000-plantilla.md`).
