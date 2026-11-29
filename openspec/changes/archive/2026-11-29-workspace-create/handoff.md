@@ -1,9 +1,10 @@
 # Handoff: workspace-create
 
 ## Estado
-- **Tarea:** revisión independiente **aprobada** (claude-code/opus:revisor, 2026-11-29). R1–R8, D1–D4 y N1–N5 corregidos por el implementador y verificados por el revisor: checks de 10.1 en verde, integración incluida, y los tests de señales y cancelación pasan en 10 y 5 corridas repetidas sin dejar agentes huérfanos. 52/52 casillas. Sin commitear en `main`.
+- **Tarea:** **archivado** (2026-11-29). Specs sincronizadas en `openspec/specs/` (`catalogo` ampliada; `identidades`, `targets` y `workspaces` nuevas; `openspec validate --specs --strict` válido), H2a marcado como archivado en `docs/ROADMAP.md` y gate de §3.4 cumplido (invariante de ADR-0011 en `docs/ARCHITECTURE.md` §4, D4). Todos los hallazgos tienen destino.
+- **Revisión:** independiente **aprobada** (claude-code/opus:revisor, 2026-11-29). R1–R8, D1–D4 y N1–N5 corregidos por el implementador y verificados por el revisor: checks de 10.1 en verde, integración incluida, y los tests de señales y cancelación pasan en 10 y 5 corridas repetidas sin dejar agentes huérfanos. 52/52 casillas. Implementación commiteada en `main` (`dd88b46`, `395d9dc`).
 - **Verificación 10.1 tras N1–N5 (2026-11-29):** `gofmt -l .` (limpio), `go vet ./...` (OK), `CGO_ENABLED=0 go build ./...` (OK), `go test -count=1 ./...` (todos los paquetes en verde, incluido `cmd/yoby`), `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/ -run Integration` (PASS contra `sshd` real en `127.0.0.1`), `mise exec -- openspec validate workspace-create --strict` (válido).
-- **Agente y fecha:** antigravity/gemini:implementador, 2026-11-29
+- **Agente y fecha:** claude-code/opus:revisor, 2026-11-29
 
 ## Roles
 - **Planificador:** claude-code/opus
@@ -12,7 +13,7 @@
 - **Revisor de la implementación:** claude-code/opus
 
 ## Próximo paso
-El usuario commitea en `main`. Cuando lo pida, se archiva con `/openspec-archive-change`, actualizando el enlace de H2a en `docs/ROADMAP.md` al directorio archivado y su estado a archivado.
+Ninguno en este cambio: el usuario commitea el archivado en `main`. El siguiente hito es H2b (`docs/ROADMAP.md`).
 
 ## Hallazgos
 - `ssh` acumula `IdentityFile` y prueba `~/.ssh/id_*` salvo con `-F` → promovido a `docs/adr/0011-configuracion-ssh-generada-por-perfil.md` y test `internal/cli/testdata/integration/aislamiento.txtar`.
@@ -33,7 +34,7 @@ El usuario commitea en `main`. Cuando lo pida, se archiva con `/openspec-archive
 - `local` como target implícito (no portable entre PCs); usar solo `SSH_AUTH_SOCK` para clonar (deja pasar llaves en archivos); construir/publicar la experiencia desde el binario; usar `os.ModeCharDevice` solo para detectar terminal (falso positivo con `/dev/null`).
 
 ## Preguntas para el usuario
-- Ninguna; listo para revisión independiente y commit en `main`.
+- Ninguna.
 
 ## Revisión de la implementación
 Hallazgos del revisor (claude-code/opus); el implementador corrigió R1–R8 y D1–D4. Cómo reproducir: entre paréntesis.
