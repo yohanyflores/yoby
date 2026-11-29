@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -64,16 +65,27 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 
 // Run ejecuta el CLI con los argumentos indicados y devuelve el código de salida.
 func Run(args []string, stdout, stderr io.Writer, version string) int {
-	return NewApp(stdout, stderr, version).Execute(args)
+	return RunContext(context.Background(), args, stdout, stderr, version)
+}
+
+// RunContext ejecuta el CLI con ctx (por ejemplo, cancelable por SIGINT/SIGTERM)
+// y devuelve el código de salida.
+func RunContext(ctx context.Context, args []string, stdout, stderr io.Writer, version string) int {
+	return NewApp(stdout, stderr, version).ExecuteContext(ctx, args)
 }
 
 // Execute corre el comando raíz con args y devuelve el código de salida (0, 1, 2 o 3).
 func (a *App) Execute(args []string) int {
+	return a.ExecuteContext(context.Background(), args)
+}
+
+// ExecuteContext corre el comando raíz con ctx y args, devolviendo el código de salida (0, 1, 2 o 3).
+func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	a.ranCommand = false
 	a.jsonOutput = false
 	a.root.SetArgs(args)
 
-	err := a.root.Execute()
+	err := a.root.ExecuteContext(ctx)
 	if err == nil {
 		return ExitOK
 	}

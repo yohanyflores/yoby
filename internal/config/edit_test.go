@@ -97,22 +97,28 @@ func TestFormatAddIdentityKeysGolden(t *testing.T) {
 			t.Fatal("esperaba error por ruta relativa")
 		}
 	})
+
+	t.Run("rechaza ruta con carácter de control", func(t *testing.T) {
+		_, err := FormatAddIdentityKeys(nil, "cliente", []string{"/tmp/a\ab"})
+		if err == nil {
+			t.Fatal("esperaba error por carácter de control en ruta de llave")
+		}
+	})
 }
 
-func TestWriteLocalAtomicAndHelpers(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "yoby")
-	path := filepath.Join(dir, "local.toml")
-
-	if err := SetThisTarget(path, "laptop"); err != nil {
-		t.Fatalf("SetThisTarget falló: %v", err)
-	}
-	if err := AddIdentityKeys(path, "cliente", []string{"~/.ssh/cliente"}); err != nil {
-		t.Fatalf("AddIdentityKeys falló: %v", err)
-	}
-
-	cfg, err := LoadLocal(path)
+func TestFormatLocalRoundTrip(t *testing.T) {
+	step1, err := FormatSetThisTarget(nil, "laptop")
 	if err != nil {
-		t.Fatalf("LoadLocal falló: %v", err)
+		t.Fatalf("FormatSetThisTarget falló: %v", err)
+	}
+	step2, err := FormatAddIdentityKeys(step1, "cliente", []string{"~/.ssh/cliente"})
+	if err != nil {
+		t.Fatalf("FormatAddIdentityKeys falló: %v", err)
+	}
+
+	cfg, err := ParseLocal("local.toml", step2)
+	if err != nil {
+		t.Fatalf("ParseLocal falló: %v", err)
 	}
 	if cfg.ThisTarget != "laptop" {
 		t.Errorf("ThisTarget = %q, esperaba laptop", cfg.ThisTarget)
@@ -120,29 +126,12 @@ func TestWriteLocalAtomicAndHelpers(t *testing.T) {
 	if !slices.Equal(cfg.Identities["cliente"].Keys, []string{"~/.ssh/cliente"}) {
 		t.Errorf("Keys = %v, esperaba [~/.ssh/cliente]", cfg.Identities["cliente"].Keys)
 	}
+}
 
-	// Verificar que no quedan archivos temporales en el directorio.
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "local.toml" {
-		t.Errorf("entradas inesperadas en %s: %v", dir, entries)
-	}
-
-	// WriteLocalAtomic rechaza contenido inválido sin sobrescribir el archivo existente.
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteLocalAtomic(path, []byte("campo_invalido = 1\n")); err == nil {
-		t.Fatal("WriteLocalAtomic debió rechazar TOML con campo desconocido")
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != string(before) {
-		t.Errorf("local.toml cambió tras un WriteLocalAtomic fallido")
+func TestQuoteTOMLStringValidEscapes(t *testing.T) {
+	got := QuoteTOMLString("a\ab\vc\x01d\"e\\f")
+	want := `"a\u0007b\u000Bc\u0001d\"e\\f"`
+	if got != want {
+		t.Errorf("QuoteTOMLString = %s, esperaba %s", got, want)
 	}
 }

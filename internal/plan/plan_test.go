@@ -57,7 +57,7 @@ func TestPlanRoundTripJSON(t *testing.T) {
 func TestStepRoundTripJSON(t *testing.T) {
 	steps := []Step{
 		MkdirStep{Path: "/a/b", Perm: 0o700},
-		WriteFileStep{Path: "/a/b/c.toml", Content: "k = \"v\"\n", Perm: 0o600},
+		WriteFileStep{Path: "/a/b/c.toml", Content: "k = \"v\"\n", Perm: 0o600, Atomic: true},
 		SymlinkStep{Target: "agent-local.sock", Link: "/a/agent.sock"},
 		RemoveStep{Path: "/a/tmp", Recursive: true},
 		AgentStartStep{SocketPath: "/a/agent-local.sock", LifetimeSeconds: 900},

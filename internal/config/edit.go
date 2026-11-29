@@ -2,13 +2,43 @@ package config
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 )
+
+// QuoteTOMLString serializa s como una cadena básica válida de TOML v1.0,
+// sin emitir escapes incompatibles con TOML como \a, \v o \xNN.
+func QuoteTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
 
 // FormatSetThisTarget inserta `this_target = "<targetID>"` al principio de local.toml
 // conservando sin cambios el resto del archivo (comentarios, tablas y orden).
@@ -30,7 +60,7 @@ func FormatSetThisTarget(existing []byte, targetID string) ([]byte, error) {
 		}
 	}
 
-	line := fmt.Sprintf("this_target = %s\n", strconv.Quote(targetID))
+	line := fmt.Sprintf("this_target = %s\n", QuoteTOMLString(targetID))
 	var out []byte
 	switch {
 	case len(existing) == 0:
@@ -56,8 +86,8 @@ func FormatAddIdentityKeys(existing []byte, identityID string, keys []string) ([
 		return nil, fmt.Errorf("el identificador de identidad no puede estar vacío")
 	}
 	for _, k := range keys {
-		if !IsAbsOrHome(k) {
-			return nil, fmt.Errorf("la ruta %q debe ser absoluta o empezar con ~/", k)
+		if err := ValidateAbsOrHome(k); err != nil {
+			return nil, err
 		}
 	}
 
@@ -73,7 +103,7 @@ func FormatAddIdentityKeys(existing []byte, identityID string, keys []string) ([
 
 	quotedKeys := make([]string, len(keys))
 	for i, k := range keys {
-		quotedKeys[i] = strconv.Quote(k)
+		quotedKeys[i] = QuoteTOMLString(k)
 	}
 	section := fmt.Sprintf("[identities.%s]\nkeys = [%s]\n", formatTOMLKey(identityID), strings.Join(quotedKeys, ", "))
 
@@ -96,103 +126,11 @@ func FormatAddIdentityKeys(existing []byte, identityID string, keys []string) ([
 	return out, nil
 }
 
-// WriteLocalAtomic valida data con ParseLocal y lo escribe de forma atómica en path
-// (archivo temporal en el mismo directorio y rename), creando el directorio padre si falta.
-func WriteLocalAtomic(path string, data []byte) error {
-	if _, err := ParseLocal(path, data); err != nil {
-		return err
-	}
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("no se pudo crear el directorio de %s: %w", path, err)
-	}
-
-	perm := os.FileMode(0o600)
-	if info, err := os.Stat(path); err == nil {
-		perm = info.Mode().Perm()
-	}
-
-	tmp, err := os.CreateTemp(dir, ".local.toml.*.tmp")
-	if err != nil {
-		return fmt.Errorf("no se pudo crear archivo temporal para %s: %w", path, err)
-	}
-	tmpPath := tmp.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("no se pudieron ajustar permisos de %s: %w", path, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("no se pudo escribir %s: %w", path, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("no se pudo sincronizar %s: %w", path, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("no se pudo cerrar archivo temporal de %s: %w", path, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("no se pudo reemplazar %s: %w", path, err)
-	}
-	cleanupTmp = false
-	return nil
-}
-
-// SetThisTarget lee local.toml (si existe), inserta this_target y escribe el resultado atómicamente.
-func SetThisTarget(path, targetID string) error {
-	existing, err := readOptionalLocal(path)
-	if err != nil {
-		return err
-	}
-	updated, err := FormatSetThisTarget(existing, targetID)
-	if err != nil {
-		return err
-	}
-	return WriteLocalAtomic(path, updated)
-}
-
-// AddIdentityKeys lee local.toml (si existe), agrega [identities.<id>] y escribe atómicamente.
-func AddIdentityKeys(path, identityID string, keys []string) error {
-	existing, err := readOptionalLocal(path)
-	if err != nil {
-		return err
-	}
-	updated, err := FormatAddIdentityKeys(existing, identityID, keys)
-	if err != nil {
-		return err
-	}
-	return WriteLocalAtomic(path, updated)
-}
-
-func readOptionalLocal(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, &LocalConfigError{
-			File:    path,
-			Message: err.Error(),
-			Err:     err,
-		}
-	}
-	return data, nil
-}
-
 func formatTOMLKey(k string) string {
 	for i := 0; i < len(k); i++ {
 		c := k[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-			return strconv.Quote(k)
+			return QuoteTOMLString(k)
 		}
 	}
 	return k

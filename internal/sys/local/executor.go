@@ -45,6 +45,11 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	return git.CurrentBranch(ctx, dir)
 }
 
+// CheckBranchName valida que branch sea un nombre de rama git válido antes de tocar el disco.
+func CheckBranchName(ctx context.Context, branch string) error {
+	return git.CheckBranchName(ctx, branch)
+}
+
 // AgentIsAlive informa si ya responde un ssh-agent en socketPath.
 func AgentIsAlive(ctx context.Context, socketPath string) bool {
 	return sshagent.IsAlive(ctx, socketPath)
@@ -142,6 +147,24 @@ func (e *RollbackError) Unwrap() error {
 	return e.Cause
 }
 
+// CleanupError indica que todos los pasos principales del plan tuvieron éxito
+// (incluido el commit), pero uno o más pasos Always de limpieza fallaron al final.
+type CleanupError struct {
+	Failures []RollbackFailure
+}
+
+func (e *CleanupError) Error() string {
+	parts := make([]string, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		if f.Path != "" {
+			parts = append(parts, fmt.Sprintf("%s (%v)", f.Path, f.Err))
+		} else {
+			parts = append(parts, f.Err.Error())
+		}
+	}
+	return fmt.Sprintf("la limpieza posterior falló en: %s", strings.Join(parts, "; "))
+}
+
 type undoAction struct {
 	path string
 	fn   func() error
@@ -181,7 +204,11 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 	}
 
 	for i, step := range p.Steps {
-		if err := e.applyStep(ctx, step, state, true); err != nil {
+		err := ctx.Err()
+		if err == nil {
+			err = e.applyStep(ctx, step, state, true)
+		}
+		if err != nil {
 			stepErr := &StepError{
 				Index: i,
 				Step:  step,
@@ -221,13 +248,19 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		}
 	}
 
-	var alwaysErrs []error
+	var cleanupFailures []RollbackFailure
 	for _, always := range p.AlwaysSteps {
 		if err := e.applyStep(context.Background(), always, state, false); err != nil {
-			alwaysErrs = append(alwaysErrs, err)
+			cleanupFailures = append(cleanupFailures, RollbackFailure{
+				Path: stepPath(always),
+				Err:  err,
+			})
 		}
 	}
-	return errors.Join(alwaysErrs...)
+	if len(cleanupFailures) > 0 {
+		return &CleanupError{Failures: cleanupFailures}
+	}
+	return nil
 }
 
 func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runState, recordUndo bool) error {
@@ -285,12 +318,22 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 			existed = true
 			prevPerm = info.Mode().Perm()
 			prevData, _ = os.ReadFile(s.Path)
+			if s.Atomic {
+				perm = prevPerm
+			}
 		}
-		if err := os.WriteFile(s.Path, []byte(s.Content), perm); err != nil {
-			return err
+		if s.Atomic {
+			if err := writeFileAtomic(s.Path, []byte(s.Content), perm); err != nil {
+				return err
+			}
+		} else {
+			if err := os.WriteFile(s.Path, []byte(s.Content), perm); err != nil {
+				return err
+			}
 		}
 		if recordUndo {
 			p := s.Path
+			atomicWrite := s.Atomic
 			if !existed {
 				state.undo = append(state.undo, undoAction{
 					path: p,
@@ -308,6 +351,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 				state.undo = append(state.undo, undoAction{
 					path: p,
 					fn: func() error {
+						if atomicWrite {
+							return writeFileAtomic(p, dataCopy, modeCopy)
+						}
 						return os.WriteFile(p, dataCopy, modeCopy)
 					},
 				})
@@ -390,11 +436,49 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return git.SwitchBranch(ctx, s.Dir, s.Branch)
 
 	case plan.GitCommitStep:
-		return git.CommitFiles(ctx, s.Dir, s.Files, s.Message)
+		// El commit es corto y el último paso: correrlo sin cancelación evita SIGKILL
+		// en medio de git commit (que podría dejar .git/index.lock) e impide que se
+		// corte el git reset si falla un hook.
+		return git.CommitFiles(context.WithoutCancel(ctx), s.Dir, s.Files, s.Message)
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
 	}
+}
+
+func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".yoby-atomic-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func stopTrackedAgent(state *runState, socketPath, linkPath string) error {

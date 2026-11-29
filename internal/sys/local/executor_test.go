@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 )
@@ -314,5 +315,123 @@ func TestIsTerminalRejectsDevNull(t *testing.T) {
 
 	if isTerminalFile(devNull) {
 		t.Fatal("/dev/null no debe detectarse como terminal (aunque tenga os.ModeCharDevice)")
+	}
+}
+
+func TestExecutorAlwaysFailureAfterSuccessReturnsCleanupError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("como root los permisos de directorio no impiden borrar")
+	}
+	base := t.TempDir()
+	okFile := filepath.Join(base, "creado.txt")
+
+	lockedParent := filepath.Join(base, "locked")
+	lockedChild := filepath.Join(lockedParent, "temp.txt")
+	if err := os.MkdirAll(lockedParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockedChild, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o755) })
+
+	var p plan.Plan
+	p.Add(plan.WriteFileStep{Path: okFile, Content: "ok\n"})
+	p.AddAlways(plan.RemoveStep{Path: lockedChild})
+
+	err := NewExecutor().Apply(context.Background(), p)
+	if err == nil {
+		t.Fatal("esperaba error de limpieza tras fallo de AlwaysStep")
+	}
+	var cleanErr *CleanupError
+	if !errors.As(err, &cleanErr) {
+		t.Fatalf("esperaba *CleanupError, obtuvo %T: %v", err, err)
+	}
+	if !strings.Contains(cleanErr.Error(), lockedChild) {
+		t.Errorf("CleanupError %q debe indicar la ruta %s", cleanErr.Error(), lockedChild)
+	}
+	// El paso principal tuvo éxito y NO debe haberse deshecho.
+	if _, statErr := os.Stat(okFile); statErr != nil {
+		t.Errorf("el archivo creado en Steps no debe deshacerse si solo falló AlwaysSteps: %v", statErr)
+	}
+}
+
+func TestExecutorGitCommitCompletesIfCancelledMidCommit(t *testing.T) {
+	setupIsolatedGit(t)
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := NewExecutor().Apply(context.Background(), plan.Plan{
+		Steps: []plan.Step{
+			plan.MkdirStep{Path: repo},
+			plan.GitInitStep{Dir: repo},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hook pre-commit que avisa cuando arrancó el commit y tarda 250ms,
+	// simulando una señal que llega en mitad del GitCommitStep.
+	startedMarker := filepath.Join(base, "hook-started")
+	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
+	hookScript := "#!/bin/sh\ntouch \"" + startedMarker + "\"\nsleep 0.25\nexit 0\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(startedMarker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	var p plan.Plan
+	p.Add(
+		plan.WriteFileStep{Path: filepath.Join(repo, "a.toml"), Content: "id = \"a\"\n"},
+		plan.GitCommitStep{Dir: repo, Files: []string{"a.toml"}, Message: "feat: agregar a"},
+	)
+
+	if err := NewExecutor().Apply(ctx, p); err != nil {
+		t.Fatalf("GitCommitStep en curso no debe ser matado por cancelación del contexto: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "index.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("quedó .git/index.lock tras el commit")
+	}
+	out, err := exec.Command("git", "-C", repo, "rev-list", "--count", "HEAD").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "1" {
+		t.Errorf("esperaba 1 commit tras finalizar GitCommitStep, obtuvo %q (err=%v)", strings.TrimSpace(string(out)), err)
+	}
+}
+
+func TestExecutorAtomicWriteLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local.toml")
+
+	var p plan.Plan
+	p.Add(plan.WriteFileStep{
+		Path:    path,
+		Content: "this_target = \"laptop\"\n",
+		Perm:    0o600,
+		Atomic:  true,
+	})
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply falló: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "local.toml" {
+		t.Errorf("entradas inesperadas tras escritura atómica: %v", entries)
 	}
 }

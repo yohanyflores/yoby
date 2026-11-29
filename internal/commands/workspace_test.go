@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -388,4 +390,161 @@ func TestWorkspaceCreateValidationsAndDefaults(t *testing.T) {
 			t.Fatalf("esperaba target.unreachable, obtuvo: %#v", err)
 		}
 	})
+}
+
+type cleanupFailApplier struct {
+	real *local.Executor
+}
+
+func (a cleanupFailApplier) Apply(ctx context.Context, p plan.Plan) error {
+	if err := a.real.Apply(ctx, p); err != nil {
+		return err
+	}
+	return &local.CleanupError{
+		Failures: []local.RollbackFailure{{
+			Path: "/tmp/yoby-ssh-atascado",
+			Err:  os.ErrPermission,
+		}},
+	}
+}
+
+func TestWorkspaceCreateWarnsInsteadOfFailingOnPostCommitCleanupError(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	targetRoot := newShortTargetRoot(t)
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", Root: targetRoot, ThisMachine: true}); err != nil {
+		t.Fatal(err)
+	}
+	generateSSHKey(t, filepath.Join(os.Getenv("HOME"), ".ssh"), "cliente")
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{"~/.ssh/cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "api", Identities: []string{"cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{
+		ID:      "ws-warn",
+		Project: "api",
+	}, cleanupFailApplier{real: local.NewExecutor()})
+	if err != nil {
+		t.Fatalf("workspaceCreateAt no debe fallar si el commit tuvo éxito y solo falló AlwaysSteps: %v", err)
+	}
+	if res.Workspace != "ws-warn" {
+		t.Errorf("Workspace = %q, esperaba ws-warn", res.Workspace)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "/tmp/yoby-ssh-atascado") {
+		t.Errorf("esperaba aviso mencionando /tmp/yoby-ssh-atascado, obtuvo: %v", res.Warnings)
+	}
+	if !strings.Contains(res.Text(), "/tmp/yoby-ssh-atascado") {
+		t.Errorf("Text() debe incluir el aviso de limpieza: %q", res.Text())
+	}
+}
+
+func TestWorkspaceCreateRequiresLocalKeysEvenWithLiveAgent(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	targetRoot := newShortTargetRoot(t)
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", Root: targetRoot, ThisMachine: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "api", Identities: []string{"cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Arrancar un ssh-agent real en el agent.sock del perfil, pero SIN llaves en local.toml.
+	agentDir := filepath.Join(targetRoot, "user", "identities", "cliente", "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(agentDir, "agent-local.sock")
+	linkPath := filepath.Join(agentDir, "agent.sock")
+	out, err := exec.Command("ssh-agent", "-s", "-a", sockPath, "-t", "300").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh-agent falló: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		for _, line := range strings.Split(string(out), "\n") {
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "SSH_AGENT_PID="); ok {
+				pidStr, _, _ := strings.Cut(rest, ";")
+				killCmd := exec.Command("ssh-agent", "-k")
+				killCmd.Env = append(os.Environ(), "SSH_AGENT_PID="+pidStr)
+				_ = killCmd.Run()
+			}
+		}
+	})
+	if err := os.Symlink("agent-local.sock", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if !local.AgentIsAlive(ctx, linkPath) {
+		t.Fatal("precondición: el agente debería estar vivo")
+	}
+
+	// R5: aunque haya un agente vivo, local.toml sin llaves debe fallar con identity.no_keys.
+	_, err = WorkspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{
+		ID:      "ws-sin-llaves",
+		Project: "api",
+	})
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Code != "identity.no_keys" {
+		t.Fatalf("esperaba identity.no_keys aun con agente vivo, obtuvo: %#v", err)
+	}
+}
+
+func TestWorkspaceCreateRejectsInvalidBranchBeforeTouchingDisk(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	targetRoot := newShortTargetRoot(t)
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", Root: targetRoot, ThisMachine: true}); err != nil {
+		t.Fatal(err)
+	}
+	generateSSHKey(t, filepath.Join(os.Getenv("HOME"), ".ssh"), "cliente")
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{"~/.ssh/cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "api", Identities: []string{"cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badBranch := range []string{"rama..invalida", "con espacios", "-bad", "a\ab"} {
+		rec := &recordingApplier{real: local.NewExecutor()}
+		_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{
+			ID:      "ws-rama-mala",
+			Project: "api",
+			Branch:  badBranch,
+		}, rec)
+		if !IsCategory(err, CategoryGeneral) {
+			t.Errorf("branch %q: esperaba error general (código 1), obtuvo: %v", badBranch, err)
+		}
+		if len(rec.plans) != 0 {
+			t.Errorf("branch %q: no debió ejecutarse ningún plan en disco (ejecutó %d)", badBranch, len(rec.plans))
+		}
+	}
+	if _, err := catalog.Load(catDir); err != nil {
+		t.Fatalf("el catálogo quedó inválido tras rechazar ramas: %v", err)
+	}
 }

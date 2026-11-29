@@ -27,7 +27,7 @@ flowchart LR
 | **H2a · Creación de workspaces** | Esquemas de targets/proyectos/`local.toml`, `target add`, `identity add`, `project create`, `workspace create` en la máquina actual, estructura de carpetas y clonado aislado por perfil | 0004, 0008, 0010, 0011 | En revisión ([cambio](../openspec/changes/workspace-create/)) |
 | **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`) y `yoby open` con kitty o ghostty y zellij | 0003, 0004 | Siguiente |
 | **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Pendiente |
-| **H4 · Target remoto** | `target add` (runtime en el espacio del usuario, raíz `700`, validación de rutas de socket), `open` por SSH y `user/bin/` por arquitectura | 0003, 0004 | Pendiente |
+| **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos), runtime en el espacio del usuario remoto y `user/bin/` por arquitectura | 0003, 0004, 0010 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Compose por workspace y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
@@ -35,7 +35,7 @@ flowchart LR
 
 ### Notas para hitos concretos
 
-- **H2:** candidato a ser el primer cambio trabajado en su propio git worktree (`AGENTS.md` §3.7, skill `worktree`). Conviene confirmar con ese primer uso real que los agentes del IDE trabajan cómodos abriendo el worktree en otra ventana.
+- **H2b:** candidato a ser el primer cambio trabajado en su propio git worktree (`AGENTS.md` §3.7, skill `worktree`), ya que H2a se trabajó en `main`. Conviene confirmar con ese primer uso real que los agentes del IDE trabajan cómodos abriendo el worktree en otra ventana.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
 

@@ -75,6 +75,7 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 
 - **Transporte según target:** el local se opera directo y los remotos por SSH; la capacidad es la misma ([ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md)).
 - **Clonado:** en el target, fuera del contenedor, con el agente del perfil del workspace ([ADR-0008](adr/0008-clonado-de-repositorios.md)).
+- **Aislamiento SSH por perfil:** toda conexión en nombre de un perfil usa un config temporal con `ssh -F` (`IdentityFile none`, `IdentityAgent` del perfil y `UserKnownHostsFile` absoluto), ignorando `~/.ssh/config` y las llaves por defecto ([ADR-0011](adr/0011-configuracion-ssh-generada-por-perfil.md)).
 - **Fuente de verdad:** el catálogo guarda lo deseado; lo observado se consulta en los targets y nunca se guarda.
 - **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Ejecución:** el CLI de devcontainer corre donde está Docker, y yoby nunca lee el `devcontainer.json` ni la configuración de mise de los repositorios.

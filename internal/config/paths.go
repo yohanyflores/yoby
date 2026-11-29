@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Paths agrupa las rutas de configuración de yoby en el host personal.
@@ -48,15 +49,40 @@ func ResolvePaths(xdgConfigHome, homeDir string) (Paths, error) {
 	}, nil
 }
 
-// IsAbsOrHome informa si p es una ruta absoluta o empieza con "~/".
+// HasControlChars informa si s contiene bytes UTF-8 inválidos o caracteres de control ASCII.
+func HasControlChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAbsOrHome informa si p es una ruta absoluta o empieza con "~/", sin caracteres de control.
 func IsAbsOrHome(p string) bool {
-	if p == "" {
+	if p == "" || HasControlChars(p) {
 		return false
 	}
 	if filepath.IsAbs(p) {
 		return true
 	}
 	return strings.HasPrefix(p, "~/") && len(p) > 2
+}
+
+// ValidateAbsOrHome valida que p no tenga caracteres de control y sea una ruta absoluta
+// o empiece con "~/", diferenciando ambos motivos en el mensaje de error.
+func ValidateAbsOrHome(p string) error {
+	if HasControlChars(p) {
+		return fmt.Errorf("la ruta no puede contener caracteres de control")
+	}
+	if !IsAbsOrHome(p) {
+		return fmt.Errorf("la ruta %q debe ser absoluta o empezar con ~/", p)
+	}
+	return nil
 }
 
 // ExpandHome reemplaza el prefijo "~/" de p por home.

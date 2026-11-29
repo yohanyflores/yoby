@@ -138,11 +138,11 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		rawID := raw.Identities[id]
 		field := fmt.Sprintf("identities.%s.keys", id)
 		for _, key := range rawID.Keys {
-			if !IsAbsOrHome(key) {
+			if err := ValidateAbsOrHome(key); err != nil {
 				return LocalConfig{}, &LocalConfigError{
 					File:    path,
 					Field:   field,
-					Message: fmt.Sprintf("campo %s: la ruta %q debe ser absoluta o empezar con ~/", field, key),
+					Message: fmt.Sprintf("campo %s: %s", field, err.Error()),
 				}
 			}
 		}

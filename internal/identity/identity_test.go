@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -111,23 +113,45 @@ func TestIdentityAgentScenarios(t *testing.T) {
 			t.Fatalf("BuildAgentPlan falló: %v", err)
 		}
 
-		// Verificar que el plan incluye enlace simbólico relativo.
-		foundRelLink := false
-		for _, s := range res.Plan.Steps {
-			if sl, ok := s.(plan.SymlinkStep); ok && sl.Target == "agent-local.sock" && sl.Link == res.LinkPath {
-				foundRelLink = true
-			}
+		// Sonda que corre durante Apply (mientras el agente está vivo) para verificar:
+		// 1. El agente tiene únicamente la llave del perfil (`cliente`).
+		// 2. agent.sock es un enlace simbólico relativo (`agent-local.sock`).
+		// 3. Se captura el PID real del ssh-agent para confirmar después que el proceso murió.
+		probeOut := filepath.Join(base, "probe-ok.txt")
+		probeScript := writeAgentProbeScript(t, base, "probe-ok.sh", res.SocketPath, probeOut, 0)
+		// Crear un repo bare local para que git clone termine bien al usar el script en un paso previo:
+		// ejecutamos el clonado contra ssh:// con GIT_SSH_COMMAND apuntando a la sonda que inspecciona
+		// el agente y después ejecuta el error controlado (ver subtest siguiente), o comprobamos aquí
+		// inspeccionando el agente mientras corre antes de que AlwaysSteps lo detenga.
+		env := map[string]string{
+			"GIT_SSH_COMMAND": probeScript,
+			"SSH_AUTH_SOCK":   res.LinkPath,
 		}
-		if !foundRelLink {
-			t.Fatalf("el plan no contiene el enlace relativo agent.sock -> agent-local.sock")
-		}
+		res.Plan.Add(plan.GitCloneStep{
+			URL: "ssh://git@127.0.0.1/inspect.git",
+			Dir: filepath.Join(base, "dst"),
+			Env: env,
+		})
 
-		// Ejecutar solo Steps primero para inspeccionar el agente vivo, luego AlwaysSteps.
-		execLocal := local.NewExecutor()
-		// Para inspeccionar durante la ejecución, verificamos con un plan completo y un paso
-		// que falla: en el caso de éxito comprobamos que al terminar el agente se detuvo y limpió.
-		if err := execLocal.Apply(ctx, res.Plan); err != nil {
-			t.Fatalf("Apply falló: %v", err)
+		// El git clone falla al salir la sonda sin servir git-upload-pack, lo cual dispara AlwaysSteps.
+		_ = local.NewExecutor().Apply(ctx, res.Plan)
+
+		data, err := os.ReadFile(probeOut)
+		if err != nil {
+			t.Fatalf("la sonda durante Apply no se ejecutó: %v", err)
+		}
+		observed := parseProbeOutput(string(data))
+		if observed.linkTarget != "agent-local.sock" {
+			t.Errorf("readlink(agent.sock) = %q, esperaba enlace relativo %q", observed.linkTarget, "agent-local.sock")
+		}
+		if len(observed.keys) != 1 || !strings.Contains(observed.keys[0], "cliente") {
+			t.Errorf("llaves en el agente durante el comando = %v, esperaba únicamente 'cliente'", observed.keys)
+		}
+		if observed.pid <= 0 {
+			t.Fatalf("no se pudo observar el PID del ssh-agent durante el comando (salida=%q)", string(data))
+		}
+		if killErr := syscall.Kill(observed.pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+			t.Errorf("el proceso ssh-agent %d sigue vivo al terminar (kill 0 = %v)", observed.pid, killErr)
 		}
 		if local.AgentIsAlive(ctx, res.LinkPath) || local.AgentIsAlive(ctx, res.SocketPath) {
 			t.Errorf("el agente temporal debía detenerse al terminar")
@@ -213,15 +237,31 @@ func TestIdentityAgentScenarios(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Agregar un paso fallido después de iniciar el agente.
+		// Capturar el PID del ssh-agent mientras el paso falla para verificar que el proceso muere.
+		probeOut := filepath.Join(base, "probe-fail.txt")
+		probeScript := writeAgentProbeScript(t, base, "probe-fail.sh", res.SocketPath, probeOut, 1)
 		res.Plan.Add(plan.GitCloneStep{
-			URL: filepath.Join(base, "repo-inexistente.git"),
+			URL: "ssh://git@127.0.0.1/fallo.git",
 			Dir: filepath.Join(base, "dst"),
-			Env: res.GitEnv,
+			Env: map[string]string{
+				"GIT_SSH_COMMAND": probeScript,
+				"SSH_AUTH_SOCK":   res.LinkPath,
+			},
 		})
 
 		if err := local.NewExecutor().Apply(ctx, res.Plan); err == nil {
-			t.Fatal("esperaba error del clonado inexistente")
+			t.Fatal("esperaba error del clonado fallido")
+		}
+		data, err := os.ReadFile(probeOut)
+		if err != nil {
+			t.Fatalf("no se leyó la salida de la sonda: %v", err)
+		}
+		observed := parseProbeOutput(string(data))
+		if observed.pid <= 0 {
+			t.Fatalf("no se capturó el PID del ssh-agent en ejecución (salida=%q)", string(data))
+		}
+		if killErr := syscall.Kill(observed.pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+			t.Errorf("el proceso ssh-agent %d debía haber terminado tras el error (kill 0 = %v)", observed.pid, killErr)
 		}
 		if local.AgentIsAlive(ctx, res.SocketPath) || local.AgentIsAlive(ctx, res.LinkPath) {
 			t.Errorf("el agente debía detenerse tras el error")
@@ -267,4 +307,51 @@ func TestIdentityAgentScenarios(t *testing.T) {
 			t.Errorf("el agente debía detenerse al fallar la carga de llave")
 		}
 	})
+}
+
+type probeObservation struct {
+	pid        int
+	linkTarget string
+	keys       []string
+}
+
+func writeAgentProbeScript(t *testing.T, dir, name, sockPath, outPath string, exitCode int) string {
+	t.Helper()
+	scriptPath := filepath.Join(dir, name)
+	script := "#!/bin/sh\n" +
+		"{\n" +
+		"  echo \"LINK=$(readlink \"$SSH_AUTH_SOCK\")\"\n" +
+		"  for p in /proc/[0-9]*; do\n" +
+		"    if tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | grep -Fq \"" + sockPath + "\"; then\n" +
+		"      echo \"PID=${p#/proc/}\"\n" +
+		"    fi\n" +
+		"  done\n" +
+		"  ssh-add -l | while IFS= read -r line; do\n" +
+		"    echo \"KEY=$line\"\n" +
+		"  done\n" +
+		"} > \"" + outPath + "\"\n" +
+		"exit " + strconv.Itoa(exitCode) + "\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return scriptPath
+}
+
+func parseProbeOutput(raw string) probeObservation {
+	var obs probeObservation
+	for _, line := range strings.Split(raw, "\n") {
+		switch {
+		case strings.HasPrefix(line, "LINK="):
+			obs.linkTarget = strings.TrimPrefix(line, "LINK=")
+		case strings.HasPrefix(line, "PID="):
+			if pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PID="))); err == nil && pid > 0 {
+				obs.pid = pid
+			}
+		case strings.HasPrefix(line, "KEY="):
+			if k := strings.TrimSpace(strings.TrimPrefix(line, "KEY=")); k != "" {
+				obs.keys = append(obs.keys, k)
+			}
+		}
+	}
+	return obs
 }

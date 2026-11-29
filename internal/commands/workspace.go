@@ -43,6 +43,7 @@ type WorkspaceCreateResult struct {
 	Path         string                `json:"path"`
 	CatalogPath  string                `json:"catalog_path"`
 	Repositories []WorkspaceRepoResult `json:"repositories"`
+	Warnings     []string              `json:"warnings,omitempty"`
 }
 
 // Text devuelve la representación legible del resultado de workspace create.
@@ -52,6 +53,9 @@ func (r WorkspaceCreateResult) Text() string {
 	fmt.Fprintf(&b, "Ruta: %s", r.Path)
 	for _, repo := range r.Repositories {
 		fmt.Fprintf(&b, "\n  - %s: %s (rama %s)", repo.Name, repo.Path, repo.Branch)
+	}
+	for _, w := range r.Warnings {
+		fmt.Fprintf(&b, "\nAviso: %s", w)
 	}
 	return b.String()
 }
@@ -96,6 +100,12 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	if _, exists := cat.Workspaces()[wsID]; exists {
 		return WorkspaceCreateResult{}, NewError(CategoryGeneral, "workspace.exists",
 			fmt.Sprintf("el workspace %q ya existe en el catálogo (workspaces/%s.toml)", wsID, wsID))
+	}
+
+	if opts.Branch != "" {
+		if err := local.CheckBranchName(ctx, opts.Branch); err != nil {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.invalid_branch", err.Error(), err)
+		}
 	}
 
 	projID, err := catalog.ParseID(opts.Project)
@@ -156,29 +166,28 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
 	}
 
-	agentAlive := local.AgentIsAlive(ctx, linkPath)
-	var expandedKeys []string
-	if !agentAlive {
-		keys, keyErr := identity.ResolveKeys(identID, localCfg, homeDir)
-		if keyErr != nil {
-			if errors.Is(keyErr, identity.ErrNoKeys) {
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
-			}
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
+	// Exigir siempre llaves declaradas y existentes en local.toml, incluso si ya hay
+	// un agente respondiendo en agent.sock (spec "Perfil sin llaves utilizables").
+	expandedKeys, keyErr := identity.ResolveKeys(identID, localCfg, homeDir)
+	if keyErr != nil {
+		if errors.Is(keyErr, identity.ErrNoKeys) {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
 		}
-		for _, k := range keys {
-			info, statErr := os.Stat(k)
-			if statErr != nil {
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
-					fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, identID), statErr)
-			}
-			if info.IsDir() {
-				return WorkspaceCreateResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-					fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
-			}
-		}
-		expandedKeys = keys
+		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
 	}
+	for _, k := range expandedKeys {
+		info, statErr := os.Stat(k)
+		if statErr != nil {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
+				fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, identID), statErr)
+		}
+		if info.IsDir() {
+			return WorkspaceCreateResult{}, NewError(CategoryGeneral, "identity.invalid_key",
+				fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
+		}
+	}
+
+	agentAlive := local.AgentIsAlive(ctx, linkPath)
 
 	// Observar la raíz y la carpeta del workspace en el target.
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
@@ -216,14 +225,21 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		}
 	}
 
+	var warnings []string
 	if err := applier.Apply(ctx, planRes.Plan); err != nil {
-		if errors.Is(err, local.ErrPassphraseRequired) {
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
+		var cleanErr *local.CleanupError
+		if errors.As(err, &cleanErr) {
+			// El workspace ya quedó creado y commiteado: informar como aviso sin fallar.
+			warnings = append(warnings, cleanErr.Error())
+		} else {
+			if errors.Is(err, local.ErrPassphraseRequired) {
+				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
+			}
+			if errors.Is(err, local.ErrMissingGitIdentity) {
+				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "git.identity_missing", local.ErrMissingGitIdentity.Error(), err)
+			}
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.create_failed", formatWorkspaceApplyError(err), err)
 		}
-		if errors.Is(err, local.ErrMissingGitIdentity) {
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "git.identity_missing", local.ErrMissingGitIdentity.Error(), err)
-		}
-		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.create_failed", formatWorkspaceApplyError(err), err)
 	}
 
 	repoResults := make([]WorkspaceRepoResult, 0, len(planRes.Repositories))
@@ -247,6 +263,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		Path:         planRes.WorkspaceDir,
 		CatalogPath:  planRes.CatalogFile,
 		Repositories: repoResults,
+		Warnings:     warnings,
 	}, nil
 }
 

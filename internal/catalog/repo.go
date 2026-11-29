@@ -15,6 +15,9 @@ import (
 // o en sintaxis SCP, usuario en http/https, o parámetros de consulta '?').
 // Nunca incluye la URL ni los secretos en el mensaje de error.
 func ValidateRepoURL(rawURL string) error {
+	if config.HasControlChars(rawURL) {
+		return fmt.Errorf("la URL del repositorio no puede contener caracteres de control")
+	}
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return fmt.Errorf("la URL del repositorio no puede estar vacía")

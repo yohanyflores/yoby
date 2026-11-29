@@ -456,12 +456,21 @@ func loadTargets(root string) ([]parsedTarget, []Problem) {
 		probs = append(probs, idProbs...)
 
 		targetRoot := DefaultTargetRoot
+		if raw.SSH != "" {
+			if err := ValidateSSHAlias(raw.SSH); err != nil {
+				probs = append(probs, Problem{
+					File:    relPath,
+					Field:   "ssh",
+					Message: err.Error(),
+				})
+			}
+		}
 		if raw.Root != nil {
-			if !config.IsAbsOrHome(*raw.Root) {
+			if err := config.ValidateAbsOrHome(*raw.Root); err != nil {
 				probs = append(probs, Problem{
 					File:    relPath,
 					Field:   "root",
-					Message: fmt.Sprintf("la raíz %q debe ser absoluta o empezar con ~/", *raw.Root),
+					Message: err.Error(),
 				})
 			} else {
 				targetRoot = *raw.Root

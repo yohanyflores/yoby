@@ -7,11 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
-	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 )
 
@@ -157,13 +155,18 @@ func targetAddAt(ctx context.Context, catalogDir, localFile string, opts TargetA
 	if _, exists := cat.Targets()[id]; exists {
 		return TargetAddResult{}, NewError(CategoryGeneral, "target.exists", fmt.Sprintf("el target %q ya existe en el catálogo", id))
 	}
-	if opts.Root != "" && !config.IsAbsOrHome(opts.Root) {
-		return TargetAddResult{}, NewError(CategoryGeneral, "target.invalid", fmt.Sprintf("la raíz %q debe ser absoluta o empezar con ~/", opts.Root))
+	if err := catalog.ValidateSSHAlias(opts.SSH); err != nil {
+		return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+	}
+	if opts.Root != "" {
+		if err := config.ValidateAbsOrHome(opts.Root); err != nil {
+			return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+		}
 	}
 
 	var localUpdate *localFileUpdate
 	if opts.ThisMachine {
-		prev, existed, readErr := readOptionalFile(localFile)
+		prev, readErr := readOptionalFile(localFile)
 		if readErr != nil {
 			return TargetAddResult{}, WrapError(CategoryGeneral, "config.local_invalid", readErr.Error(), readErr)
 		}
@@ -176,10 +179,8 @@ func targetAddAt(ctx context.Context, catalogDir, localFile string, opts TargetA
 			return TargetAddResult{}, WrapError(CategoryGeneral, "target.this_machine_conflict", fmtErr.Error(), fmtErr)
 		}
 		localUpdate = &localFileUpdate{
-			path:    localFile,
-			existed: existed,
-			prev:    prev,
-			next:    updated,
+			path: localFile,
+			next: updated,
 		}
 	}
 
@@ -240,9 +241,8 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 			return IdentityAddResult{}, WrapError(CategoryGeneral, "config.paths_error", fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
 		}
 		for _, rawKey := range opts.Keys {
-			if !config.IsAbsOrHome(rawKey) {
-				return IdentityAddResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-					fmt.Sprintf("la ruta de llave %q debe ser absoluta o empezar con ~/", rawKey))
+			if err := config.ValidateAbsOrHome(rawKey); err != nil {
+				return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid_key", err.Error(), err)
 			}
 			expanded := config.ExpandHome(rawKey, home)
 			info, statErr := os.Stat(expanded)
@@ -256,7 +256,7 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 			}
 		}
 
-		prev, existed, readErr := readOptionalFile(localFile)
+		prev, readErr := readOptionalFile(localFile)
 		if readErr != nil {
 			return IdentityAddResult{}, WrapError(CategoryGeneral, "config.local_invalid", readErr.Error(), readErr)
 		}
@@ -269,10 +269,8 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 			return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.keys_exist", fmtErr.Error(), fmtErr)
 		}
 		localUpdate = &localFileUpdate{
-			path:    localFile,
-			existed: existed,
-			prev:    prev,
-			next:    updated,
+			path: localFile,
+			next: updated,
 		}
 	}
 
@@ -374,126 +372,48 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 }
 
 type localFileUpdate struct {
-	path    string
-	existed bool
-	prev    []byte
-	next    []byte
+	path string
+	next []byte
 }
 
-func readOptionalFile(path string) ([]byte, bool, error) {
+func readOptionalFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
+			return nil, nil
 		}
-		return nil, false, err
+		return nil, err
 	}
-	return data, true, nil
+	return data, nil
 }
 
-// applyEntityAndLocal aplica la creación de un archivo de entidad en el catálogo,
-// opcionalmente actualiza local.toml, y realiza el commit local como último paso.
-// Si cualquier paso falla, deshace el archivo de entidad (y sus directorios nuevos)
-// y restaura o elimina local.toml según su estado previo.
+// applyEntityAndLocal arma un único plan puro (entidad + local.toml atómico opcional + commit)
+// y lo ejecuta mediante applier, delegando todo el deshacer al ejecutor (ADR-0009).
 func applyEntityAndLocal(
 	ctx context.Context,
 	catalogDir, relPath, content, commitMsg string,
 	localUpd *localFileUpdate,
 	applier planApplier,
 ) error {
-	fullPlan, err := catalog.PlanWriteFiles(catalogDir, []catalog.FileWrite{{
+	var localPath, localContent string
+	if localUpd != nil {
+		localPath = localUpd.path
+		localContent = string(localUpd.next)
+	}
+
+	p, err := catalog.PlanWriteEntityAndLocal(catalogDir, catalog.FileWrite{
 		RelPath: relPath,
 		Content: content,
-	}}, commitMsg)
+	}, localPath, localContent, commitMsg)
 	if err != nil {
 		return WrapError(CategoryGeneral, "catalog.write_plan_failed", err.Error(), err)
 	}
 
-	// Separar los pasos previos al commit del commit final para mantener
-	// atomicidad entre el archivo del catálogo y local.toml.
-	var writePlan, commitPlan plan.Plan
-	for _, s := range fullPlan.Steps {
-		if s.Kind() == plan.KindGitCommit {
-			commitPlan.Add(s)
-		} else {
-			writePlan.Add(s)
-		}
-	}
-
-	fullPath := filepath.Join(catalogDir, filepath.FromSlash(relPath))
-	// Registrar qué directorios padres del archivo todavía no existen dentro de catalogDir.
-	createdDirs := missingParentDirs(catalogDir, fullPath)
-
-	cleanupEntity := func() error {
-		var errs []error
-		if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-		// Borrar en orden inverso (del más profundo al más cercano a catalogDir) solo si quedaron vacíos.
-		for i := len(createdDirs) - 1; i >= 0; i-- {
-			if err := os.Remove(createdDirs[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, err)
-			}
-		}
-		return errors.Join(errs...)
-	}
-
-	rollbackLocal := func() error {
-		if localUpd == nil {
-			return nil
-		}
-		if localUpd.existed {
-			return config.WriteLocalAtomic(localUpd.path, localUpd.prev)
-		}
-		if err := os.Remove(localUpd.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-
-	if err := applier.Apply(ctx, writePlan); err != nil {
-		cleanErr := cleanupEntity()
-		return mutationFailure("catalog.write_failed", err, cleanErr, fullPath)
-	}
-
-	if localUpd != nil {
-		if err := config.WriteLocalAtomic(localUpd.path, localUpd.next); err != nil {
-			cleanErr := cleanupEntity()
-			return mutationFailure("config.local_write_failed", err, cleanErr, fullPath)
-		}
-	}
-
-	if err := applier.Apply(ctx, commitPlan); err != nil {
-		cleanErr := errors.Join(cleanupEntity(), rollbackLocal())
+	if err := applier.Apply(ctx, p); err != nil {
 		if errors.Is(err, local.ErrMissingGitIdentity) {
-			return mutationFailure("git.identity_missing", local.ErrMissingGitIdentity, cleanErr, fullPath)
+			return WrapError(CategoryGeneral, "git.identity_missing", local.ErrMissingGitIdentity.Error(), err)
 		}
-		return mutationFailure("catalog.commit_failed", err, cleanErr, fullPath)
+		return WrapError(CategoryGeneral, "catalog.write_failed", formatWorkspaceApplyError(err), err)
 	}
-
 	return nil
-}
-
-func missingParentDirs(rootDir, filePath string) []string {
-	cleanRoot := filepath.Clean(rootDir)
-	var missing []string
-	for cur := filepath.Dir(filePath); cur != cleanRoot && cur != "." && cur != string(filepath.Separator); cur = filepath.Dir(cur) {
-		if !strings.HasPrefix(cur, cleanRoot+string(filepath.Separator)) {
-			break
-		}
-		if _, err := os.Stat(cur); errors.Is(err, os.ErrNotExist) {
-			missing = append(missing, cur)
-		}
-	}
-	slices.Reverse(missing)
-	return missing
-}
-
-func mutationFailure(code string, cause, cleanupErr error, path string) *Error {
-	if cleanupErr == nil {
-		return WrapError(CategoryGeneral, code, cause.Error(), cause)
-	}
-	return WrapError(CategoryGeneral, code,
-		fmt.Sprintf("%v (además, falló la limpieza de %s: %v)", cause, path, cleanupErr),
-		errors.Join(cause, cleanupErr))
 }

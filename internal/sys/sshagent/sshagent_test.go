@@ -79,6 +79,22 @@ func TestAgentLifecycleAndKeys(t *testing.T) {
 		t.Errorf("mensaje %q debe mencionar passphrase", err.Error())
 	}
 
+	// R8: llave corrupta no debe reportarse como ErrPassphraseRequired ni mencionar passphrase.
+	corruptKey := filepath.Join(sockDir, "corrupta")
+	if err := os.WriteFile(corruptKey, []byte("no-es-una-llave-ssh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = AddKey(ctx, sockPath, corruptKey, false)
+	if err == nil {
+		t.Fatal("AddKey debía fallar con una llave corrupta")
+	}
+	if errors.Is(err, ErrPassphraseRequired) {
+		t.Errorf("una llave corrupta no debe devolverse como ErrPassphraseRequired: %v", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "passphrase") {
+		t.Errorf("una llave corrupta no debe mencionar passphrase: %v", err)
+	}
+
 	// Detener el agente y verificar que el proceso murió y ya no responde.
 	if err := Stop(ctx, pid); err != nil {
 		t.Fatalf("Stop falló: %v", err)

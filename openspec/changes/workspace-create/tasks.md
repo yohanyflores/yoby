@@ -65,6 +65,8 @@
 - [x] Tests: internal/cli/testdata/script/workspace-create-rama.txtar
 - [x] Tests: internal/cli/testdata/script/workspace-create-falla.txtar
 - [x] Tests: internal/cli/testdata/script/workspace-create-target.txtar
+- [x] Tests: internal/cli/signal_test.go
+- [x] Tests: cmd/yoby/main_test.go
 
 ## 9. Aislamiento contra un servidor SSH real
 
@@ -80,7 +82,7 @@
 - [x] 10.3 Pasar el ADR-0010 y el ADR-0011 de *Propuesto* a *Aceptado* y quitar "(propuesto)" de la tabla de `docs/ARCHITECTURE.md` §6; verificar con `grep -n Propuesto docs/adr/0010* docs/adr/0011*`, que no debe devolver nada.
 - [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
 - [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
 
 ## Workflow follow-up
 

@@ -60,11 +60,13 @@ func (s MkdirStep) Kind() StepKind   { return KindMkdir }
 func (s MkdirStep) Describe() string { return fmt.Sprintf("mkdir %s", s.Path) }
 func (s MkdirStep) isStep()          {}
 
-// WriteFileStep escribe contenido en un archivo.
+// WriteFileStep escribe contenido en un archivo. Si Atomic es true, escribe
+// mediante archivo temporal y rename en el mismo directorio.
 type WriteFileStep struct {
 	Path    string      `json:"path"`
 	Content string      `json:"content"`
 	Perm    fs.FileMode `json:"perm,omitempty"`
+	Atomic  bool        `json:"atomic,omitempty"`
 }
 
 func (s WriteFileStep) Kind() StepKind   { return KindWriteFile }
@@ -174,6 +176,7 @@ type stepEnvelope struct {
 	Path            string            `json:"path,omitempty"`
 	Content         string            `json:"content,omitempty"`
 	Perm            fs.FileMode       `json:"perm,omitempty"`
+	Atomic          bool              `json:"atomic,omitempty"`
 	Target          string            `json:"target,omitempty"`
 	Link            string            `json:"link,omitempty"`
 	Recursive       bool              `json:"recursive,omitempty"`
@@ -283,7 +286,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case MkdirStep:
 		return stepEnvelope{Kind: KindMkdir, Path: s.Path, Perm: s.Perm}, nil
 	case WriteFileStep:
-		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm}, nil
+		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm, Atomic: s.Atomic}, nil
 	case SymlinkStep:
 		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link}, nil
 	case RemoveStep:
@@ -312,7 +315,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindMkdir:
 		return MkdirStep{Path: env.Path, Perm: env.Perm}, nil
 	case KindWriteFile:
-		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm}, nil
+		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm, Atomic: env.Atomic}, nil
 	case KindSymlink:
 		return SymlinkStep{Target: env.Target, Link: env.Link}, nil
 	case KindRemove:

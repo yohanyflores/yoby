@@ -63,6 +63,53 @@ func PlanWriteFiles(catalogDir string, files []FileWrite, message string) (plan.
 	return p, nil
 }
 
+// PlanWriteEntityAndLocal construye un único plan puro para escribir una entidad del
+// catálogo, actualizar opcionalmente local.toml de forma atómica y hacer el commit
+// local como último paso, de modo que el ejecutor deshaga todo junto ante un fallo.
+func PlanWriteEntityAndLocal(catalogDir string, file FileWrite, localFile, localContent, message string) (plan.Plan, error) {
+	if strings.TrimSpace(catalogDir) == "" {
+		return plan.Plan{}, errors.New("el directorio del catálogo no puede estar vacío")
+	}
+	if strings.TrimSpace(message) == "" {
+		return plan.Plan{}, errors.New("el mensaje del commit no puede estar vacío")
+	}
+
+	rel, err := normalizeCatalogRelPath(file.RelPath)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+
+	var p plan.Plan
+	fullPath := filepath.Join(catalogDir, filepath.FromSlash(rel))
+	parent := filepath.Dir(fullPath)
+	if parent != filepath.Clean(catalogDir) {
+		p.Add(plan.MkdirStep{Path: parent})
+	}
+	p.Add(plan.WriteFileStep{
+		Path:    fullPath,
+		Content: file.Content,
+	})
+
+	if localFile != "" {
+		p.Add(
+			plan.MkdirStep{Path: filepath.Dir(localFile)},
+			plan.WriteFileStep{
+				Path:    localFile,
+				Content: localContent,
+				Perm:    0o600,
+				Atomic:  true,
+			},
+		)
+	}
+
+	p.Add(plan.GitCommitStep{
+		Dir:     catalogDir,
+		Files:   []string{rel},
+		Message: message,
+	})
+	return p, nil
+}
+
 func normalizeCatalogRelPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

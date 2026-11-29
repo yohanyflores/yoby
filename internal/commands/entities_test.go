@@ -9,6 +9,7 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 )
 
@@ -149,9 +150,14 @@ func TestTargetAdd(t *testing.T) {
 		catDir := filepath.Join(xdg, "yoby", "catalog")
 		localFile := filepath.Join(xdg, "yoby", "local.toml")
 
-		_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true}, failOnCommitApplier{real: local.NewExecutor()})
+		hookPath := filepath.Join(catDir, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := TargetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true})
 		if err == nil {
-			t.Fatal("esperaba error simulado en commit")
+			t.Fatal("esperaba error por hook pre-commit fallido")
 		}
 		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
 			t.Errorf("targets/laptop.toml debió borrarse al fallar el commit")
@@ -174,9 +180,14 @@ func TestTargetAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true}, failOnCommitApplier{real: local.NewExecutor()})
+		hookPath := filepath.Join(catDir, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := TargetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true})
 		if err == nil {
-			t.Fatal("esperaba error simulado en commit")
+			t.Fatal("esperaba error por hook pre-commit fallido")
 		}
 		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
 			t.Errorf("targets/laptop.toml debió borrarse")
@@ -299,5 +310,83 @@ func TestProjectCreate(t *testing.T) {
 	primary, ok := proj.PrimaryRepository()
 	if !ok || primary.Name() != "api" {
 		t.Errorf("PrimaryRepository = (%+v, %v), esperaba api", primary, ok)
+	}
+}
+
+func TestEntityCommandsRejectControlCharsWithoutCorruptingCatalog(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+
+	// R2: --ssh con carácter de control (\a) debe fallar con código 1 sin corromper el catálogo.
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "bad-ssh", SSH: "a\ab"}); !IsCategory(err, CategoryGeneral) {
+		t.Fatalf("TargetAdd --ssh con \\a: esperaba error general, obtuvo %v", err)
+	}
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "bad-root", Root: "/tmp/a\ab"}); !IsCategory(err, CategoryGeneral) {
+		t.Fatalf("TargetAdd --root con \\a: esperaba error general, obtuvo %v", err)
+	} else if !strings.Contains(err.Error(), "caracteres de control") || strings.Contains(err.Error(), "debe ser absoluta") {
+		t.Errorf("TargetAdd --root con \\a debe indicar caracteres de control, no ruta absoluta: %q", err.Error())
+	}
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "bad-key", Keys: []string{"/tmp/a\ab"}}); !IsCategory(err, CategoryGeneral) {
+		t.Fatalf("IdentityAdd --key con \\a: esperaba error general, obtuvo %v", err)
+	} else if !strings.Contains(err.Error(), "caracteres de control") || strings.Contains(err.Error(), "debe ser absoluta") {
+		t.Errorf("IdentityAdd --key con \\a debe indicar caracteres de control, no ruta absoluta: %q", err.Error())
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "bad-repo", Repos: []string{"https://host/org/a\ab.git"}}); !IsCategory(err, CategoryGeneral) {
+		t.Fatalf("ProjectCreate --repo con \\a: esperaba error general, obtuvo %v", err)
+	}
+
+	// El catálogo debe seguir completamente válido (código 0, no código 3).
+	if _, err := catalog.Load(catDir); err != nil {
+		t.Fatalf("el catálogo quedó corrupto tras rechazar caracteres de control: %v", err)
+	}
+}
+
+type recordingApplier struct {
+	plans []plan.Plan
+	real  *local.Executor
+}
+
+func (r *recordingApplier) Apply(ctx context.Context, p plan.Plan) error {
+	r.plans = append(r.plans, p)
+	return r.real.Apply(ctx, p)
+}
+
+func TestTargetAddThisMachineRunsSinglePlanThroughExecutor(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+	rec := &recordingApplier{real: local.NewExecutor()}
+	if _, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true}, rec); err != nil {
+		t.Fatalf("targetAddAt falló: %v", err)
+	}
+
+	if len(rec.plans) != 1 {
+		t.Fatalf("esperaba 1 solo plan enviado al ejecutor, obtuvo %d", len(rec.plans))
+	}
+	var sawEntity, sawLocal, sawCommit bool
+	for _, s := range rec.plans[0].Steps {
+		if wf, ok := s.(plan.WriteFileStep); ok {
+			if strings.HasSuffix(wf.Path, filepath.Join("targets", "laptop.toml")) {
+				sawEntity = true
+			}
+			if wf.Path == localFile {
+				sawLocal = true
+			}
+		}
+		if s.Kind() == plan.KindGitCommit {
+			sawCommit = true
+		}
+	}
+	if !sawEntity || !sawLocal || !sawCommit {
+		t.Errorf("el plan debe incluir entidad, local.toml y commit (entity=%v local=%v commit=%v)", sawEntity, sawLocal, sawCommit)
 	}
 }

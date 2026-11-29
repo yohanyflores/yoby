@@ -2,42 +2,55 @@ package catalog
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
+
+	"github.com/yohanyflores/yoby/internal/config"
 )
+
+// ValidateSSHAlias valida que el alias SSH de un target no contenga caracteres de control
+// ni espacios en blanco.
+func ValidateSSHAlias(ssh string) error {
+	if ssh == "" {
+		return nil
+	}
+	if config.HasControlChars(ssh) || strings.ContainsAny(ssh, " \t") {
+		return fmt.Errorf("el alias SSH no puede contener caracteres de control ni espacios")
+	}
+	return nil
+}
 
 // FormatTargetTOML genera el contenido TOML de targets/<id>.toml.
 func FormatTargetTOML(id ID, ssh, root string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "id = %s\n", strconv.Quote(id.String()))
+	fmt.Fprintf(&b, "id = %s\n", config.QuoteTOMLString(id.String()))
 	if ssh != "" {
-		fmt.Fprintf(&b, "ssh = %s\n", strconv.Quote(ssh))
+		fmt.Fprintf(&b, "ssh = %s\n", config.QuoteTOMLString(ssh))
 	}
 	if root != "" {
-		fmt.Fprintf(&b, "root = %s\n", strconv.Quote(root))
+		fmt.Fprintf(&b, "root = %s\n", config.QuoteTOMLString(root))
 	}
 	return b.String()
 }
 
 // FormatIdentityTOML genera el contenido TOML de identities/<id>.toml.
 func FormatIdentityTOML(id ID) string {
-	return fmt.Sprintf("id = %s\n", strconv.Quote(id.String()))
+	return fmt.Sprintf("id = %s\n", config.QuoteTOMLString(id.String()))
 }
 
 // FormatProjectTOML genera el contenido TOML de projects/<id>/project.toml.
 func FormatProjectTOML(id ID, identities []ID, repos []Repository) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "id = %s\n", strconv.Quote(id.String()))
+	fmt.Fprintf(&b, "id = %s\n", config.QuoteTOMLString(id.String()))
 	if len(identities) > 0 {
 		quoted := make([]string, len(identities))
 		for i, ident := range identities {
-			quoted[i] = strconv.Quote(ident.String())
+			quoted[i] = config.QuoteTOMLString(ident.String())
 		}
 		fmt.Fprintf(&b, "identities = [%s]\n", strings.Join(quoted, ", "))
 	}
 	for _, repo := range repos {
 		b.WriteString("\n[[repositories]]\n")
-		fmt.Fprintf(&b, "url = %s\n", strconv.Quote(repo.URL()))
+		fmt.Fprintf(&b, "url = %s\n", config.QuoteTOMLString(repo.URL()))
 	}
 	return b.String()
 }
@@ -45,12 +58,12 @@ func FormatProjectTOML(id ID, identities []ID, repos []Repository) string {
 // FormatWorkspaceTOML genera el contenido TOML de workspaces/<id>.toml.
 func FormatWorkspaceTOML(id, project, target, identity ID, branch string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "id = %s\n", strconv.Quote(id.String()))
-	fmt.Fprintf(&b, "project = %s\n", strconv.Quote(project.String()))
-	fmt.Fprintf(&b, "target = %s\n", strconv.Quote(target.String()))
-	fmt.Fprintf(&b, "identity = %s\n", strconv.Quote(identity.String()))
+	fmt.Fprintf(&b, "id = %s\n", config.QuoteTOMLString(id.String()))
+	fmt.Fprintf(&b, "project = %s\n", config.QuoteTOMLString(project.String()))
+	fmt.Fprintf(&b, "target = %s\n", config.QuoteTOMLString(target.String()))
+	fmt.Fprintf(&b, "identity = %s\n", config.QuoteTOMLString(identity.String()))
 	if branch != "" {
-		fmt.Fprintf(&b, "branch = %s\n", strconv.Quote(branch))
+		fmt.Fprintf(&b, "branch = %s\n", config.QuoteTOMLString(branch))
 	}
 	return b.String()
 }

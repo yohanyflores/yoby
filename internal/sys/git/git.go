@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
+	"unicode/utf8"
 )
 
 // credentialsPattern reconoce la parte `usuario:clave@` (o `token@`) de una URL con esquema.
@@ -99,6 +101,29 @@ func CloneWithEnv(ctx context.Context, url, dir string, extraEnv map[string]stri
 	return nil
 }
 
+// CheckBranchName verifica mediante `git check-ref-format --branch` que branch sea
+// un nombre de rama git válido y sin caracteres de control ni guion inicial.
+func CheckBranchName(ctx context.Context, branch string) error {
+	if branch == "" {
+		return nil
+	}
+	if !utf8.ValidString(branch) {
+		return fmt.Errorf("nombre de rama inválido: contiene bytes UTF-8 inválidos")
+	}
+	for _, r := range branch {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("nombre de rama inválido: contiene caracteres de control")
+		}
+	}
+	if strings.HasPrefix(branch, "-") {
+		return fmt.Errorf("nombre de rama inválido %q: no puede empezar con '-'", branch)
+	}
+	if _, err := runGit(ctx, "", "check-ref-format", "--branch", branch); err != nil {
+		return fmt.Errorf("nombre de rama inválido %q", branch)
+	}
+	return nil
+}
+
 // SwitchBranch posiciona el repositorio en dir sobre branch sin llamadas a la red:
 // 1. Si ya existe refs/heads/<branch>, permanece en ella.
 // 2. Si existe refs/remotes/origin/<branch>, crea la rama local siguiéndola.
@@ -170,11 +195,12 @@ func CommitFiles(ctx context.Context, dir string, files []string, message string
 
 	commitArgs := append([]string{"commit", "--only", "-m", message, "--"}, files...)
 	if _, err := runGit(ctx, dir, commitArgs...); err != nil {
-		// Revertir el stage de los archivos agregados para no dejar basura en el índice.
+		// Revertir el stage de los archivos agregados sin cancelación para no dejar basura en el índice.
+		resetCtx := context.WithoutCancel(ctx)
 		resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, files...)
-		if _, resetErr := runGit(ctx, dir, resetArgs...); resetErr != nil {
+		if _, resetErr := runGit(resetCtx, dir, resetArgs...); resetErr != nil {
 			rmArgs := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, files...)
-			_, _ = runGit(ctx, dir, rmArgs...)
+			_, _ = runGit(resetCtx, dir, rmArgs...)
 		}
 		if isIdentityError(err) {
 			return ErrMissingIdentity
@@ -242,9 +268,18 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string,
 		overrides["GIT_TERMINAL_PROMPT"] = "0"
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		cmd.Stdin = nil
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			// Con Setsid, git lidera su propio grupo de procesos: matar todo el árbol (git + ssh/ext).
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
+		}
 	} else {
 		cmd.Stdin = os.Stdin
 	}
+	cmd.WaitDelay = 2 * time.Second
 	for k, v := range extraEnv {
 		overrides[k] = v
 	}
@@ -255,6 +290,9 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string,
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stdout.String(), fmt.Errorf("operación interrumpida: %w", ctxErr)
+		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())

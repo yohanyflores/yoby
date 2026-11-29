@@ -70,7 +70,7 @@ El commit del catálogo es el último paso. Si algo falla antes, no queda nada q
 
 ### Terminal y passphrases
 
-Yoby considera que hay terminal si su entrada estándar es un dispositivo de caracteres (`os.Stdin.Stat()`). Sin terminal, el ejecutor lanza `ssh-add` y `git` en una sesión nueva (`Setsid`), sin terminal de control. Así nunca pueden pedir nada por `/dev/tty`, ni siquiera dentro de `go test` lanzado desde una terminal. Siempre se define `SSH_ASKPASS_REQUIRE=never`, para que no se abra un diálogo gráfico.
+Yoby considera que hay terminal si su entrada estándar es una terminal real (`ioctl(TCGETS)` en `os.Stdin`; no basta `os.ModeCharDevice`, porque `/dev/null` también es un dispositivo de caracteres). Sin terminal, el ejecutor lanza `ssh-add` y `git` en una sesión nueva (`Setsid`), sin terminal de control. Así nunca pueden pedir nada por `/dev/tty`, ni siquiera dentro de `go test` lanzado desde una terminal. Siempre se define `SSH_ASKPASS_REQUIRE=never`, para que no se abra un diálogo gráfico.
 
 ### Config SSH generado
 

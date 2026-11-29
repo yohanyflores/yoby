@@ -218,8 +218,7 @@ func isPassphraseFailure(detail string) bool {
 	lower := strings.ToLower(detail)
 	return strings.Contains(lower, "passphrase") ||
 		strings.Contains(lower, "/dev/tty") ||
-		strings.Contains(lower, "askpass") ||
-		strings.Contains(lower, "error loading key")
+		strings.Contains(lower, "askpass")
 }
 
 func withEnv(base []string, overrides map[string]string) []string {
