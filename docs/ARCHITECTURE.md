@@ -120,3 +120,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0007](adr/0007-formato-del-catalogo.md) | Catálogo en TOML, un archivo por entidad, en git |
 | [0008](adr/0008-clonado-de-repositorios.md) | Clonado en el target con el agente del perfil |
 | [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |
+| [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual (propuesto) |
+| [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil (propuesto) |
