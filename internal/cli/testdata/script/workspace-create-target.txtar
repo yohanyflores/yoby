@@ -1,0 +1,28 @@
+# Escenarios de targets remotos e inalcanzables a través de yoby workspace create.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop
+exec yoby target add server --ssh server
+
+# Sin this_target en local.toml y sin --target -> código 1 sugiriendo target add --this-machine.
+exitcode 1 yoby workspace create ws-1 --project api
+stderr 'yoby target add'
+stderr '--this-machine'
+
+# Sin this_target y pasando --target laptop (sin ssh) -> target.unreachable sugiriendo this_target = "laptop".
+exitcode 1 yoby workspace create ws-1 --project api --target laptop --json
+stdout '"code":"target.unreachable"'
+stdout 'this_target = \\"laptop\\"'
+
+# Target remoto con ssh -> target.remote_unsupported sin modificar nada.
+exitcode 1 yoby workspace create ws-1 --project api --target server --json
+stdout '"code":"target.remote_unsupported"'
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-1.toml
+
+# Con desktop como this_target, laptop (sin ssh) es inalcanzable como otra máquina.
+exec yoby target add desktop --this-machine
+exitcode 1 yoby workspace create ws-1 --project api --target laptop --json
+stdout '"code":"target.unreachable"'
+stdout 'laptop'
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-1.toml

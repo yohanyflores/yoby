@@ -9,6 +9,9 @@ import (
 // FormatVersion es la versión del formato del catálogo soportada por yoby.
 const FormatVersion = 1
 
+// DefaultTargetRoot es la raíz de yoby por defecto en un target cuando no se declara root.
+const DefaultTargetRoot = "~/.local/share/yoby"
+
 // SupportedFormats enumera las versiones de formato soportadas.
 var SupportedFormats = []int{FormatVersion}
 
@@ -78,16 +81,43 @@ func (i Identity) ID() ID { return i.id }
 
 // Target representa un target válido del catálogo.
 type Target struct {
-	id ID
+	id   ID
+	ssh  string
+	root string
 }
 
 // ID devuelve el identificador del target.
 func (t Target) ID() ID { return t.id }
 
-// Project representa un proyecto válido del catálogo, con sus identidades permitidas.
+// SSH devuelve el alias de ~/.ssh/config del target, o vacío si no declara ninguno.
+func (t Target) SSH() string { return t.ssh }
+
+// Root devuelve la raíz de yoby declarada en el target (o DefaultTargetRoot si se omitió).
+func (t Target) Root() string {
+	if t.root == "" {
+		return DefaultTargetRoot
+	}
+	return t.root
+}
+
+// Repository representa un repositorio válido declarado en un proyecto.
+type Repository struct {
+	name string
+	url  string
+}
+
+// Name devuelve el nombre efectivo del repositorio (declarado o derivado de la URL).
+func (r Repository) Name() string { return r.name }
+
+// URL devuelve la URL del repositorio.
+func (r Repository) URL() string { return r.url }
+
+// Project representa un proyecto válido del catálogo, con sus identidades permitidas
+// y sus repositorios (el primero es el principal).
 type Project struct {
-	id         ID
-	identities []ID
+	id           ID
+	identities   []ID
+	repositories []Repository
 }
 
 // ID devuelve el identificador del proyecto.
@@ -99,6 +129,17 @@ func (p Project) Identities() []ID { return slices.Clone(p.identities) }
 // AllowsIdentity indica si el proyecto permite la identidad dada.
 func (p Project) AllowsIdentity(id ID) bool {
 	return slices.Contains(p.identities, id)
+}
+
+// Repositories devuelve una copia de los repositorios del proyecto en el orden declarado.
+func (p Project) Repositories() []Repository { return slices.Clone(p.repositories) }
+
+// PrimaryRepository devuelve el repositorio principal (el primero de la lista), si existe.
+func (p Project) PrimaryRepository() (Repository, bool) {
+	if len(p.repositories) == 0 {
+		return Repository{}, false
+	}
+	return p.repositories[0], true
 }
 
 // Workspace representa un workspace válido del catálogo, cuyas referencias

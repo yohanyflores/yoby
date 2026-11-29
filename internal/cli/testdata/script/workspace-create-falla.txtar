@@ -1,0 +1,51 @@
+# Escenarios de fallo y limpieza en yoby workspace create:
+# raíz 755, segundo clonado fallido sin dejar nada a medias, proyecto sin identidades y con dos identidades.
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+
+mkdir $HOME/.ssh
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+exec yoby identity add personal --key ~/.ssh/cliente
+
+# Proyecto sin identidades -> código 1.
+exec yoby project create sin-id
+exitcode 1 yoby workspace create ws-0 --project sin-id
+stderr 'sin-id'
+
+# Proyecto con dos identidades -> código 2 listando ambas.
+exec yoby project create dos-ids --identity cliente --identity personal
+exitcode 2 yoby workspace create ws-2 --project dos-ids
+stderr 'cliente'
+stderr 'personal'
+
+# Raíz existente con permisos 755 -> código 1 indicando raíz y permisos, sin crear nada.
+mkdir $YOBY_TEST_ROOT
+exec chmod 0755 $YOBY_TEST_ROOT
+exec yoby project create api --identity cliente
+exitcode 1 yoby workspace create ws-perm --project api
+stderr '755'
+! exists $YOBY_TEST_ROOT/workspaces/ws-perm
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-perm.toml
+
+# Arreglar permisos de la raíz a 700 y precrear user/.
+exec chmod 0700 $YOBY_TEST_ROOT
+mkdir $YOBY_TEST_ROOT/user
+
+# Primer repo válido, segundo inexistente -> deshace todo lo nuevo y conserva raíz y user/.
+exec git init --bare $WORK/repos/ok.git
+exec git clone $WORK/repos/ok.git $WORK/seed
+cp f.txt $WORK/seed/f.txt
+exec git -C $WORK/seed add f.txt
+exec git -C $WORK/seed commit -m 'init'
+exec git -C $WORK/seed push -u origin HEAD
+
+exec yoby project create mixto --identity cliente --repo file://$WORK/repos/ok.git --repo file://$WORK/repos/no-existe.git
+exitcode 1 yoby workspace create ws-falla --project mixto
+! exists $YOBY_TEST_ROOT/workspaces/ws-falla
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-falla.toml
+exists $YOBY_TEST_ROOT
+exists $YOBY_TEST_ROOT/user
+
+-- f.txt --
+contenido

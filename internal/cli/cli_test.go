@@ -374,3 +374,57 @@ func TestInitAndCatalogValidateCLI(t *testing.T) {
 		t.Errorf("esperaba al menos 2 detalles en error.details, obtuvo %d", len(errEnv.Error.Details))
 	}
 }
+
+func TestCatalogValidateLocalTomlErrorCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"init"}, &stdout, &stderr, "dev"); code != ExitOK {
+		t.Fatalf("init código = %d, esperaba 0 (stderr=%q)", code, stderr.String())
+	}
+
+	localFile := filepath.Join(xdg, "yoby", "local.toml")
+	if err := os.WriteFile(localFile, []byte("this_targt = \"laptop\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Texto: código 1, indica local.toml y el campo this_targt.
+	stdout.Reset()
+	stderr.Reset()
+	code := Run([]string{"catalog", "validate"}, &stdout, &stderr, "dev")
+	if code != ExitError {
+		t.Fatalf("validate código = %d, esperaba %d (stderr=%q)", code, ExitError, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout debe estar vacío ante error sin --json, obtuvo %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "local.toml") || !strings.Contains(stderr.String(), "this_targt") {
+		t.Errorf("stderr = %q, debe indicar local.toml y this_targt", stderr.String())
+	}
+
+	// JSON: código 1 y error.code = config.local_invalid (no 3).
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"catalog", "validate", "--json"}, &stdout, &stderr, "dev")
+	if code != ExitError {
+		t.Fatalf("validate --json código = %d, esperaba %d (stdout=%q stderr=%q)", code, ExitError, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr debe estar vacío con --json, obtuvo %q", stderr.String())
+	}
+	var errEnv struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &errEnv); err != nil {
+		t.Fatalf("JSON inválido: %v (raw=%q)", err, stdout.String())
+	}
+	if errEnv.Error.Code != "config.local_invalid" {
+		t.Errorf("error.code = %q, esperaba config.local_invalid", errEnv.Error.Code)
+	}
+	if !strings.Contains(errEnv.Error.Message, "local.toml") || !strings.Contains(errEnv.Error.Message, "this_targt") {
+		t.Errorf("error.message = %q, debe indicar local.toml y this_targt", errEnv.Error.Message)
+	}
+}

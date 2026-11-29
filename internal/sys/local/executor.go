@@ -7,9 +7,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"unsafe"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/git"
+	"github.com/yohanyflores/yoby/internal/sys/sshagent"
 )
 
 const (
@@ -20,10 +25,44 @@ const (
 // ErrMissingGitIdentity re-exporta el error de identidad git faltante para la capa de comandos.
 var ErrMissingGitIdentity = git.ErrMissingIdentity
 
+// ErrPassphraseRequired re-exporta el error de llave con passphrase sin terminal.
+var ErrPassphraseRequired = sshagent.ErrPassphraseRequired
+
 // CheckGitIdentity verifica antes de modificar el disco si git tiene configurados
 // user.name y user.email.
 func CheckGitIdentity(ctx context.Context) error {
 	return git.CheckIdentity(ctx)
+}
+
+// CheckGitIdentityIn verifica si git tiene configurados user.name y user.email
+// considerando la configuración del repositorio en dir.
+func CheckGitIdentityIn(ctx context.Context, dir string) error {
+	return git.CheckIdentityIn(ctx, dir)
+}
+
+// CurrentBranch devuelve la rama actual del repositorio git en dir.
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	return git.CurrentBranch(ctx, dir)
+}
+
+// AgentIsAlive informa si ya responde un ssh-agent en socketPath.
+func AgentIsAlive(ctx context.Context, socketPath string) bool {
+	return sshagent.IsAlive(ctx, socketPath)
+}
+
+// HasTerminal informa si la entrada estándar es una terminal real (isatty mediante TCGETS).
+// No usa os.ModeCharDevice solo porque /dev/null también es un dispositivo de caracteres.
+func HasTerminal() bool {
+	return isTerminalFile(os.Stdin)
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(syscall.TCGETS), uintptr(unsafe.Pointer(&termios)))
+	return errno == 0
 }
 
 // RedactCredentials re-exporta la función que quita `usuario:clave@` y los valores de la
@@ -74,55 +113,355 @@ func (e *StepError) Unwrap() error {
 	return e.Err
 }
 
+// RollbackFailure describe una ruta o acción que no pudo limpiarse al deshacer un plan fallido.
+type RollbackFailure struct {
+	Path string
+	Err  error
+}
+
+// RollbackError envuelve la causa original de un fallo junto con las rutas que
+// quedaron a medias porque no se pudieron limpiar al deshacer.
+type RollbackError struct {
+	Cause    error
+	Failures []RollbackFailure
+}
+
+func (e *RollbackError) Error() string {
+	parts := make([]string, 0, len(e.Failures))
+	for _, f := range e.Failures {
+		if f.Path != "" {
+			parts = append(parts, fmt.Sprintf("%s (%v)", f.Path, f.Err))
+		} else {
+			parts = append(parts, f.Err.Error())
+		}
+	}
+	return fmt.Sprintf("%v; además falló la limpieza de: %s", e.Cause, strings.Join(parts, "; "))
+}
+
+func (e *RollbackError) Unwrap() error {
+	return e.Cause
+}
+
+type undoAction struct {
+	path string
+	fn   func() error
+}
+
+type runState struct {
+	hasTTY        bool
+	startedAgents map[string]int
+	undo          []undoAction
+}
+
 // Executor aplica los pasos de un plan directamente en la máquina local.
-type Executor struct{}
+type Executor struct {
+	hasTerminal func() bool
+}
 
 // NewExecutor construye un ejecutor local de planes.
 func NewExecutor() *Executor {
-	return &Executor{}
+	return &Executor{
+		hasTerminal: HasTerminal,
+	}
 }
 
-// Apply ejecuta cada paso del plan en orden y se detiene en el primer error,
-// devolviendo un *StepError que identifica el paso fallido.
+// Apply ejecuta cada paso del plan en orden. Si un paso falla:
+// 1. Corre todos los AlwaysSteps (por ejemplo, detener agentes y borrar configs temporales).
+// 2. Deshace en orden inverso únicamente lo creado en esta ejecución.
+// 3. Si el deshacer falla, devuelve *RollbackError con la causa original y las rutas afectadas.
+// Si todos los pasos tienen éxito, corre los AlwaysSteps al final.
 func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
+	hasTTYFn := e.hasTerminal
+	if hasTTYFn == nil {
+		hasTTYFn = HasTerminal
+	}
+	state := &runState{
+		hasTTY:        hasTTYFn(),
+		startedAgents: map[string]int{},
+	}
+
 	for i, step := range p.Steps {
-		if err := e.applyStep(ctx, step); err != nil {
-			return &StepError{
+		if err := e.applyStep(ctx, step, state, true); err != nil {
+			stepErr := &StepError{
 				Index: i,
 				Step:  step,
 				Err:   err,
 			}
+
+			var failures []RollbackFailure
+
+			// Ante un fallo, los pasos Always corren ANTES de deshacer para liberar
+			// sockets/archivos dentro de carpetas recién creadas (evita ENOTEMPTY).
+			for _, always := range p.AlwaysSteps {
+				if alwaysErr := e.applyStep(context.Background(), always, state, false); alwaysErr != nil {
+					failures = append(failures, RollbackFailure{
+						Path: stepPath(always),
+						Err:  alwaysErr,
+					})
+				}
+			}
+
+			for j := len(state.undo) - 1; j >= 0; j-- {
+				act := state.undo[j]
+				if undoErr := act.fn(); undoErr != nil {
+					failures = append(failures, RollbackFailure{
+						Path: act.path,
+						Err:  undoErr,
+					})
+				}
+			}
+
+			if len(failures) > 0 {
+				return &RollbackError{
+					Cause:    stepErr,
+					Failures: failures,
+				}
+			}
+			return stepErr
 		}
 	}
-	return nil
+
+	var alwaysErrs []error
+	for _, always := range p.AlwaysSteps {
+		if err := e.applyStep(context.Background(), always, state, false); err != nil {
+			alwaysErrs = append(alwaysErrs, err)
+		}
+	}
+	return errors.Join(alwaysErrs...)
 }
 
-func (e *Executor) applyStep(ctx context.Context, step plan.Step) error {
+func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runState, recordUndo bool) error {
 	switch s := step.(type) {
 	case plan.MkdirStep:
 		perm := s.Perm
 		if perm == 0 {
 			perm = defaultDirPerm
 		}
-		return os.MkdirAll(s.Path, perm)
+		missing, err := missingDirs(s.Path)
+		if err != nil {
+			return err
+		}
+		for i, dir := range missing {
+			dirPerm := defaultDirPerm
+			if i == len(missing)-1 {
+				dirPerm = perm
+			}
+			if err := os.Mkdir(dir, dirPerm); err != nil {
+				if !errors.Is(err, os.ErrExist) {
+					return err
+				}
+				continue
+			}
+			if i == len(missing)-1 {
+				if err := os.Chmod(dir, perm); err != nil {
+					return err
+				}
+			}
+			if recordUndo {
+				d := dir
+				state.undo = append(state.undo, undoAction{
+					path: d,
+					fn: func() error {
+						err := os.Remove(d)
+						if errors.Is(err, os.ErrNotExist) {
+							return nil
+						}
+						return err
+					},
+				})
+			}
+		}
+		return nil
 
 	case plan.WriteFileStep:
 		perm := s.Perm
 		if perm == 0 {
 			perm = defaultFilePerm
 		}
-		return os.WriteFile(s.Path, []byte(s.Content), perm)
+		var prevData []byte
+		var prevPerm fs.FileMode
+		existed := false
+		if info, err := os.Stat(s.Path); err == nil {
+			existed = true
+			prevPerm = info.Mode().Perm()
+			prevData, _ = os.ReadFile(s.Path)
+		}
+		if err := os.WriteFile(s.Path, []byte(s.Content), perm); err != nil {
+			return err
+		}
+		if recordUndo {
+			p := s.Path
+			if !existed {
+				state.undo = append(state.undo, undoAction{
+					path: p,
+					fn: func() error {
+						err := os.Remove(p)
+						if errors.Is(err, os.ErrNotExist) {
+							return nil
+						}
+						return err
+					},
+				})
+			} else {
+				dataCopy := slices.Clone(prevData)
+				modeCopy := prevPerm
+				state.undo = append(state.undo, undoAction{
+					path: p,
+					fn: func() error {
+						return os.WriteFile(p, dataCopy, modeCopy)
+					},
+				})
+			}
+		}
+		return nil
+
+	case plan.SymlinkStep:
+		_, statErr := os.Lstat(s.Link)
+		existed := statErr == nil
+		if err := os.Symlink(s.Target, s.Link); err != nil {
+			return err
+		}
+		if recordUndo && !existed {
+			link := s.Link
+			state.undo = append(state.undo, undoAction{
+				path: link,
+				fn: func() error {
+					err := os.Remove(link)
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				},
+			})
+		}
+		return nil
+
+	case plan.RemoveStep:
+		if s.Recursive {
+			return os.RemoveAll(s.Path)
+		}
+		err := os.Remove(s.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+
+	case plan.AgentStartStep:
+		pid, err := sshagent.Start(ctx, s.SocketPath, s.LifetimeSeconds)
+		if err != nil {
+			return err
+		}
+		state.startedAgents[s.SocketPath] = pid
+		if recordUndo {
+			sock := s.SocketPath
+			state.undo = append(state.undo, undoAction{
+				path: sock,
+				fn: func() error {
+					return stopTrackedAgent(state, sock, "")
+				},
+			})
+		}
+		return nil
+
+	case plan.AgentAddKeyStep:
+		return sshagent.AddKey(ctx, s.SocketPath, s.KeyPath, state.hasTTY)
+
+	case plan.AgentStopStep:
+		return stopTrackedAgent(state, s.SocketPath, s.LinkPath)
 
 	case plan.GitInitStep:
 		return git.Init(ctx, s.Dir)
 
 	case plan.GitCloneStep:
-		return git.Clone(ctx, s.URL, s.Dir)
+		_, statErr := os.Stat(s.Dir)
+		existed := statErr == nil
+		if recordUndo && !existed {
+			dir := s.Dir
+			state.undo = append(state.undo, undoAction{
+				path: dir,
+				fn: func() error {
+					return os.RemoveAll(dir)
+				},
+			})
+		}
+		return git.CloneWithEnv(ctx, s.URL, s.Dir, s.Env, state.hasTTY)
+
+	case plan.GitSwitchBranchStep:
+		return git.SwitchBranch(ctx, s.Dir, s.Branch)
 
 	case plan.GitCommitStep:
 		return git.CommitFiles(ctx, s.Dir, s.Files, s.Message)
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
+	}
+}
+
+func stopTrackedAgent(state *runState, socketPath, linkPath string) error {
+	pid, ok := state.startedAgents[socketPath]
+	if !ok {
+		return nil
+	}
+	delete(state.startedAgents, socketPath)
+
+	var errs []error
+	if err := sshagent.Stop(context.Background(), pid); err != nil {
+		errs = append(errs, err)
+	}
+	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	if linkPath != "" {
+		if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func missingDirs(target string) ([]string, error) {
+	clean := filepath.Clean(target)
+	var missing []string
+	cur := clean
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("%s existe y no es un directorio", cur)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	slices.Reverse(missing)
+	return missing, nil
+}
+
+func stepPath(step plan.Step) string {
+	switch s := step.(type) {
+	case plan.MkdirStep:
+		return s.Path
+	case plan.WriteFileStep:
+		return s.Path
+	case plan.SymlinkStep:
+		return s.Link
+	case plan.RemoveStep:
+		return s.Path
+	case plan.AgentStartStep:
+		return s.SocketPath
+	case plan.AgentStopStep:
+		return s.SocketPath
+	case plan.GitCloneStep:
+		return s.Dir
+	default:
+		return ""
 	}
 }

@@ -1,26 +1,46 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
-// LocalConfig representa la configuración propia de la máquina (~/.config/yoby/local.toml).
-type LocalConfig struct {
-	Path   string
-	Exists bool
-	Values map[string]any
+// LocalIdentity representa la configuración local de una identidad en local.toml.
+type LocalIdentity struct {
+	Keys []string
 }
 
-// LocalConfigError describe un problema al leer o parsear local.toml,
-// incluyendo el archivo y, cuando aplica, la línea del error.
+// LocalConfig representa la configuración propia de la máquina (~/.config/yoby/local.toml).
+type LocalConfig struct {
+	Path       string
+	Exists     bool
+	ThisTarget string
+	Identities map[string]LocalIdentity
+}
+
+type rawLocalConfig struct {
+	ThisTarget string                      `toml:"this_target"`
+	Identities map[string]rawLocalIdentity `toml:"identities"`
+}
+
+type rawLocalIdentity struct {
+	Keys []string `toml:"keys"`
+}
+
+// LocalConfigError describe un problema al leer, parsear o validar local.toml,
+// incluyendo el archivo y, cuando aplica, la línea y el campo del error.
 type LocalConfigError struct {
 	File    string
 	Line    int
 	Column  int
+	Field   string
 	Message string
 	Err     error
 }
@@ -38,15 +58,16 @@ func (e *LocalConfigError) Unwrap() error {
 
 // LoadLocal carga el archivo local.toml de la ruta indicada.
 // Si el archivo no existe, devuelve una configuración vacía por defecto sin error.
-// Si existe y contiene TOML inválido, devuelve un *LocalConfigError con archivo y línea.
+// Si existe y contiene TOML inválido, campos desconocidos o rutas inválidas,
+// devuelve un *LocalConfigError con archivo y, cuando aplica, línea y campo.
 func LoadLocal(path string) (LocalConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return LocalConfig{
-				Path:   path,
-				Exists: false,
-				Values: map[string]any{},
+				Path:       path,
+				Exists:     false,
+				Identities: map[string]LocalIdentity{},
 			}, nil
 		}
 		return LocalConfig{}, &LocalConfigError{
@@ -56,8 +77,44 @@ func LoadLocal(path string) (LocalConfig, error) {
 		}
 	}
 
-	values := map[string]any{}
-	if err := toml.Unmarshal(data, &values); err != nil {
+	return ParseLocal(path, data)
+}
+
+// ParseLocal decodifica y valida el contenido de local.toml con esquema estricto.
+func ParseLocal(path string, data []byte) (LocalConfig, error) {
+	var raw rawLocalConfig
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&raw); err != nil {
+		var strictErr *toml.StrictMissingError
+		if errors.As(err, &strictErr) && len(strictErr.Errors) > 0 {
+			firstLine, firstCol := strictErr.Errors[0].Position()
+			firstField := strings.Join(strictErr.Errors[0].Key(), ".")
+			if len(strictErr.Errors) == 1 {
+				return LocalConfig{}, &LocalConfigError{
+					File:    path,
+					Line:    firstLine,
+					Column:  firstCol,
+					Field:   firstField,
+					Message: fmt.Sprintf("campo desconocido %q", firstField),
+					Err:     err,
+				}
+			}
+			fields := make([]string, 0, len(strictErr.Errors))
+			for _, de := range strictErr.Errors {
+				fields = append(fields, fmt.Sprintf("%q", strings.Join(de.Key(), ".")))
+			}
+			return LocalConfig{}, &LocalConfigError{
+				File:    path,
+				Line:    firstLine,
+				Column:  firstCol,
+				Field:   firstField,
+				Message: fmt.Sprintf("campos desconocidos: %s", strings.Join(fields, ", ")),
+				Err:     err,
+			}
+		}
+
 		var decodeErr *toml.DecodeError
 		if errors.As(err, &decodeErr) {
 			line, col := decodeErr.Position()
@@ -76,9 +133,28 @@ func LoadLocal(path string) (LocalConfig, error) {
 		}
 	}
 
+	identities := make(map[string]LocalIdentity, len(raw.Identities))
+	for _, id := range slices.Sorted(maps.Keys(raw.Identities)) {
+		rawID := raw.Identities[id]
+		field := fmt.Sprintf("identities.%s.keys", id)
+		for _, key := range rawID.Keys {
+			if !IsAbsOrHome(key) {
+				return LocalConfig{}, &LocalConfigError{
+					File:    path,
+					Field:   field,
+					Message: fmt.Sprintf("campo %s: la ruta %q debe ser absoluta o empezar con ~/", field, key),
+				}
+			}
+		}
+		identities[id] = LocalIdentity{
+			Keys: slices.Clone(rawID.Keys),
+		}
+	}
+
 	return LocalConfig{
-		Path:   path,
-		Exists: true,
-		Values: values,
+		Path:       path,
+		Exists:     true,
+		ThisTarget: raw.ThisTarget,
+		Identities: identities,
 	}, nil
 }

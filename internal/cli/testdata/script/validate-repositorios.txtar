@@ -1,0 +1,71 @@
+# Validación de targets (root), repositorios (nombres, guion, secretos) y referencias de local.toml.
+exec yoby init
+
+# 1. Token en HTTPS y contraseña en SCP: código 3 sin mostrar secretos, ni en texto ni en JSON.
+mkdir $XDG_CONFIG_HOME/yoby/catalog/projects/api
+cp proj-secretos.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+cp target-relativo.toml $XDG_CONFIG_HOME/yoby/catalog/targets/laptop.toml
+
+exitcode 3 yoby catalog validate
+stderr 'projects/api/project.toml'
+stderr 'targets/laptop.toml'
+stderr 'root'
+! stderr 'secreto-https'
+! stderr 'secreto-scp'
+
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+stdout 'projects/api/project.toml'
+stdout 'targets/laptop.toml'
+! stdout 'secreto-https'
+! stdout 'secreto-scp'
+
+# 2. Catálogo roto + local.toml roto sigue devolviendo código 3 (catálogo primero).
+cp local-roto.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+
+# 3. Al arreglar el catálogo pero dejar this_target inexistente en local.toml -> código 1 (config.local_invalid).
+cp proj-valido.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+cp target-valido.toml $XDG_CONFIG_HOME/yoby/catalog/targets/laptop.toml
+cp local-ref-rota.toml $XDG_CONFIG_HOME/yoby/local.toml
+
+exitcode 1 yoby catalog validate
+stderr 'local.toml'
+stderr 'desktop'
+
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'local.toml'
+stdout 'desktop'
+
+# 4. Con local.toml consistente pasa la validación.
+cp local-valido.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+-- target-relativo.toml --
+root = "yoby"
+-- target-valido.toml --
+id = "laptop"
+-- proj-secretos.toml --
+[[repositories]]
+url = "https://secreto-https@github.com/org/api.git"
+
+[[repositories]]
+url = "yo:secreto-scp@github.com:org/web.git"
+
+[[repositories]]
+url = "--upload-pack=touch /tmp/x"
+-- proj-valido.toml --
+[[repositories]]
+url = "git@github.com:org/api.git"
+
+[[repositories]]
+url = "https://host/org/shared/"
+-- local-roto.toml --
+this_targt = "laptop"
+-- local-ref-rota.toml --
+this_target = "desktop"
+-- local-valido.toml --
+this_target = "laptop"

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yohanyflores/yoby/internal/config"
 )
 
 func writeCatalogFiles(t *testing.T, root string, files map[string]string) {
@@ -322,6 +324,293 @@ func TestValidateReferencesAndAllowedIdentities(t *testing.T) {
 		}
 		if !strings.Contains(p.Message, "personal") || !strings.Contains(p.Message, "sgaweb") {
 			t.Errorf("el mensaje %q debe mencionar la identidad y el proyecto", p.Message)
+		}
+	})
+}
+
+func TestValidateTargetsSchema(t *testing.T) {
+	t.Run("target sin campos opcionales usa raíz por defecto", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml":           "format = 1\n",
+			"targets/laptop.toml": "id = \"laptop\"\n",
+		})
+
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		id, _ := ParseID("laptop")
+		target := cat.Targets()[id]
+		if target.Root() != DefaultTargetRoot {
+			t.Errorf("Root() = %q, esperaba %q", target.Root(), DefaultTargetRoot)
+		}
+		if target.SSH() != "" {
+			t.Errorf("SSH() = %q, esperaba vacío", target.SSH())
+		}
+	})
+
+	t.Run("target con ssh y root válidos", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml":           "format = 1\n",
+			"targets/server.toml": "ssh = \"server\"\nroot = \"/srv/yoby\"\n",
+			"targets/laptop.toml": "root = \"~/work/yoby\"\n",
+		})
+
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		srvID, _ := ParseID("server")
+		srv := cat.Targets()[srvID]
+		if srv.SSH() != "server" || srv.Root() != "/srv/yoby" {
+			t.Errorf("server = %+v, esperaba ssh=server root=/srv/yoby", srv)
+		}
+		lapID, _ := ParseID("laptop")
+		lap := cat.Targets()[lapID]
+		if lap.Root() != "~/work/yoby" {
+			t.Errorf("laptop.Root() = %q, esperaba ~/work/yoby", lap.Root())
+		}
+	})
+
+	t.Run("raíz relativa falla indicando archivo y campo root", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml":           "format = 1\n",
+			"targets/laptop.toml": "root = \"yoby\"\n",
+		})
+
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 {
+			t.Fatalf("esperaba 1 problema, obtuvo %d: %+v", len(ve.Problems), ve.Problems)
+		}
+		p := ve.Problems[0]
+		if p.File != "targets/laptop.toml" || p.Field != "root" {
+			t.Errorf("problema inesperado: %+v", p)
+		}
+	})
+}
+
+func TestValidateProjectRepositories(t *testing.T) {
+	t.Run("derivación de nombres, barra final, SCP sin organización y repositorio principal", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml": "format = 1\n",
+			"projects/a/project.toml": `
+[[repositories]]
+url = "https://host/org/api/"
+
+[[repositories]]
+url = "git@github.com:org/shared.git"
+`,
+			"projects/b/project.toml": `
+[[repositories]]
+url = "git@host:web.git"
+`,
+			"projects/vacio/project.toml": "identities = []\n",
+		})
+
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+
+		idA, _ := ParseID("a")
+		projA := cat.Projects()[idA]
+		reposA := projA.Repositories()
+		if len(reposA) != 2 || reposA[0].Name() != "api" || reposA[1].Name() != "shared" {
+			t.Fatalf("repos de a = %+v, esperaba [api, shared]", reposA)
+		}
+		primary, ok := projA.PrimaryRepository()
+		if !ok || primary.Name() != "api" {
+			t.Errorf("PrimaryRepository de a = (%+v, %v), esperaba api", primary, ok)
+		}
+
+		idB, _ := ParseID("b")
+		reposB := cat.Projects()[idB].Repositories()
+		if len(reposB) != 1 || reposB[0].Name() != "web" {
+			t.Fatalf("repos de b = %+v, esperaba [web]", reposB)
+		}
+
+		idVacio, _ := ParseID("vacio")
+		if _, ok := cat.Projects()[idVacio].PrimaryRepository(); ok {
+			t.Errorf("proyecto sin repositorios no debe tener principal")
+		}
+	})
+
+	t.Run("nombres repetidos se rechazan indicando el nombre repetido", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml": "format = 1\n",
+			"projects/api/project.toml": `
+[[repositories]]
+url = "git@github.com:org/api.git"
+
+[[repositories]]
+url = "git@gitlab.com:otro/api.git"
+`,
+		})
+
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if !strings.Contains(ve.Error(), "projects/api/project.toml") || !strings.Contains(ve.Error(), "api") {
+			t.Errorf("error %q debe indicar archivo y nombre repetido api", ve.Error())
+		}
+	})
+
+	t.Run("nombre que empieza con punto o caracteres inválidos es rechazado", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml": "format = 1\n",
+			"projects/api/project.toml": `
+[[repositories]]
+name = ".config"
+url = "git@github.com:org/config.git"
+`,
+		})
+
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if !strings.Contains(ve.Error(), "projects/api/project.toml") || !strings.Contains(ve.Error(), ".config") {
+			t.Errorf("error %q debe indicar archivo y nombre inválido .config", ve.Error())
+		}
+	})
+
+	t.Run("URL vacía o que empieza con guion es rechazada", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml": "format = 1\n",
+			"projects/a/project.toml": `
+[[repositories]]
+url = "--upload-pack=touch /tmp/x"
+`,
+			"projects/b/project.toml": `
+[[repositories]]
+url = ""
+`,
+		})
+
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 2 {
+			t.Fatalf("esperaba 2 problemas, obtuvo %d: %+v", len(ve.Problems), ve.Problems)
+		}
+		if !strings.Contains(ve.Error(), "projects/a/project.toml") || !strings.Contains(ve.Error(), "projects/b/project.toml") {
+			t.Errorf("faltó algún archivo en el error: %q", ve.Error())
+		}
+	})
+
+	t.Run("URLs con secretos se rechazan sin filtrar los secretos", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			url    string
+			secret string
+		}{
+			{"token en HTTPS", "https://mi-token-secreto@github.com/org/api.git", "mi-token-secreto"},
+			{"contraseña en SCP", "yo:clave-scp-999@github.com:org/api.git", "clave-scp-999"},
+			{"contraseña en SSH", "ssh://git:clave-ssh-888@host/org/api.git", "clave-ssh-888"},
+			{"consulta en URL", "https://github.com/org/api.git?token=qsecret777", "qsecret777"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				writeCatalogFiles(t, root, map[string]string{
+					"yoby.toml":                 "format = 1\n",
+					"projects/api/project.toml": "[[repositories]]\nurl = \"" + tc.url + "\"\n",
+				})
+				_, err := Load(root)
+				ve := requireValidationError(t, err)
+				msg := ve.Error()
+				if !strings.Contains(msg, "projects/api/project.toml") {
+					t.Errorf("error %q debe indicar el archivo", msg)
+				}
+				if strings.Contains(msg, tc.secret) {
+					t.Errorf("el error filtra el secreto %q: %q", tc.secret, msg)
+				}
+			})
+		}
+	})
+
+	t.Run("usuario SSH sin contraseña se acepta", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml": "format = 1\n",
+			"projects/api/project.toml": `
+[[repositories]]
+url = "git@github.com:org/api.git"
+
+[[repositories]]
+url = "ssh://git@github.com:2222/org/web.git"
+`,
+		})
+		if _, err := Load(root); err != nil {
+			t.Fatalf("Load rechazó URLs SSH válidas: %v", err)
+		}
+	})
+}
+
+func TestValidateLocalRefs(t *testing.T) {
+	root := t.TempDir()
+	writeCatalogFiles(t, root, map[string]string{
+		"yoby.toml":               "format = 1\n",
+		"targets/desktop.toml":    "",
+		"identities/cliente.toml": "",
+	})
+	cat, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load falló: %v", err)
+	}
+
+	t.Run("referencias válidas pasan", func(t *testing.T) {
+		local := config.LocalConfig{
+			Path:       "/tmp/local.toml",
+			Exists:     true,
+			ThisTarget: "desktop",
+			Identities: map[string]config.LocalIdentity{
+				"cliente": {Keys: []string{"~/.ssh/cliente"}},
+			},
+		}
+		if err := ValidateLocalRefs(cat, local); err != nil {
+			t.Fatalf("ValidateLocalRefs falló inesperadamente: %v", err)
+		}
+	})
+
+	t.Run("this_target inexistente falla indicando local.toml y el target", func(t *testing.T) {
+		local := config.LocalConfig{
+			Path:       "/tmp/local.toml",
+			Exists:     true,
+			ThisTarget: "laptop",
+			Identities: map[string]config.LocalIdentity{},
+		}
+		err := ValidateLocalRefs(cat, local)
+		if err == nil {
+			t.Fatal("esperaba error por this_target inexistente")
+		}
+		var localErr *config.LocalConfigError
+		if !errors.As(err, &localErr) {
+			t.Fatalf("esperaba *config.LocalConfigError, obtuvo %T", err)
+		}
+		if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), "laptop") {
+			t.Errorf("error %q debe indicar local.toml y laptop", err.Error())
+		}
+	})
+
+	t.Run("identidad inexistente falla indicando local.toml y la identidad", func(t *testing.T) {
+		local := config.LocalConfig{
+			Path:   "/tmp/local.toml",
+			Exists: true,
+			Identities: map[string]config.LocalIdentity{
+				"fantasma": {Keys: []string{"~/.ssh/fantasma"}},
+			},
+		}
+		err := ValidateLocalRefs(cat, local)
+		if err == nil {
+			t.Fatal("esperaba error por identidad inexistente")
+		}
+		if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), "fantasma") {
+			t.Errorf("error %q debe indicar local.toml y fantasma", err.Error())
 		}
 	})
 }

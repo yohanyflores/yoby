@@ -47,3 +47,23 @@ func ResolvePaths(xdgConfigHome, homeDir string) (Paths, error) {
 		LocalFile:  filepath.Join(configDir, "local.toml"),
 	}, nil
 }
+
+// IsAbsOrHome informa si p es una ruta absoluta o empieza con "~/".
+func IsAbsOrHome(p string) bool {
+	if p == "" {
+		return false
+	}
+	if filepath.IsAbs(p) {
+		return true
+	}
+	return strings.HasPrefix(p, "~/") && len(p) > 2
+}
+
+// ExpandHome reemplaza el prefijo "~/" de p por home.
+// Si p no empieza con "~/", la devuelve sin cambios.
+func ExpandHome(p, home string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		return filepath.Join(home, rest)
+	}
+	return p
+}

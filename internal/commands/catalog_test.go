@@ -257,25 +257,136 @@ func TestInitCatalogCloneScenarios(t *testing.T) {
 }
 
 func TestValidateCatalogLocalToml(t *testing.T) {
-	xdg := setupIsolatedEnv(t)
-	ctx := context.Background()
+	t.Run("sintaxis inválida devuelve config.local_invalid con archivo y línea", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
 
-	if _, err := InitCatalog(ctx, ""); err != nil {
-		t.Fatalf("InitCatalog falló: %v", err)
-	}
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
 
-	localFile := filepath.Join(xdg, "yoby", "local.toml")
-	if err := os.WriteFile(localFile, []byte("terminal = \"kitty\"\nmal = [sin cerrar\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("this_target = \"laptop\"\nmal = [sin cerrar\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-	_, err := ValidateCatalog()
-	if err == nil {
-		t.Fatal("esperaba error por local.toml inválido")
-	}
-	if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), ":2:") {
-		t.Errorf("el error %q debe indicar local.toml y la línea 2", err.Error())
-	}
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error por local.toml inválido")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
+			t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+		}
+		if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), ":2:") {
+			t.Errorf("el error %q debe indicar local.toml y la línea 2", err.Error())
+		}
+	})
+
+	t.Run("campo desconocido con catálogo válido devuelve config.local_invalid", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("this_targt = \"laptop\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error por campo desconocido en local.toml")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
+			t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+		}
+		if !strings.Contains(cmdErr.Message, "local.toml") || !strings.Contains(cmdErr.Message, "this_targt") {
+			t.Errorf("el error %q debe indicar local.toml y this_targt", cmdErr.Message)
+		}
+	})
+
+	t.Run("llave con ruta relativa devuelve config.local_invalid", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("[identities.cliente]\nkeys = [\".ssh/cliente\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error por ruta relativa en local.toml")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
+			t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+		}
+		if !strings.Contains(cmdErr.Message, "local.toml") || !strings.Contains(cmdErr.Message, "identities.cliente.keys") {
+			t.Errorf("el error %q debe indicar local.toml y identities.cliente.keys", cmdErr.Message)
+		}
+	})
+
+	t.Run("this_target inexistente devuelve config.local_invalid (código 1)", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("this_target = \"laptop\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error por this_target inexistente")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
+			t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+		}
+		if !strings.Contains(cmdErr.Message, "local.toml") || !strings.Contains(cmdErr.Message, "laptop") {
+			t.Errorf("el error %q debe indicar local.toml y laptop", cmdErr.Message)
+		}
+	})
+
+	t.Run("catálogo roto con local.toml también roto da código 3 (catalog.invalid)", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+
+		brokenWS := filepath.Join(xdg, "yoby", "catalog", "workspaces", "roto.toml")
+		if err := os.WriteFile(brokenWS, []byte("project = \"no-existe\"\ntarget = \"t\"\nidentity = \"i\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("campo_roto = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ValidateCatalog()
+		if err == nil {
+			t.Fatal("esperaba error por catálogo roto")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryCatalogInvalid || cmdErr.Code != "catalog.invalid" {
+			t.Fatalf("error = %#v, esperaba CategoryCatalogInvalid y catalog.invalid (código 3)", err)
+		}
+	})
 }
 
 func TestInitCatalogMissingGitIdentityLeavesTargetUntouched(t *testing.T) {

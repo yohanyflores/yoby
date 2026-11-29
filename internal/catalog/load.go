@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/yohanyflores/yoby/internal/config"
 )
 
 type rawCatalogMeta struct {
@@ -22,12 +24,20 @@ type rawIdentity struct {
 }
 
 type rawTarget struct {
-	ID string `toml:"id"`
+	ID   string  `toml:"id"`
+	SSH  string  `toml:"ssh"`
+	Root *string `toml:"root"`
+}
+
+type rawRepository struct {
+	Name string `toml:"name"`
+	URL  string `toml:"url"`
 }
 
 type rawProject struct {
-	ID         string   `toml:"id"`
-	Identities []string `toml:"identities"`
+	ID           string          `toml:"id"`
+	Identities   []string        `toml:"identities"`
+	Repositories []rawRepository `toml:"repositories"`
 }
 
 type rawWorkspace struct {
@@ -38,10 +48,17 @@ type rawWorkspace struct {
 	Branch   string `toml:"branch"`
 }
 
+type parsedTarget struct {
+	id   ID
+	ssh  string
+	root string
+}
+
 type parsedProject struct {
 	file          string
 	id            ID
 	identities    []string
+	repositories  []rawRepository
 	syntaxInvalid bool
 }
 
@@ -99,13 +116,7 @@ func Load(dir string) (Catalog, error) {
 	})
 	problems = append(problems, idProblems...)
 
-	targets, targetProblems := loadFlatEntities(dir, "targets", func(relFile string, data []byte, expectedID string) (ID, []Problem) {
-		var raw rawTarget
-		probs := decodeStrictTOML(relFile, data, &raw)
-		id, idProbs := resolveEntityID(relFile, expectedID, raw.ID, "archivo")
-		probs = append(probs, idProbs...)
-		return id, probs
-	})
+	parsedTargets, targetProblems := loadTargets(dir)
 	problems = append(problems, targetProblems...)
 
 	rawProjects, projProblems := loadProjects(dir)
@@ -119,12 +130,12 @@ func Load(dir string) (Catalog, error) {
 	for _, id := range identities {
 		identityMap[id] = Identity{id: id}
 	}
-	targetMap := make(map[ID]Target, len(targets))
-	for _, id := range targets {
-		targetMap[id] = Target{id: id}
+	targetMap := make(map[ID]Target, len(parsedTargets))
+	for _, pt := range parsedTargets {
+		targetMap[pt.id] = Target{id: pt.id, ssh: pt.ssh, root: pt.root}
 	}
 
-	// 5. Validar referencias de proyectos (identities).
+	// 5. Validar referencias y repositorios de proyectos.
 	projectMap := make(map[ID]Project, len(rawProjects))
 	projectSyntaxInvalid := make(map[ID]bool)
 	for _, rp := range rawProjects {
@@ -155,8 +166,33 @@ func Load(dir string) (Catalog, error) {
 			}
 			allowed = append(allowed, refID)
 		}
+
+		repos := make([]Repository, 0, len(rp.repositories))
+		seenNames := make(map[string]bool, len(rp.repositories))
+		for _, rr := range rp.repositories {
+			repo, err := ParseRepository(rr.Name, rr.URL)
+			if err != nil {
+				problems = append(problems, Problem{
+					File:    rp.file,
+					Field:   "repositories",
+					Message: err.Error(),
+				})
+				continue
+			}
+			if seenNames[repo.Name()] {
+				problems = append(problems, Problem{
+					File:    rp.file,
+					Field:   "repositories",
+					Message: fmt.Sprintf("nombre de repositorio repetido %q", repo.Name()),
+				})
+				continue
+			}
+			seenNames[repo.Name()] = true
+			repos = append(repos, repo)
+		}
+
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos}
 		}
 	}
 
@@ -379,6 +415,72 @@ func loadFlatEntities(
 	return ids, problems
 }
 
+func loadTargets(root string) ([]parsedTarget, []Problem) {
+	dirName := "targets"
+	fullDir := filepath.Join(root, dirName)
+	entries, err := os.ReadDir(fullDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, []Problem{{File: dirName, Message: err.Error()}}
+	}
+
+	var targets []parsedTarget
+	var problems []Problem
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		relPath := filepath.ToSlash(filepath.Join(dirName, name))
+		if entry.IsDir() || !strings.HasSuffix(name, ".toml") {
+			problems = append(problems, Problem{
+				File:    relPath,
+				Message: "archivo inesperado en el directorio de entidades (solo se permiten archivos .toml)",
+			})
+			continue
+		}
+
+		data, err := os.ReadFile(filepath.Join(fullDir, name))
+		if err != nil {
+			problems = append(problems, Problem{File: relPath, Message: err.Error()})
+			continue
+		}
+
+		var raw rawTarget
+		probs := decodeStrictTOML(relPath, data, &raw)
+		stem := strings.TrimSuffix(name, ".toml")
+		id, idProbs := resolveEntityID(relPath, stem, raw.ID, "archivo")
+		probs = append(probs, idProbs...)
+
+		targetRoot := DefaultTargetRoot
+		if raw.Root != nil {
+			if !config.IsAbsOrHome(*raw.Root) {
+				probs = append(probs, Problem{
+					File:    relPath,
+					Field:   "root",
+					Message: fmt.Sprintf("la raíz %q debe ser absoluta o empezar con ~/", *raw.Root),
+				})
+			} else {
+				targetRoot = *raw.Root
+			}
+		}
+
+		problems = append(problems, probs...)
+		if id.String() != "" {
+			targets = append(targets, parsedTarget{
+				id:   id,
+				ssh:  raw.SSH,
+				root: targetRoot,
+			})
+		}
+	}
+
+	return targets, problems
+}
+
 func loadProjects(root string) ([]parsedProject, []Problem) {
 	dirName := "projects"
 	fullDir := filepath.Join(root, dirName)
@@ -436,6 +538,7 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 				file:          relFile,
 				id:            id,
 				identities:    raw.Identities,
+				repositories:  raw.Repositories,
 				syntaxInvalid: hasTOMLSyntaxError(probs),
 			})
 		}

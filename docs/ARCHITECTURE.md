@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI y catálogo implementados (ADR-0001 a ADR-0009); targets, workspaces y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad y `workspace create` local implementados (ADR-0001 a ADR-0011); `yoby open` (contenedores), targets remotos y TUI pendientes.
 
 ## 1. Visión del Sistema
 
@@ -59,12 +59,16 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `cmd/yoby` | Entrada | Arma y ejecuta el CLI | `internal/cli` |
 | `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
-| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/plan`, `internal/sys/local` |
-| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga y planes del catálogo | `internal/config`, `internal/plan` |
-| `internal/config` | Base compartida | Rutas XDG y carga opcional de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan como datos serializables | — |
-| `internal/sys/local` | Adaptador | Ejecutor local del plan | `internal/plan`, `internal/sys/git` |
-| `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `commit --only`) por `os/exec` | — |
+| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/workspace` |
+| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga, refs de `local.toml` y planes del catálogo | `internal/config`, `internal/plan` |
+| `internal/target` | Slice | Núcleo puro: resuelve si un target es la máquina actual, remoto o inalcanzable y calcula sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
+| `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
+| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro del plan de `workspace create` | `internal/catalog`, `internal/config`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/config` | Base compartida | Rutas XDG, esquema estricto y edición textual atómica de `local.toml` | — |
+| `internal/plan` | Base compartida | Pasos de plan y pasos `Always` como datos serializables | — |
+| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, deshacer en orden inverso y detección de terminal | `internal/plan`, `internal/sys/git`, `internal/sys/sshagent` |
+| `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `commit --only`) por `os/exec` | — |
+| `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |
 | `internal/archtest` | Pruebas | Verifica fronteras de importación, `os/exec` solo en `internal/sys/*` y paquetes prohibidos | — |
 
 ## 4. Límites e Invariantes Globales
@@ -120,5 +124,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0007](adr/0007-formato-del-catalogo.md) | Catálogo en TOML, un archivo por entidad, en git |
 | [0008](adr/0008-clonado-de-repositorios.md) | Clonado en el target con el agente del perfil |
 | [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |
-| [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual (propuesto) |
-| [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil (propuesto) |
+| [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual |
+| [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil |

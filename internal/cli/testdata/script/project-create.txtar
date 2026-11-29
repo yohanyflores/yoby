@@ -1,0 +1,20 @@
+# Escenarios de yoby project create: entidad inválida y proyecto con dos repositorios.
+exec yoby init
+exec yoby identity add cliente
+
+# Identidad inexistente -> código 1, no se crea projects/api/.
+exitcode 1 yoby project create api --identity inexistente
+stderr 'inexistente'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api
+
+# Proyecto con dos repositorios.
+exec yoby project create api --identity cliente --repo git@github.com:org/api.git --repo git@github.com:org/shared.git
+exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+grep 'identities = \["cliente"\]' $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+grep 'git@github.com:org/api.git' $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+grep 'git@github.com:org/shared.git' $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^projects/api/project.toml$'
+
+exec yoby catalog validate
+stdout 'Catálogo válido'

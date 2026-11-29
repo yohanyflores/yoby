@@ -18,16 +18,20 @@ const modulePath = "github.com/yohanyflores/yoby"
 // allowedInternalImports refleja la tabla de paquetes de design.md y el ADR-0009.
 // Si aparece un paquete nuevo en el módulo, debe agregarse explícitamente aquí.
 var allowedInternalImports = map[string][]string{
-	"cmd/yoby":           {"internal/cli"},
-	"internal/cli":       {"internal/commands"},
-	"internal/tui":       {"internal/commands"},
-	"internal/commands":  {"internal/catalog", "internal/config", "internal/plan", "internal/sys/local"},
-	"internal/catalog":   {"internal/config", "internal/plan"},
-	"internal/config":    {},
-	"internal/plan":      {},
-	"internal/sys/local": {"internal/plan", "internal/sys/git"},
-	"internal/sys/git":   {},
-	"internal/archtest":  {},
+	"cmd/yoby":              {"internal/cli"},
+	"internal/cli":          {"internal/commands"},
+	"internal/tui":          {"internal/commands"},
+	"internal/commands":     {"internal/catalog", "internal/config", "internal/identity", "internal/plan", "internal/sys/local", "internal/target", "internal/workspace"},
+	"internal/catalog":      {"internal/config", "internal/plan"},
+	"internal/config":       {},
+	"internal/identity":     {"internal/catalog", "internal/config", "internal/plan"},
+	"internal/plan":         {},
+	"internal/target":       {"internal/catalog", "internal/config", "internal/plan"},
+	"internal/workspace":    {"internal/catalog", "internal/config", "internal/identity", "internal/plan", "internal/target"},
+	"internal/sys/local":    {"internal/plan", "internal/sys/git", "internal/sys/sshagent"},
+	"internal/sys/git":      {},
+	"internal/sys/sshagent": {},
+	"internal/archtest":     {},
 }
 
 var planExecutors = map[string]bool{

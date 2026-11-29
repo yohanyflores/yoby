@@ -171,12 +171,9 @@ func ValidateCatalog() (ValidateResult, error) {
 	return ValidateCatalogAt(paths.CatalogDir, paths.LocalFile)
 }
 
-// ValidateCatalogAt valida localFile (opcional) y el catálogo en catalogDir.
+// ValidateCatalogAt valida el catálogo en catalogDir y después localFile (opcional)
+// junto con sus referencias al catálogo.
 func ValidateCatalogAt(catalogDir, localFile string) (ValidateResult, error) {
-	if _, err := config.LoadLocal(localFile); err != nil {
-		return ValidateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
-	}
-
 	cat, err := catalog.Load(catalogDir)
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
@@ -188,6 +185,14 @@ func ValidateCatalogAt(catalogDir, localFile string) (ValidateResult, error) {
 				WithDetails(valErr.Problems)
 		}
 		return ValidateResult{}, WrapError(CategoryGeneral, "catalog.load_failed", err.Error(), err)
+	}
+
+	localCfg, err := config.LoadLocal(localFile)
+	if err != nil {
+		return ValidateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+		return ValidateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 
 	return ValidateResult{

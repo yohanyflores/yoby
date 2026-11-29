@@ -1,6 +1,6 @@
 # ADR-0010: Un target es una máquina
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-11-29
 
 ## Contexto

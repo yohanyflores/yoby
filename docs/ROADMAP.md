@@ -8,11 +8,12 @@ Cada hito es una porción vertical que se puede usar, y se construye como un cam
 
 ```mermaid
 flowchart LR
-    H1["H1 · Núcleo CLI y catálogo"] --> H2["H2 · Workspace local"]
-    H2 --> H3["H3 · Experiencia y capas"]
-    H2 --> H4["H4 · Target remoto"]
+    H1["H1 · Núcleo CLI y catálogo"] --> H2a["H2a · Creación de workspaces"]
+    H2a --> H2b["H2b · Open local"]
+    H2b --> H3["H3 · Experiencia y capas"]
+    H2b --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
-    H2 --> H5
+    H2b --> H5
     H5 --> H6["H6 · Interacción"]
     H5 --> H7["H7 · Servicios y túneles"]
     H4 --> H7
@@ -23,7 +24,8 @@ flowchart LR
 | Hito | Entrega | ADRs | Estado |
 | :--- | :--- | :--- | :--- |
 | **H1 · Núcleo CLI y catálogo** | Capa de comandos con `--json`, `yoby init`, validación del catálogo, `local.toml`, commits locales y test de fronteras | 0002, 0007, 0009 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-28-nucleo-cli-y-catalogo/)) |
-| **H2 · Workspace local** | Target local, `project` y `workspace create`, clonado con una identidad, runtime local (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente y `yoby open` con kitty o ghostty y zellij | 0003, 0004, 0008 | Siguiente |
+| **H2a · Creación de workspaces** | Esquemas de targets/proyectos/`local.toml`, `target add`, `identity add`, `project create`, `workspace create` en la máquina actual, estructura de carpetas y clonado aislado por perfil | 0004, 0008, 0010, 0011 | En revisión ([cambio](../openspec/changes/workspace-create/)) |
+| **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`) y `yoby open` con kitty o ghostty y zellij | 0003, 0004 | Siguiente |
 | **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Pendiente |
 | **H4 · Target remoto** | `target add` (runtime en el espacio del usuario, raíz `700`, validación de rutas de socket), `open` por SSH y `user/bin/` por arquitectura | 0003, 0004 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |

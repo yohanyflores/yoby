@@ -1,0 +1,75 @@
+# Escenarios de yoby workspace create: creación en máquina actual, estructura,
+# clonado de dos repositorios, resultado en texto y JSON, y no sobrescribir.
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+
+mkdir $HOME/.ssh
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+
+# Crear dos repositorios bare locales (file://).
+exec git init --bare $WORK/repos/api.git
+exec git clone $WORK/repos/api.git $WORK/seed-api
+cp readme.md $WORK/seed-api/README.md
+exec git -C $WORK/seed-api add README.md
+exec git -C $WORK/seed-api commit -m 'init api'
+exec git -C $WORK/seed-api push -u origin HEAD
+
+exec git init --bare $WORK/repos/shared.git
+exec git clone $WORK/repos/shared.git $WORK/seed-shared
+cp readme.md $WORK/seed-shared/README.md
+exec git -C $WORK/seed-shared add README.md
+exec git -C $WORK/seed-shared commit -m 'init shared'
+exec git -C $WORK/seed-shared push -u origin HEAD
+
+exec yoby project create api --identity cliente --repo file://$WORK/repos/api.git --repo file://$WORK/repos/shared.git
+
+# Crear workspace en texto.
+exec yoby workspace create api-fix --project api
+stdout 'api-fix'
+stdout 'laptop'
+stdout 'api'
+stdout 'shared'
+
+# Verificar catálogo, commit aislado y estructura de 7 carpetas.
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+grep 'project = "api"' $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+grep 'target = "laptop"' $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+grep 'identity = "cliente"' $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^workspaces/api-fix.toml$'
+
+exists $YOBY_TEST_ROOT/workspaces/api-fix/.yoby
+exists $YOBY_TEST_ROOT/workspaces/api-fix/repositories/api/README.md
+exists $YOBY_TEST_ROOT/workspaces/api-fix/repositories/shared/README.md
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox
+exists $YOBY_TEST_ROOT/workspaces/api-fix/sandbox
+exists $YOBY_TEST_ROOT/workspaces/api-fix/state
+exists $YOBY_TEST_ROOT/workspaces/api-fix/mise
+exists $YOBY_TEST_ROOT/workspaces/api-fix/services
+
+# Resultado en JSON con segundo workspace.
+exec yoby workspace create api-json --project api --json
+stdout '"workspace":"api-json"'
+stdout '"target":"laptop"'
+stdout '"name":"api"'
+stdout '"name":"shared"'
+stdout '"branch":"main"'
+
+# No sobrescribir workspace existente en el catálogo.
+exitcode 1 yoby workspace create api-fix --project api
+stderr 'api-fix'
+
+# No sobrescribir carpeta existente en el target.
+mkdir $YOBY_TEST_ROOT/workspaces/ocupado
+cp readme.md $YOBY_TEST_ROOT/workspaces/ocupado/keep.txt
+exitcode 1 yoby workspace create ocupado --project api
+stderr 'ocupado'
+exists $YOBY_TEST_ROOT/workspaces/ocupado/keep.txt
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ocupado.toml
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+-- readme.md --
+# repo de prueba

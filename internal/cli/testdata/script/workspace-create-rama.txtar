@@ -1,0 +1,43 @@
+# Escenarios de rama inicial en yoby workspace create: por defecto, remota existente y nueva.
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+
+mkdir $HOME/.ssh
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+
+exec git init --bare $WORK/repos/api.git
+exec git clone $WORK/repos/api.git $WORK/seed
+cp f.txt $WORK/seed/f.txt
+exec git -C $WORK/seed add f.txt
+exec git -C $WORK/seed commit -m 'init'
+exec git -C $WORK/seed push -u origin HEAD
+exec git -C $WORK/seed switch -c fix-login
+cp f.txt $WORK/seed/fix.txt
+exec git -C $WORK/seed add fix.txt
+exec git -C $WORK/seed commit -m 'fix-login'
+exec git -C $WORK/seed push -u origin fix-login
+
+exec yoby project create api --identity cliente --repo file://$WORK/repos/api.git
+
+# 1. Rama por defecto explícita (--branch main).
+exec yoby workspace create ws-main --project api --branch main
+exec git -C $YOBY_TEST_ROOT/workspaces/ws-main/repositories/api branch --show-current
+stdout '^main$'
+
+# 2. Rama que ya existe en el remoto (--branch fix-login).
+exec yoby workspace create ws-remota --project api --branch fix-login
+exec git -C $YOBY_TEST_ROOT/workspaces/ws-remota/repositories/api branch --show-current
+stdout '^fix-login$'
+exec git -C $YOBY_TEST_ROOT/workspaces/ws-remota/repositories/api rev-parse --abbrev-ref --symbolic-full-name '@{u}'
+stdout '^origin/fix-login$'
+
+# 3. Rama nueva (--branch nueva-rama), sin push al remoto.
+exec yoby workspace create ws-nueva --project api --branch nueva-rama
+exec git -C $YOBY_TEST_ROOT/workspaces/ws-nueva/repositories/api branch --show-current
+stdout '^nueva-rama$'
+exec git -C $WORK/repos/api.git branch
+! stdout 'nueva-rama'
+
+-- f.txt --
+hola

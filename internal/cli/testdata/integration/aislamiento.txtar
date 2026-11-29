@@ -1,0 +1,44 @@
+# Aislamiento real de credenciales contra un servidor sshd sin privilegios en 127.0.0.1.
+# En este entorno:
+# - ~/.ssh/id_ed25519 existe, está declarada en ~/.ssh/config y cargada en el SSH_AUTH_SOCK principal.
+# - El perfil `cliente` usa su propia llave ~/.ssh/cliente.
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+
+# Repositorio bare local servido a través de sshd en 127.0.0.1:$SSHD_PORT.
+exec git init --bare $WORK/repos/api.git
+exec git clone $WORK/repos/api.git $WORK/seed
+cp readme.md $WORK/seed/README.md
+exec git -C $WORK/seed add README.md
+exec git -C $WORK/seed commit -m 'init'
+exec git -C $WORK/seed push -u origin HEAD
+
+exec yoby project create api --identity cliente --repo ssh://$SSHD_USER@127.0.0.1:$SSHD_PORT$WORK/repos/api.git
+
+# 1. Llave personal autorizada y llave del perfil NO -> debe fallar por autenticación.
+cp $SSHD_KNOWN_HOSTS_FIXTURE $HOME/.ssh/known_hosts
+cp $HOME/.ssh/id_ed25519.pub $SSHD_AUTH_KEYS
+exitcode 1 yoby workspace create ws-personal-no --project api
+stderr 'Permission denied|Could not read from remote'
+! exists $YOBY_TEST_ROOT/workspaces/ws-personal-no
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-personal-no.toml
+
+# 2. Llave del perfil autorizada -> el clonado termina bien.
+cp $HOME/.ssh/cliente.pub $SSHD_AUTH_KEYS
+exec yoby workspace create ws-perfil-ok --project api
+exists $YOBY_TEST_ROOT/workspaces/ws-perfil-ok/repositories/api/README.md
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-perfil-ok.toml
+
+# 3. Host desconocido sin terminal -> el clonado falla y el host no se agrega a known_hosts.
+rm $HOME/.ssh/known_hosts
+exitcode 1 yoby workspace create ws-host-desconocido --project api
+stderr 'Host key verification failed|Could not read from remote'
+! exists $HOME/.ssh/known_hosts
+! exists $YOBY_TEST_ROOT/workspaces/ws-host-desconocido
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-host-desconocido.toml
+
+-- readme.md --
+# api sobre ssh

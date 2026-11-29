@@ -1,0 +1,6 @@
+# Configuración local de esta máquina
+# No subir a git
+
+[identities.personal]
+# Llave personal
+keys = ["~/.ssh/id_ed25519"]

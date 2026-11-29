@@ -1,0 +1,303 @@
+package commands
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+)
+
+func TestPreflightCatalogMutation(t *testing.T) {
+	t.Run("catálogo previo inválido falla con código 3 sin crear archivo ni commit", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		if err := os.WriteFile(filepath.Join(catDir, "workspaces", "roto.toml"), []byte("project = \"fantasma\"\ntarget = \"t\"\nidentity = \"i\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitsBefore := runGit(t, catDir, "rev-list", "--count", "HEAD")
+
+		_, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop"})
+		if err == nil {
+			t.Fatal("esperaba error por catálogo inválido")
+		}
+		if !IsCategory(err, CategoryCatalogInvalid) {
+			t.Errorf("categoría = %q, esperaba %q (err=%v)", CategoryOf(err), CategoryCatalogInvalid, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse targets/laptop.toml")
+		}
+		if after := runGit(t, catDir, "rev-list", "--count", "HEAD"); after != commitsBefore {
+			t.Errorf("commits = %s, esperaba %s", after, commitsBefore)
+		}
+	})
+
+	t.Run("identidad de git faltante falla con git.identity_missing sin modificar nada", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		// Quitar identidad de git después de init.
+		emptyGitCfg := filepath.Join(t.TempDir(), "empty-gitconfig")
+		if err := os.WriteFile(emptyGitCfg, []byte("[init]\n\tdefaultBranch = main\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyGitCfg)
+
+		_, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", ThisMachine: true})
+		if err == nil {
+			t.Fatal("esperaba error por falta de identidad git")
+		}
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "git.identity_missing" {
+			t.Fatalf("error = %#v, esperaba CategoryGeneral y git.identity_missing", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse targets/laptop.toml")
+		}
+		if _, statErr := os.Stat(filepath.Join(xdg, "yoby", "local.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse local.toml")
+		}
+	})
+}
+
+func TestTargetAdd(t *testing.T) {
+	t.Run("registra target con ssh y commit aislado, y rechaza repetido", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+
+		res, err := TargetAdd(ctx, TargetAddOptions{ID: "server", SSH: "server"})
+		if err != nil {
+			t.Fatalf("TargetAdd falló: %v", err)
+		}
+		if res.ID != "server" || res.SSH != "server" || res.Root != catalog.DefaultTargetRoot {
+			t.Errorf("resultado inesperado: %+v", res)
+		}
+
+		// Commit incluye solo targets/server.toml.
+		files := runGit(t, catDir, "show", "--pretty=format:", "--name-only", "HEAD")
+		if files != "targets/server.toml" {
+			t.Errorf("archivos en el commit = %q, esperaba targets/server.toml", files)
+		}
+
+		// Repetido falla sin cambiar el archivo.
+		before, _ := os.ReadFile(res.Path)
+		_, err = TargetAdd(ctx, TargetAddOptions{ID: "server", SSH: "otro"})
+		if !IsCategory(err, CategoryGeneral) {
+			t.Fatalf("esperaba error general por target repetido, obtuvo: %v", err)
+		}
+		after, _ := os.ReadFile(res.Path)
+		if string(after) != string(before) {
+			t.Errorf("targets/server.toml cambió tras error por repetido")
+		}
+	})
+
+	t.Run("this-machine declara la primera máquina y rechaza una segunda", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+		if _, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", ThisMachine: true}); err != nil {
+			t.Fatalf("TargetAdd --this-machine falló: %v", err)
+		}
+		cfg, err := config.LoadLocal(localFile)
+		if err != nil || cfg.ThisTarget != "laptop" {
+			t.Fatalf("local.toml inesperado: cfg=%+v err=%v", cfg, err)
+		}
+
+		beforeLocal, _ := os.ReadFile(localFile)
+		_, err = TargetAdd(ctx, TargetAddOptions{ID: "desktop", ThisMachine: true})
+		if err == nil {
+			t.Fatal("esperaba error por otro this_target ya declarado")
+		}
+		if !strings.Contains(err.Error(), "laptop") {
+			t.Errorf("el error %q debe indicar que esta máquina ya es laptop", err.Error())
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "desktop.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse targets/desktop.toml")
+		}
+		afterLocal, _ := os.ReadFile(localFile)
+		if string(afterLocal) != string(beforeLocal) {
+			t.Errorf("local.toml cambió tras rechazo")
+		}
+	})
+
+	t.Run("falla el commit deshace targets/<id>.toml y borra local.toml si no existía", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+
+		_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true}, failOnCommitApplier{real: local.NewExecutor()})
+		if err == nil {
+			t.Fatal("esperaba error simulado en commit")
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("targets/laptop.toml debió borrarse al fallar el commit")
+		}
+		if _, statErr := os.Stat(localFile); !os.IsNotExist(statErr) {
+			t.Errorf("local.toml debió borrarse al fallar el commit cuando no existía antes")
+		}
+	})
+
+	t.Run("falla el commit restaura local.toml si ya existía", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		original := "# comentario\n[identities.personal]\nkeys = [\"~/.ssh/id_ed25519\"]\n"
+		if err := os.WriteFile(localFile, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "laptop", ThisMachine: true}, failOnCommitApplier{real: local.NewExecutor()})
+		if err == nil {
+			t.Fatal("esperaba error simulado en commit")
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "targets", "laptop.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("targets/laptop.toml debió borrarse")
+		}
+		got, readErr := os.ReadFile(localFile)
+		if readErr != nil || string(got) != original {
+			t.Errorf("local.toml = %q (err=%v), esperaba restaurado a %q", string(got), readErr, original)
+		}
+	})
+}
+
+func TestIdentityAdd(t *testing.T) {
+	t.Run("registra identidad con llave ~/ y rechaza ruta relativa o inexistente", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		catDir := filepath.Join(xdg, "yoby", "catalog")
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		home := os.Getenv("HOME")
+		sshDir := filepath.Join(home, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sshDir, "cliente"), []byte("dummy-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Ruta relativa -> falla sin crear nada.
+		_, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{".ssh/cliente"}})
+		if err == nil || !strings.Contains(err.Error(), "~/") {
+			t.Fatalf("esperaba error indicando ruta absoluta o ~/, obtuvo: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "identities", "cliente.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse identities/cliente.toml")
+		}
+
+		// Llave inexistente -> falla indicando la ruta sin crear nada.
+		_, err = IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{"~/.ssh/nada"}})
+		if err == nil || !strings.Contains(err.Error(), "~/.ssh/nada") {
+			t.Fatalf("esperaba error indicando ~/.ssh/nada, obtuvo: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(catDir, "identities", "cliente.toml")); !os.IsNotExist(statErr) {
+			t.Errorf("no debió crearse identities/cliente.toml")
+		}
+
+		// Llave existente con ~/ -> guarda tal como se indicó.
+		res, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{"~/.ssh/cliente"}})
+		if err != nil {
+			t.Fatalf("IdentityAdd falló: %v", err)
+		}
+		if res.ID != "cliente" {
+			t.Errorf("ID = %q, esperaba cliente", res.ID)
+		}
+		cfg, err := config.LoadLocal(localFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := cfg.Identities["cliente"].Keys
+		if len(keys) != 1 || keys[0] != "~/.ssh/cliente" {
+			t.Errorf("keys en local.toml = %v, esperaba [~/.ssh/cliente]", keys)
+		}
+		if files := runGit(t, catDir, "show", "--pretty=format:", "--name-only", "HEAD"); files != "identities/cliente.toml" {
+			t.Errorf("archivos en commit = %q, esperaba identities/cliente.toml", files)
+		}
+	})
+}
+
+func TestProjectCreate(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Identidad inexistente -> código 1 sin crear projects/api/.
+	_, err := ProjectCreate(ctx, ProjectCreateOptions{
+		ID:         "api",
+		Identities: []string{"inexistente"},
+	})
+	if err == nil || !IsCategory(err, CategoryGeneral) || !strings.Contains(err.Error(), "inexistente") {
+		t.Fatalf("esperaba error general indicando inexistente, obtuvo: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(catDir, "projects", "api")); !os.IsNotExist(statErr) {
+		t.Errorf("no debió crearse projects/api/")
+	}
+
+	// Proyecto válido con dos repositorios.
+	res, err := ProjectCreate(ctx, ProjectCreateOptions{
+		ID:         "api",
+		Identities: []string{"cliente"},
+		Repos: []string{
+			"git@github.com:org/api.git",
+			"git@github.com:org/shared.git",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProjectCreate falló: %v", err)
+	}
+	if len(res.Repositories) != 2 || res.Repositories[0].Name != "api" || res.Repositories[1].Name != "shared" {
+		t.Errorf("repositorios inesperados: %+v", res.Repositories)
+	}
+	if files := runGit(t, catDir, "show", "--pretty=format:", "--name-only", "HEAD"); files != "projects/api/project.toml" {
+		t.Errorf("archivos en commit = %q, esperaba projects/api/project.toml", files)
+	}
+
+	// Verificar recargando el catálogo.
+	cat, err := catalog.Load(catDir)
+	if err != nil {
+		t.Fatalf("catalog.Load tras project create falló: %v", err)
+	}
+	projID, _ := catalog.ParseID("api")
+	proj := cat.Projects()[projID]
+	primary, ok := proj.PrimaryRepository()
+	if !ok || primary.Name() != "api" {
+		t.Errorf("PrimaryRepository = (%+v, %v), esperaba api", primary, ok)
+	}
+}

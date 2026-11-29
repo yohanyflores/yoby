@@ -35,6 +35,14 @@ func TestE2E(t *testing.T) {
 			if err := os.MkdirAll(homeDir, 0o755); err != nil {
 				return err
 			}
+			// Directorio corto en /tmp para targets en testscripts, evitando superar
+			// el límite de 107 bytes de los sockets Unix por el nombre largo de WorkDir.
+			shortBase, err := os.MkdirTemp("", "yb-*")
+			if err != nil {
+				return err
+			}
+			env.Defer(func() { _ = os.RemoveAll(shortBase) })
+			shortRoot := filepath.Join(shortBase, "r")
 
 			gitCfgPath := filepath.Join(env.WorkDir, "gitconfig")
 			gitCfg := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
@@ -66,6 +74,7 @@ func TestE2E(t *testing.T) {
 				"XDG_CONFIG_HOME="+xdgDir,
 				"GIT_CONFIG_GLOBAL="+gitCfgPath,
 				"GIT_CONFIG_NOSYSTEM=1",
+				"YOBY_TEST_ROOT="+shortRoot,
 			)
 			env.Vars = filtered
 			return nil

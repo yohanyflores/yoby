@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 // credentialsPattern reconoce la parte `usuario:clave@` (o `token@`) de una URL con esquema.
@@ -56,6 +57,12 @@ func CheckIdentity(ctx context.Context) error {
 	return ensureIdentity(ctx, os.TempDir())
 }
 
+// CheckIdentityIn verifica si git tiene configurados user.name y user.email
+// tomando en cuenta la configuración del repositorio en dir (además de global y entorno).
+func CheckIdentityIn(ctx context.Context, dir string) error {
+	return ensureIdentity(ctx, dir)
+}
+
 // Init inicializa un repositorio git en dir.
 func Init(ctx context.Context, dir string) error {
 	if strings.TrimSpace(dir) == "" {
@@ -69,16 +76,72 @@ func Init(ctx context.Context, dir string) error {
 
 // Clone clona el repositorio remoto o local indicado por url en dir.
 func Clone(ctx context.Context, url, dir string) error {
+	return CloneWithEnv(ctx, url, dir, nil, false)
+}
+
+// CloneWithEnv clona el repositorio indicado por url en dir inyectando extraEnv.
+// Siempre define SSH_ASKPASS_REQUIRE=never; cuando hasTerminal es false ejecuta
+// git en una sesión nueva (Setsid) y con GIT_TERMINAL_PROMPT=0.
+func CloneWithEnv(ctx context.Context, url, dir string, extraEnv map[string]string, hasTerminal bool) error {
 	if strings.TrimSpace(url) == "" {
 		return errors.New("git clone: la URL no puede estar vacía")
 	}
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("git clone: el directorio destino no puede estar vacío")
 	}
-	if _, err := runGit(ctx, "", "clone", "--", url, dir); err != nil {
-		return fmt.Errorf("git clone %s: %w", RedactCredentials(url), err)
+	if _, err := runGitWithOpts(ctx, "", extraEnv, hasTerminal, "clone", "--", url, dir); err != nil {
+		msg := fmt.Sprintf("git clone %s: %v", RedactCredentials(url), err)
+		if extraEnv["GIT_SSH_COMMAND"] != "" && isSSHConnectionFailure(err.Error()) {
+			msg += " (nota: el clonado de yoby usa una configuración SSH aislada por perfil y no lee ~/.ssh/config)"
+		}
+		return errors.New(msg)
 	}
 	return nil
+}
+
+// SwitchBranch posiciona el repositorio en dir sobre branch sin llamadas a la red:
+// 1. Si ya existe refs/heads/<branch>, permanece en ella.
+// 2. Si existe refs/remotes/origin/<branch>, crea la rama local siguiéndola.
+// 3. Si no, crea la rama local nueva desde la rama por defecto, sin push.
+func SwitchBranch(ctx context.Context, dir, branch string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("git switch: el directorio no puede estar vacío")
+	}
+	if strings.TrimSpace(branch) == "" {
+		return nil
+	}
+
+	if _, err := runGit(ctx, dir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		if _, swErr := runGit(ctx, dir, "switch", branch); swErr != nil {
+			return fmt.Errorf("git switch %s: %w", branch, swErr)
+		}
+		return nil
+	}
+
+	if _, err := runGit(ctx, dir, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+branch); err == nil {
+		if _, swErr := runGit(ctx, dir, "switch", "-c", branch, "--track", "origin/"+branch); swErr != nil {
+			return fmt.Errorf("git switch -c %s --track origin/%s: %w", branch, branch, swErr)
+		}
+		return nil
+	}
+
+	if _, swErr := runGit(ctx, dir, "switch", "-c", branch); swErr != nil {
+		return fmt.Errorf("git switch -c %s: %w", branch, swErr)
+	}
+	return nil
+}
+
+// CurrentBranch devuelve el nombre de la rama actual del repositorio en dir.
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	out, err := runGit(ctx, dir, "symbolic-ref", "--short", "HEAD")
+	if err == nil {
+		return strings.TrimSpace(out), nil
+	}
+	out, err = runGit(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD en %s: %w", dir, err)
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // CommitFiles agrega los archivos indicados y crea un commit local únicamente
@@ -107,6 +170,12 @@ func CommitFiles(ctx context.Context, dir string, files []string, message string
 
 	commitArgs := append([]string{"commit", "--only", "-m", message, "--"}, files...)
 	if _, err := runGit(ctx, dir, commitArgs...); err != nil {
+		// Revertir el stage de los archivos agregados para no dejar basura en el índice.
+		resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, files...)
+		if _, resetErr := runGit(ctx, dir, resetArgs...); resetErr != nil {
+			rmArgs := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, files...)
+			_, _ = runGit(ctx, dir, rmArgs...)
+		}
 		if isIdentityError(err) {
 			return ErrMissingIdentity
 		}
@@ -147,11 +216,40 @@ func isIdentityError(err error) bool {
 		strings.Contains(msg, "empty ident name")
 }
 
+func isSSHConnectionFailure(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "could not resolve hostname") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "host key verification failed") ||
+		strings.Contains(lower, "could not read from remote repository")
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitWithOpts(ctx, dir, nil, false, args...)
+}
+
+func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string, hasTerminal bool, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
+
+	overrides := map[string]string{
+		"SSH_ASKPASS_REQUIRE": "never",
+	}
+	if !hasTerminal {
+		overrides["GIT_TERMINAL_PROMPT"] = "0"
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		cmd.Stdin = nil
+	} else {
+		cmd.Stdin = os.Stdin
+	}
+	for k, v := range extraEnv {
+		overrides[k] = v
+	}
+	cmd.Env = mergeEnv(os.Environ(), overrides)
+
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -169,4 +267,21 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		return stdout.String(), err
 	}
 	return stdout.String(), nil
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, skip := overrides[key]; skip {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

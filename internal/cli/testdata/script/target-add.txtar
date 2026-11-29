@@ -1,0 +1,31 @@
+# Escenarios de yoby target add: target nuevo, repetido, --this-machine con comentarios y conflicto.
+exec yoby init
+
+# Target nuevo con --ssh.
+exec yoby target add server --ssh server
+exists $XDG_CONFIG_HOME/yoby/catalog/targets/server.toml
+grep 'ssh = "server"' $XDG_CONFIG_HOME/yoby/catalog/targets/server.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^targets/server.toml$'
+
+# Target repetido -> código 1.
+exitcode 1 yoby target add server
+stderr 'server'
+
+# local.toml con comentarios y tabla existente + --this-machine.
+cp local-con-comentarios.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby target add laptop --this-machine
+exists $XDG_CONFIG_HOME/yoby/catalog/targets/laptop.toml
+grep '^this_target = "laptop"' $XDG_CONFIG_HOME/yoby/local.toml
+grep '# Comentario que debe quedar' $XDG_CONFIG_HOME/yoby/local.toml
+grep '\[identities\.personal\]' $XDG_CONFIG_HOME/yoby/local.toml
+
+# Segunda máquina con --this-machine -> código 1 sin crear nada.
+exitcode 1 yoby target add desktop --this-machine
+stderr 'laptop'
+! exists $XDG_CONFIG_HOME/yoby/catalog/targets/desktop.toml
+
+-- local-con-comentarios.toml --
+# Comentario que debe quedar
+[identities.personal]
+keys = ["~/.ssh/id_ed25519"]

@@ -1,6 +1,6 @@
 # ADR-0011: Configuración SSH generada para actuar en nombre de un perfil
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-11-29
 
 ## Contexto

@@ -11,11 +11,17 @@ import (
 type StepKind string
 
 const (
-	KindMkdir     StepKind = "mkdir"
-	KindWriteFile StepKind = "write_file"
-	KindGitInit   StepKind = "git_init"
-	KindGitClone  StepKind = "git_clone"
-	KindGitCommit StepKind = "git_commit"
+	KindMkdir           StepKind = "mkdir"
+	KindWriteFile       StepKind = "write_file"
+	KindSymlink         StepKind = "symlink"
+	KindRemove          StepKind = "remove"
+	KindAgentStart      StepKind = "agent_start"
+	KindAgentAddKey     StepKind = "agent_add_key"
+	KindAgentStop       StepKind = "agent_stop"
+	KindGitInit         StepKind = "git_init"
+	KindGitClone        StepKind = "git_clone"
+	KindGitSwitchBranch StepKind = "git_switch_branch"
+	KindGitCommit       StepKind = "git_commit"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -26,8 +32,12 @@ type Step interface {
 }
 
 // Plan es una secuencia ordenada de pasos como datos serializables.
+// AlwaysSteps contiene los pasos de limpieza (por ejemplo, detener un agente
+// temporal o borrar un config SSH temporal) que el ejecutor corre siempre,
+// tanto si Steps termina bien como si falla (y ante un fallo, antes de deshacer).
 type Plan struct {
-	Steps []Step
+	Steps       []Step
+	AlwaysSteps []Step
 }
 
 // Add agrega uno o más pasos al final del plan.
@@ -35,7 +45,12 @@ func (p *Plan) Add(steps ...Step) {
 	p.Steps = append(p.Steps, steps...)
 }
 
-// MkdirStep crea un directorio (y sus padres necesarios).
+// AddAlways agrega uno o más pasos que corren siempre al finalizar el plan.
+func (p *Plan) AddAlways(steps ...Step) {
+	p.AlwaysSteps = append(p.AlwaysSteps, steps...)
+}
+
+// MkdirStep crea un directorio (y sus padres necesarios) con permisos opcionales.
 type MkdirStep struct {
 	Path string      `json:"path"`
 	Perm fs.FileMode `json:"perm,omitempty"`
@@ -56,6 +71,59 @@ func (s WriteFileStep) Kind() StepKind   { return KindWriteFile }
 func (s WriteFileStep) Describe() string { return fmt.Sprintf("write_file %s", s.Path) }
 func (s WriteFileStep) isStep()          {}
 
+// SymlinkStep crea un enlace simbólico en Link apuntando a Target.
+type SymlinkStep struct {
+	Target string `json:"target"`
+	Link   string `json:"link"`
+}
+
+func (s SymlinkStep) Kind() StepKind   { return KindSymlink }
+func (s SymlinkStep) Describe() string { return fmt.Sprintf("symlink %s -> %s", s.Link, s.Target) }
+func (s SymlinkStep) isStep()          {}
+
+// RemoveStep elimina un archivo, enlace, socket o (si Recursive) un directorio completo.
+type RemoveStep struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive,omitempty"`
+}
+
+func (s RemoveStep) Kind() StepKind   { return KindRemove }
+func (s RemoveStep) Describe() string { return fmt.Sprintf("remove %s", s.Path) }
+func (s RemoveStep) isStep()          {}
+
+// AgentStartStep inicia un ssh-agent dedicado escuchando en SocketPath con tiempo de vida.
+type AgentStartStep struct {
+	SocketPath      string `json:"socket_path"`
+	LifetimeSeconds int    `json:"lifetime_seconds,omitempty"`
+}
+
+func (s AgentStartStep) Kind() StepKind   { return KindAgentStart }
+func (s AgentStartStep) Describe() string { return fmt.Sprintf("agent_start %s", s.SocketPath) }
+func (s AgentStartStep) isStep()          {}
+
+// AgentAddKeyStep carga KeyPath en el ssh-agent que escucha en SocketPath.
+type AgentAddKeyStep struct {
+	SocketPath string `json:"socket_path"`
+	KeyPath    string `json:"key_path"`
+}
+
+func (s AgentAddKeyStep) Kind() StepKind { return KindAgentAddKey }
+func (s AgentAddKeyStep) Describe() string {
+	return fmt.Sprintf("agent_add_key %s -> %s", s.KeyPath, s.SocketPath)
+}
+func (s AgentAddKeyStep) isStep() {}
+
+// AgentStopStep detiene el agente iniciado por el ejecutor en SocketPath y borra
+// el socket y (si se indica) su enlace simbólico. Nunca guarda el PID en el plan.
+type AgentStopStep struct {
+	SocketPath string `json:"socket_path"`
+	LinkPath   string `json:"link_path,omitempty"`
+}
+
+func (s AgentStopStep) Kind() StepKind   { return KindAgentStop }
+func (s AgentStopStep) Describe() string { return fmt.Sprintf("agent_stop %s", s.SocketPath) }
+func (s AgentStopStep) isStep()          {}
+
 // GitInitStep inicializa un repositorio git en Dir.
 type GitInitStep struct {
 	Dir string `json:"dir"`
@@ -65,15 +133,28 @@ func (s GitInitStep) Kind() StepKind   { return KindGitInit }
 func (s GitInitStep) Describe() string { return fmt.Sprintf("git_init %s", s.Dir) }
 func (s GitInitStep) isStep()          {}
 
-// GitCloneStep clona un repositorio git desde URL hacia Dir.
+// GitCloneStep clona un repositorio git desde URL hacia Dir, con variables de entorno opcionales.
 type GitCloneStep struct {
-	URL string `json:"url"`
-	Dir string `json:"dir"`
+	URL string            `json:"url"`
+	Dir string            `json:"dir"`
+	Env map[string]string `json:"env,omitempty"`
 }
 
 func (s GitCloneStep) Kind() StepKind   { return KindGitClone }
 func (s GitCloneStep) Describe() string { return fmt.Sprintf("git_clone %s -> %s", s.URL, s.Dir) }
 func (s GitCloneStep) isStep()          {}
+
+// GitSwitchBranchStep posiciona el repositorio en Dir en la rama Branch sin llamadas a la red.
+type GitSwitchBranchStep struct {
+	Dir    string `json:"dir"`
+	Branch string `json:"branch"`
+}
+
+func (s GitSwitchBranchStep) Kind() StepKind { return KindGitSwitchBranch }
+func (s GitSwitchBranchStep) Describe() string {
+	return fmt.Sprintf("git_switch_branch %s (%s)", s.Dir, s.Branch)
+}
+func (s GitSwitchBranchStep) isStep() {}
 
 // GitCommitStep agrega y commitea únicamente los archivos indicados en Files.
 type GitCommitStep struct {
@@ -89,15 +170,23 @@ func (s GitCommitStep) Describe() string {
 func (s GitCommitStep) isStep() {}
 
 type stepEnvelope struct {
-	Kind StepKind `json:"kind"`
-	// Campos específicos según Kind:
-	Path    string      `json:"path,omitempty"`
-	Content string      `json:"content,omitempty"`
-	Perm    fs.FileMode `json:"perm,omitempty"`
-	Dir     string      `json:"dir,omitempty"`
-	URL     string      `json:"url,omitempty"`
-	Files   []string    `json:"files,omitempty"`
-	Message string      `json:"message,omitempty"`
+	Kind            StepKind          `json:"kind"`
+	Path            string            `json:"path,omitempty"`
+	Content         string            `json:"content,omitempty"`
+	Perm            fs.FileMode       `json:"perm,omitempty"`
+	Target          string            `json:"target,omitempty"`
+	Link            string            `json:"link,omitempty"`
+	Recursive       bool              `json:"recursive,omitempty"`
+	SocketPath      string            `json:"socket_path,omitempty"`
+	LifetimeSeconds int               `json:"lifetime_seconds,omitempty"`
+	KeyPath         string            `json:"key_path,omitempty"`
+	LinkPath        string            `json:"link_path,omitempty"`
+	Dir             string            `json:"dir,omitempty"`
+	URL             string            `json:"url,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Branch          string            `json:"branch,omitempty"`
+	Files           []string          `json:"files,omitempty"`
+	Message         string            `json:"message,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -118,39 +207,75 @@ func UnmarshalStep(data []byte) (Step, error) {
 	return fromEnvelope(env)
 }
 
-// MarshalJSON serializa el plan completo como {"steps": [...]}.
+// MarshalJSON serializa el plan completo como {"steps": [...], "always_steps": [...]}.
 func (p Plan) MarshalJSON() ([]byte, error) {
-	envelopes := make([]stepEnvelope, 0, len(p.Steps))
-	for _, s := range p.Steps {
+	envelopes, err := stepsToEnvelopes(p.Steps)
+	if err != nil {
+		return nil, err
+	}
+	var always []stepEnvelope
+	if len(p.AlwaysSteps) > 0 {
+		always, err = stepsToEnvelopes(p.AlwaysSteps)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(struct {
+		Steps       []stepEnvelope `json:"steps"`
+		AlwaysSteps []stepEnvelope `json:"always_steps,omitempty"`
+	}{
+		Steps:       envelopes,
+		AlwaysSteps: always,
+	})
+}
+
+// UnmarshalJSON reconstruye un Plan y todos sus pasos concretos desde JSON.
+func (p *Plan) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Steps       []stepEnvelope `json:"steps"`
+		AlwaysSteps []stepEnvelope `json:"always_steps,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	steps, err := envelopesToSteps(raw.Steps)
+	if err != nil {
+		return err
+	}
+	var always []Step
+	if len(raw.AlwaysSteps) > 0 {
+		always, err = envelopesToSteps(raw.AlwaysSteps)
+		if err != nil {
+			return fmt.Errorf("always_steps: %w", err)
+		}
+	}
+	p.Steps = steps
+	p.AlwaysSteps = always
+	return nil
+}
+
+func stepsToEnvelopes(steps []Step) ([]stepEnvelope, error) {
+	envelopes := make([]stepEnvelope, 0, len(steps))
+	for _, s := range steps {
 		env, err := toEnvelope(s)
 		if err != nil {
 			return nil, err
 		}
 		envelopes = append(envelopes, env)
 	}
-	return json.Marshal(struct {
-		Steps []stepEnvelope `json:"steps"`
-	}{Steps: envelopes})
+	return envelopes, nil
 }
 
-// UnmarshalJSON reconstruye un Plan y todos sus pasos concretos desde JSON.
-func (p *Plan) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Steps []stepEnvelope `json:"steps"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	steps := make([]Step, 0, len(raw.Steps))
-	for i, env := range raw.Steps {
+func envelopesToSteps(envelopes []stepEnvelope) ([]Step, error) {
+	steps := make([]Step, 0, len(envelopes))
+	for i, env := range envelopes {
 		s, err := fromEnvelope(env)
 		if err != nil {
-			return fmt.Errorf("paso %d: %w", i, err)
+			return nil, fmt.Errorf("paso %d: %w", i, err)
 		}
 		steps = append(steps, s)
 	}
-	p.Steps = steps
-	return nil
+	return steps, nil
 }
 
 func toEnvelope(step Step) (stepEnvelope, error) {
@@ -159,10 +284,22 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindMkdir, Path: s.Path, Perm: s.Perm}, nil
 	case WriteFileStep:
 		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm}, nil
+	case SymlinkStep:
+		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link}, nil
+	case RemoveStep:
+		return stepEnvelope{Kind: KindRemove, Path: s.Path, Recursive: s.Recursive}, nil
+	case AgentStartStep:
+		return stepEnvelope{Kind: KindAgentStart, SocketPath: s.SocketPath, LifetimeSeconds: s.LifetimeSeconds}, nil
+	case AgentAddKeyStep:
+		return stepEnvelope{Kind: KindAgentAddKey, SocketPath: s.SocketPath, KeyPath: s.KeyPath}, nil
+	case AgentStopStep:
+		return stepEnvelope{Kind: KindAgentStop, SocketPath: s.SocketPath, LinkPath: s.LinkPath}, nil
 	case GitInitStep:
 		return stepEnvelope{Kind: KindGitInit, Dir: s.Dir}, nil
 	case GitCloneStep:
-		return stepEnvelope{Kind: KindGitClone, URL: s.URL, Dir: s.Dir}, nil
+		return stepEnvelope{Kind: KindGitClone, URL: s.URL, Dir: s.Dir, Env: s.Env}, nil
+	case GitSwitchBranchStep:
+		return stepEnvelope{Kind: KindGitSwitchBranch, Dir: s.Dir, Branch: s.Branch}, nil
 	case GitCommitStep:
 		return stepEnvelope{Kind: KindGitCommit, Dir: s.Dir, Files: s.Files, Message: s.Message}, nil
 	default:
@@ -176,10 +313,22 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return MkdirStep{Path: env.Path, Perm: env.Perm}, nil
 	case KindWriteFile:
 		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm}, nil
+	case KindSymlink:
+		return SymlinkStep{Target: env.Target, Link: env.Link}, nil
+	case KindRemove:
+		return RemoveStep{Path: env.Path, Recursive: env.Recursive}, nil
+	case KindAgentStart:
+		return AgentStartStep{SocketPath: env.SocketPath, LifetimeSeconds: env.LifetimeSeconds}, nil
+	case KindAgentAddKey:
+		return AgentAddKeyStep{SocketPath: env.SocketPath, KeyPath: env.KeyPath}, nil
+	case KindAgentStop:
+		return AgentStopStep{SocketPath: env.SocketPath, LinkPath: env.LinkPath}, nil
 	case KindGitInit:
 		return GitInitStep{Dir: env.Dir}, nil
 	case KindGitClone:
-		return GitCloneStep{URL: env.URL, Dir: env.Dir}, nil
+		return GitCloneStep{URL: env.URL, Dir: env.Dir, Env: env.Env}, nil
+	case KindGitSwitchBranch:
+		return GitSwitchBranchStep{Dir: env.Dir, Branch: env.Branch}, nil
 	case KindGitCommit:
 		return GitCommitStep{Dir: env.Dir, Files: env.Files, Message: env.Message}, nil
 	default:

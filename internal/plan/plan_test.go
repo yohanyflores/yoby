@@ -9,16 +9,34 @@ import (
 func TestPlanRoundTripJSON(t *testing.T) {
 	var original Plan
 	original.Add(
-		MkdirStep{Path: "/tmp/cat/profile", Perm: 0o755},
+		MkdirStep{Path: "/tmp/root", Perm: 0o700},
 		WriteFileStep{Path: "/tmp/cat/yoby.toml", Content: "format = 1\n", Perm: 0o644},
-		WriteFileStep{Path: "/tmp/cat/profile/.gitkeep", Content: "", Perm: 0o644},
+		RemoveStep{Path: "/tmp/root/user/identities/cliente/agent/agent-local.sock"},
+		AgentStartStep{SocketPath: "/tmp/root/user/identities/cliente/agent/agent-local.sock", LifetimeSeconds: 900},
+		SymlinkStep{Target: "agent-local.sock", Link: "/tmp/root/user/identities/cliente/agent/agent.sock"},
+		AgentAddKeyStep{SocketPath: "/tmp/root/user/identities/cliente/agent/agent.sock", KeyPath: "/home/ana/.ssh/cliente"},
 		GitInitStep{Dir: "/tmp/cat"},
-		GitCloneStep{URL: "https://example.com/catalog.git", Dir: "/tmp/clone"},
+		GitCloneStep{
+			URL: "ssh://git@example.com/org/api.git",
+			Dir: "/tmp/root/workspaces/api-fix/repositories/api",
+			Env: map[string]string{
+				"GIT_SSH_COMMAND": "ssh -F '/tmp/yoby-ssh/config'",
+				"SSH_AUTH_SOCK":   "/tmp/root/user/identities/cliente/agent/agent.sock",
+			},
+		},
+		GitSwitchBranchStep{Dir: "/tmp/root/workspaces/api-fix/repositories/api", Branch: "fix-login"},
 		GitCommitStep{
 			Dir:     "/tmp/cat",
-			Files:   []string{"yoby.toml", "profile/.gitkeep"},
-			Message: "chore: inicializar catálogo",
+			Files:   []string{"workspaces/api-fix.toml"},
+			Message: "feat(catalog): crear workspace api-fix",
 		},
+	)
+	original.AddAlways(
+		AgentStopStep{
+			SocketPath: "/tmp/root/user/identities/cliente/agent/agent-local.sock",
+			LinkPath:   "/tmp/root/user/identities/cliente/agent/agent.sock",
+		},
+		RemoveStep{Path: "/tmp/yoby-ssh", Recursive: true},
 	)
 
 	data, err := json.Marshal(original)
@@ -38,10 +56,16 @@ func TestPlanRoundTripJSON(t *testing.T) {
 
 func TestStepRoundTripJSON(t *testing.T) {
 	steps := []Step{
-		MkdirStep{Path: "/a/b", Perm: 0o750},
+		MkdirStep{Path: "/a/b", Perm: 0o700},
 		WriteFileStep{Path: "/a/b/c.toml", Content: "k = \"v\"\n", Perm: 0o600},
+		SymlinkStep{Target: "agent-local.sock", Link: "/a/agent.sock"},
+		RemoveStep{Path: "/a/tmp", Recursive: true},
+		AgentStartStep{SocketPath: "/a/agent-local.sock", LifetimeSeconds: 900},
+		AgentAddKeyStep{SocketPath: "/a/agent.sock", KeyPath: "/home/u/.ssh/id"},
+		AgentStopStep{SocketPath: "/a/agent-local.sock", LinkPath: "/a/agent.sock"},
 		GitInitStep{Dir: "/a/b"},
-		GitCloneStep{URL: "/origen/repo", Dir: "/destino/repo"},
+		GitCloneStep{URL: "/origen/repo", Dir: "/destino/repo", Env: map[string]string{"SSH_AUTH_SOCK": "/a/agent.sock"}},
+		GitSwitchBranchStep{Dir: "/destino/repo", Branch: "fix-1"},
 		GitCommitStep{Dir: "/a/b", Files: []string{"c.toml"}, Message: "feat: agregar c"},
 	}
 

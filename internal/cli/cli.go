@@ -54,6 +54,10 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newVersionCmd(),
 		app.newInitCmd(),
 		app.newCatalogCmd(),
+		app.newTargetCmd(),
+		app.newIdentityCmd(),
+		app.newProjectCmd(),
+		app.newWorkspaceCmd(),
 	)
 	return app
 }

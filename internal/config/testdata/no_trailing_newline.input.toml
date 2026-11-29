@@ -1,0 +1,5 @@
+# Máquina de trabajo
+this_target = "laptop"
+
+[identities.personal]
+keys = ["~/.ssh/id_ed25519"]

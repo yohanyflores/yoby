@@ -1,0 +1,31 @@
+# Escenarios de yoby identity add: llave con ~/, ruta relativa, llave inexistente.
+exec yoby init
+
+mkdir $HOME/.ssh
+cp key.txt $HOME/.ssh/cliente
+
+# Ruta relativa -> código 1 sin crear nada.
+exitcode 1 yoby identity add cliente --key .ssh/cliente
+stderr '~/'
+! exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+! exists $XDG_CONFIG_HOME/yoby/local.toml
+
+# Llave inexistente -> código 1 indicando la ruta sin crear nada.
+exitcode 1 yoby identity add cliente --key ~/.ssh/nada
+stderr 'nada'
+! exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+! exists $XDG_CONFIG_HOME/yoby/local.toml
+
+# Identidad con llave válida -> guarda ~/ tal como se indicó y hace commit.
+exec yoby identity add cliente --key ~/.ssh/cliente
+exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+grep '\[identities\.cliente\]' $XDG_CONFIG_HOME/yoby/local.toml
+grep 'keys = \["~/.ssh/cliente"\]' $XDG_CONFIG_HOME/yoby/local.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^identities/cliente.toml$'
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+-- key.txt --
+dummy-private-key
