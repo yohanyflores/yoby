@@ -17,8 +17,14 @@ flowchart LR
     H5 --> H6["H6 · Interacción"]
     H5 --> H7["H7 · Servicios y túneles"]
     H4 --> H7
+    H3 --> L1["L1 · Lanes"]
+    L1 --> L2["L2 · Integración de lanes"]
+    H3 --> L3["L3 · Estado de los agentes"]
+    L1 --> L3
     H1 --> H8["H8 · TUI"]
     H6 --> H8
+    L2 --> H8
+    L3 --> H8
 ```
 
 | Hito | Entrega | ADRs | Estado |
@@ -31,10 +37,14 @@ flowchart LR
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Compose por workspace y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
-| **H8 · TUI** | Bubble Tea sobre la capa de comandos | 0002 | Pendiente |
+| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0013 (por escribir) | Pendiente |
+| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0013 (por escribir) | Pendiente |
+| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0013 (por escribir) | Pendiente |
+| **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
 
 ### Notas para hitos concretos
 
+- **H3:** revisar si la sesión iniciada de los agentes dentro del contenedor (credenciales montadas desde `identities/<perfil>/`, ADR-0004) cae en H3 o en H5. Las lanes (L1) la necesitan para que un agente trabaje en una lane.
 - **H3 / H4:** revisar el ajuste de UID con un host distinto de 1000 (`usermod` no corrige el dueño de `/workspace` ni `/persistent`) y la compatibilidad o detección de Docker rootless / Podman.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
@@ -44,13 +54,28 @@ flowchart LR
 - **Detener y borrar workspaces** (`workspace stop` / `workspace delete`), respetando la regla del ADR-0004 (por defecto solo el contenedor y su imagen derivada `vsc-…-uid`, que el CLI de devcontainer crea por workspace y hoy no se borra; borrar `repositories/`, `state/` o `services/` con acción explícita por separado).
 - **Borrar versiones viejas del runtime** en `user/runtime/` (acción explícita del usuario; el runtime instalado es inmutable según el ADR-0012).
 
-## Fase posterior: orquestación de agentes
+## Lanes: varios frentes de trabajo en un mismo workspace
 
-Después de la v0.1, yoby podría ejecutar y supervisar **varios agentes de código dentro de un mismo workspace**, cada uno en su propio git worktree de los repositorios del workspace. No es un workspace por agente: levantar toda la infraestructura por cada agente es demasiado costoso. El ADR-0001 fija esto como restricción de diseño (no impedir). Lo siguiente son ideas exploradas, no decisiones:
+Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0013 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
 
-- **El workspace es el ambiente de una rama**: la app, los servicios y los túneles corriendo para probar sin desplegar. Los agentes trabajan dentro de él.
-- **Worktrees con rutas relativas** (`git worktree add --relative-paths`, git 2.48 o superior), porque los repositorios se clonan en el target y el contenedor los ve en otra ruta. Los worktrees viven dentro de carpetas montadas, para sobrevivir a recrear el contenedor.
-- **Ver las diferencias:** lazygit (ya está en la experiencia), diffview.nvim o delta. Un posible `yoby agent diff <n>`.
-- **Probar:** los worktrees aíslan el código, no el ambiente. El agente prueba en su worktree lo que no necesita la app real, y el usuario prueba en el checkout principal después de aplicar. Los servicios (por ejemplo, postgres) son compartidos, así que las migraciones de un agente afectan a todos.
-- **Aplicar:** `merge --squash` de la rama del agente sobre la rama del workspace, el mismo patrón que `change.sh close` del skill `worktree` de este repositorio. Un posible `yoby agent apply` avisaría antes si va a haber conflictos.
-- **Continuidad:** el skill `handoff` (memoria del cambio) y el skill `worktree` (dónde se trabaja) son la versión chica de lo que yoby tendría que ofrecer en esta fase.
+- **Una lane es un frente de trabajo paralelo dentro de un workspace**, con o sin agentes. No es un workspace por agente: el workspace es el ambiente de una rama, con la app, los servicios y los túneles, y levantarlo por cada agente es demasiado costoso.
+- **La lane principal es `repositories/`.** Las demás viven en `workspaces/<id>/lanes/<nombre>/` y replican su forma: un worktree de cada repo del workspace, como hermanos, para que las rutas relativas entre repos (`../shared`) funcionen igual en todas.
+- **Todo abre en el repo principal de la lane** (el primero del proyecto): zellij, yazi, lazygit y el agente. Los repos auxiliares quedan a mano como hermanos.
+- **git es la fuente de verdad:** yoby descubre los worktrees con `git worktree list`, también los que crean el usuario o los agentes. Nada va al catálogo. `state/` solo guarda el estado volátil de los agentes.
+- **Rutas relativas para cualquiera:** yoby configura los repos con `worktree.useRelativePaths` (git 2.48 o superior), porque el target y el contenedor ven los repos en rutas distintas. Los worktrees viven dentro de carpetas montadas, para sobrevivir a recrear el contenedor.
+- **Una sesión de zellij por lane**, con un layout que yoby genera según lo que se elige al abrir (cuántos agentes y en qué tab). Los agentes quedan apagados (`start_suspended`) hasta que el usuario entra a su panel. zellij es el supervisor: no hay demonio.
+- **Monitoreo a demanda**, por hooks del agente y por procesos.
+- **Integración (modelo A):** las lanes son ramas hijas de la rama del workspace. Se revisan y se aplican desde la lane principal: lazygit compara las ramas, `git merge-tree` predice los conflictos y `merge --squash` integra cada repo con commits, con los mismos chequeos que `change.sh close`. Nunca se integra sin una acción del usuario. Una lane que se publica como PR propio (modelo B) queda como "no impedir": una tarea independiente va en otro workspace.
+- **La TUI solo presenta:** administra la capa de comandos (`yoby lane …`), según la regla del ADR-0002.
+- **Continuidad:** el skill `handoff` y el skill `worktree` de este repositorio son la versión chica de las lanes. El objetivo es que yoby se construya con yoby.
+
+Preguntas abiertas, para resolver al planificar L1 y L2:
+
+- Nombre de la rama de una lane.
+- Repos auxiliares: en la lane principal quedan en la rama por defecto de su remoto, así que el squash de una lane que los toca caería en esa rama local.
+- Cerrar una lane con trabajo sin commitear o sin integrar.
+- Ambiente compartido: las lanes del mismo contenedor comparten puertos y servicios (por ejemplo, postgres), así que las migraciones de un agente afectan a todos. Al principio, el ambiente real es de la lane principal.
+- Spike de zellij: si `zellij run --floating` funciona sobre una sesión detachada, y `start_suspended` en layouts generados.
+- Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks.
+- Dueño de los layouts: la experiencia, el perfil del usuario o ambos.
+- Cómo marca el ADR-0001 que el ADR-0013 amplía su alcance (por ejemplo, permitir en `AGENTS.md` un `Estado: Aceptado, ampliado por ADR-0013`).
