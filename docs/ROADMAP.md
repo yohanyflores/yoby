@@ -10,10 +10,11 @@ Cada hito es una porción vertical que se puede usar, y se construye como un cam
 flowchart LR
     H1["H1 · Núcleo CLI y catálogo"] --> H2a["H2a · Creación de workspaces"]
     H2a --> H2b["H2b · Open local"]
-    H2b --> H3["H3 · Experiencia y capas"]
-    H2b --> H4["H4 · Target remoto"]
+    H2b --> H2c["H2c · Motor con Docker directo"]
+    H2c --> H3["H3 · Experiencia y capas"]
+    H2c --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
-    H2b --> H5
+    H2c --> H5
     H5 --> H6["H6 · Interacción"]
     H5 --> H7["H7 · Servicios y túneles"]
     H4 --> H7
@@ -32,31 +33,43 @@ flowchart LR
 | **H1 · Núcleo CLI y catálogo** | Capa de comandos con `--json`, `yoby init`, validación del catálogo, `local.toml`, commits locales y test de fronteras | 0002, 0007, 0009 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-28-nucleo-cli-y-catalogo/)) |
 | **H2a · Creación de workspaces** | Esquemas de targets/proyectos/`local.toml`, `target add`, `identity add`, `project create`, `workspace create` en la máquina actual, estructura de carpetas y clonado aislado por perfil | 0004, 0008, 0010, 0011 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-workspace-create/)) |
 | **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`), `yoby open` (`--here`, `--recreate`) y `yoby attach` con kitty o ghostty y zellij | 0003, 0004, 0012 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-open-local/)) |
-| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Siguiente |
-| **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos), runtime en el espacio del usuario remoto y `user/bin/` por arquitectura | 0003, 0004, 0010 | Pendiente |
+| **H2c · Motor con Docker directo** | Sale el CLI de devcontainer: cada workspace es un proyecto de `docker compose` (aunque su único servicio sea el contenedor de la experiencia), el ajuste de UID pasa al *entrypoint* de la imagen (sin imágenes derivadas `-uid`), se elimina el runtime de Node y se limpian las imágenes `vsc-…-uid` que dejó el CLI | 0013 (por escribir) | Siguiente |
+| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Pendiente |
+| **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
-| **H7 · Servicios y túneles** | Compose por workspace y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
-| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0013 (por escribir) | Pendiente |
-| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0013 (por escribir) | Pendiente |
-| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0013 (por escribir) | Pendiente |
+| **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
+| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0014 (por escribir) | Pendiente |
+| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0014 (por escribir) | Pendiente |
+| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0014 (por escribir) | Pendiente |
 | **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
 
 ### Notas para hitos concretos
 
 - **H3:** revisar si la sesión iniciada de los agentes dentro del contenedor (credenciales montadas desde `identities/<perfil>/`, ADR-0004) cae en H3 o en H5. Las lanes (L1) la necesitan para que un agente trabaje en una lane.
-- **H3 / H4:** revisar el ajuste de UID con un host distinto de 1000 (`usermod` no corrige el dueño de `/workspace` ni `/persistent`) y la compatibilidad o detección de Docker rootless / Podman.
+- **H2c:** el ajuste de UID en el *entrypoint* tiene que probarse con un UID distinto de 1000 y dejar bien el dueño de `/workspace` y `/persistent` (el `usermod` del CLI de devcontainer no lo hacía). Revisar también la compatibilidad o detección de Docker rootless / Podman.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
 
 ### Pendiente sin hito asignado
 
-- **Detener y borrar workspaces** (`workspace stop` / `workspace delete`), respetando la regla del ADR-0004 (por defecto solo el contenedor y su imagen derivada `vsc-…-uid`, que el CLI de devcontainer crea por workspace y hoy no se borra; borrar `repositories/`, `state/` o `services/` con acción explícita por separado).
-- **Borrar versiones viejas del runtime** en `user/runtime/` (acción explícita del usuario; el runtime instalado es inmutable según el ADR-0012).
+- **Detener y borrar workspaces** (`workspace stop` / `workspace delete`, con `docker compose stop` / `down` desde H2c), respetando la regla del ADR-0004: por defecto solo los contenedores; borrar `repositories/`, `state/` o `services/` con acción explícita por separado.
+
+## H2c: sin el CLI de devcontainer
+
+Decidido en la exploración del 2026-11-30, y la base del ADR-0013. El ADR-0003 eligió el CLI de devcontainer en el target por el ajuste de UID, los hooks y el ciclo de vida. Con una imagen de experiencia propia, opinada y fija, que no tiene que adaptarse a todos los ambientes, ninguna de esas razones pesa ya, y el costo sí: Node y el CLI en cada target (ADR-0012), unos 50 MB en el primer `open` y una imagen derivada `-uid` por workspace que nadie borra.
+
+- **Cada workspace es un proyecto de `docker compose`** (`yoby-<ws>`), siempre, aunque su único servicio sea el contenedor de la experiencia: un solo ciclo de vida (`up`, `stop`, `down`), el estado de todo con `docker compose ps --format json`, una red común para los servicios de H7, y control de cada servicio por separado desde el tab de control.
+- **El ajuste de UID va en el *entrypoint* de la imagen**, al arrancar, sin imágenes derivadas.
+- **Los hooks** los ejecuta yoby con `docker exec`.
+- **Un target solo necesita SSH, Docker con el plugin de compose y git.** Desaparece el runtime de Node, y con él el ADR-0012 entero.
+- **Las reglas de código no cambian:** yoby usa los binarios `docker` y `docker compose` con `os/exec`, nunca el SDK.
+
+Pregunta abierta: el ADR-0013 reemplaza solo la parte de motor del ADR-0003, y `AGENTS.md` hoy solo permite `Estado: Reemplazado por ADR-XXXX`. Hace falta una forma de marcar un reemplazo parcial (por ejemplo, `Estado: Aceptado, modificado por ADR-0013`), que sirve también para el ADR-0001 y las lanes.
 
 ## Lanes: varios frentes de trabajo en un mismo workspace
 
-Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0013 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
+Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0014 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
 
 - **Una lane es un frente de trabajo paralelo dentro de un workspace**, con o sin agentes. No es un workspace por agente: el workspace es el ambiente de una rama, con la app, los servicios y los túneles, y levantarlo por cada agente es demasiado costoso.
 - **La lane principal es `repositories/`.** Las demás viven en `workspaces/<id>/lanes/<nombre>/` y replican su forma: un worktree de cada repo del workspace, como hermanos, para que las rutas relativas entre repos (`../shared`) funcionen igual en todas.
@@ -78,4 +91,81 @@ Preguntas abiertas, para resolver al planificar L1 y L2:
 - Spike de zellij: si `zellij run --floating` funciona sobre una sesión detachada, y `start_suspended` en layouts generados.
 - Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks.
 - Dueño de los layouts: la experiencia, el perfil del usuario o ambos.
-- Cómo marca el ADR-0001 que el ADR-0013 amplía su alcance (por ejemplo, permitir en `AGENTS.md` un `Estado: Aceptado, ampliado por ADR-0013`).
+- Cómo marca el ADR-0001 que el ADR-0014 amplía su alcance. Es la misma cuestión que el reemplazo parcial del ADR-0003 por el ADR-0013 (ver H2c).
+
+## La ventana del workspace: la terminal del host como superficie de yoby
+
+yoby aprovecha la terminal donde corre en el host, sin perder la identidad de cada proyecto. Lo siguiente se acordó en la exploración del 2026-11-30. No tiene hitos propios: cada parte entra en el hito que se indica, y las decisiones durables se formalizan en ADRs al planificarlo.
+
+Las ideas, con el lugar donde se detalla cada una:
+
+1. **Color del tab** según lo que hace el agente de esa lane → [Señales del workspace](#señales-del-workspace).
+2. **Urgencia** de la ventana en la barra del escritorio → [Señales del workspace](#señales-del-workspace).
+3. **Notificación con clic** que lleva al tab exacto → [Señales del workspace](#señales-del-workspace).
+4. **Título vivo** de la ventana, con plantilla → [Identidad](#identidad) y [Señales del workspace](#señales-del-workspace).
+5. **Paleta de comandos** → [Paleta, tareas y envío al agente](#paleta-tareas-y-envío-al-agente).
+6. **Tareas efímeras** (`yoby run`) → [Paleta, tareas y envío al agente](#paleta-tareas-y-envío-al-agente).
+7. **Enviar una salida al agente**, editable → [Paleta, tareas y envío al agente](#paleta-tareas-y-envío-al-agente).
+8. **La lane principal se distingue** de las demás → [Identidad](#identidad).
+9. **Rojo si hay producción cerca** → [Señales del workspace](#señales-del-workspace).
+10. **Restaurar la ventana** con sus tabs → [La ventana y sus tabs](#la-ventana-y-sus-tabs).
+11. **Grafo de lanes** → [Vistas](#vistas).
+12. **Broadcast** → [Aparcado](#aparcado).
+
+### La ventana y sus tabs
+
+- **Una ventana por workspace**, como proceso propio de kitty (lo que H2b ya hace). Así yoby le da opciones propias (`-o`, `--config`) sin tocar el `kitty.conf` del usuario: posición de la barra de tabs, atajos de yoby y control remoto solo por un socket propio (`allow_remote_control=socket-only`, `--listen-on`; la ruta respeta el límite de 108 bytes).
+- **Nace con dos tabs**, generados con un *session file* de kitty: el **tab de control** (un manager del workspace que corre en el host) y el **tab de la lane principal**. Cada lane que se abre agrega un tab. El tab de control queda siempre abierto, porque es el que pinta las señales; un atajo de kitty salta a él y vuelve al tab anterior (`yoby control --toggle`, que reconoce el workspace por `YOBY_WORKSPACE`). Si algún día molesta verlo en la barra, el pintor pasa a un proceso en segundo plano por ventana y el control se abre a pedido. → L1, y el manager completo en H8.
+- **Un tab es solo un cliente** de la sesión de zellij de su lane: cerrarlo no pierde nada. Pasar un tab a su propia ventana lo hace yoby (abre otra ventana con la clase del workspace, se atacha a la misma sesión y cierra el tab), así que la identidad no depende de kitty. → L1.
+- **Restaurar la ventana:** yoby recuerda qué lanes estaban abiertas como tabs y las vuelve a abrir igual después de reiniciar. → L1.
+- **ghostty:** si no se pueden controlar sus tabs desde afuera en Linux, cada lane abre su propia ventana con la misma identidad.
+- **Desde dentro del contenedor no se abren tabs del host:** abrir lanes y tabs se hace desde el tab de control, la TUI o la paleta.
+
+### Identidad
+
+- **Clase** `dev.yoby.<proyecto>.<ws>`, para que el usuario escriba reglas de su escritorio por workspace, por proyecto (`dev.yoby.<proyecto>.*`) o para todas las ventanas de yoby (`dev.yoby.*`). **Las reglas son del usuario, nunca de yoby.** Cambia la clase que fija la spec de H2b (`dev.yoby.ws-<ws>`).
+- **Ícono por proyecto con [DiceBear](https://www.dicebear.com/)**: su librería oficial en Go (`github.com/dicebear/dicebear-go/v11`, MIT) genera el SVG dentro del proceso, sin red, y es determinista (el mismo estilo y la misma semilla dan el mismo SVG). Los estilos son definiciones JSON de un módulo de Go (`github.com/dicebear/styles/v11`), así que quedan compilados en el binario; un estilo propio sería otra definición JSON. yoby muestra una grilla de variaciones y el usuario elige una. `project.toml` guarda la elección (estilo y semilla), no la imagen; cada host genera el SVG en una carpeta local y lo instala con un `.desktop` cuyo `StartupWMClass` es la clase. Funciona igual en GNOME, KDE, niri o Hyprland. Los workspaces heredan el ícono del proyecto. Se empieza solo con los estilos CC0 (44, entre ellos Identicon, Shapes, Pixel Art, Rings, Marbles y Glass), que no tienen condiciones. Los CC BY piden atribución y algunos tienen términos propios del artista; un estilo propio de yoby queda para después.
+- **Título** por plantilla en el perfil. Por defecto: `yoby · <ws> · <estado>`.
+- **Colores:** la lane principal usa los colores del proyecto, y las demás lanes, una variante atenuada, para no confundir nunca en qué copia se está trabajando.
+
+### Señales del workspace
+
+Varios productores dentro del contenedor escriben señales en `/workspace/state`: los hooks de los agentes (L3), el supervisor de túneles (H7) y las tareas de `yoby run`. Un solo pintor, el tab de control del host, decide cómo se ven. Las recibe por *push*, con una sola lógica en local y en remoto: lanza `yoby signals --watch` **dentro del contenedor** por el mismo camino que `yoby attach` (`docker exec` en local, SSH más `docker exec` en remoto), usando el binario montado en `/opt/yoby/bin/` (ADR-0004), y lee un evento por línea. El watcher vigila la carpeta con fsnotify, vive solo mientras el control está conectado (termina cuando se cierra su entrada estándar) y no es un demonio: no hay ningún proceso permanente ni en el host ni en el target. Con el contenedor detenido no hay señales que mostrar; que está detenido, el host lo sabe por `docker compose ps`.
+
+- **Color del tab** (`kitty @ set-tab-color`): por ejemplo, ámbar si un agente espera, verde si terminó, rojo si falló. Refleja el estado, y vuelve a la normalidad cuando el estado cambia.
+- **Urgencia de la ventana:** una campana marca la ventana como urgente, y la barra del escritorio lo muestra en el botón de su escritorio virtual (por ejemplo, la clase `urgent` de waybar). Se limpia sola al enfocar la ventana.
+- **Notificación con clic** (protocolo OSC 99 de kitty), que lleva al tab exacto. Funciona con cualquier agente.
+- **Título vivo** de la ventana, con la plantilla.
+
+- **Rojo si hay producción cerca:** mientras el workspace tenga abierto un túnel hacia producción (H7, protección de producción), la ventana entera se pinta de rojo (borde o barra de tabs). Es un aviso que no se puede ignorar.
+
+Cada señal tiene alcance de lane (pinta su tab) o de workspace (pinta la ventana entera, como el túnel a producción), y un orden de prioridad: producción, después agente esperando, después tarea fallida. → L3 y H7.
+
+**Los productores solo escriben señales:** no saben quién las muestra ni cómo. Así se puede sumar otro pintor sin tocarlos. Opcional, solo si resulta posible sin agregar complicaciones: un **pintor dentro del contenedor**, un plugin de barra de estado de zellij (como zjstatus o zj-status-bar, que reciben mensajes por `zellij pipe`), que muestre las mismas señales en la barra de zellij. Serviría al atacharse desde fuera de la ventana de yoby (por SSH desde otra máquina o desde otra terminal), donde no hay manager ni kitty. zellij 0.46 no tiene un comando para colorear un tab o un pane (sus colores salen del tema de la sesión), así que sin plugin solo queda renombrar el tab (`rename-tab-by-id`). Una señal del workspace, como el túnel a producción, tendría que verse en las sesiones de todas sus lanes.
+
+### Paleta, tareas y envío al agente
+
+- **Paleta de comandos:** un atajo de kitty abre un *overlay* en el host, con un buscador de lanes, workspaces, acciones de yoby y tareas del proyecto. → H8 (antes, como comando simple del CLI).
+- **Tareas con mise:** las tareas del proyecto se definen en el catálogo como tareas de mise, en la capa del proyecto ([ADR-0005](adr/0005-mise-como-motor-de-capas.md)), y corren dentro del contenedor, en la lane elegida (`mise run`). La paleta las lista con `mise tasks ls --json`. Si un repo trae un `justfile`, sus recetas también se ofrecen. Las tareas del `mise.toml` de un repo no, porque cargarían su entorno, y el ADR-0001 lo deja fuera de alcance. → H3.
+- **Tareas efímeras:** `yoby run <lane> -- <comando>` abre un tab temporal con la salida. Si pasa, se cierra solo; si falla, queda abierto y en rojo.
+- **Tareas del host:** en el tab de control, para lo que solo puede correr en el host (abrir la app en el navegador, abrir el PR, un cliente gráfico de base de datos sobre el túnel). Van en un archivo separado de la capa del contenedor y reciben variables de yoby, como los puertos reenviados. Propuesta: que yoby fije mise también en el host (una versión fijada, descargada a su caché y verificada por checksum), para tener la misma versión y el mismo formato en los dos lados sin exigir instalarlo.
+- **Enviar una salida al agente:** desde la paleta, la salida del último comando de una lane se captura dentro del contenedor (`zellij action dump-screen`; kitty no puede, porque ve la pantalla de zellij), se puede editar antes de enviar, y llega al agente de la lane elegida. Si es larga, va como archivo a `inbox/` y el agente recibe la ruta, como `send` en el ADR-0006. → H6.
+
+### Vistas
+
+- **Grafo de lanes** en el tab de control: ramas, commits por lane y conflictos predichos. Primero en texto; como imagen con el protocolo de kitty, solo si el texto se queda corto. → H8.
+
+### Aparcado
+
+- **Abrir cada ventana en un escritorio virtual concreto:** posible con reglas del usuario por clase, o como opción de yoby más adelante.
+- **Broadcast** (escribir lo mismo en todas las lanes): sin un uso claro todavía.
+- **Windows y macOS:** el modelo se traslada (por ejemplo, Windows Terminal abre ventanas con nombre y tabs con `wt -w <nombre> new-tab`), pero queda como "no impedir", según el ADR-0001.
+
+### Preguntas abiertas
+
+- Si ghostty permite controlar sus tabs desde afuera en Linux, y qué colores y señales soporta.
+- Si vale la pena un estilo propio de yoby para los íconos, además de los CC0 de DiceBear.
+- Fijar mise en el host (descargado y verificado por yoby) o exigir que esté instalado.
+- Si la notificación propia de cada agente se apaga dentro del contenedor, para no duplicar avisos.
+- Pedir confianza antes de la primera ejecución de una tarea del host, si algún día los catálogos se comparten.
+- Con qué clase queda una ventana creada con `detach_tab` de kitty (si conserva la del workspace, yoby no necesita hacerlo por su cuenta).
