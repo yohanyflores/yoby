@@ -1,0 +1,46 @@
+# Escenarios de errores de yoby open sin Docker (PATH aislado de la tarea 1.4).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby target add server --ssh server
+exec yoby target add otra-pc
+
+# Registrar workspaces directamente en el catálogo (uno por target).
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp ws-remoto.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-remoto.toml
+cp ws-otro.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-otro.toml
+
+# Escenario: Workspace inexistente.
+exitcode 1 yoby open nada --json
+stdout '"code":"workspace.not_found"'
+
+# Escenario (targets): Workspace en un target remoto.
+exitcode 1 yoby open api-remoto --json
+stdout '"code":"target.remote_unsupported"'
+
+# Escenario (targets): Otra máquina sin alias.
+exitcode 1 yoby open api-otro --json
+stdout '"code":"target.unreachable"'
+
+# Escenario: Docker no disponible (con kitty falso en el PATH aislado y sin docker).
+faketerm kitty
+exitcode 1 yoby open api-fix --json
+stdout '"code":"docker.unavailable"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- ws-remoto.toml --
+id = "api-remoto"
+project = "api"
+target = "server"
+identity = "cliente"
+-- ws-otro.toml --
+id = "api-otro"
+project = "api"
+target = "otra-pc"
+identity = "cliente"

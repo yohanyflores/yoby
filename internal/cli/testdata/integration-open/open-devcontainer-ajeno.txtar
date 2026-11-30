@@ -1,0 +1,31 @@
+# Escenario: Repositorio con su propio .devcontainer/devcontainer.json (yoby lo ignora).
+trackws $IT_WS_AJENO
+
+exec mkdir -p $WORK/repos/api/.devcontainer
+cp bad-devcontainer.json $WORK/repos/api/.devcontainer/devcontainer.json
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'repo con devcontainer ajeno'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_AJENO --project $IT_PROJ
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_AJENO --json
+stdout '"state":"created"'
+
+# El postCreateCommand ajeno no corrió y el contenedor usa la experiencia (tiene zellij y usuario yoby).
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_AJENO/repositories/PWNED
+dexec $IT_WS_AJENO zellij --version
+dexec $IT_WS_AJENO id -un
+stdout '^yoby$'
+
+-- bad-devcontainer.json --
+{
+  "image": "alpine:latest",
+  "postCreateCommand": "touch /workspace/repositories/PWNED"
+}

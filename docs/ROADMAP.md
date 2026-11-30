@@ -25,8 +25,8 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **H1 · Núcleo CLI y catálogo** | Capa de comandos con `--json`, `yoby init`, validación del catálogo, `local.toml`, commits locales y test de fronteras | 0002, 0007, 0009 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-28-nucleo-cli-y-catalogo/)) |
 | **H2a · Creación de workspaces** | Esquemas de targets/proyectos/`local.toml`, `target add`, `identity add`, `project create`, `workspace create` en la máquina actual, estructura de carpetas y clonado aislado por perfil | 0004, 0008, 0010, 0011 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-workspace-create/)) |
-| **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`) y `yoby open` con kitty o ghostty y zellij | 0003, 0004 | Siguiente |
-| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Pendiente |
+| **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`), `yoby open` (`--here`, `--recreate`) y `yoby attach` con kitty o ghostty y zellij | 0003, 0004, 0012 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-open-local/)) |
+| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Siguiente |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos), runtime en el espacio del usuario remoto y `user/bin/` por arquitectura | 0003, 0004, 0010 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
@@ -35,9 +35,14 @@ flowchart LR
 
 ### Notas para hitos concretos
 
-- **H2b:** candidato a ser el primer cambio trabajado en su propio git worktree (`AGENTS.md` §3.7, skill `worktree`), ya que H2a se trabajó en `main`. Conviene confirmar con ese primer uso real que los agentes del IDE trabajan cómodos abriendo el worktree en otra ventana.
+- **H3 / H4:** revisar el ajuste de UID con un host distinto de 1000 (`usermod` no corrige el dueño de `/workspace` ni `/persistent`) y la compatibilidad o detección de Docker rootless / Podman.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
+
+### Pendiente sin hito asignado
+
+- **Detener y borrar workspaces** (`workspace stop` / `workspace delete`), respetando la regla del ADR-0004 (por defecto solo el contenedor y su imagen derivada `vsc-…-uid`, que el CLI de devcontainer crea por workspace y hoy no se borra; borrar `repositories/`, `state/` o `services/` con acción explícita por separado).
+- **Borrar versiones viejas del runtime** en `user/runtime/` (acción explícita del usuario; el runtime instalado es inmutable según el ADR-0012).
 
 ## Fase posterior: orquestación de agentes
 

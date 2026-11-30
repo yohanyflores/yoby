@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad y `workspace create` local implementados (ADR-0001 a ADR-0011); `yoby open` (contenedores), targets remotos y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, runtime fijado, imagen mínima de experiencia, `yoby open` y `yoby attach` en local implementados (ADR-0001 a ADR-0012); capas de mise, targets remotos, interacción y TUI pendientes.
 
 ## 1. Visión del Sistema
 
@@ -59,14 +59,20 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `cmd/yoby` | Entrada | Arma y ejecuta el CLI | `internal/cli` |
 | `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
-| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/workspace` |
+| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
 | `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga, refs de `local.toml` y planes del catálogo | `internal/config`, `internal/plan` |
-| `internal/target` | Slice | Núcleo puro: resuelve si un target es la máquina actual, remoto o inalcanzable y calcula sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
+| `internal/experience` | Slice | Núcleo puro: referencia local de la imagen de experiencia esperada | — |
+| `internal/target` | Slice | Núcleo puro: resuelve targets, rutas y versiones/checksums/plan del runtime (`user/runtime/`) | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
-| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro del plan de `workspace create` | `internal/catalog`, `internal/config`, `internal/identity`, `internal/plan`, `internal/target` |
-| `internal/config` | Base compartida | Rutas XDG, esquema estricto y edición textual atómica de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan y pasos `Always` como datos serializables | — |
-| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, deshacer en orden inverso y detección de terminal | `internal/plan`, `internal/sys/git`, `internal/sys/sshagent` |
+| `internal/terminal` | Slice | Núcleo puro: elección de terminal (`kitty`/`ghostty`), identidad de ventana y plan de lanzamiento | `internal/catalog`, `internal/config`, `internal/plan` |
+| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro de `workspace create`, `open` (`devcontainer.json`, etiquetas y plan) y `attach` | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, identidades) y edición atómica de `local.toml` | — |
+| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, runtime, devcontainer, attach y terminal) y `AlwaysSteps` | — |
+| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/devcontainer`, `internal/sys/docker`, `internal/sys/download`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
+| `internal/sys/docker` | Adaptador | Invocación de `docker` (`info`, `image inspect`, búsqueda e inspección de contenedores por etiqueta) | — |
+| `internal/sys/devcontainer` | Adaptador | Invocación del CLI de devcontainer fijado (`up` con `--log-format json`, `exec` y sesión interactiva con manejo de señales) | — |
+| `internal/sys/download` | Adaptador | Descarga con `net/http` a la caché local y verificación de checksums (SHA-256 y `sha512` SRI) | — |
+| `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `commit --only`) por `os/exec` | — |
 | `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |
 | `internal/archtest` | Pruebas | Verifica fronteras de importación, `os/exec` solo en `internal/sys/*` y paquetes prohibidos | — |
@@ -97,6 +103,9 @@ sequenceDiagram
     participant W as Workspace
     U->>L: yoby open sgaweb-issue-142
     L->>L: lee catálogo y local.toml
+    opt primer uso del target
+        L->>T: instala Node y el CLI de devcontainer fijados en user/runtime/ (ADR-0012)
+    end
     L->>T: sincroniza perfil a user/profile/
     L->>T: publica el agente del perfil (local: monta / remoto: ssh -R)
     L->>T: genera .yoby/ (devcontainer.json, compose) y mise/
@@ -127,3 +136,4 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |
 | [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual |
 | [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil |
+| [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby, instalado al primer uso |

@@ -22,6 +22,11 @@ const (
 	KindGitClone        StepKind = "git_clone"
 	KindGitSwitchBranch StepKind = "git_switch_branch"
 	KindGitCommit       StepKind = "git_commit"
+	KindCheckpoint      StepKind = "checkpoint"
+	KindRuntimeInstall  StepKind = "runtime_install"
+	KindDevcontainerUp  StepKind = "devcontainer_up"
+	KindAttach          StepKind = "attach"
+	KindTerminalLaunch  StepKind = "terminal_launch"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -171,6 +176,91 @@ func (s GitCommitStep) Describe() string {
 }
 func (s GitCommitStep) isStep() {}
 
+// CheckpointStep marca un punto de control en el plan: el ejecutor vacía su
+// lista de deshacer para que todo lo realizado antes se conserve ante fallos posteriores.
+type CheckpointStep struct {
+	Label string `json:"label,omitempty"`
+}
+
+func (s CheckpointStep) Kind() StepKind { return KindCheckpoint }
+func (s CheckpointStep) Describe() string {
+	if s.Label != "" {
+		return fmt.Sprintf("checkpoint %s", s.Label)
+	}
+	return "checkpoint"
+}
+func (s CheckpointStep) isStep() {}
+
+// RuntimeInstallStep descarga a CacheFile, verifica Checksum, extrae en una carpeta
+// temporal dentro del padre de DestDir, renombra a DestDir y comprueba la versión.
+type RuntimeInstallStep struct {
+	Name            string   `json:"name,omitempty"`
+	URL             string   `json:"url"`
+	Checksum        string   `json:"checksum"`
+	CacheFile       string   `json:"cache_file"`
+	DestDir         string   `json:"dest_dir"`
+	StripComponents int      `json:"strip_components,omitempty"`
+	VerifyCmd       []string `json:"verify_cmd,omitempty"`
+	ExpectedVersion string   `json:"expected_version,omitempty"`
+}
+
+func (s RuntimeInstallStep) Kind() StepKind { return KindRuntimeInstall }
+func (s RuntimeInstallStep) Describe() string {
+	if s.Name != "" {
+		return fmt.Sprintf("runtime_install %s -> %s", s.Name, s.DestDir)
+	}
+	return fmt.Sprintf("runtime_install %s", s.DestDir)
+}
+func (s RuntimeInstallStep) isStep() {}
+
+// DevcontainerUpStep ejecuta el CLI de devcontainer fijado para levantar el contenedor
+// del workspace usando únicamente la configuración generada en WorkspaceFolder.
+type DevcontainerUpStep struct {
+	NodeBin         string            `json:"node_bin"`
+	CLIScript       string            `json:"cli_script"`
+	WorkspaceFolder string            `json:"workspace_folder"`
+	OverrideConfig  string            `json:"override_config"`
+	IDLabels        map[string]string `json:"id_labels"`
+	Recreate        bool              `json:"recreate,omitempty"`
+}
+
+func (s DevcontainerUpStep) Kind() StepKind { return KindDevcontainerUp }
+func (s DevcontainerUpStep) Describe() string {
+	return fmt.Sprintf("devcontainer_up %s", s.WorkspaceFolder)
+}
+func (s DevcontainerUpStep) isStep() {}
+
+// AttachStep conecta la terminal interactiva actual a la sesión de zellij del workspace
+// mediante devcontainer exec.
+type AttachStep struct {
+	NodeBin         string            `json:"node_bin"`
+	CLIScript       string            `json:"cli_script"`
+	WorkspaceFolder string            `json:"workspace_folder"`
+	OverrideConfig  string            `json:"override_config"`
+	IDLabels        map[string]string `json:"id_labels"`
+	SessionName     string            `json:"session_name"`
+}
+
+func (s AttachStep) Kind() StepKind { return KindAttach }
+func (s AttachStep) Describe() string {
+	return fmt.Sprintf("attach %s", s.SessionName)
+}
+func (s AttachStep) isStep() {}
+
+// TerminalLaunchStep lanza una ventana independiente de terminal gráfica con su
+// binario, argumentos y variables de entorno adicionales.
+type TerminalLaunchStep struct {
+	Binary string            `json:"binary"`
+	Args   []string          `json:"args,omitempty"`
+	Env    map[string]string `json:"env,omitempty"`
+}
+
+func (s TerminalLaunchStep) Kind() StepKind { return KindTerminalLaunch }
+func (s TerminalLaunchStep) Describe() string {
+	return fmt.Sprintf("terminal_launch %s", s.Binary)
+}
+func (s TerminalLaunchStep) isStep() {}
+
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
 	Path            string            `json:"path,omitempty"`
@@ -190,6 +280,23 @@ type stepEnvelope struct {
 	Branch          string            `json:"branch,omitempty"`
 	Files           []string          `json:"files,omitempty"`
 	Message         string            `json:"message,omitempty"`
+	Label           string            `json:"label,omitempty"`
+	Name            string            `json:"name,omitempty"`
+	Checksum        string            `json:"checksum,omitempty"`
+	CacheFile       string            `json:"cache_file,omitempty"`
+	DestDir         string            `json:"dest_dir,omitempty"`
+	StripComponents int               `json:"strip_components,omitempty"`
+	VerifyCmd       []string          `json:"verify_cmd,omitempty"`
+	ExpectedVersion string            `json:"expected_version,omitempty"`
+	NodeBin         string            `json:"node_bin,omitempty"`
+	CLIScript       string            `json:"cli_script,omitempty"`
+	WorkspaceFolder string            `json:"workspace_folder,omitempty"`
+	OverrideConfig  string            `json:"override_config,omitempty"`
+	IDLabels        map[string]string `json:"id_labels,omitempty"`
+	Recreate        bool              `json:"recreate,omitempty"`
+	SessionName     string            `json:"session_name,omitempty"`
+	Binary          string            `json:"binary,omitempty"`
+	Args            []string          `json:"args,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -305,6 +412,47 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindGitSwitchBranch, Dir: s.Dir, Branch: s.Branch}, nil
 	case GitCommitStep:
 		return stepEnvelope{Kind: KindGitCommit, Dir: s.Dir, Files: s.Files, Message: s.Message}, nil
+	case CheckpointStep:
+		return stepEnvelope{Kind: KindCheckpoint, Label: s.Label}, nil
+	case RuntimeInstallStep:
+		return stepEnvelope{
+			Kind:            KindRuntimeInstall,
+			Name:            s.Name,
+			URL:             s.URL,
+			Checksum:        s.Checksum,
+			CacheFile:       s.CacheFile,
+			DestDir:         s.DestDir,
+			StripComponents: s.StripComponents,
+			VerifyCmd:       s.VerifyCmd,
+			ExpectedVersion: s.ExpectedVersion,
+		}, nil
+	case DevcontainerUpStep:
+		return stepEnvelope{
+			Kind:            KindDevcontainerUp,
+			NodeBin:         s.NodeBin,
+			CLIScript:       s.CLIScript,
+			WorkspaceFolder: s.WorkspaceFolder,
+			OverrideConfig:  s.OverrideConfig,
+			IDLabels:        s.IDLabels,
+			Recreate:        s.Recreate,
+		}, nil
+	case AttachStep:
+		return stepEnvelope{
+			Kind:            KindAttach,
+			NodeBin:         s.NodeBin,
+			CLIScript:       s.CLIScript,
+			WorkspaceFolder: s.WorkspaceFolder,
+			OverrideConfig:  s.OverrideConfig,
+			IDLabels:        s.IDLabels,
+			SessionName:     s.SessionName,
+		}, nil
+	case TerminalLaunchStep:
+		return stepEnvelope{
+			Kind:   KindTerminalLaunch,
+			Binary: s.Binary,
+			Args:   s.Args,
+			Env:    s.Env,
+		}, nil
 	default:
 		return stepEnvelope{}, fmt.Errorf("tipo de paso no soportado: %T", step)
 	}
@@ -334,6 +482,43 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return GitSwitchBranchStep{Dir: env.Dir, Branch: env.Branch}, nil
 	case KindGitCommit:
 		return GitCommitStep{Dir: env.Dir, Files: env.Files, Message: env.Message}, nil
+	case KindCheckpoint:
+		return CheckpointStep{Label: env.Label}, nil
+	case KindRuntimeInstall:
+		return RuntimeInstallStep{
+			Name:            env.Name,
+			URL:             env.URL,
+			Checksum:        env.Checksum,
+			CacheFile:       env.CacheFile,
+			DestDir:         env.DestDir,
+			StripComponents: env.StripComponents,
+			VerifyCmd:       env.VerifyCmd,
+			ExpectedVersion: env.ExpectedVersion,
+		}, nil
+	case KindDevcontainerUp:
+		return DevcontainerUpStep{
+			NodeBin:         env.NodeBin,
+			CLIScript:       env.CLIScript,
+			WorkspaceFolder: env.WorkspaceFolder,
+			OverrideConfig:  env.OverrideConfig,
+			IDLabels:        env.IDLabels,
+			Recreate:        env.Recreate,
+		}, nil
+	case KindAttach:
+		return AttachStep{
+			NodeBin:         env.NodeBin,
+			CLIScript:       env.CLIScript,
+			WorkspaceFolder: env.WorkspaceFolder,
+			OverrideConfig:  env.OverrideConfig,
+			IDLabels:        env.IDLabels,
+			SessionName:     env.SessionName,
+		}, nil
+	case KindTerminalLaunch:
+		return TerminalLaunchStep{
+			Binary: env.Binary,
+			Args:   env.Args,
+			Env:    env.Env,
+		}, nil
 	default:
 		return nil, fmt.Errorf("tipo de paso desconocido: %q", env.Kind)
 	}

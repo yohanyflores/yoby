@@ -1,0 +1,39 @@
+# Escenarios de elección de terminal en yoby open sin Docker (PATH aislado).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+# Escenario: Terminal antes que Docker (sin docker ni terminales, sin terminal en local.toml).
+exitcode 1 yoby open api-fix --json
+stdout '"code":"terminal.not_configured"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Terminal declarada sin instalar.
+cp local-kitty.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby open api-fix --json
+stdout '"code":"terminal.not_found"'
+stdout 'kitty'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Las dos terminales instaladas sin declarar terminal en local.toml.
+cp local-sin-terminal.toml $XDG_CONFIG_HOME/yoby/local.toml
+faketerm kitty
+faketerm ghostty
+exitcode 1 yoby open api-fix --json
+stdout '"code":"terminal.not_configured"'
+stdout 'kitty'
+stdout 'ghostty'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- local-kitty.toml --
+this_target = "laptop"
+terminal = "kitty"
+-- local-sin-terminal.toml --
+this_target = "laptop"

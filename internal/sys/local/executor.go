@@ -61,6 +61,17 @@ func HasTerminal() bool {
 	return isTerminalFile(os.Stdin)
 }
 
+// HasInteractiveTerminal informa si tanto la entrada estándar como la salida estándar
+// son una terminal real (isatty mediante ioctl TCGETS), requisito de attach y open --here.
+func HasInteractiveTerminal() bool {
+	return HasInteractiveTerminalFiles(os.Stdin, os.Stdout)
+}
+
+// HasInteractiveTerminalFiles informa si ambos descriptores son terminales reales.
+func HasInteractiveTerminalFiles(in, out *os.File) bool {
+	return isTerminalFile(in) && isTerminalFile(out)
+}
+
 func isTerminalFile(f *os.File) bool {
 	if f == nil {
 		return false
@@ -441,6 +452,24 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		// corte el git reset si falla un hook.
 		return git.CommitFiles(context.WithoutCancel(ctx), s.Dir, s.Files, s.Message)
 
+	case plan.CheckpointStep:
+		if recordUndo {
+			state.undo = nil
+		}
+		return nil
+
+	case plan.RuntimeInstallStep:
+		return installRuntimeStep(ctx, s)
+
+	case plan.DevcontainerUpStep:
+		return runDevcontainerUpStep(ctx, s)
+
+	case plan.AttachStep:
+		return runAttachStep(s)
+
+	case plan.TerminalLaunchStep:
+		return runTerminalLaunchStep(s)
+
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
 	}
@@ -545,6 +574,8 @@ func stepPath(step plan.Step) string {
 		return s.SocketPath
 	case plan.GitCloneStep:
 		return s.Dir
+	case plan.RuntimeInstallStep:
+		return s.DestDir
 	default:
 		return ""
 	}

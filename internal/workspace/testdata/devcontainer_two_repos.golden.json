@@ -1,0 +1,25 @@
+{
+  "image": "localhost/yoby/experience:dev",
+  "remoteUser": "yoby",
+  "updateRemoteUserUID": true,
+  "workspaceMount": "source=/tmp/yb/workspaces/api-fix/repositories,target=/workspace/repositories,type=bind",
+  "workspaceFolder": "/workspace/repositories/api",
+  "mounts": [
+    "source=/tmp/yb/workspaces/api-fix/inbox,target=/workspace/inbox,type=bind",
+    "source=/tmp/yb/workspaces/api-fix/sandbox,target=/workspace/sandbox,type=bind",
+    "source=/tmp/yb/workspaces/api-fix/state,target=/persistent/state,type=bind",
+    "source=/tmp/yb/user/identities/cliente/agent,target=/run/yoby/agent,type=bind"
+  ],
+  "containerEnv": {
+    "HISTFILE": "/persistent/state/bash_history",
+    "SSH_AUTH_SOCK": "/run/yoby/agent/agent.sock"
+  },
+  "runArgs": [
+    "--hostname",
+    "api-fix",
+    "--label",
+    "yoby.image=sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "--label",
+    "yoby.config=3f521eba9ae08cacf8b4182a193dea008ddd19b89733436178f2ec26d7a2225b"
+  ]
+}

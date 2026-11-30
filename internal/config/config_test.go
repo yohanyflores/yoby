@@ -237,4 +237,57 @@ func TestLoadLocal(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("terminal válida se acepta (kitty y ghostty) y omitida deja vacío", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+			want    TerminalName
+		}{
+			{"omitida", "this_target = \"laptop\"\n", ""},
+			{"kitty", "terminal = \"kitty\"\n", TerminalKitty},
+			{"ghostty", "terminal = \"ghostty\"\n", TerminalGhostty},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "local.toml")
+				if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				cfg, err := LoadLocal(path)
+				if err != nil {
+					t.Fatalf("LoadLocal() falló: %v", err)
+				}
+				if cfg.Terminal != tc.want {
+					t.Errorf("Terminal = %q, esperaba %q", cfg.Terminal, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("terminal desconocida o vacía se rechaza indicando archivo, campo y valores aceptados", func(t *testing.T) {
+		for _, bad := range []string{"alacritty", "", "KITTY", "wezterm"} {
+			path := filepath.Join(t.TempDir(), "local.toml")
+			content := "terminal = \"" + bad + "\"\n"
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			_, err := LoadLocal(path)
+			if err == nil {
+				t.Fatalf("esperaba error para terminal = %q", bad)
+			}
+			var localErr *LocalConfigError
+			if !errors.As(err, &localErr) {
+				t.Fatalf("para %q esperaba *LocalConfigError, obtuvo %T: %v", bad, err, err)
+			}
+			if localErr.Field != "terminal" {
+				t.Errorf("para %q Field = %q, esperaba terminal", bad, localErr.Field)
+			}
+			msg := err.Error()
+			for _, want := range []string{"local.toml", "terminal", "kitty", "ghostty"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("mensaje %q para %q debe mencionar %q", msg, bad, want)
+				}
+			}
+		}
+	})
 }

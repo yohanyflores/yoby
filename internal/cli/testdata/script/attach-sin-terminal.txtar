@@ -1,0 +1,30 @@
+# Escenarios de comandos interactivos sin terminal y con --json (PATH aislado).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+# Escenario: Sin terminal en yoby attach (testscript corre sin TTY en stdin/stdout).
+exitcode 1 yoby attach api-fix
+stderr 'terminal'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Sin terminal en yoby open --here.
+exitcode 1 yoby open api-fix --here
+stderr 'terminal'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Conexión interactiva con --json -> código 2 sin modificar nada.
+exitcode 2 yoby open api-fix --here --json
+stdout '"code":"cli.usage"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+exitcode 2 yoby attach api-fix --json
+stdout '"code":"cli.usage"'
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"

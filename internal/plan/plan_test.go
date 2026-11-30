@@ -67,6 +67,46 @@ func TestStepRoundTripJSON(t *testing.T) {
 		GitCloneStep{URL: "/origen/repo", Dir: "/destino/repo", Env: map[string]string{"SSH_AUTH_SOCK": "/a/agent.sock"}},
 		GitSwitchBranchStep{Dir: "/destino/repo", Branch: "fix-1"},
 		GitCommitStep{Dir: "/a/b", Files: []string{"c.toml"}, Message: "feat: agregar c"},
+		CheckpointStep{Label: "estructura"},
+		RuntimeInstallStep{
+			Name:            "node",
+			URL:             "https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.gz",
+			Checksum:        "sha256:518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778",
+			CacheFile:       "/cache/node.tar.gz",
+			DestDir:         "/root/user/runtime/node-v26.13.1-linux-x64",
+			StripComponents: 1,
+			VerifyCmd:       []string{"/root/user/runtime/node-v26.13.1-linux-x64/bin/node", "--version"},
+			ExpectedVersion: "v26.13.1",
+		},
+		DevcontainerUpStep{
+			NodeBin:         "/root/user/runtime/node/bin/node",
+			CLIScript:       "/root/user/runtime/cli/package/devcontainer.js",
+			WorkspaceFolder: "/root/workspaces/api-fix/.yoby",
+			OverrideConfig:  "/root/workspaces/api-fix/.yoby/devcontainer.json",
+			IDLabels: map[string]string{
+				"yoby.workspace": "api-fix",
+				"yoby.project":   "api",
+				"yoby.owner":     "1000",
+			},
+			Recreate: true,
+		},
+		AttachStep{
+			NodeBin:         "/root/user/runtime/node/bin/node",
+			CLIScript:       "/root/user/runtime/cli/package/devcontainer.js",
+			WorkspaceFolder: "/root/workspaces/api-fix/.yoby",
+			OverrideConfig:  "/root/workspaces/api-fix/.yoby/devcontainer.json",
+			IDLabels: map[string]string{
+				"yoby.workspace": "api-fix",
+				"yoby.project":   "api",
+				"yoby.owner":     "1000",
+			},
+			SessionName: "api-fix",
+		},
+		TerminalLaunchStep{
+			Binary: "/usr/bin/kitty",
+			Args:   []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/usr/local/bin/yoby", "attach", "api-fix"},
+			Env:    map[string]string{"YOBY_WORKSPACE": "api-fix"},
+		},
 	}
 
 	for _, want := range steps {

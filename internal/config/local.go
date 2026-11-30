@@ -12,6 +12,28 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+// TerminalName identifica la terminal gráfica del host declarada en local.toml.
+// Su valor cero ("") indica que el campo fue omitido.
+type TerminalName string
+
+const (
+	TerminalKitty   TerminalName = "kitty"
+	TerminalGhostty TerminalName = "ghostty"
+)
+
+// ParseTerminal convierte un valor textual del campo terminal de local.toml
+// en un TerminalName válido.
+func ParseTerminal(raw string) (TerminalName, error) {
+	switch TerminalName(raw) {
+	case TerminalKitty:
+		return TerminalKitty, nil
+	case TerminalGhostty:
+		return TerminalGhostty, nil
+	default:
+		return "", fmt.Errorf("valor inválido %q para terminal (valores aceptados: \"kitty\", \"ghostty\")", raw)
+	}
+}
+
 // LocalIdentity representa la configuración local de una identidad en local.toml.
 type LocalIdentity struct {
 	Keys []string
@@ -22,11 +44,13 @@ type LocalConfig struct {
 	Path       string
 	Exists     bool
 	ThisTarget string
+	Terminal   TerminalName
 	Identities map[string]LocalIdentity
 }
 
 type rawLocalConfig struct {
 	ThisTarget string                      `toml:"this_target"`
+	Terminal   *string                     `toml:"terminal"`
 	Identities map[string]rawLocalIdentity `toml:"identities"`
 }
 
@@ -133,6 +157,19 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		}
 	}
 
+	var terminalName TerminalName
+	if raw.Terminal != nil {
+		parsed, err := ParseTerminal(*raw.Terminal)
+		if err != nil {
+			return LocalConfig{}, &LocalConfigError{
+				File:    path,
+				Field:   "terminal",
+				Message: fmt.Sprintf("campo terminal: %s", err.Error()),
+			}
+		}
+		terminalName = parsed
+	}
+
 	identities := make(map[string]LocalIdentity, len(raw.Identities))
 	for _, id := range slices.Sorted(maps.Keys(raw.Identities)) {
 		rawID := raw.Identities[id]
@@ -155,6 +192,7 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		Path:       path,
 		Exists:     true,
 		ThisTarget: raw.ThisTarget,
+		Terminal:   terminalName,
 		Identities: identities,
 	}, nil
 }

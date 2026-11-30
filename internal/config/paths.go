@@ -49,6 +49,34 @@ func ResolvePaths(xdgConfigHome, homeDir string) (Paths, error) {
 	}, nil
 }
 
+// DefaultDownloadsCacheDir devuelve la carpeta de caché de descargas de yoby
+// ($XDG_CACHE_HOME/yoby/downloads o ~/.cache/yoby/downloads).
+func DefaultDownloadsCacheDir() (string, error) {
+	xdg := os.Getenv("XDG_CACHE_HOME")
+	if strings.TrimSpace(xdg) != "" {
+		return ResolveDownloadsCacheDir(xdg, "")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo determinar el directorio home: %w", err)
+	}
+	return ResolveDownloadsCacheDir("", home)
+}
+
+// ResolveDownloadsCacheDir calcula la carpeta de caché de descargas a partir de
+// xdgCacheHome y homeDir.
+func ResolveDownloadsCacheDir(xdgCacheHome, homeDir string) (string, error) {
+	base := strings.TrimSpace(xdgCacheHome)
+	if base == "" {
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			return "", fmt.Errorf("no se pudo resolver la caché de descargas: falta XDG_CACHE_HOME y HOME")
+		}
+		base = filepath.Join(home, ".cache")
+	}
+	return filepath.Join(filepath.Clean(base), "yoby", "downloads"), nil
+}
+
 // HasControlChars informa si s contiene bytes UTF-8 inválidos o caracteres de control ASCII.
 func HasControlChars(s string) bool {
 	if !utf8.ValidString(s) {

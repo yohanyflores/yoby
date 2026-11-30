@@ -387,6 +387,56 @@ func TestValidateCatalogLocalToml(t *testing.T) {
 			t.Fatalf("error = %#v, esperaba CategoryCatalogInvalid y catalog.invalid (código 3)", err)
 		}
 	})
+
+	t.Run("terminal válida en local.toml pasa catalog validate", func(t *testing.T) {
+		xdg := setupIsolatedEnv(t)
+		ctx := context.Background()
+
+		if _, err := InitCatalog(ctx, ""); err != nil {
+			t.Fatalf("InitCatalog falló: %v", err)
+		}
+		localFile := filepath.Join(xdg, "yoby", "local.toml")
+		if err := os.WriteFile(localFile, []byte("terminal = \"ghostty\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ValidateCatalog()
+		if err != nil {
+			t.Fatalf("ValidateCatalog falló con terminal válida: %v", err)
+		}
+		if !res.Valid {
+			t.Errorf("ValidateCatalog esperaba Valid=true, obtuvo %+v", res)
+		}
+	})
+
+	t.Run("terminal desconocida o vacía en local.toml devuelve config.local_invalid", func(t *testing.T) {
+		for _, bad := range []string{"alacritty", ""} {
+			xdg := setupIsolatedEnv(t)
+			ctx := context.Background()
+
+			if _, err := InitCatalog(ctx, ""); err != nil {
+				t.Fatalf("InitCatalog falló: %v", err)
+			}
+			localFile := filepath.Join(xdg, "yoby", "local.toml")
+			if err := os.WriteFile(localFile, []byte("terminal = \""+bad+"\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ValidateCatalog()
+			if err == nil {
+				t.Fatalf("esperaba error para terminal = %q", bad)
+			}
+			cmdErr, ok := AsError(err)
+			if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
+				t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+			}
+			for _, want := range []string{"local.toml", "terminal", "kitty", "ghostty"} {
+				if !strings.Contains(cmdErr.Message, want) {
+					t.Errorf("mensaje %q debe mencionar %q", cmdErr.Message, want)
+				}
+			}
+		}
+	})
 }
 
 func TestInitCatalogMissingGitIdentityLeavesTargetUntouched(t *testing.T) {

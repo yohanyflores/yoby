@@ -1,0 +1,78 @@
+# Escenarios de estructura y clonado al abrir:
+# Carpeta del workspace borrada, Contenido existente, Repositorio existente y Repositorio agregado.
+trackws $IT_WS_CLON
+
+exec mkdir -p $WORK/repos/api $WORK/repos/docs
+cp readme-api.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial api'
+
+cp readme-docs.txt $WORK/repos/docs/DOCS.md
+exec git -C $WORK/repos/docs init
+exec git -C $WORK/repos/docs add .
+exec git -C $WORK/repos/docs commit -m 'inicial docs'
+
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_CLON --project $IT_PROJ --branch feat-clon
+
+faketerm kitty $WORK/kitty.log
+
+# Escenario: Carpeta del workspace borrada -> yoby open reconstruye las 7 carpetas, clona y levanta.
+exec rm -rf $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON
+exec yoby open $IT_WS_CLON --json
+stdout '"cloned_repositories":\["api"\]'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/.yoby
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api/README.md
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/inbox
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/sandbox
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/state
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/mise
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/services
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api branch --show-current
+stdout '^feat-clon$'
+
+# Escenario: Contenido existente + Repositorio existente en otra rama con cambios sin commitear.
+cp keep.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/sandbox/keep.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api switch -c otra-rama
+cp dirty.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api/dirty.txt
+
+# Escenario: Repositorio agregado al proyecto (docs no existe todavía).
+cp project-con-docs.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/project.toml
+exec sed -i s|__PROJ__|$IT_PROJ|g $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/project.toml
+exec sed -i s|__WORK__|$WORK|g $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/project.toml
+
+exec yoby open $IT_WS_CLON --json
+stdout '"cloned_repositories":\["docs"\]'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/docs/DOCS.md
+
+# sandbox/ y api/ siguen intactos en otra-rama y con dirty.txt.
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/sandbox/keep.txt keep.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api branch --show-current
+stdout '^otra-rama$'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api/dirty.txt
+
+-- readme-api.txt --
+api
+-- readme-docs.txt --
+docs
+-- keep.txt --
+contenido persistente en sandbox
+-- dirty.txt --
+cambio sin commitear
+-- project-con-docs.toml --
+id = "__PROJ__"
+identities = ["cliente"]
+
+[[repositories]]
+name = "api"
+url = "__WORK__/repos/api"
+
+[[repositories]]
+name = "docs"
+url = "__WORK__/repos/docs"

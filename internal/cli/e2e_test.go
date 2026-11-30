@@ -63,13 +63,15 @@ func TestE2E(t *testing.T) {
 				}
 			}
 
-			pathVal := binDir
-			if hostPath := os.Getenv("PATH"); hostPath != "" {
-				pathVal = binDir + string(os.PathListSeparator) + hostPath
+			isolatedBinDir := filepath.Join(env.WorkDir, "bin")
+			pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{yobyBin: binPath})
+			if err != nil {
+				return err
 			}
 
 			filtered = append(filtered,
 				"PATH="+pathVal,
+				"YOBY_ISOLATED_BIN="+isolatedBinDir,
 				"HOME="+homeDir,
 				"XDG_CONFIG_HOME="+xdgDir,
 				"GIT_CONFIG_GLOBAL="+gitCfgPath,
@@ -81,8 +83,37 @@ func TestE2E(t *testing.T) {
 		},
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
 			"exitcode": cmdExitCode,
+			"faketerm": cmdFakeTerm,
 		},
 	})
+}
+
+func cmdFakeTerm(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("faketerm no admite negación (!)")
+	}
+	if len(args) < 1 || len(args) > 2 {
+		ts.Fatalf("uso: faketerm <kitty|ghostty> [archivo-log]")
+	}
+	name := args[0]
+	if !isGuardedTerminal(name) {
+		ts.Fatalf("faketerm solo acepta kitty o ghostty, recibió %q", name)
+	}
+	binDir := ts.Getenv("YOBY_ISOLATED_BIN")
+	if binDir == "" {
+		ts.Fatalf("YOBY_ISOLATED_BIN no está definido")
+	}
+	logFile := filepath.Join(ts.Getenv("WORK"), name+".log")
+	if len(args) == 2 {
+		logFile = args[1]
+	}
+	dst := filepath.Join(binDir, name)
+	if err := os.WriteFile(dst, []byte(fakeTerminalScript(name, logFile)), 0o755); err != nil {
+		ts.Fatalf("escribir %s: %v", dst, err)
+	}
+	if err := assertIsolatedTerminalPath(ts.Getenv("PATH"), binDir); err != nil {
+		ts.Fatalf("guarda de PATH aislado: %v", err)
+	}
 }
 
 func cmdExitCode(ts *testscript.TestScript, neg bool, args []string) {

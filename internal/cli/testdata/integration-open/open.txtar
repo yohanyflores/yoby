@@ -1,0 +1,94 @@
+# Integración principal de yoby open con Docker real (PATH aislado + kitty falso).
+trackws $IT_WS_OPEN
+
+# Preparar repositorio git local y llave SSH sin passphrase para la identidad cliente.
+exec mkdir -p $WORK/repos/api
+exec git -C $WORK/repos/api init
+cp api-readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api add README.md
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_OPEN --project $IT_PROJ
+
+# Poner un kitty falso y un devcontainer trampa en el PATH aislado.
+faketerm kitty $WORK/kitty.log
+poisondevcontainer $WORK/devcontainer-poisoned
+
+# Escenario: Imagen ausente -> experience.image_missing sugiriendo experience/build.sh.
+hideexperience
+exitcode 1 yoby open $IT_WS_OPEN --json
+stdout '"code":"experience.image_missing"'
+stdout 'experience/build.sh'
+
+# Escenario: Construir y abrir + Primera apertura en la máquina + CLI de devcontainer en el PATH.
+restoreexperience
+exec yoby open $IT_WS_OPEN --json
+stdout "workspace":"$IT_WS_OPEN"
+stdout '"runtime_installed":true'
+stdout '"state":"created"'
+stdout '"terminal":"kitty"'
+! exists $WORK/devcontainer-poisoned
+savecid $IT_WS_OPEN cid1.txt
+
+# Comprobar que la terminal falsa recibió clase, título, YOBY_WORKSPACE y attach.
+waitfile kitty.log
+grep YOBY_WORKSPACE=$IT_WS_OPEN kitty.log
+grep 'ARG=--class' kitty.log
+grep ARG=dev\.yoby\.ws-$IT_WS_OPEN kitty.log
+grep 'ARG=--title' kitty.log
+grep 'ARG=yoby · ' kitty.log
+grep ARG=yoby.*$IT_WS_OPEN kitty.log
+grep 'ARG=attach' kitty.log
+grep ARG=$IT_WS_OPEN kitty.log
+
+# Escenario: Un contenedor por workspace (segunda apertura reutiliza y no toca el catálogo).
+exec yoby open $IT_WS_OPEN --json
+stdout '"runtime_installed":false'
+stdout '"state":"running"'
+checkcid $IT_WS_OPEN cid1.txt
+exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
+! stdout .
+
+# Escenario: Montajes exactos y SSH_AUTH_SOCK.
+checkmounts $IT_WS_OPEN
+dexec $IT_WS_OPEN sh -c 'test "$SSH_AUTH_SOCK" = "/run/yoby/agent/agent.sock"'
+
+# Escenario: Política de reinicio.
+checkrestart $IT_WS_OPEN
+
+# Escenario: Archivo creado dentro del contenedor pertenece al usuario del target.
+dexec $IT_WS_OPEN sh -c 'echo hola > /workspace/sandbox/creado.txt'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_OPEN/sandbox/creado.txt
+exec stat -c '%u' $YOBY_TEST_ROOT/workspaces/$IT_WS_OPEN/sandbox/creado.txt
+stdout $YOBY_HOST_UID
+
+# Escenario: Padre dentro del home pertenece al usuario del contenedor.
+dexec $IT_WS_OPEN sh -c 'test -d "$HOME/.local/share" && test "$(stat -c %U "$HOME/.local/share")" = "yoby"'
+
+# Escenario: Herramientas disponibles, Shell del usuario, HISTSIZE/HISTFILESIZE (I6) y Configuración válida.
+dexec $IT_WS_OPEN git --version
+dexec $IT_WS_OPEN ssh -V
+dexec $IT_WS_OPEN zellij --version
+dexec $IT_WS_OPEN sh -c 'getent passwd yoby | grep -q ":/bin/bash$"'
+dexec $IT_WS_OPEN sh -c 'grep -q "^default_shell \"bash\"" /etc/yoby/zellij/config.kdl'
+checkhistsize $IT_WS_OPEN 100000 100000
+dexec $IT_WS_OPEN zellij setup --check
+stdout 'Well defined\.'
+
+# Escenario: Directorio inicial con devcontainer exec pwd.
+dcexec $IT_WS_OPEN $IT_PROJ pwd
+stdout '^/workspace/repositories/api$'
+
+# Escenario: Contenedor detenido (open lo arranca de nuevo sin crear otro).
+stopws $IT_WS_OPEN
+exec yoby open $IT_WS_OPEN --json
+stdout '"state":"started"'
+checkcid $IT_WS_OPEN cid1.txt
+
+-- api-readme.txt --
+hola desde api

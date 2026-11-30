@@ -316,6 +316,75 @@ func TestIsTerminalRejectsDevNull(t *testing.T) {
 	if isTerminalFile(devNull) {
 		t.Fatal("/dev/null no debe detectarse como terminal (aunque tenga os.ModeCharDevice)")
 	}
+	if HasInteractiveTerminalFiles(devNull, devNull) {
+		t.Fatal("/dev/null no debe contar como terminal interactiva")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = r.Close()
+		_ = w.Close()
+	}()
+
+	if isTerminalFile(r) || isTerminalFile(w) {
+		t.Fatal("una tubería no debe detectarse como terminal")
+	}
+	if HasInteractiveTerminalFiles(r, w) {
+		t.Fatal("una tubería no debe contar como terminal interactiva")
+	}
+}
+
+func TestExecutorCheckpointPreservesPriorStepsAndRunsAlwaysBeforeUndo(t *testing.T) {
+	setupIsolatedGit(t)
+	ctx := context.Background()
+	base := t.TempDir()
+
+	keepDir := filepath.Join(base, "estructura")
+	keepFile := filepath.Join(keepDir, "ok.txt")
+	afterDir := filepath.Join(base, "clon-parcial")
+	afterFile := filepath.Join(afterDir, "tmp.txt")
+	gitMetaDir := filepath.Join(afterDir, ".git")
+
+	var p plan.Plan
+	p.Add(
+		plan.MkdirStep{Path: keepDir, Perm: 0o755},
+		plan.WriteFileStep{Path: keepFile, Content: "conservar\n", Perm: 0o644},
+		plan.CheckpointStep{Label: "estructura"},
+		plan.MkdirStep{Path: afterDir, Perm: 0o755},
+		plan.WriteFileStep{Path: afterFile, Content: "deshacer\n", Perm: 0o644},
+		// GitInitStep crea .git sin registrarlo en undo: si AlwaysSteps no corriera
+		// antes de deshacer, os.Remove(afterDir) fallaría con ENOTEMPTY.
+		plan.GitInitStep{Dir: afterDir},
+		// Paso que falla después del punto de control.
+		plan.WriteFileStep{Path: filepath.Join(base, "no-existe", "fallo.txt"), Content: "boom"},
+	)
+	p.AddAlways(
+		plan.RemoveStep{Path: gitMetaDir, Recursive: true},
+	)
+
+	err := NewExecutor().Apply(ctx, p)
+	if err == nil {
+		t.Fatal("esperaba error tras el punto de control")
+	}
+	var rbErr *RollbackError
+	if errors.As(err, &rbErr) {
+		t.Fatalf("no debía fallar el rollback (AlwaysSteps corren antes de deshacer): %v", err)
+	}
+
+	// Lo anterior al punto de control se conserva intacto.
+	data, readErr := os.ReadFile(keepFile)
+	if readErr != nil || string(data) != "conservar\n" {
+		t.Errorf("lo anterior al punto de control debió conservarse: data=%q err=%v", string(data), readErr)
+	}
+	// Lo posterior al punto de control se deshizo por completo.
+	for _, gone := range []string{gitMetaDir, afterFile, afterDir} {
+		if _, statErr := os.Lstat(gone); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("%s debió deshacerse tras el fallo posterior al punto de control (stat=%v)", gone, statErr)
+		}
+	}
 }
 
 func TestExecutorAlwaysFailureAfterSuccessReturnsCleanupError(t *testing.T) {
