@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 
@@ -37,14 +36,13 @@ type OpenContainerResult struct {
 
 // OpenResult describe el resultado exitoso de `yoby open`.
 type OpenResult struct {
-	Workspace        string              `json:"workspace"`
-	Target           string              `json:"target"`
-	Container        OpenContainerResult `json:"container"`
-	ClonedRepos      []string            `json:"cloned_repositories"`
-	RuntimeInstalled bool                `json:"runtime_installed"`
-	Terminal         string              `json:"terminal,omitempty"`
-	Warnings         []string            `json:"warnings"`
-	here             bool
+	Workspace   string              `json:"workspace"`
+	Target      string              `json:"target"`
+	Container   OpenContainerResult `json:"container"`
+	ClonedRepos []string            `json:"cloned_repositories"`
+	Terminal    string              `json:"terminal,omitempty"`
+	Warnings    []string            `json:"warnings"`
+	here        bool
 }
 
 // Text devuelve la representación legible para personas del resultado de `yoby open`.
@@ -70,9 +68,6 @@ func (r OpenResult) Text() string {
 			shortID = shortID[:12]
 		}
 		fmt.Fprintf(&b, "\nContenedor: %s (%s)", shortID, stateDesc)
-	}
-	if r.RuntimeInstalled {
-		fmt.Fprintf(&b, "\nRuntime instalado en el target")
 	}
 	if len(r.ClonedRepos) > 0 {
 		fmt.Fprintf(&b, "\nRepositorios clonados: %s", strings.Join(r.ClonedRepos, ", "))
@@ -104,15 +99,15 @@ type openDeps struct {
 	hasInteractiveTTY    func() bool
 	detectTerminals      func() local.InstalledTerminals
 	dockerCheck          func(ctx context.Context) error
+	dockerCheckCompose   func(ctx context.Context) error
 	dockerInspectImage   func(ctx context.Context, imageRef string) (string, error)
+	dockerImageLabels    func(ctx context.Context, imageRef string) (map[string]string, error)
 	dockerFindContainers func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	agentIsAlive         func(ctx context.Context, socketPath string) bool
 	executable           func() (string, error)
-	runtimeSpec          target.RuntimeSpec
-	arch                 string
 	ownerUID             int
+	ownerGID             int
 	imageRef             string
-	downloadsCacheDir    func() (string, error)
 }
 
 func defaultOpenDeps() openDeps {
@@ -123,15 +118,15 @@ func defaultOpenDeps() openDeps {
 		hasInteractiveTTY:    local.HasInteractiveTerminal,
 		detectTerminals:      local.DetectTerminals,
 		dockerCheck:          local.DockerCheckAvailable,
+		dockerCheckCompose:   local.DockerCheckCompose,
 		dockerInspectImage:   local.DockerInspectImageID,
+		dockerImageLabels:    local.DockerImageLabels,
 		dockerFindContainers: local.DockerFindContainersByLabels,
 		agentIsAlive:         local.AgentIsAlive,
 		executable:           os.Executable,
-		runtimeSpec:          target.DefaultRuntimeSpec(),
-		arch:                 runtime.GOARCH,
 		ownerUID:             os.Getuid(),
+		ownerGID:             os.Getgid(),
 		imageRef:             experience.DefaultImageRef,
-		downloadsCacheDir:    config.DefaultDownloadsCacheDir,
 	}
 }
 
@@ -277,36 +272,38 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
-	// 9. Imagen de experiencia existe localmente (nunca hace pull).
+	// 9. El plugin de compose responde.
+	if err := deps.dockerCheckCompose(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return OpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable",
+			fmt.Sprintf("el plugin de compose de Docker no está disponible: %v", err), err)
+	}
+
+	// 10. Imagen de experiencia existe localmente (nunca hace pull).
 	imageRef := deps.imageRef
 	if imageRef == "" {
 		imageRef = experience.DefaultImageRef
 	}
 	imageID, err := deps.dockerInspectImage(ctx, imageRef)
 	if err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		if errors.Is(err, local.ErrDockerImageMissing) {
-			return OpenResult{}, WrapError(CategoryGeneral, "experience.image_missing",
-				fmt.Sprintf("no existe la imagen de experiencia %s en Docker; constrúyela con `experience/build.sh`", imageRef), err)
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return OpenResult{}, mapImageError(err, imageRef)
 	}
 
-	// 10. Arquitectura del runtime (comprobación pura antes de modificar nada).
-	rtPaths, nodeArt, err := target.ResolveRuntimePaths(resolvedTarget.RootDir, deps.arch, deps.runtimeSpec)
+	// 11. La imagen cumple el contrato que espera esta versión de yoby.
+	imageLabels, err := deps.dockerImageLabels(ctx, imageRef)
 	if err != nil {
-		var archErr *target.UnsupportedArchError
-		if errors.As(err, &archErr) {
-			return OpenResult{}, WrapError(CategoryGeneral, "runtime.unsupported_arch", err.Error(), err)
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, "runtime.error", err.Error(), err)
+		return OpenResult{}, mapImageError(err, imageRef)
 	}
-
-	cacheDir, err := deps.downloadsCacheDir()
-	if err != nil {
-		return OpenResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	if got := imageLabels[experience.ContractLabel]; got != experience.ContractVersion {
+		declared := "no declara la versión del contrato"
+		if got != "" {
+			declared = fmt.Sprintf("declara la versión %q del contrato", got)
+		}
+		return OpenResult{}, NewError(CategoryGeneral, "experience.image_incompatible",
+			fmt.Sprintf("la imagen de experiencia %s %s y esta versión de yoby espera la %q; reconstrúyela con `experience/build.sh`",
+				imageRef, declared, experience.ContractVersion))
 	}
 
 	// Tomar el lock exclusivo no bloqueante del workspace en el host antes de modificar nada.
@@ -324,37 +321,37 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 	defer releaseLock()
 
-	// Observar contenedor actual (antes de aplicar) y estado del runtime.
+	// 12. Contenedores del workspace: el de su proyecto de compose y los del motor anterior.
+	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
 	idLabels := workspace.ContainerIDLabels(wsID, proj.ID(), deps.ownerUID)
 	beforeContainers, err := deps.dockerFindContainers(ctx, idLabels)
 	if err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return OpenResult{}, mapContainerLookupError(err)
 	}
-	existing := pickWorkspaceContainer(beforeContainers)
-
-	rtState := target.ObserveRuntime(rtPaths)
-	runtimeSteps, runtimeWillInstall := target.PlanRuntimeInstall(rtPaths, rtState, deps.runtimeSpec, nodeArt, cacheDir)
+	current, legacy := workspace.ClassifyContainers(toWorkspaceContainers(beforeContainers), project)
+	if len(legacy) > 0 && !opts.Recreate {
+		return OpenResult{}, NewError(CategoryGeneral, "workspace.legacy_container",
+			fmt.Sprintf("%s tiene un contenedor creado por una versión anterior de yoby (%s); ejecuta `yoby open %s --recreate` para reemplazarlo",
+				wsID, shortContainerID(legacy[0].ID), wsID))
+	}
+	existing := pickCurrentContainer(current)
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 
-	planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
+	planRes, err := workspace.PlanOpenCompose(workspace.ComposeOpenPlanInput{
 		Workspace:    ws,
 		Project:      proj,
 		Target:       resolvedTarget,
 		Observation:  obs,
-		RuntimePaths: rtPaths,
-		RuntimeSteps: runtimeSteps,
 		OwnerUID:     deps.ownerUID,
+		OwnerGID:     deps.ownerGID,
 		ImageRef:     imageRef,
-		ImageID:      imageID,
 		AgentAlive:   agentAlive,
 		IdentityKeys: expandedKeys,
 		SSHConfigDir: sshConfigDir,
 		HomeDir:      homeDir,
 		Recreate:     opts.Recreate,
+		Legacy:       legacy,
 	})
 	if err != nil {
 		switch {
@@ -362,55 +359,60 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
 		case errors.Is(err, identity.ErrSocketPathTooLong):
 			return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+		case errors.Is(err, workspace.ErrLegacyContainer):
+			return OpenResult{}, WrapError(CategoryGeneral, "workspace.legacy_container", err.Error(), err)
 		default:
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
 	}
 
 	warnings := []string{}
-	// Aviso de contenedor desactualizado comparando SOLO etiquetas yoby.image y yoby.config
-	// (nunca container.Image, que cambia cuando updateRemoteUserUID deriva una imagen).
-	if !opts.Recreate && existing != nil {
-		if existing.Labels[workspace.LabelImage] != imageID || existing.Labels[workspace.LabelConfig] != planRes.ConfigHash {
-			warnings = append(warnings, fmt.Sprintf(
-				"el contenedor de %s está desactualizado respecto a la imagen o configuración actual; ejecuta `yoby open %s --recreate` para recrearlo",
-				wsID, wsID,
-			))
-		}
+	// Aviso de contenedor desactualizado: otra imagen de experiencia u otra
+	// configuración generada (ADR-0013).
+	if !opts.Recreate && existing != nil && workspace.IsStale(*existing, imageID, planRes.ConfigHash) {
+		warnings = append(warnings, fmt.Sprintf(
+			"el contenedor de %s está desactualizado respecto a la imagen o configuración actual; ejecuta `yoby open %s --recreate` para recrearlo",
+			wsID, wsID,
+		))
 	}
 
 	// Mensajes breves por fase en la salida de error estándar (si se configuró).
 	if opts.Progress != nil {
-		if runtimeWillInstall {
-			_, _ = fmt.Fprintln(opts.Progress, "Instalando runtime en el target...")
-		}
 		if len(planRes.ClonedRepos) > 0 {
 			_, _ = fmt.Fprintln(opts.Progress, "Clonando repositorios faltantes...")
+		}
+		if len(legacy) > 0 {
+			_, _ = fmt.Fprintln(opts.Progress, "Reemplazando el contenedor de la versión anterior...")
 		}
 		_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
 	}
 
 	// Aplicar plan del target.
 	if err := deps.targetApplier.Apply(ctx, planRes.Plan); err != nil {
+		var warnErr *local.WarningsError
 		var cleanErr *local.CleanupError
-		if errors.As(err, &cleanErr) {
+		switch {
+		case errors.As(err, &warnErr):
+			warnings = append(warnings, warnErr.Warnings...)
+		case errors.As(err, &cleanErr):
+			warnings = append(warnings, cleanErr.Warnings...)
 			warnings = append(warnings, cleanErr.Error())
-		} else {
+		default:
 			return OpenResult{}, mapTargetApplyError(err)
 		}
 	}
 
-	// Determinar ID y estado final del contenedor.
-	afterContainers, findErr := deps.dockerFindContainers(ctx, idLabels)
-	finalContainer := existing
-	if findErr == nil {
-		if picked := pickWorkspaceContainer(afterContainers); picked != nil {
-			finalContainer = picked
-		}
+	// Volver a observar y quedarse con el contenedor listo del proyecto: después
+	// de --recreate es el nuevo. Sin él, no se usa ningún otro ni un ID vacío.
+	afterContainers, err := deps.dockerFindContainers(ctx, idLabels)
+	if err != nil {
+		return OpenResult{}, WrapError(CategoryGeneral, "docker.error",
+			fmt.Sprintf("no se pudo observar el contenedor de %s después de levantarlo: %v", wsID, err), err)
 	}
-	containerID := ""
-	if finalContainer != nil {
-		containerID = finalContainer.ID
+	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(afterContainers), project)
+	if !ok {
+		return OpenResult{}, NewError(CategoryGeneral, "docker.error",
+			fmt.Sprintf("el contenedor de %s no quedó en marcha y listo después de levantarlo", wsID))
 	}
 	containerState := "created"
 	if !opts.Recreate && existing != nil {
@@ -430,18 +432,17 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if opts.Here {
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
-		hostPlan := workspace.PlanAttach(wsID, proj.ID(), wsDir, rtPaths, deps.ownerUID)
+		hostPlan := workspace.PlanAttachExec(ready.ID, wsID, proj)
 		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
 		}
 		return OpenResult{
-			Workspace:        wsID.String(),
-			Target:           ws.Target().String(),
-			Container:        OpenContainerResult{ID: containerID, State: containerState},
-			ClonedRepos:      clonedNames,
-			RuntimeInstalled: runtimeWillInstall,
-			Warnings:         warnings,
-			here:             true,
+			Workspace:   wsID.String(),
+			Target:      ws.Target().String(),
+			Container:   OpenContainerResult{ID: ready.ID, State: containerState},
+			ClonedRepos: clonedNames,
+			Warnings:    warnings,
+			here:        true,
 		}, nil
 	}
 
@@ -456,13 +457,12 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 
 	return OpenResult{
-		Workspace:        wsID.String(),
-		Target:           ws.Target().String(),
-		Container:        OpenContainerResult{ID: containerID, State: containerState},
-		ClonedRepos:      clonedNames,
-		RuntimeInstalled: runtimeWillInstall,
-		Terminal:         string(termChoice.Name),
-		Warnings:         warnings,
+		Workspace:   wsID.String(),
+		Target:      ws.Target().String(),
+		Container:   OpenContainerResult{ID: ready.ID, State: containerState},
+		ClonedRepos: clonedNames,
+		Terminal:    string(termChoice.Name),
+		Warnings:    warnings,
 	}, nil
 }
 
@@ -522,7 +522,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
-	// 6. Contenedor en marcha.
+	// 6. Contenedor del proyecto en marcha y listo (no uno que todavía ajusta su usuario).
 	idLabels := workspace.ContainerIDLabels(wsID, proj.ID(), deps.ownerUID)
 	containers, err := deps.dockerFindContainers(ctx, idLabels)
 	if err != nil {
@@ -531,26 +531,13 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		}
 		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
-	running := pickRunningContainer(containers)
-	if running == nil {
+	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), workspace.ComposeProjectName(deps.ownerUID, wsID))
+	if !ok {
 		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
-			fmt.Sprintf("el contenedor de %s no está en marcha; ejecuta `yoby open %s` primero", wsID, wsID))
+			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby open %s` primero", wsID, wsID))
 	}
 
-	// 7. Configuración generada y runtime presentes (si falta cualquiera, workspace.not_running).
-	wsDir := resolvedTarget.WorkspaceDir(wsID)
-	cfgPath := workspace.DevcontainerConfigPath(wsDir)
-	if info, statErr := os.Stat(cfgPath); statErr != nil || info.IsDir() {
-		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
-			fmt.Sprintf("falta la configuración generada de %s (%s); ejecuta `yoby open %s` primero", wsID, cfgPath, wsID))
-	}
-	rtPaths, _, err := target.ResolveRuntimePaths(resolvedTarget.RootDir, deps.arch, deps.runtimeSpec)
-	if err != nil || !target.ObserveRuntime(rtPaths).Installed() {
-		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
-			fmt.Sprintf("falta el runtime del target para %s; ejecuta `yoby open %s` primero", wsID, wsID))
-	}
-
-	hostPlan := workspace.PlanAttach(wsID, proj.ID(), wsDir, rtPaths, deps.ownerUID)
+	hostPlan := workspace.PlanAttachExec(ready.ID, wsID, proj)
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
 	}
@@ -558,39 +545,65 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 }
 
 func mapTargetApplyError(err error) error {
-	var sumErr *local.ChecksumError
-	if errors.As(err, &sumErr) {
-		return WrapError(CategoryGeneral, "runtime.checksum_mismatch", sumErr.Error(), err)
-	}
-	var dlErr *local.DownloadError
-	if errors.As(err, &dlErr) {
-		return WrapError(CategoryGeneral, "runtime.download_failed", dlErr.Error(), err)
-	}
 	if errors.Is(err, local.ErrPassphraseRequired) {
 		return WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
 	}
 	return WrapError(CategoryGeneral, "workspace.open_failed", formatWorkspaceApplyError(err), err)
 }
 
-func pickWorkspaceContainer(containers []local.ContainerInfo) *local.ContainerInfo {
-	if len(containers) == 0 {
-		return nil
+func mapImageError(err error, imageRef string) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
 	}
-	if running := pickRunningContainer(containers); running != nil {
-		return running
+	if errors.Is(err, local.ErrDockerImageMissing) {
+		return WrapError(CategoryGeneral, "experience.image_missing",
+			fmt.Sprintf("no existe la imagen de experiencia %s en Docker; constrúyela con `experience/build.sh`", imageRef), err)
 	}
-	c := containers[0]
-	return &c
+	return WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 }
 
-func pickRunningContainer(containers []local.ContainerInfo) *local.ContainerInfo {
+func mapContainerLookupError(err error) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+	}
+	return WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+}
+
+// toWorkspaceContainers convierte lo observado en Docker al tipo del núcleo.
+func toWorkspaceContainers(infos []local.ContainerInfo) []workspace.Container {
+	out := make([]workspace.Container, 0, len(infos))
+	for _, c := range infos {
+		out = append(out, workspace.Container{
+			ID:       c.ID,
+			ImageID:  c.ImageID,
+			ImageRef: c.ImageRef,
+			Labels:   c.Labels,
+			Running:  c.Running,
+			Health:   c.Health,
+		})
+	}
+	return out
+}
+
+// pickCurrentContainer elige, entre los contenedores del proyecto, uno en
+// marcha o, si no hay, el primero.
+func pickCurrentContainer(containers []workspace.Container) *workspace.Container {
 	for i := range containers {
 		if containers[i].Running {
-			c := containers[i]
-			return &c
+			return &containers[i]
 		}
 	}
+	if len(containers) > 0 {
+		return &containers[0]
+	}
 	return nil
+}
+
+func shortContainerID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 func workspaceLockPath(targetID, wsID string, uid int) (lockPath string, fallbackBaseDir string) {

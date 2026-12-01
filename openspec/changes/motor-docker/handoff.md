@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** grupo 5 terminado (5.1, 5.2 y 5.3, con sus tests). Grupos 1 a 3 commiteados (`05ae6fa`, `f089e2d`, `87985b0`). Los grupos 4 (`internal/plan`, `internal/sys/local`) y 5 (`internal/workspace`) están sin commitear en `main`; los commitea el usuario. Revisión de los grupos 3 y 4 pedida a Codex (prompt entregado al usuario).
+- **Tarea:** grupo 6 terminado (6.1 y 6.2, con sus tests). Grupos 1 a 5 commiteados (`05ae6fa`, `f089e2d`, `87985b0`, `6c025a0` con los grupos 4 y 5). El grupo 6 está sin commitear en `main`; lo commitea el usuario. La revisión de los grupos 3 y 4 sigue pendiente (todavía no hay sección de revisión).
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-01.
-- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. Los tres archivos de referencia de `compose.json` pasan por `docker compose config` (compose 5.8).
+- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. **`TestIntegrationOpen` (`YOBY_INTEGRATION=1`) queda roto hasta la 8.1**: todavía espera `runtime_installed` y el motor de H2b.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high).
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01; antes era claude-code/opus-5.5, que pasó a implementar).
 
 ## Próximo paso
-Esperar el commit de los grupos 4 y 5. Después, tarea 6.1: `yoby open` en `internal/commands/open.go` con `PlanOpenCompose`, las comprobaciones nuevas (`docker.compose_unavailable`, `experience.image_incompatible`, `workspace.legacy_container`) y la nueva observación posterior con `ReadyContainer`. Si llegó la revisión de los grupos 3 y 4 con hallazgos [P1] o [P2], atenderlos antes.
+Esperar el commit del grupo 6. Después, tarea 7.1: borrar `internal/sys/devcontainer`, `internal/sys/download`, `internal/target/runtime.go`, `internal/sys/local/runtime.go` y sus tests, los pasos y la generación de `devcontainer.json` de H2b, y renombrar los provisionales (`ContainerAttachStep`→`AttachStep`, `PlanOpenCompose`→`PlanOpen`, `PlanAttachExec`→`PlanAttach`; ver Decisiones menores). Si llegó la revisión de los grupos 3 y 4 con [P1] o [P2], atenderla antes.
 
 ## Revisión de la planificación
 **Resultado: requiere cambios.** En esta lista, `design.md`, `proposal.md`, `tasks.md` y `specs/` se refieren a `openspec/changes/motor-docker/`.
@@ -99,6 +99,9 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 - **`workspace.Container`** es el contenedor observado en el núcleo (ID, ImageID, ImageRef, Labels, Running, Health), para no importar `internal/sys/docker`; `commands` convierte desde `local.ContainerInfo` en la 6.1.
 - **`PlanOpenCompose` devuelve `ErrLegacyContainer`** si recibe contenedores del motor anterior sin `Recreate` (defensa; `commands` ya da `workspace.legacy_container` antes). Con varios, quita primero todos los contenedores y después cada referencia `vsc-…` una sola vez.
 - **`compose.json`:** el servicio `workspace` lleva las cinco montajes de H2b en el mismo orden, `YOBY_UID`/`YOBY_GID` del usuario del target (`OwnerGID` es entrada nueva) y el *healthcheck* decidido por el usuario. El hash se calcula sobre el JSON compacto sin `yoby.config` y cambia con el UID o el GID; no recibe el ID de la imagen. Archivos de referencia: `internal/workspace/testdata/compose_*.golden.json`, regenerables con `YOBY_UPDATE_GOLDEN=1`.
+- **`yoby open` (6.1):** orden de comprobaciones de H2b, más compose después de Docker, contrato después de la imagen (lee las etiquetas con `docker image inspect`, por eso imagen ausente da `experience.image_missing` antes de leerlo), y `workspace.legacy_container` después de tomar el lock y observar los contenedores (no modifica nada). `OpenResult` pierde `runtime_installed`. `openDeps` pierde `runtimeSpec`, `arch` y `downloadsCacheDir`, y suma `dockerCheckCompose`, `dockerImageLabels` y `ownerGID`. El estado `created`/`started`/`running` se calcula con el contenedor del proyecto observado antes de aplicar; el ID, con el contenedor listo observado después.
+- **`yoby attach` (6.2):** "listo" = del proyecto, en marcha y `healthy`; un contenedor sin *healthcheck* o solo del motor anterior también da `workspace.not_running`, con el mismo mensaje.
+- **Desde el grupo 6, `commands` ya no usa el runtime ni `devcontainer`**: el código viejo queda muerto hasta la 7.1.
 
 ## Descartado
 - Watcher de señales y tab de control fuera del cambio. Versión mínima de compose pendiente de tarea 1.2; el plan actual deja fallar `up` en versiones antiguas.

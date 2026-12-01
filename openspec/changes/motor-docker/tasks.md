@@ -53,9 +53,9 @@
 
 ## 6. Comandos
 
-- [ ] 6.1 `yoby open` con el motor nuevo: el plugin de compose después de Docker y antes de la imagen (`docker.compose_unavailable`); el contrato de la imagen después de la imagen (`experience.image_incompatible`); `workspace.legacy_container` al final de las comprobaciones (sin `--recreate`); el aviso de desactualizado sin `yoby.image`; después de aplicar el plan del target, volver a observar y usar el contenedor listo para el resultado y, con `--here`, para el plan del host (`docker.error` si no lo hay); y el resultado sin runtime. Verificar con aplicadores y observaciones de prueba los escenarios "Docker sin el plugin de compose", "Imagen de una versión anterior" (sin borrar el contenedor anterior), "Contenedor anterior sin --recreate", "Contenedor anterior detenido", "Recrear y conectarse" (el `AttachStep` lleva el ID nuevo) y "Resultado en JSON", y que las comprobaciones de H2b siguen en su orden.
-- [ ] 6.2 `yoby attach` con el `AttachStep` nuevo, el contenedor listo y sin exigir runtime ni `.yoby/devcontainer.json`; verificar "Contenedor detenido" y "Contenedor arrancando" (`workspace.not_running`, sin ejecutar nada) y que el plan tiene un solo `AttachStep` con el contenedor elegido.
-- [ ] Tests: internal/commands/open_test.go
+- [x] 6.1 `yoby open` con el motor nuevo: el plugin de compose después de Docker y antes de la imagen (`docker.compose_unavailable`); el contrato de la imagen después de la imagen (`experience.image_incompatible`); `workspace.legacy_container` al final de las comprobaciones (sin `--recreate`); el aviso de desactualizado sin `yoby.image`; después de aplicar el plan del target, volver a observar y usar el contenedor listo para el resultado y, con `--here`, para el plan del host (`docker.error` si no lo hay); y el resultado sin runtime. Verificar con aplicadores y observaciones de prueba los escenarios "Docker sin el plugin de compose", "Imagen de una versión anterior" (sin borrar el contenedor anterior), "Contenedor anterior sin --recreate", "Contenedor anterior detenido", "Recrear y conectarse" (el `AttachStep` lleva el ID nuevo) y "Resultado en JSON", y que las comprobaciones de H2b siguen en su orden.
+- [x] 6.2 `yoby attach` con el `AttachStep` nuevo, el contenedor listo y sin exigir runtime ni `.yoby/devcontainer.json`; verificar "Contenedor detenido" y "Contenedor arrancando" (`workspace.not_running`, sin ejecutar nada) y que el plan tiene un solo `AttachStep` con el contenedor elegido.
+- [x] Tests: internal/commands/open_test.go
 
 ## 7. Quitar el motor anterior
 
