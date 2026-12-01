@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** grupo 2 terminado (2.1 y 2.2, con sus tests). Grupo 1 commiteado por el usuario (`05ae6fa`). El grupo 2 está sin commitear en `main`; lo commitea el usuario.
+- **Tarea:** grupo 3 terminado (3.1, 3.2 y 3.3, con sus tests). Grupos 1 y 2 commiteados por el usuario (`05ae6fa`, `f089e2d`). El grupo 3 está sin commitear en `main`; lo commitea el usuario.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-01.
-- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. `YOBY_INTEGRATION=1 go test -count=1 -run TestIntegrationExperienceUID ./internal/cli/` pasa, sin dejar contenedores ni imágenes, y falla si se reintroduce la agrupación mala de `find` (probado). La suite de integración de H2b (`TestIntegrationOpen`) no se corrió: se actualiza en la 8.1.
+- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. `YOBY_INTEGRATION=1 go test -count=1 -run TestIntegrationDockerAdapter ./internal/sys/docker/` pasa (ahora también comprueba `ImageRef`, `Health`, `ImageLabels` y `CheckCompose` contra Docker real).
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high).
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01; antes era claude-code/opus-5.5, que pasó a implementar).
 
 ## Próximo paso
-Esperar a que el usuario commitee el grupo 2. Después, tarea 3.1: en `internal/sys/docker`, comprobar el plugin de compose y `compose up` con un `docker` falso en un `PATH` temporal (argumentos y entorno sin `COMPOSE_*`).
+Esperar a que el usuario commitee el grupo 3. Después, tarea 4.1: sumar a `internal/plan` `ComposeUpStep`, `ContainerRemoveStep`, `ImageRemoveStep` y el `AttachStep` de `docker exec`, junto a los de H2b, con su test de ida y vuelta.
 
 ## Revisión de la planificación
 **Resultado: requiere cambios.** En esta lista, `design.md`, `proposal.md`, `tasks.md` y `specs/` se refieren a `openspec/changes/motor-docker/`.
@@ -88,6 +88,7 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 - **Imagen de H2b respaldada** como `localhost/yoby/experience:h2b` antes de reconstruir `:dev` (2.1), porque con el almacén de containerd una referencia retagueada sin contenedores desaparece. Para la 9.4: `docker tag localhost/yoby/experience:h2b localhost/yoby/experience:dev` antes del primer paso, y `experience/build.sh` cuando lo pida. Borrar `:h2b` después de la 9.4.
 - **El test 2.2 construye su propia referencia** (`localhost/yoby/experience-it:<ejecución>`) y no toca `:dev`. Suma un cuarto caso, sin variables, que cubre "`docker run` sin las variables no ajusta nada" de la 2.1. Si el host no es 1000:1000, cambia el dueño de las carpetas montadas con un contenedor (y lo devuelve al final), para que siempre tengan los IDs anteriores de la imagen.
 - **El *entrypoint* rechaza `YOBY_UID`/`YOBY_GID` no numéricos** (sale con código 1, y `compose up --wait` fallará) y escapa los metacaracteres de glob de los puntos de montaje antes de pasarlos a `find -path`.
+- **API nueva de `internal/sys/docker`** (para los grupos 4 a 6): `CheckCompose` (`ErrComposeUnavailable`), `ComposeUpOptions`/`ComposeUpArgs`/`ComposeUp`, `RemoveContainer` (`rm -f`, porque el contenedor anterior puede estar en marcha), `RemoveImageRef` (`ErrImageInUse` si el mensaje tiene `conflict` e `is using`; `ErrImageMissing` si `No such image`), `ImageLabels` (parsea el JSON completo de `image inspect`, porque una plantilla sobre `.Config.Labels` falla con la imagen de H2b, que no tiene etiquetas), y `ExecOptions`/`ExecArgs`/`Attach`/`AttachError`, copia de la de `devcontainer`. El comando `zellij attach --create <ws>` lo arma quien llama, como hoy en `internal/sys/local/docker.go`.
 
 ## Descartado
 - Watcher de señales y tab de control fuera del cambio. Versión mínima de compose pendiente de tarea 1.2; el plan actual deja fallar `up` en versiones antiguas.

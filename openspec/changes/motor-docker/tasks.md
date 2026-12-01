@@ -32,10 +32,10 @@
 
 ## 3. Adaptador de Docker
 
-- [ ] 3.1 En `internal/sys/docker`: comprobar el plugin de compose (`docker compose version`), `compose up` con los argumentos de `design.md` (`-p`, `-f`, `--project-directory`, `-d`, `--wait`, `--no-recreate` o `--force-recreate`) y sin las variables `COMPOSE_*` del entorno, `--env-file`, eliminar un contenedor, eliminar una referencia de imagen sin forzar (distinguiendo "la usa otro contenedor") y leer las etiquetas de una imagen. Verificar los argumentos y el entorno con un `docker` falso en un `PATH` temporal.
-- [ ] 3.2 Mover a `internal/sys/docker` la sesión interactiva de `internal/sys/devcontainer` (señales, código de salida y `AttachError`) para `docker exec -it --user yoby -w <dir> <contenedor> zellij attach --create <ws>`, sin borrar todavía la de `devcontainer`; verificar con un `docker` falso los argumentos, el reenvío de `SIGTERM` y `SIGHUP`, y que un código distinto de 0 da `AttachError`.
-- [ ] 3.3 Hacer que la búsqueda de contenedores por etiquetas devuelva también la referencia de imagen (`Config.Image`) y el estado del *healthcheck* (`State.Health.Status`, vacío si no tiene); verificarlo en el test de `parseInspectOutput`, con y sin *healthcheck*.
-- [ ] Tests: internal/sys/docker/docker_test.go
+- [x] 3.1 En `internal/sys/docker`: comprobar el plugin de compose (`docker compose version`), `compose up` con los argumentos de `design.md` (`-p`, `-f`, `--project-directory`, `-d`, `--wait`, `--no-recreate` o `--force-recreate`) y sin las variables `COMPOSE_*` del entorno, `--env-file`, eliminar un contenedor, eliminar una referencia de imagen sin forzar (distinguiendo "la usa otro contenedor") y leer las etiquetas de una imagen. Verificar los argumentos y el entorno con un `docker` falso en un `PATH` temporal.
+- [x] 3.2 Mover a `internal/sys/docker` la sesión interactiva de `internal/sys/devcontainer` (señales, código de salida y `AttachError`) para `docker exec -it --user yoby -w <dir> <contenedor> zellij attach --create <ws>`, sin borrar todavía la de `devcontainer`; verificar con un `docker` falso los argumentos, el reenvío de `SIGTERM` y `SIGHUP`, y que un código distinto de 0 da `AttachError`.
+- [x] 3.3 Hacer que la búsqueda de contenedores por etiquetas devuelva también la referencia de imagen (`Config.Image`) y el estado del *healthcheck* (`State.Health.Status`, vacío si no tiene); verificarlo en el test de `parseInspectOutput`, con y sin *healthcheck*.
+- [x] Tests: internal/sys/docker/docker_test.go
 
 ## 4. Plan y ejecutor
 

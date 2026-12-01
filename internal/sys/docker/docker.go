@@ -22,8 +22,14 @@ var (
 
 // ContainerInfo resume los metadatos relevantes de un contenedor observado en Docker.
 type ContainerInfo struct {
-	ID            string
-	ImageID       string
+	ID      string
+	ImageID string
+	// ImageRef es la referencia con la que se creó el contenedor (Config.Image),
+	// por ejemplo `vsc-yoby-…-uid` en un contenedor del motor anterior.
+	ImageRef string
+	// Health es el estado del healthcheck (starting, healthy, unhealthy), o
+	// vacío si el contenedor no tiene healthcheck.
+	Health        string
 	Labels        map[string]string
 	Running       bool
 	Status        string
@@ -111,8 +117,12 @@ type rawContainerInspect struct {
 	State struct {
 		Status  string `json:"Status"`
 		Running bool   `json:"Running"`
+		Health  *struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
 	} `json:"State"`
 	Config struct {
+		Image  string            `json:"Image"`
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	HostConfig struct {
@@ -131,9 +141,15 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 	for _, c := range raw {
 		labels := make(map[string]string, len(c.Config.Labels))
 		maps.Copy(labels, c.Config.Labels)
+		health := ""
+		if c.State.Health != nil {
+			health = c.State.Health.Status
+		}
 		out = append(out, ContainerInfo{
 			ID:            c.ID,
 			ImageID:       c.Image,
+			ImageRef:      c.Config.Image,
+			Health:        health,
 			Labels:        labels,
 			Running:       c.State.Running,
 			Status:        c.State.Status,
@@ -144,7 +160,13 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 }
 
 func runDocker(ctx context.Context, args ...string) (string, string, error) {
+	return runDockerEnv(ctx, nil, args...)
+}
+
+// runDockerEnv ejecuta docker con el entorno indicado (nil hereda el del proceso).
+func runDockerEnv(ctx context.Context, env []string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
