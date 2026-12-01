@@ -25,10 +25,10 @@
 
 ## 2. Imagen de experiencia
 
-- [ ] 2.1 Escribir `experience/entrypoint.sh` según `design.md` §*Entrypoint* (borrar la marca; si `YOBY_UID` o `YOBY_GID` difieren, cambiar los IDs solo en `/etc/passwd` y con `groupmod`, sin `usermod`; `find -xdev` podando los puntos de montaje y filtrado por el dueño anterior; crear la marca y `exec sleep infinity`), y ajustar `experience/Dockerfile` (`COPY` a `/usr/local/bin/yoby-entrypoint`, `USER root`, `ENTRYPOINT` y `LABEL dev.yoby.experience.contract`). Fijar la versión del contrato en `internal/experience` y comprobar en su test que coincide con la del `Dockerfile`. Verificar con `experience/build.sh` que la imagen se construye y que `docker run` sin las variables no ajusta nada.
-- [ ] 2.2 Test de integración del UID ajustado (`design.md` §Tests), en sus tres casos: solo UID, solo GID y los dos, con una carpeta montada fuera del home y otra bajo el home. Verificar los escenarios "UID distinto del de la imagen" y "Padres con el UID ajustado" de `experiencia`, y que ninguna carpeta montada ni sus archivos cambiaron de dueño. Solo corre con `YOBY_INTEGRATION=1` y limpia sus contenedores.
-- [ ] Tests: internal/experience/experience_test.go
-- [ ] Tests: internal/cli/experience_integration_test.go
+- [x] 2.1 Escribir `experience/entrypoint.sh` según `design.md` §*Entrypoint* (borrar la marca; si `YOBY_UID` o `YOBY_GID` difieren, cambiar los IDs solo en `/etc/passwd` y con `groupmod`, sin `usermod`; `find -xdev` podando los puntos de montaje y filtrado por el dueño anterior; crear la marca y `exec sleep infinity`), y ajustar `experience/Dockerfile` (`COPY` a `/usr/local/bin/yoby-entrypoint`, `USER root`, `ENTRYPOINT` y `LABEL dev.yoby.experience.contract`). Fijar la versión del contrato en `internal/experience` y comprobar en su test que coincide con la del `Dockerfile`. Verificar con `experience/build.sh` que la imagen se construye y que `docker run` sin las variables no ajusta nada.
+- [x] 2.2 Test de integración del UID ajustado (`design.md` §Tests), en sus tres casos: solo UID, solo GID y los dos, con una carpeta montada fuera del home y otra bajo el home. Verificar los escenarios "UID distinto del de la imagen" y "Padres con el UID ajustado" de `experiencia`, y que ninguna carpeta montada ni sus archivos cambiaron de dueño. Solo corre con `YOBY_INTEGRATION=1` y limpia sus contenedores.
+- [x] Tests: internal/experience/experience_test.go
+- [x] Tests: internal/cli/experience_integration_test.go
 
 ## 3. Adaptador de Docker
 

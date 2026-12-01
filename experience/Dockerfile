@@ -1,4 +1,4 @@
-# Imagen mínima de experiencia de yoby (H2b).
+# Imagen mínima de experiencia de yoby (H2b; entrypoint y contrato desde H2c, ADR-0013).
 # Base fijada por digest y herramientas fijadas por versión y checksum.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
@@ -58,8 +58,16 @@ RUN set -eux; \
         /home/yoby/.local
 
 COPY --chmod=0644 zellij/config.kdl /etc/yoby/zellij/config.kdl
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/yoby-entrypoint
 
 ENV ZELLIJ_CONFIG_FILE=/etc/yoby/zellij/config.kdl
 
-USER yoby
+# Versión del contrato entre yoby y esta imagen (ADR-0013). Debe coincidir con
+# experience.ContractVersion; cambiar el contrato exige subirla.
+LABEL dev.yoby.experience.contract="1"
+
+# El entrypoint arranca como root para ajustar el UID y el GID de `yoby`;
+# yoby lanza los procesos del usuario con `docker exec --user yoby`.
+USER root
 WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/yoby-entrypoint"]

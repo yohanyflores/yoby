@@ -1,0 +1,227 @@
+package cli_test
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// IDs del usuario `yoby` en la imagen de experiencia (experience/Dockerfile).
+const (
+	experienceImageUID = 1000
+	experienceImageGID = 1000
+	adjustedID         = 1234
+)
+
+// TestIntegrationExperienceUID prueba el entrypoint de la imagen de experiencia
+// (ADR-0013): con YOBY_UID y YOBY_GID ajusta el usuario `yoby`, le da la
+// propiedad del home y de los padres de los puntos de montaje, y no cambia el
+// dueño de ninguna carpeta montada ni de lo que tiene dentro, tampoco de una
+// montada bajo el home.
+//
+// Construye la imagen con una referencia propia de la ejecución (no toca
+// localhost/yoby/experience:dev) y borra sus contenedores y esa referencia al
+// terminar.
+func TestIntegrationExperienceUID(t *testing.T) {
+	if os.Getenv("YOBY_INTEGRATION") != "1" {
+		t.Skip("test de integración omitido (define YOBY_INTEGRATION=1 para ejecutarlo)")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("test de integración omitido: docker no está en el PATH")
+	}
+	if out, err := exec.Command("docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
+		t.Skipf("test de integración omitido: el daemon de Docker no responde: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	run := randomRunPrefix()
+	image := "localhost/yoby/experience-it:" + run
+	label := "yoby.test=" + run
+
+	buildCmd := exec.Command("docker", "build", "-q", "-t", image, "--label", label,
+		filepath.Join(findModuleRoot(t), "experience"))
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("docker build de la imagen de experiencia falló: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
+			t.Logf("no se pudo borrar %s: %v (%s)", image, err, strings.TrimSpace(string(out)))
+		}
+	})
+
+	cases := []struct {
+		name     string
+		uid, gid int
+		env      bool
+	}{
+		{name: "sin-variables", uid: experienceImageUID, gid: experienceImageGID, env: false},
+		{name: "solo-uid", uid: adjustedID, gid: experienceImageGID, env: true},
+		{name: "solo-gid", uid: experienceImageUID, gid: adjustedID, env: true},
+		{name: "uid-y-gid", uid: adjustedID, gid: adjustedID, env: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runExperienceUIDCase(t, image, label, run+"-"+tc.name, tc.uid, tc.gid, tc.env)
+		})
+	}
+}
+
+func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int, withEnv bool) {
+	// Carpetas montadas con los IDs anteriores (los de la imagen), que es el caso
+	// en que un recorrido sin poda les cambiaría el dueño: sandbox fuera del home
+	// y mise bajo el home, cada una con un archivo y un subdirectorio.
+	sandbox := t.TempDir()
+	mise := t.TempDir()
+	inbox := t.TempDir()
+	for _, dir := range []string{sandbox, mise} {
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"archivo", filepath.Join("sub", "anidado")} {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// inbox es escribible por cualquiera, para que `yoby` cree un archivo y se
+	// vea su dueño en el target sin necesitar otro usuario en el host.
+	if err := os.Chmod(inbox, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	imageOwner := fmt.Sprintf("%d:%d", experienceImageUID, experienceImageGID)
+	if os.Getuid() != experienceImageUID || os.Getgid() != experienceImageGID {
+		hostOwner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+		for _, dir := range []string{sandbox, mise} {
+			dockerChown(t, image, dir, imageOwner)
+			t.Cleanup(func() { dockerChown(t, image, dir, hostOwner) })
+		}
+	}
+	before := map[string]map[string]string{"sandbox": ownersTree(t, sandbox), "mise": ownersTree(t, mise)}
+
+	args := []string{"run", "-d", "--init", "--name", name, "--label", label,
+		"--mount", "type=bind,src=" + sandbox + ",dst=/workspace/sandbox",
+		"--mount", "type=bind,src=" + mise + ",dst=/home/yoby/.local/share/mise",
+		"--mount", "type=bind,src=" + inbox + ",dst=/workspace/inbox",
+	}
+	if withEnv {
+		args = append(args, "-e", fmt.Sprintf("YOBY_UID=%d", uid), "-e", fmt.Sprintf("YOBY_GID=%d", gid))
+	}
+	args = append(args, image)
+	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+		t.Fatalf("docker run falló: %v\n%s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+	waitExperienceReady(t, name)
+
+	want := fmt.Sprintf("%d:%d", uid, gid)
+
+	// El usuario del workspace tiene esos IDs, y su HOME es el de siempre.
+	got := dockerExec(t, name, "yoby", `printf '%s:%s %s' "$(id -u)" "$(id -g)" "$HOME"`)
+	if got != want+" /home/yoby" {
+		t.Errorf("id y HOME de yoby = %q, se esperaba %q", got, want+" /home/yoby")
+	}
+
+	// El home y los padres de los puntos de montaje le pertenecen.
+	owned := []string{
+		"/home/yoby", "/home/yoby/.bashrc", "/home/yoby/.local", "/home/yoby/.local/share",
+		"/home/yoby/.local/share/yoby/agents", "/home/yoby/.config/mise",
+		"/workspace", "/workspace/.mise", "/workspace/repositories",
+		"/persistent", "/persistent/state", "/persistent/identities",
+		"/run/yoby", "/run/yoby/agent", "/opt/yoby", "/opt/yoby/bin",
+	}
+	out := dockerExec(t, name, "root", `stat -c '%u:%g %n' "$@"`, owned...)
+	for _, line := range strings.Split(out, "\n") {
+		owner, path, _ := strings.Cut(line, " ")
+		if owner != want {
+			t.Errorf("dueño de %s = %s, se esperaba %s", path, owner, want)
+		}
+	}
+
+	// Ninguna carpeta montada ni lo que tiene dentro cambió de dueño.
+	after := map[string]map[string]string{"sandbox": ownersTree(t, sandbox), "mise": ownersTree(t, mise)}
+	for mount, owners := range before {
+		for path, owner := range owners {
+			if after[mount][path] != owner {
+				t.Errorf("%s/%s cambió de dueño: %s → %s", mount, path, owner, after[mount][path])
+			}
+		}
+	}
+
+	// Un archivo creado por `yoby` en una carpeta montada pertenece, en el
+	// target, a esos IDs.
+	dockerExec(t, name, "yoby", "touch /workspace/inbox/creado")
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(inbox, "creado"), &st); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%d:%d", st.Uid, st.Gid); got != want {
+		t.Errorf("dueño en el target del archivo creado = %s, se esperaba %s", got, want)
+	}
+}
+
+// waitExperienceReady espera a que el entrypoint cree /run/yoby/ready.
+func waitExperienceReady(t *testing.T, name string) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if exec.Command("docker", "exec", name, "test", "-f", "/run/yoby/ready").Run() == nil {
+			return
+		}
+		state, _ := exec.Command("docker", "inspect", "-f", "{{.State.Status}}", name).Output()
+		if s := strings.TrimSpace(string(state)); s != "running" && s != "created" {
+			logs, _ := exec.Command("docker", "logs", name).CombinedOutput()
+			t.Fatalf("el contenedor terminó (%s) antes de estar listo:\n%s", s, logs)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("el entrypoint no creó /run/yoby/ready a tiempo")
+}
+
+func dockerExec(t *testing.T, name, user, script string, args ...string) string {
+	t.Helper()
+	cmdArgs := append([]string{"exec", "--user", user, name, "sh", "-c", script, "sh"}, args...)
+	out, err := exec.Command("docker", cmdArgs...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker exec %q falló: %v\n%s", script, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// dockerChown cambia el dueño de dir y su contenido desde un contenedor como
+// root, para simular carpetas con los IDs de la imagen sin privilegios en el host.
+func dockerChown(t *testing.T, image, dir, owner string) {
+	t.Helper()
+	out, err := exec.Command("docker", "run", "--rm", "--user", "root", "--entrypoint", "chown",
+		"--mount", "type=bind,src="+dir+",dst=/m", image, "-R", owner, "/m").CombinedOutput()
+	if err != nil {
+		t.Fatalf("chown %s de %s falló: %v\n%s", owner, dir, err, out)
+	}
+}
+
+// ownersTree devuelve el dueño (uid:gid) de dir y de todo lo que contiene.
+func ownersTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	owners := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var st syscall.Stat_t
+		if err := syscall.Lstat(path, &st); err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		owners[rel] = strconv.FormatUint(uint64(st.Uid), 10) + ":" + strconv.FormatUint(uint64(st.Gid), 10)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return owners
+}
