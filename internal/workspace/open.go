@@ -273,15 +273,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 
 	// 1. Estructura de carpetas: la raíz con 0700 va SIEMPRE antes que el runtime
 	// para que missingDirs nunca cree la raíz con 0755 (P1).
-	p.Add(
-		plan.MkdirStep{Path: rootDir, Perm: 0o700},
-		plan.MkdirStep{Path: agentDir, Perm: 0o700},
-		plan.MkdirStep{Path: wsDir, Perm: 0o755},
-	)
-	for _, sub := range WorkspaceSubdirs {
-		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
-	}
-	p.Add(plan.CheckpointStep{Label: "estructura"})
+	addWorkspaceStructure(&p, rootDir, agentDir, wsDir)
 
 	// 2. Instalación del runtime si falta, seguida de punto de control.
 	if len(in.RuntimeSteps) > 0 {
@@ -290,62 +282,19 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	}
 
 	// 3. Agente temporal y clonado únicamente si faltan repositorios.
-	repos := in.Project.Repositories()
-	var missingIndices []int
-	for i, repo := range repos {
-		if !in.Observation.ExistingRepos[repo.Name()] {
-			missingIndices = append(missingIndices, i)
-		}
-	}
-
-	var plannedClones []PlannedRepo
-	if len(missingIndices) > 0 {
-		agentPlan, err := identity.BuildAgentPlan(identity.AgentPlanInput{
-			AgentDir:     agentDir,
-			AgentAlive:   in.AgentAlive,
-			Keys:         in.IdentityKeys,
-			SSHConfigDir: in.SSHConfigDir,
-			HomeDir:      in.HomeDir,
-		})
-		if err != nil {
-			return OpenPlanResult{}, err
-		}
-		p.Add(agentPlan.Plan.Steps...)
-		p.AddAlways(agentPlan.Plan.AlwaysSteps...)
-
-		for _, idx := range missingIndices {
-			repo := repos[idx]
-			repoDir := filepath.Join(wsDir, "repositories", repo.Name())
-			p.Add(plan.GitCloneStep{
-				URL: repo.URL(),
-				Dir: repoDir,
-				Env: agentPlan.GitEnv,
-			})
-			isPrimary := idx == 0
-			if isPrimary && in.Workspace.Branch() != "" {
-				p.Add(plan.GitSwitchBranchStep{
-					Dir:    repoDir,
-					Branch: in.Workspace.Branch(),
-				})
-			}
-			p.Add(plan.CheckpointStep{Label: "repo:" + repo.Name()})
-			plannedClones = append(plannedClones, PlannedRepo{
-				Name:      repo.Name(),
-				URL:       repo.URL(),
-				Dir:       repoDir,
-				IsPrimary: isPrimary,
-			})
-		}
-
-		// Detener el agente temporal antes de escribir devcontainer.json y levantar el contenedor
-		// para que ningún proceso del contenedor alcance sus llaves durante `up` (I2).
-		// El AgentStopStep en AlwaysSteps se mantiene como red de seguridad ante fallos.
-		if !in.AgentAlive {
-			p.Add(plan.AgentStopStep{
-				SocketPath: agentPlan.SocketPath,
-				LinkPath:   agentPlan.LinkPath,
-			})
-		}
+	plannedClones, err := addMissingClones(&p, cloneInput{
+		Workspace:    in.Workspace,
+		Project:      in.Project,
+		WorkspaceDir: wsDir,
+		AgentDir:     agentDir,
+		Observation:  in.Observation,
+		AgentAlive:   in.AgentAlive,
+		IdentityKeys: in.IdentityKeys,
+		SSHConfigDir: in.SSHConfigDir,
+		HomeDir:      in.HomeDir,
+	})
+	if err != nil {
+		return OpenPlanResult{}, err
 	}
 
 	// 4. Escritura atómica de `.yoby/devcontainer.json`.
@@ -392,4 +341,95 @@ func PlanAttach(wsID, projID catalog.ID, wsDir string, runtimePaths target.Runti
 		SessionName:     wsID.String(),
 	})
 	return p
+}
+
+// addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
+// raíz con 0700 primero, seguida de un punto de control.
+func addWorkspaceStructure(p *plan.Plan, rootDir, agentDir, wsDir string) {
+	p.Add(
+		plan.MkdirStep{Path: rootDir, Perm: 0o700},
+		plan.MkdirStep{Path: agentDir, Perm: 0o700},
+		plan.MkdirStep{Path: wsDir, Perm: 0o755},
+	)
+	for _, sub := range WorkspaceSubdirs {
+		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
+	}
+	p.Add(plan.CheckpointStep{Label: "estructura"})
+}
+
+type cloneInput struct {
+	Workspace    catalog.Workspace
+	Project      catalog.Project
+	WorkspaceDir string
+	AgentDir     string
+	Observation  OpenObservation
+	AgentAlive   bool
+	IdentityKeys []string
+	SSHConfigDir string
+	HomeDir      string
+}
+
+// addMissingClones agrega el agente temporal y el clonado de los repositorios
+// que faltan, con un punto de control tras cada uno, y detiene el agente antes
+// de levantar el contenedor. Sin repositorios faltantes no agrega nada.
+func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
+	repos := in.Project.Repositories()
+	var missingIndices []int
+	for i, repo := range repos {
+		if !in.Observation.ExistingRepos[repo.Name()] {
+			missingIndices = append(missingIndices, i)
+		}
+	}
+	if len(missingIndices) == 0 {
+		return nil, nil
+	}
+
+	agentPlan, err := identity.BuildAgentPlan(identity.AgentPlanInput{
+		AgentDir:     in.AgentDir,
+		AgentAlive:   in.AgentAlive,
+		Keys:         in.IdentityKeys,
+		SSHConfigDir: in.SSHConfigDir,
+		HomeDir:      in.HomeDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	p.Add(agentPlan.Plan.Steps...)
+	p.AddAlways(agentPlan.Plan.AlwaysSteps...)
+
+	var planned []PlannedRepo
+	for _, idx := range missingIndices {
+		repo := repos[idx]
+		repoDir := filepath.Join(in.WorkspaceDir, "repositories", repo.Name())
+		p.Add(plan.GitCloneStep{
+			URL: repo.URL(),
+			Dir: repoDir,
+			Env: agentPlan.GitEnv,
+		})
+		isPrimary := idx == 0
+		if isPrimary && in.Workspace.Branch() != "" {
+			p.Add(plan.GitSwitchBranchStep{
+				Dir:    repoDir,
+				Branch: in.Workspace.Branch(),
+			})
+		}
+		p.Add(plan.CheckpointStep{Label: "repo:" + repo.Name()})
+		planned = append(planned, PlannedRepo{
+			Name:      repo.Name(),
+			URL:       repo.URL(),
+			Dir:       repoDir,
+			IsPrimary: isPrimary,
+		})
+	}
+
+	// Detener el agente temporal antes de levantar el contenedor para que ningún
+	// proceso del contenedor alcance sus llaves durante el arranque (I2). El
+	// AgentStopStep en AlwaysSteps se mantiene como red de seguridad ante fallos.
+	if !in.AgentAlive {
+		p.Add(plan.AgentStopStep{
+			SocketPath: agentPlan.SocketPath,
+			LinkPath:   agentPlan.LinkPath,
+		})
+	}
+	return planned, nil
 }

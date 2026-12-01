@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -502,5 +503,160 @@ func TestExecutorAtomicWriteLeavesNoTempFiles(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "local.toml" {
 		t.Errorf("entradas inesperadas tras escritura atómica: %v", entries)
+	}
+}
+
+// fakeDockerCalls instala un `docker` falso como único binario del PATH, que
+// anota cada invocación en <dir>/calls (una por línea). `image inspect`
+// responde FAKE_IMAGE_ID (o "No such image" si está vacío); `image rm` falla
+// con FAKE_RMI_STDERR si está definido; `compose` falla si FAKE_COMPOSE_FAIL=1;
+// `exec` sale con FAKE_EXEC_EXIT.
+func fakeDockerCalls(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_DIR/calls"
+case "$1 $2" in
+"image inspect")
+  if [ -n "$FAKE_IMAGE_ID" ]; then echo "$FAKE_IMAGE_ID"; exit 0; fi
+  echo "Error response from daemon: No such image" >&2; exit 1 ;;
+"image rm")
+  if [ -n "$FAKE_RMI_STDERR" ]; then echo "$FAKE_RMI_STDERR" >&2; exit 1; fi
+  echo "Untagged: $3" ;;
+esac
+if [ "$1" = exec ]; then exit "${FAKE_EXEC_EXIT:-0}"; fi
+if [ "$1" = compose ] && [ "$FAKE_COMPOSE_FAIL" = 1 ]; then
+  echo "dependency failed to start: container is unhealthy" >&2; exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_DOCKER_DIR", dir)
+	return dir
+}
+
+func dockerCalls(t *testing.T, dir string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "calls"))
+	if err != nil {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+func composeEnginePlan() plan.Plan {
+	var p plan.Plan
+	p.Add(
+		plan.ContainerRemoveStep{Container: "legacy123"},
+		plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageID: "sha256:old"},
+		plan.ComposeUpStep{Project: "yoby-1000-api-fix", File: "/w/.yoby/compose.json", EnvFile: "/w/.yoby/compose.env", ProjectDir: "/w/.yoby", Recreate: true},
+	)
+	return p
+}
+
+func TestExecutorComposeEngineStepsInOrder(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
+
+	if err := NewExecutor().Apply(context.Background(), composeEnginePlan()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := []string{
+		"rm -f legacy123",
+		"image inspect --format {{.Id}} vsc-yoby-abc-uid",
+		"image rm vsc-yoby-abc-uid",
+		"compose -p yoby-1000-api-fix -f /w/.yoby/compose.json --env-file /w/.yoby/compose.env --project-directory /w/.yoby up -d --wait --force-recreate",
+	}
+	if got := dockerCalls(t, dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
+	}
+}
+
+func TestExecutorImageRemoveInUseIsWarning(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
+	t.Setenv("FAKE_RMI_STDERR", "Error response from daemon: conflict: unable to delete vsc-yoby-abc-uid (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc")
+
+	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
+	var warnErr *WarningsError
+	if !errors.As(err, &warnErr) {
+		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
+	}
+	if len(warnErr.Warnings) != 1 || !strings.Contains(warnErr.Warnings[0], "otro contenedor la usa") {
+		t.Errorf("avisos = %q", warnErr.Warnings)
+	}
+	calls := dockerCalls(t, dir)
+	if last := calls[len(calls)-1]; !strings.HasPrefix(last, "compose ") {
+		t.Errorf("compose up debía correr después del aviso; llamadas: %q", calls)
+	}
+}
+
+func TestExecutorImageRemoveSkipsReassignedRef(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	t.Setenv("FAKE_IMAGE_ID", "sha256:new")
+
+	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
+	var warnErr *WarningsError
+	if !errors.As(err, &warnErr) {
+		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
+	}
+	if len(warnErr.Warnings) != 1 || !strings.Contains(warnErr.Warnings[0], "ahora apunta a otra imagen") {
+		t.Errorf("avisos = %q", warnErr.Warnings)
+	}
+	for _, c := range dockerCalls(t, dir) {
+		if strings.HasPrefix(c, "image rm") {
+			t.Fatalf("con la referencia reasignada no debe ejecutarse image rm; llamadas: %q", dockerCalls(t, dir))
+		}
+	}
+}
+
+func TestExecutorImageRemoveMissingRefIsNoop(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	if err := NewExecutor().Apply(context.Background(), composeEnginePlan()); err != nil {
+		t.Fatalf("una referencia que ya no existe no es error ni aviso: %v", err)
+	}
+	for _, c := range dockerCalls(t, dir) {
+		if strings.HasPrefix(c, "image rm") {
+			t.Fatalf("sin referencia no debe ejecutarse image rm; llamadas: %q", dockerCalls(t, dir))
+		}
+	}
+}
+
+func TestExecutorComposeUpFailureHasNoUndo(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	t.Setenv("FAKE_COMPOSE_FAIL", "1")
+	var p plan.Plan
+	p.Add(plan.ComposeUpStep{Project: "yoby-1000-ws", File: "f", EnvFile: "e", ProjectDir: "d"})
+
+	err := NewExecutor().Apply(context.Background(), p)
+	var stepErr *StepError
+	if !errors.As(err, &stepErr) || !strings.Contains(err.Error(), "container is unhealthy") {
+		t.Fatalf("esperaba *StepError con el error de compose, obtuvo %T: %v", err, err)
+	}
+	if calls := dockerCalls(t, dir); len(calls) != 1 {
+		t.Errorf("tras fallar compose up no debe invocarse nada más; llamadas: %q", calls)
+	}
+}
+
+func TestExecutorContainerAttachStep(t *testing.T) {
+	dir := fakeDockerCalls(t)
+	var p plan.Plan
+	p.Add(plan.ContainerAttachStep{Container: "abc123", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"})
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	want := []string{"exec -it --user yoby -w /workspace/repositories/api abc123 zellij attach --create api-fix"}
+	if got := dockerCalls(t, dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
+	}
+
+	t.Setenv("FAKE_EXEC_EXIT", "3")
+	err := NewExecutor().Apply(context.Background(), p)
+	var attachErr *AttachError
+	if !errors.As(err, &attachErr) || attachErr.ExitCode != 3 {
+		t.Fatalf("esperaba *AttachError con código 3, obtuvo %T: %v", err, err)
 	}
 }

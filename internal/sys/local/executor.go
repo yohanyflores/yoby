@@ -162,6 +162,8 @@ func (e *RollbackError) Unwrap() error {
 // (incluido el commit), pero uno o más pasos Always de limpieza fallaron al final.
 type CleanupError struct {
 	Failures []RollbackFailure
+	// Warnings son los avisos de los pasos principales, que terminaron bien.
+	Warnings []string
 }
 
 func (e *CleanupError) Error() string {
@@ -176,6 +178,17 @@ func (e *CleanupError) Error() string {
 	return fmt.Sprintf("la limpieza posterior falló en: %s", strings.Join(parts, "; "))
 }
 
+// WarningsError indica que todos los pasos del plan terminaron bien, pero uno o
+// más dejaron un aviso (por ejemplo, una imagen que se conservó porque otro
+// contenedor la usa). Quien aplica el plan los muestra en su resultado.
+type WarningsError struct {
+	Warnings []string
+}
+
+func (e *WarningsError) Error() string {
+	return strings.Join(e.Warnings, "; ")
+}
+
 type undoAction struct {
 	path string
 	fn   func() error
@@ -185,6 +198,7 @@ type runState struct {
 	hasTTY        bool
 	startedAgents map[string]int
 	undo          []undoAction
+	warnings      []string
 }
 
 // Executor aplica los pasos de un plan directamente en la máquina local.
@@ -269,7 +283,10 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		}
 	}
 	if len(cleanupFailures) > 0 {
-		return &CleanupError{Failures: cleanupFailures}
+		return &CleanupError{Failures: cleanupFailures, Warnings: state.warnings}
+	}
+	if len(state.warnings) > 0 {
+		return &WarningsError{Warnings: state.warnings}
 	}
 	return nil
 }
@@ -469,6 +486,22 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.TerminalLaunchStep:
 		return runTerminalLaunchStep(s)
+
+	case plan.ComposeUpStep:
+		return runComposeUpStep(ctx, s)
+
+	case plan.ContainerRemoveStep:
+		return runContainerRemoveStep(ctx, s)
+
+	case plan.ImageRemoveStep:
+		warning, err := runImageRemoveStep(ctx, s)
+		if warning != "" {
+			state.warnings = append(state.warnings, warning)
+		}
+		return err
+
+	case plan.ContainerAttachStep:
+		return runContainerAttachStep(s)
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)

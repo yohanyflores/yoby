@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** grupo 3 terminado (3.1, 3.2 y 3.3, con sus tests). Grupos 1 y 2 commiteados por el usuario (`05ae6fa`, `f089e2d`). El grupo 3 está sin commitear en `main`; lo commitea el usuario.
+- **Tarea:** grupo 5 terminado (5.1, 5.2 y 5.3, con sus tests). Grupos 1 a 3 commiteados (`05ae6fa`, `f089e2d`, `87985b0`). Los grupos 4 (`internal/plan`, `internal/sys/local`) y 5 (`internal/workspace`) están sin commitear en `main`; los commitea el usuario. Revisión de los grupos 3 y 4 pedida a Codex (prompt entregado al usuario).
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-01.
-- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. `YOBY_INTEGRATION=1 go test -count=1 -run TestIntegrationDockerAdapter ./internal/sys/docker/` pasa (ahora también comprueba `ImageRef`, `Health`, `ImageLabels` y `CheckCompose` contra Docker real).
+- **Verificación:** `gofmt -l .` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan. Los tres archivos de referencia de `compose.json` pasan por `docker compose config` (compose 5.8).
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high).
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01; antes era claude-code/opus-5.5, que pasó a implementar).
 
 ## Próximo paso
-Esperar a que el usuario commitee el grupo 3. Después, tarea 4.1: sumar a `internal/plan` `ComposeUpStep`, `ContainerRemoveStep`, `ImageRemoveStep` y el `AttachStep` de `docker exec`, junto a los de H2b, con su test de ida y vuelta.
+Esperar el commit de los grupos 4 y 5. Después, tarea 6.1: `yoby open` en `internal/commands/open.go` con `PlanOpenCompose`, las comprobaciones nuevas (`docker.compose_unavailable`, `experience.image_incompatible`, `workspace.legacy_container`) y la nueva observación posterior con `ReadyContainer`. Si llegó la revisión de los grupos 3 y 4 con hallazgos [P1] o [P2], atenderlos antes.
 
 ## Revisión de la planificación
 **Resultado: requiere cambios.** En esta lista, `design.md`, `proposal.md`, `tasks.md` y `specs/` se refieren a `openspec/changes/motor-docker/`.
@@ -89,9 +89,19 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 - **El test 2.2 construye su propia referencia** (`localhost/yoby/experience-it:<ejecución>`) y no toca `:dev`. Suma un cuarto caso, sin variables, que cubre "`docker run` sin las variables no ajusta nada" de la 2.1. Si el host no es 1000:1000, cambia el dueño de las carpetas montadas con un contenedor (y lo devuelve al final), para que siempre tengan los IDs anteriores de la imagen.
 - **El *entrypoint* rechaza `YOBY_UID`/`YOBY_GID` no numéricos** (sale con código 1, y `compose up --wait` fallará) y escapa los metacaracteres de glob de los puntos de montaje antes de pasarlos a `find -path`.
 - **API nueva de `internal/sys/docker`** (para los grupos 4 a 6): `CheckCompose` (`ErrComposeUnavailable`), `ComposeUpOptions`/`ComposeUpArgs`/`ComposeUp`, `RemoveContainer` (`rm -f`, porque el contenedor anterior puede estar en marcha), `RemoveImageRef` (`ErrImageInUse` si el mensaje tiene `conflict` e `is using`; `ErrImageMissing` si `No such image`), `ImageLabels` (parsea el JSON completo de `image inspect`, porque una plantilla sobre `.Config.Labels` falla con la imagen de H2b, que no tiene etiquetas), y `ExecOptions`/`ExecArgs`/`Attach`/`AttachError`, copia de la de `devcontainer`. El comando `zellij attach --create <ws>` lo arma quien llama, como hoy en `internal/sys/local/docker.go`.
+- **`ContainerAttachStep` (kind `container_attach`) es el `AttachStep` nuevo** con otro nombre mientras convive con el de H2b. En la 7.1, al borrar el de H2b, se renombra a `AttachStep` (kind `attach`). Hasta entonces, el ejecutor traduce `docker.AttachError` a `local.AttachError` (alias del de `devcontainer`); en la 7.1 el alias pasa a `docker.AttachError`.
+- **Avisos del ejecutor:** si todos los pasos terminan bien pero hubo avisos, `Apply` devuelve `*local.WarningsError{Warnings}`; si además falló la limpieza, `*CleanupError` lleva los mismos `Warnings`. Mismo patrón que `CleanupError`, que `open` ya convierte en avisos. Lo consume la 6.1.
+- **`ImageRemoveStep` con la referencia que ya no existe** no hace nada, sin aviso: no hay nada que quitar.
+- **`local` re-exporta** `DockerCheckCompose`, `DockerImageLabels` y `ErrDockerComposeUnavailable` para la 6.1.
+- **Healthcheck (decidido por el usuario, 2026-12-01):** `test -f /run/yoby/ready` con `interval: 30s`, `start_period: 60s`, `start_interval: 1s` y `retries: 3`. Sube el mínimo a **compose v2.24.0 y Docker Engine 25** (en vez de v2.1.1). Al archivar, promover la versión mínima al ADR-0013 o a la documentación del target.
+- **Orden (decidido por el usuario):** el grupo 5 sigue sin esperar la revisión de los grupos 3 y 4; si la revisión cambia la API, se ajusta después.
+- **Nombres provisionales del núcleo:** `PlanOpenCompose`, `ComposeOpenPlanInput`/`Result` y `PlanAttachExec` conviven con `PlanOpen` y `PlanAttach` de H2b; en la 7.1 pasan a llamarse `PlanOpen`, `OpenPlanInput`/`Result` y `PlanAttach`. La estructura y el clonado se extrajeron a `addWorkspaceStructure` y `addMissingClones`, que usan los dos planes.
+- **`workspace.Container`** es el contenedor observado en el núcleo (ID, ImageID, ImageRef, Labels, Running, Health), para no importar `internal/sys/docker`; `commands` convierte desde `local.ContainerInfo` en la 6.1.
+- **`PlanOpenCompose` devuelve `ErrLegacyContainer`** si recibe contenedores del motor anterior sin `Recreate` (defensa; `commands` ya da `workspace.legacy_container` antes). Con varios, quita primero todos los contenedores y después cada referencia `vsc-…` una sola vez.
+- **`compose.json`:** el servicio `workspace` lleva las cinco montajes de H2b en el mismo orden, `YOBY_UID`/`YOBY_GID` del usuario del target (`OwnerGID` es entrada nueva) y el *healthcheck* decidido por el usuario. El hash se calcula sobre el JSON compacto sin `yoby.config` y cambia con el UID o el GID; no recibe el ID de la imagen. Archivos de referencia: `internal/workspace/testdata/compose_*.golden.json`, regenerables con `YOBY_UPDATE_GOLDEN=1`.
 
 ## Descartado
 - Watcher de señales y tab de control fuera del cambio. Versión mínima de compose pendiente de tarea 1.2; el plan actual deja fallar `up` en versiones antiguas.
 
 ## Preguntas para el usuario
-- **Healthcheck (tarea 5.1):** ¿`interval` corto (1 s) sin `start_interval`, con mínimo compose v2.1.1 pero un `test -f` por segundo mientras viva el contenedor; o `start_interval: 1s` con `interval` largo, que exige compose ≥ v2.24.0 y Docker Engine ≥ 25? No bloquea los grupos 2 a 4.
+- Ninguna por ahora.

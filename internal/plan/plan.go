@@ -27,6 +27,12 @@ const (
 	KindDevcontainerUp  StepKind = "devcontainer_up"
 	KindAttach          StepKind = "attach"
 	KindTerminalLaunch  StepKind = "terminal_launch"
+
+	// Motor con Docker Compose (ADR-0013).
+	KindComposeUp       StepKind = "compose_up"
+	KindContainerRemove StepKind = "container_remove"
+	KindImageRemove     StepKind = "image_remove"
+	KindContainerAttach StepKind = "container_attach"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -261,6 +267,59 @@ func (s TerminalLaunchStep) Describe() string {
 }
 func (s TerminalLaunchStep) isStep() {}
 
+// ComposeUpStep levanta el proyecto de compose del workspace con
+// `docker compose up -d --wait`: crea el contenedor si falta, arranca uno
+// detenido y deja en paz uno en marcha, salvo con Recreate. No tiene deshacer.
+type ComposeUpStep struct {
+	Project    string `json:"project"`
+	File       string `json:"file"`
+	EnvFile    string `json:"env_file"`
+	ProjectDir string `json:"project_dir"`
+	Recreate   bool   `json:"recreate,omitempty"`
+}
+
+func (s ComposeUpStep) Kind() StepKind   { return KindComposeUp }
+func (s ComposeUpStep) Describe() string { return fmt.Sprintf("compose_up %s", s.Project) }
+func (s ComposeUpStep) isStep()          {}
+
+// ContainerRemoveStep elimina un contenedor, en marcha o detenido. No tiene deshacer.
+type ContainerRemoveStep struct {
+	Container string `json:"container"`
+}
+
+func (s ContainerRemoveStep) Kind() StepKind { return KindContainerRemove }
+func (s ContainerRemoveStep) Describe() string {
+	return fmt.Sprintf("container_remove %s", s.Container)
+}
+func (s ContainerRemoveStep) isStep() {}
+
+// ImageRemoveStep quita la referencia ImageRef sin forzar, solo si todavía
+// apunta a ImageID (el ID observado al planificar). Si fue reasignada, o si
+// otro contenedor usa la imagen, no borra nada y lo deja como aviso.
+type ImageRemoveStep struct {
+	ImageRef string `json:"image_ref"`
+	ImageID  string `json:"image_id"`
+}
+
+func (s ImageRemoveStep) Kind() StepKind   { return KindImageRemove }
+func (s ImageRemoveStep) Describe() string { return fmt.Sprintf("image_remove %s", s.ImageRef) }
+func (s ImageRemoveStep) isStep()          {}
+
+// ContainerAttachStep conecta la terminal interactiva actual a la sesión de
+// zellij del workspace con `docker exec`, como User y en WorkDir.
+type ContainerAttachStep struct {
+	Container   string `json:"container"`
+	User        string `json:"user"`
+	WorkDir     string `json:"work_dir,omitempty"`
+	SessionName string `json:"session_name"`
+}
+
+func (s ContainerAttachStep) Kind() StepKind { return KindContainerAttach }
+func (s ContainerAttachStep) Describe() string {
+	return fmt.Sprintf("container_attach %s (%s)", s.SessionName, s.Container)
+}
+func (s ContainerAttachStep) isStep() {}
+
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
 	Path            string            `json:"path,omitempty"`
@@ -297,6 +356,15 @@ type stepEnvelope struct {
 	SessionName     string            `json:"session_name,omitempty"`
 	Binary          string            `json:"binary,omitempty"`
 	Args            []string          `json:"args,omitempty"`
+	Project         string            `json:"project,omitempty"`
+	File            string            `json:"file,omitempty"`
+	EnvFile         string            `json:"env_file,omitempty"`
+	ProjectDir      string            `json:"project_dir,omitempty"`
+	Container       string            `json:"container,omitempty"`
+	ImageRef        string            `json:"image_ref,omitempty"`
+	ImageID         string            `json:"image_id,omitempty"`
+	User            string            `json:"user,omitempty"`
+	WorkDir         string            `json:"work_dir,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -453,6 +521,27 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			Args:   s.Args,
 			Env:    s.Env,
 		}, nil
+	case ComposeUpStep:
+		return stepEnvelope{
+			Kind:       KindComposeUp,
+			Project:    s.Project,
+			File:       s.File,
+			EnvFile:    s.EnvFile,
+			ProjectDir: s.ProjectDir,
+			Recreate:   s.Recreate,
+		}, nil
+	case ContainerRemoveStep:
+		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
+	case ImageRemoveStep:
+		return stepEnvelope{Kind: KindImageRemove, ImageRef: s.ImageRef, ImageID: s.ImageID}, nil
+	case ContainerAttachStep:
+		return stepEnvelope{
+			Kind:        KindContainerAttach,
+			Container:   s.Container,
+			User:        s.User,
+			WorkDir:     s.WorkDir,
+			SessionName: s.SessionName,
+		}, nil
 	default:
 		return stepEnvelope{}, fmt.Errorf("tipo de paso no soportado: %T", step)
 	}
@@ -518,6 +607,25 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			Binary: env.Binary,
 			Args:   env.Args,
 			Env:    env.Env,
+		}, nil
+	case KindComposeUp:
+		return ComposeUpStep{
+			Project:    env.Project,
+			File:       env.File,
+			EnvFile:    env.EnvFile,
+			ProjectDir: env.ProjectDir,
+			Recreate:   env.Recreate,
+		}, nil
+	case KindContainerRemove:
+		return ContainerRemoveStep{Container: env.Container}, nil
+	case KindImageRemove:
+		return ImageRemoveStep{ImageRef: env.ImageRef, ImageID: env.ImageID}, nil
+	case KindContainerAttach:
+		return ContainerAttachStep{
+			Container:   env.Container,
+			User:        env.User,
+			WorkDir:     env.WorkDir,
+			SessionName: env.SessionName,
 		}, nil
 	default:
 		return nil, fmt.Errorf("tipo de paso desconocido: %q", env.Kind)

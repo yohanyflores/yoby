@@ -102,6 +102,21 @@ func TestStepRoundTripJSON(t *testing.T) {
 			},
 			SessionName: "api-fix",
 		},
+		ComposeUpStep{
+			Project:    "yoby-1000-api-fix",
+			File:       "/root/workspaces/api-fix/.yoby/compose.json",
+			EnvFile:    "/root/workspaces/api-fix/.yoby/compose.env",
+			ProjectDir: "/root/workspaces/api-fix/.yoby",
+			Recreate:   true,
+		},
+		ContainerRemoveStep{Container: "0123456789abcdef"},
+		ImageRemoveStep{ImageRef: "vsc-yoby-0123-uid", ImageID: "sha256:abcdef"},
+		ContainerAttachStep{
+			Container:   "fedcba9876543210",
+			User:        "yoby",
+			WorkDir:     "/workspace/repositories/api",
+			SessionName: "api-fix",
+		},
 		TerminalLaunchStep{
 			Binary: "/usr/bin/kitty",
 			Args:   []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/usr/local/bin/yoby", "attach", "api-fix"},
@@ -126,6 +141,29 @@ func TestStepRoundTripJSON(t *testing.T) {
 				t.Fatalf("paso difiere:\nobtuvo:   %#v\nesperaba: %#v", got, want)
 			}
 		})
+	}
+}
+
+func TestPlanRoundTripJSONComposeEngine(t *testing.T) {
+	var original Plan
+	original.Add(
+		MkdirStep{Path: "/r/workspaces/api-fix/.yoby", Perm: 0o755},
+		WriteFileStep{Path: "/r/workspaces/api-fix/.yoby/compose.json", Content: "{}\n", Perm: 0o644, Atomic: true},
+		WriteFileStep{Path: "/r/workspaces/api-fix/.yoby/compose.env", Perm: 0o644, Atomic: true},
+		ContainerRemoveStep{Container: "legacy"},
+		ImageRemoveStep{ImageRef: "vsc-yoby-x-uid", ImageID: "sha256:1"},
+		ComposeUpStep{Project: "yoby-1000-api-fix", File: "f", EnvFile: "e", ProjectDir: "d"},
+	)
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Plan
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, original) {
+		t.Fatalf("Plan tras round-trip difiere:\nobtuvo:   %#v\nesperaba: %#v", decoded, original)
 	}
 }
 

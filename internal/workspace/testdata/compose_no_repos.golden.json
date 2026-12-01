@@ -1,0 +1,78 @@
+{
+  "services": {
+    "workspace": {
+      "image": "localhost/yoby/experience:dev",
+      "pull_policy": "never",
+      "init": true,
+      "hostname": "vacio-dev",
+      "restart": "no",
+      "environment": {
+        "HISTFILE": "/persistent/state/bash_history",
+        "SSH_AUTH_SOCK": "/run/yoby/agent/agent.sock",
+        "YOBY_GID": "1000",
+        "YOBY_UID": "1000"
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/repositories",
+          "target": "/workspace/repositories",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/inbox",
+          "target": "/workspace/inbox",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/sandbox",
+          "target": "/workspace/sandbox",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/state",
+          "target": "/persistent/state",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/user/identities/cliente/agent",
+          "target": "/run/yoby/agent",
+          "bind": {
+            "create_host_path": false
+          }
+        }
+      ],
+      "labels": {
+        "yoby.config": "14edf1a155f72efedaa7964a835a7048dfbc2be03f283b8d443579212b0a622d",
+        "yoby.owner": "1000",
+        "yoby.project": "vacio",
+        "yoby.workspace": "vacio-dev"
+      },
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "test",
+          "-f",
+          "/run/yoby/ready"
+        ],
+        "interval": "30s",
+        "timeout": "5s",
+        "retries": 3,
+        "start_period": "60s",
+        "start_interval": "1s"
+      }
+    }
+  }
+}
