@@ -137,3 +137,4 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual |
 | [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil |
 | [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby, instalado al primer uso |
+| [0013](adr/0013-motor-con-docker-compose.md) | Motor con Docker Compose: un proyecto por workspace, ajuste de UID en el *entrypoint* de la imagen (propuesto) |

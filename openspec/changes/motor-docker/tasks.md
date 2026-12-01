@@ -7,8 +7,8 @@
 
 ## 1. Decisiones y comprobación previa
 
-- [ ] 1.1 Sumar el ADR-0013 a la tabla de `docs/ARCHITECTURE.md` §6 con "(propuesto)" y a la lista de `AGENTS.md` §1; verificar que los enlaces de `proposal.md` y `design.md` apuntan a archivos existentes.
-- [ ] 1.2 Comprobar con el Docker y el plugin de compose de esta máquina, y una imagen de prueba basada en `debian:trixie-slim` con un usuario `yoby` de UID 1000, los supuestos de `design.md`:
+- [x] 1.1 Sumar el ADR-0013 a la tabla de `docs/ARCHITECTURE.md` §6 con "(propuesto)" y a la lista de `AGENTS.md` §1; verificar que los enlaces de `proposal.md` y `design.md` apuntan a archivos existentes.
+- [x] 1.2 Comprobar con el Docker y el plugin de compose de esta máquina, y una imagen de prueba basada en `debian:trixie-slim` con un usuario `yoby` de UID 1000, los supuestos de `design.md`:
   - `docker compose -p <p> -f compose.json --env-file <vacío> --project-directory <d>` lee un archivo JSON generado; con una raíz que contiene `$`, los valores escapados como `$$` y un `.env` en la carpeta del proyecto, los `Mounts[].Source` del contenedor creado (`docker inspect`) son las rutas literales y no se usó ese `.env` (`docker compose config` no sirve: vuelve a mostrar `$` como `$$`);
   - `up -d --wait` espera a que el *healthcheck* pase, y `--wait` respeta un `healthcheck` que comprueba un archivo;
   - `up -d --no-recreate` arranca un contenedor detenido y **no** recrea uno en marcha aunque cambien la imagen o la configuración; `--force-recreate` sí lo recrea;

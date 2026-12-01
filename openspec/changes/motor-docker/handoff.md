@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** planificación **aprobada** por el revisor (Codex). El planificador corrigió después la referencia desactualizada de `design.md` §Risks (ahora dice `Mounts[].Source`, no `docker compose config`). `openspec validate motor-docker --strict` válido. Todo sin commitear en `main`; lo commitea el usuario.
-- **Agente y fecha:** Codex, revisor de la planificación, 2026-12-01.
-- **Verificación:** `go test ./...` y `mise exec -- openspec validate motor-docker --strict` pasan. Integración Docker y tarea 1.2 pendientes.
+- **Tarea:** grupo 1 terminado (1.1 y 1.2). Todos los supuestos de `design.md` se cumplen (ver **Hallazgos**). Todo sin commitear en `main`; lo commitea el usuario.
+- **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-01.
+- **Verificación:** `go test ./...` pasa (punto de partida). La comprobación de la 1.2 limpió sus contenedores, imágenes y proyectos (`yoby-spike-md-*`).
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high).
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01; antes era claude-code/opus-5.5, que pasó a implementar).
 
 ## Próximo paso
-El implementador (claude-code/opus-5.5), en una sesión nueva, ejecuta el grupo 1 y registra los resultados de la comprobación Docker de la tarea 1.2 en **Hallazgos** antes de pasar al grupo 2. En `main` no commitea: avisa al usuario al cerrar cada grupo en verde.
+Esperar a que el usuario commitee el grupo 1. Después, tarea 2.1: escribir `experience/entrypoint.sh` partiendo del prototipo probado en la 1.2 (con la agrupación de `find` del hallazgo correspondiente) y verificar con `experience/build.sh`.
 
 ## Revisión de la planificación
 **Resultado: requiere cambios.** En esta lista, `design.md`, `proposal.md`, `tasks.md` y `specs/` se refieren a `openspec/changes/motor-docker/`.
@@ -67,7 +67,21 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 ## Hallazgos
 - Interpolación de montajes y compatibilidad de imagen registradas en los hallazgos 4 y 5 de la revisión.
 - `Reemplazado en parte por` ya existe (ADR-0003 → ADR-0012); tarea 9.2 lo formaliza en AGENTS.md §2.
-- El planificador registró Docker 29.10.0, compose 5.8.0 y git 2.56.1; tarea 1.2 debe comprobar los supuestos. Imágenes `vsc-yoby-*` huérfanas: inspección y limpieza manual según Migration Plan, sin borrado durante la revisión.
+- Imágenes `vsc-yoby-*` huérfanas: inspección y limpieza manual según Migration Plan, sin borrado durante la revisión.
+
+**Tarea 1.2** (Docker 29.10.0, compose 5.8.0, almacén de imágenes de containerd, imagen de prueba `debian:trixie-slim` con `yoby` 1000:1000):
+- **Configuración literal:** compose lee el JSON. Con una raíz que contiene `$USERDIR`, escapada como `$$`, y un `.env` en la carpeta del proyecto, los `Mounts[].Source` son las rutas literales y una variable de entorno `lit-$$HOME` llega como `lit-$HOME`. Control: sin `--env-file`, compose sí carga ese `.env`; con el archivo vacío, no.
+- **`--wait`:** espera el *healthcheck* de archivo (`test -f /run/yoby/ready`). Con el *entrypoint* retrasado 4 s, `up` tardó unos 7 s; durante el ajuste, `State.Status=running` y `State.Health.Status=starting`, después `healthy`. **`docker exec` funciona también en `starting`**: la comprobación de "listo" tiene que hacerla yoby (como prevé el diseño).
+- **`--no-recreate`:** arranca un contenedor detenido (el mismo) y no recrea uno en marcha aunque cambien una variable o el ID de la imagen (imagen reconstruida con el mismo tag). `--force-recreate` crea uno nuevo.
+- **`create_host_path: false`:** `up` falla con código 1 ("bind source path does not exist"), no crea la carpeta ni el contenedor.
+- **`pull_policy: never`:** `up` falla con código 1 ("No such image"), sin descargar, también con una referencia pública (`busybox:1.30.0`).
+- **Etiquetas:** llegan al contenedor; `com.docker.compose.project` es el nombre de `-p`; `Config.Image` es la referencia con que se creó (`localhost/...:img`) e `Image` el ID.
+- ***Entrypoint*:** en los tres casos (1234:1000, 1000:1234, 1234:1234), `yoby` queda con esos IDs, el home y los padres (`/workspace`, `/workspace/.mise`, `/persistent/*`, `~/.local/share`, `/run/yoby/agent`, `/opt/yoby/bin`) pasan a esos IDs, y ni `/workspace/sandbox` ni `~/.local/share/mise` (montadas, con un archivo y un subdirectorio) cambian de dueño. `groupmod -o -g` no cambia ningún archivo. → **Trampa para 2.1 y test 2.2:** en `find`, el operador `,` tiene menos precedencia que `-o`; `poda -o \( -uid … \) , \( -gid … \)` evalúa la rama del GID también sobre el punto de montaje podado y le cambió el grupo en el host. Hay que agrupar: `poda -o \( \( -uid … -exec chown \) , \( -gid … -exec chgrp \) \)`. Así pasó los tres casos. Prototipo: `/tmp/claude-1000/-mnt-SSD-Linux-home-yohany-Develop-yohanyflores-yoby/af10d7d7-fe37-440e-86f1-96a5d39dd920/scratchpad/entrypoint-prototipo.sh` (puede borrarse; la trampa queda cubierta por el test 2.2).
+- **`docker image rm <ref>` sin forzar:** con otra referencia, solo la quita (`Untagged`), también si un contenedor usa la imagen; si era la última, borra la imagen (`Deleted`); si es la última y un contenedor (detenido o en marcha) la usa, código 1 y `conflict: unable to delete <ref> (must be forced) - container <id> is using its referenced image <id>`; referencia inexistente: código 1 y `No such image`. A qué ID apunta: `docker image inspect --format '{{.Id}}' <ref>`.
+- **`docker exec -it --user yoby -w <dir>`** (bajo un PTY): UID ajustado, `HOME=/home/yoby`, la carpeta pedida y las variables del servicio; el código de salida del proceso se propaga.
+- **Versión mínima de compose** (historial de `docker/compose`): `pull_policy` y `create_host_path` existen desde v2.0.0; `up --wait`, desde v2.1.1. Mínimo: **v2.1.1**. Ojo: `healthcheck.start_interval` requiere compose v2.24.0 (y Docker Engine 25); sin él, el intervalo corto aplica toda la vida del contenedor. Decisión pendiente para la tarea 5.1 (ver **Preguntas**).
+- **Plugin sin `docker-compose` en el `PATH`:** con `PATH` solo con `docker`, `docker compose version` y `compose ls` funcionan (el plugin está en `/usr/lib/docker/cli-plugins`). En este host también hay `/usr/bin/docker-compose`, que yoby no usa.
+- **Binarios del motor:** `docker` y `git` (más `ssh-agent`/`ssh-add` del clonado, y `kitty`/`ghostty` en el host). `tar` y `gzip` solo los usa `internal/sys/local/runtime.go`: salen del `PATH` aislado en la 7.2. `node` nunca estuvo en la lista (vive en `user/runtime/`).
 
 ## Decisiones menores
 - Proyecto `yoby-<uid>-<ws>` válido por los IDs kebab-case; JSON evita sumar YAML; `--wait` espera disponibilidad; contenedor anterior exige `--recreate` para evitar duplicarlo. Contratos pendientes de consolidar según hallazgo 3.
@@ -76,4 +90,4 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 - Watcher de señales y tab de control fuera del cambio. Versión mínima de compose pendiente de tarea 1.2; el plan actual deja fallar `up` en versiones antiguas.
 
 ## Preguntas para el usuario
-- Ninguna por ahora.
+- **Healthcheck (tarea 5.1):** ¿`interval` corto (1 s) sin `start_interval`, con mínimo compose v2.1.1 pero un `test -f` por segundo mientras viva el contenedor; o `start_interval: 1s` con `interval` largo, que exige compose ≥ v2.24.0 y Docker Engine ≥ 25? No bloquea los grupos 2 a 4.
