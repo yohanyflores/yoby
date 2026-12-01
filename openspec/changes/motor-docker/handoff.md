@@ -8,11 +8,11 @@
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high).
 - **Revisor de la planificación:** Codex (asignado por el usuario en esta sesión).
-- **Implementador:** antigravity (modelo pendiente de asignar).
-- **Revisor de la implementación:** claude-code/opus-5.5 (high).
+- **Implementador:** claude-code/opus-5.5 (asignado por el usuario el 2026-12-01).
+- **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01; antes era claude-code/opus-5.5, que pasó a implementar).
 
 ## Próximo paso
-El implementador ejecuta el grupo 1 y registra los resultados de la comprobación Docker de la tarea 1.2 antes de pasar al grupo 2.
+El implementador (claude-code/opus-5.5), en una sesión nueva, ejecuta el grupo 1 y registra los resultados de la comprobación Docker de la tarea 1.2 en **Hallazgos** antes de pasar al grupo 2. En `main` no commitea: avisa al usuario al cerrar cada grupo en verde.
 
 ## Revisión de la planificación
 **Resultado: requiere cambios.** En esta lista, `design.md`, `proposal.md`, `tasks.md` y `specs/` se refieren a `openspec/changes/motor-docker/`.
@@ -76,4 +76,4 @@ Además, acorté la propuesta (unas 310 palabras contando encabezados y listas; 
 - Watcher de señales y tab de control fuera del cambio. Versión mínima de compose pendiente de tarea 1.2; el plan actual deja fallar `up` en versiones antiguas.
 
 ## Preguntas para el usuario
-- Modelo de antigravity para implementar, cuando la planificación esté corregida y revisada.
+- Ninguna por ahora.
