@@ -1,0 +1,30 @@
+// Entorno de desarrollo de yoby: Debian 13 (trixie), Go, Docker y openspec.
+{
+  "name": "yoby",
+  "image": "mcr.microsoft.com/devcontainers/base:trixie",
+
+  "features": {
+    // Misma versión que go.mod.
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "1.27.4"
+    },
+    // Docker propio dentro del contenedor (no el del host): los tests de
+    // integración montan carpetas temporales del contenedor, y con el daemon
+    // del host esas rutas no existirían. Docker CE en vez de moby, que no
+    // siempre tiene paquetes para la última Debian.
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": false
+    }
+  },
+
+  "remoteUser": "vscode",
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go"
+      ]
+    }
+  }
+}
