@@ -837,10 +837,10 @@ func TestExecutorComposeUpFailureHasNoUndo(t *testing.T) {
 	}
 }
 
-func TestExecutorContainerAttachStep(t *testing.T) {
+func TestExecutorAttachStep(t *testing.T) {
 	dir := fakeDockerCalls(t)
 	var p plan.Plan
-	p.Add(plan.ContainerAttachStep{Container: "abc123", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"})
+	p.Add(plan.AttachStep{Container: "abc123", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"})
 	if err := NewExecutor().Apply(context.Background(), p); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}

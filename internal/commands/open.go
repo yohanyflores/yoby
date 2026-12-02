@@ -338,7 +338,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 
-	planRes, err := workspace.PlanOpenCompose(workspace.ComposeOpenPlanInput{
+	planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
 		Workspace:    ws,
 		Project:      proj,
 		Target:       resolvedTarget,
@@ -434,7 +434,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if opts.Here {
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
-		hostPlan := workspace.PlanAttachExec(ready.ID, wsID, proj)
+		hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)
 		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
 		}
@@ -539,7 +539,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby open %s` primero", wsID, wsID))
 	}
 
-	hostPlan := workspace.PlanAttachExec(ready.ID, wsID, proj)
+	hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
 	}

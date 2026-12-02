@@ -34,7 +34,7 @@ const (
 	ReadyMarker = "/run/yoby/ready"
 
 	// legacyDerivedImagePrefix es el prefijo de las imágenes derivadas que
-	// creaba el CLI de devcontainer (`vsc-…-uid`).
+	// creaba el motor anterior (H2b) para ajustar el UID (`vsc-…-uid`).
 	legacyDerivedImagePrefix = "vsc-"
 )
 
@@ -227,9 +227,9 @@ func IsStale(c Container, imageID, configHash string) bool {
 	return c.ImageID != imageID || c.Labels[LabelConfig] != configHash
 }
 
-// ComposeOpenPlanInput agrupa las entradas resueltas y observadas para armar el
-// plan del target de `yoby open` con el motor de compose.
-type ComposeOpenPlanInput struct {
+// OpenPlanInput agrupa las entradas resueltas y observadas para armar el plan
+// del target de `yoby open`.
+type OpenPlanInput struct {
 	Workspace    catalog.Workspace
 	Project      catalog.Project
 	Target       target.Resolved
@@ -247,8 +247,8 @@ type ComposeOpenPlanInput struct {
 	Legacy []Container
 }
 
-// ComposeOpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
-type ComposeOpenPlanResult struct {
+// OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
+type OpenPlanResult struct {
 	Plan         plan.Plan
 	WorkspaceDir string
 	ComposePath  string
@@ -259,19 +259,19 @@ type ComposeOpenPlanResult struct {
 	ClonedRepos  []PlannedRepo
 }
 
-// PlanOpenCompose arma el plan puro del target para `yoby open` con el motor de compose:
+// PlanOpen arma el plan puro del target para `yoby open`:
 //  1. Estructura de carpetas (raíz con 0700 primero) + CheckpointStep.
 //  2. Agente temporal y clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
 //  3. Escritura atómica de `.yoby/compose.json` y `.yoby/compose.env`.
 //  4. Solo con Recreate, los contenedores del motor anterior y la referencia
 //     `vsc-…` de su imagen derivada.
 //  5. `docker compose up`.
-func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
+func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	if in.Target.Kind != target.KindThisMachine {
-		return ComposeOpenPlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
+		return OpenPlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
 	}
 	if len(in.Legacy) > 0 && !in.Recreate {
-		return ComposeOpenPlanResult{}, ErrLegacyContainer
+		return OpenPlanResult{}, ErrLegacyContainer
 	}
 
 	wsID := in.Workspace.ID()
@@ -280,10 +280,10 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 	agentDir := in.Target.IdentityAgentDir(in.Workspace.Identity())
 
 	if err := ValidateRootObservation(rootDir, in.Observation.RootExists, in.Observation.RootIsDir, in.Observation.RootPerm); err != nil {
-		return ComposeOpenPlanResult{}, err
+		return OpenPlanResult{}, err
 	}
 	if _, _, err := identity.ValidateSocketPath(agentDir); err != nil {
-		return ComposeOpenPlanResult{}, err
+		return OpenPlanResult{}, err
 	}
 
 	cfgContent, cfgHash, err := RenderComposeJSON(ComposeConfigInput{
@@ -296,7 +296,7 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 		OwnerGID:     in.OwnerGID,
 	})
 	if err != nil {
-		return ComposeOpenPlanResult{}, err
+		return OpenPlanResult{}, err
 	}
 
 	var p plan.Plan
@@ -313,7 +313,7 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 		HomeDir:      in.HomeDir,
 	})
 	if err != nil {
-		return ComposeOpenPlanResult{}, err
+		return OpenPlanResult{}, err
 	}
 
 	composePath := ComposeFilePath(wsDir)
@@ -357,7 +357,7 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 		Recreate:   in.Recreate,
 	})
 
-	return ComposeOpenPlanResult{
+	return OpenPlanResult{
 		Plan:         p,
 		WorkspaceDir: wsDir,
 		ComposePath:  composePath,
@@ -369,11 +369,11 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 	}, nil
 }
 
-// PlanAttachExec construye el plan de un solo paso para conectar la terminal
+// PlanAttach construye el plan de un solo paso para conectar la terminal
 // actual a la sesión de zellij del workspace en el contenedor indicado.
-func PlanAttachExec(container string, wsID catalog.ID, project catalog.Project) plan.Plan {
+func PlanAttach(container string, wsID catalog.ID, project catalog.Project) plan.Plan {
 	var p plan.Plan
-	p.Add(plan.ContainerAttachStep{
+	p.Add(plan.AttachStep{
 		Container:   container,
 		User:        ContainerRemoteUser,
 		WorkDir:     ContainerWorkDir(project),

@@ -68,40 +68,6 @@ func TestStepRoundTripJSON(t *testing.T) {
 		GitSwitchBranchStep{Dir: "/destino/repo", Branch: "fix-1"},
 		GitCommitStep{Dir: "/a/b", Files: []string{"c.toml"}, Message: "feat: agregar c"},
 		CheckpointStep{Label: "estructura"},
-		RuntimeInstallStep{
-			Name:            "node",
-			URL:             "https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.gz",
-			Checksum:        "sha256:518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778",
-			CacheFile:       "/cache/node.tar.gz",
-			DestDir:         "/root/user/runtime/node-v26.13.1-linux-x64",
-			StripComponents: 1,
-			VerifyCmd:       []string{"/root/user/runtime/node-v26.13.1-linux-x64/bin/node", "--version"},
-			ExpectedVersion: "v26.13.1",
-		},
-		DevcontainerUpStep{
-			NodeBin:         "/root/user/runtime/node/bin/node",
-			CLIScript:       "/root/user/runtime/cli/package/devcontainer.js",
-			WorkspaceFolder: "/root/workspaces/api-fix/.yoby",
-			OverrideConfig:  "/root/workspaces/api-fix/.yoby/devcontainer.json",
-			IDLabels: map[string]string{
-				"yoby.workspace": "api-fix",
-				"yoby.project":   "api",
-				"yoby.owner":     "1000",
-			},
-			Recreate: true,
-		},
-		AttachStep{
-			NodeBin:         "/root/user/runtime/node/bin/node",
-			CLIScript:       "/root/user/runtime/cli/package/devcontainer.js",
-			WorkspaceFolder: "/root/workspaces/api-fix/.yoby",
-			OverrideConfig:  "/root/workspaces/api-fix/.yoby/devcontainer.json",
-			IDLabels: map[string]string{
-				"yoby.workspace": "api-fix",
-				"yoby.project":   "api",
-				"yoby.owner":     "1000",
-			},
-			SessionName: "api-fix",
-		},
 		ComposeUpStep{
 			Project:    "yoby-1000-api-fix",
 			File:       "/root/workspaces/api-fix/.yoby/compose.json",
@@ -111,7 +77,7 @@ func TestStepRoundTripJSON(t *testing.T) {
 		},
 		ContainerRemoveStep{Container: "0123456789abcdef"},
 		ImageRemoveStep{ImageRef: "vsc-yoby-0123-uid", ImageIDs: []string{"sha256:abcdef", "sha256:012345"}},
-		ContainerAttachStep{
+		AttachStep{
 			Container:   "fedcba9876543210",
 			User:        "yoby",
 			WorkDir:     "/workspace/repositories/api",
@@ -186,6 +152,20 @@ func TestImageRemoveStepJSONLiteral(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, step) {
 		t.Errorf("paso leído:\n got  %#v\n want %#v", got, step)
+	}
+}
+
+// El paso de conexión con `docker exec` se llama `attach` desde la 7.1.
+func TestAttachStepJSONLiteral(t *testing.T) {
+	const literal = `{"kind":"attach","session_name":"api-fix","container":"c0ffee","user":"yoby","work_dir":"/workspace/repositories/api"}`
+	step := AttachStep{Container: "c0ffee", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"}
+
+	raw, err := MarshalStep(step)
+	if err != nil {
+		t.Fatalf("MarshalStep falló: %v", err)
+	}
+	if string(raw) != literal {
+		t.Errorf("JSON:\n got  %s\n want %s", raw, literal)
 	}
 }
 

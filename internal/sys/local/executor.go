@@ -488,12 +488,6 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		}
 		return nil
 
-	case plan.RuntimeInstallStep:
-		return installRuntimeStep(ctx, s)
-
-	case plan.DevcontainerUpStep:
-		return runDevcontainerUpStep(ctx, s)
-
 	case plan.AttachStep:
 		return runAttachStep(s)
 
@@ -512,9 +506,6 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 			state.warnings = append(state.warnings, warning)
 		}
 		return err
-
-	case plan.ContainerAttachStep:
-		return runContainerAttachStep(s)
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
@@ -620,8 +611,6 @@ func stepPath(step plan.Step) string {
 		return s.SocketPath
 	case plan.GitCloneStep:
 		return s.Dir
-	case plan.RuntimeInstallStep:
-		return s.DestDir
 	default:
 		return ""
 	}

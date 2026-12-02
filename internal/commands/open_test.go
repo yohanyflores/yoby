@@ -526,8 +526,8 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		if len(hostApp.plans) != 1 || len(hostApp.plans[0].Steps) != 1 {
 			t.Fatalf("plan del host inesperado: %#v", hostApp.plans)
 		}
-		if st, ok := hostApp.plans[0].Steps[0].(plan.ContainerAttachStep); !ok || st.Container != "cid-new" {
-			t.Errorf("esperaba ContainerAttachStep con el contenedor listo, obtuvo %#v", hostApp.plans[0].Steps[0])
+		if st, ok := hostApp.plans[0].Steps[0].(plan.AttachStep); !ok || st.Container != "cid-new" {
+			t.Errorf("esperaba AttachStep con el contenedor listo, obtuvo %#v", hostApp.plans[0].Steps[0])
 		}
 	})
 }
@@ -740,7 +740,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if !up.Recreate || up.Project != testProject {
 			t.Errorf("ComposeUpStep = %+v, esperaba Recreate en %s", up, testProject)
 		}
-		want := []plan.Step{plan.ContainerAttachStep{Container: "cid-new2", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"}}
+		want := []plan.Step{plan.AttachStep{Container: "cid-new2", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"}}
 		if len(hostApp.plans) != 1 || !reflect.DeepEqual(hostApp.plans[0].Steps, want) {
 			t.Fatalf("plan del host = %#v, esperaba %#v", hostApp.plans, want)
 		}
@@ -943,7 +943,7 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 		}
 	})
 
-	t.Run("contenedor listo: un solo ContainerAttachStep, sin configuración generada ni runtime", func(t *testing.T) {
+	t.Run("contenedor listo: un solo AttachStep, sin configuración generada", func(t *testing.T) {
 		fx := setupOpenFixture(t, "", "", "")
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
@@ -956,7 +956,7 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 		if _, err := attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps); err != nil {
 			t.Fatalf("attachAt falló: %v", err)
 		}
-		want := []plan.Step{plan.ContainerAttachStep{Container: "cid-ready", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"}}
+		want := []plan.Step{plan.AttachStep{Container: "cid-ready", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix"}}
 		if len(hostApp.plans) != 1 || !reflect.DeepEqual(hostApp.plans[0].Steps, want) {
 			t.Fatalf("plan de attach = %#v, esperaba %#v", hostApp.plans, want)
 		}

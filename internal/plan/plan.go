@@ -23,16 +23,13 @@ const (
 	KindGitSwitchBranch StepKind = "git_switch_branch"
 	KindGitCommit       StepKind = "git_commit"
 	KindCheckpoint      StepKind = "checkpoint"
-	KindRuntimeInstall  StepKind = "runtime_install"
-	KindDevcontainerUp  StepKind = "devcontainer_up"
-	KindAttach          StepKind = "attach"
 	KindTerminalLaunch  StepKind = "terminal_launch"
 
 	// Motor con Docker Compose (ADR-0013).
 	KindComposeUp       StepKind = "compose_up"
 	KindContainerRemove StepKind = "container_remove"
 	KindImageRemove     StepKind = "image_remove"
-	KindContainerAttach StepKind = "container_attach"
+	KindAttach          StepKind = "attach"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -197,62 +194,6 @@ func (s CheckpointStep) Describe() string {
 }
 func (s CheckpointStep) isStep() {}
 
-// RuntimeInstallStep descarga a CacheFile, verifica Checksum, extrae en una carpeta
-// temporal dentro del padre de DestDir, renombra a DestDir y comprueba la versión.
-type RuntimeInstallStep struct {
-	Name            string   `json:"name,omitempty"`
-	URL             string   `json:"url"`
-	Checksum        string   `json:"checksum"`
-	CacheFile       string   `json:"cache_file"`
-	DestDir         string   `json:"dest_dir"`
-	StripComponents int      `json:"strip_components,omitempty"`
-	VerifyCmd       []string `json:"verify_cmd,omitempty"`
-	ExpectedVersion string   `json:"expected_version,omitempty"`
-}
-
-func (s RuntimeInstallStep) Kind() StepKind { return KindRuntimeInstall }
-func (s RuntimeInstallStep) Describe() string {
-	if s.Name != "" {
-		return fmt.Sprintf("runtime_install %s -> %s", s.Name, s.DestDir)
-	}
-	return fmt.Sprintf("runtime_install %s", s.DestDir)
-}
-func (s RuntimeInstallStep) isStep() {}
-
-// DevcontainerUpStep ejecuta el CLI de devcontainer fijado para levantar el contenedor
-// del workspace usando únicamente la configuración generada en WorkspaceFolder.
-type DevcontainerUpStep struct {
-	NodeBin         string            `json:"node_bin"`
-	CLIScript       string            `json:"cli_script"`
-	WorkspaceFolder string            `json:"workspace_folder"`
-	OverrideConfig  string            `json:"override_config"`
-	IDLabels        map[string]string `json:"id_labels"`
-	Recreate        bool              `json:"recreate,omitempty"`
-}
-
-func (s DevcontainerUpStep) Kind() StepKind { return KindDevcontainerUp }
-func (s DevcontainerUpStep) Describe() string {
-	return fmt.Sprintf("devcontainer_up %s", s.WorkspaceFolder)
-}
-func (s DevcontainerUpStep) isStep() {}
-
-// AttachStep conecta la terminal interactiva actual a la sesión de zellij del workspace
-// mediante devcontainer exec.
-type AttachStep struct {
-	NodeBin         string            `json:"node_bin"`
-	CLIScript       string            `json:"cli_script"`
-	WorkspaceFolder string            `json:"workspace_folder"`
-	OverrideConfig  string            `json:"override_config"`
-	IDLabels        map[string]string `json:"id_labels"`
-	SessionName     string            `json:"session_name"`
-}
-
-func (s AttachStep) Kind() StepKind { return KindAttach }
-func (s AttachStep) Describe() string {
-	return fmt.Sprintf("attach %s", s.SessionName)
-}
-func (s AttachStep) isStep() {}
-
 // TerminalLaunchStep lanza una ventana independiente de terminal gráfica con su
 // binario, argumentos y variables de entorno adicionales.
 type TerminalLaunchStep struct {
@@ -306,20 +247,20 @@ func (s ImageRemoveStep) Kind() StepKind   { return KindImageRemove }
 func (s ImageRemoveStep) Describe() string { return fmt.Sprintf("image_remove %s", s.ImageRef) }
 func (s ImageRemoveStep) isStep()          {}
 
-// ContainerAttachStep conecta la terminal interactiva actual a la sesión de
-// zellij del workspace con `docker exec`, como User y en WorkDir.
-type ContainerAttachStep struct {
+// AttachStep conecta la terminal interactiva actual a la sesión de zellij del
+// workspace con `docker exec`, como User y en WorkDir.
+type AttachStep struct {
 	Container   string `json:"container"`
 	User        string `json:"user"`
 	WorkDir     string `json:"work_dir,omitempty"`
 	SessionName string `json:"session_name"`
 }
 
-func (s ContainerAttachStep) Kind() StepKind { return KindContainerAttach }
-func (s ContainerAttachStep) Describe() string {
-	return fmt.Sprintf("container_attach %s (%s)", s.SessionName, s.Container)
+func (s AttachStep) Kind() StepKind { return KindAttach }
+func (s AttachStep) Describe() string {
+	return fmt.Sprintf("attach %s (%s)", s.SessionName, s.Container)
 }
-func (s ContainerAttachStep) isStep() {}
+func (s AttachStep) isStep() {}
 
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
@@ -341,18 +282,6 @@ type stepEnvelope struct {
 	Files           []string          `json:"files,omitempty"`
 	Message         string            `json:"message,omitempty"`
 	Label           string            `json:"label,omitempty"`
-	Name            string            `json:"name,omitempty"`
-	Checksum        string            `json:"checksum,omitempty"`
-	CacheFile       string            `json:"cache_file,omitempty"`
-	DestDir         string            `json:"dest_dir,omitempty"`
-	StripComponents int               `json:"strip_components,omitempty"`
-	VerifyCmd       []string          `json:"verify_cmd,omitempty"`
-	ExpectedVersion string            `json:"expected_version,omitempty"`
-	NodeBin         string            `json:"node_bin,omitempty"`
-	CLIScript       string            `json:"cli_script,omitempty"`
-	WorkspaceFolder string            `json:"workspace_folder,omitempty"`
-	OverrideConfig  string            `json:"override_config,omitempty"`
-	IDLabels        map[string]string `json:"id_labels,omitempty"`
 	Recreate        bool              `json:"recreate,omitempty"`
 	SessionName     string            `json:"session_name,omitempty"`
 	Binary          string            `json:"binary,omitempty"`
@@ -483,38 +412,6 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindGitCommit, Dir: s.Dir, Files: s.Files, Message: s.Message}, nil
 	case CheckpointStep:
 		return stepEnvelope{Kind: KindCheckpoint, Label: s.Label}, nil
-	case RuntimeInstallStep:
-		return stepEnvelope{
-			Kind:            KindRuntimeInstall,
-			Name:            s.Name,
-			URL:             s.URL,
-			Checksum:        s.Checksum,
-			CacheFile:       s.CacheFile,
-			DestDir:         s.DestDir,
-			StripComponents: s.StripComponents,
-			VerifyCmd:       s.VerifyCmd,
-			ExpectedVersion: s.ExpectedVersion,
-		}, nil
-	case DevcontainerUpStep:
-		return stepEnvelope{
-			Kind:            KindDevcontainerUp,
-			NodeBin:         s.NodeBin,
-			CLIScript:       s.CLIScript,
-			WorkspaceFolder: s.WorkspaceFolder,
-			OverrideConfig:  s.OverrideConfig,
-			IDLabels:        s.IDLabels,
-			Recreate:        s.Recreate,
-		}, nil
-	case AttachStep:
-		return stepEnvelope{
-			Kind:            KindAttach,
-			NodeBin:         s.NodeBin,
-			CLIScript:       s.CLIScript,
-			WorkspaceFolder: s.WorkspaceFolder,
-			OverrideConfig:  s.OverrideConfig,
-			IDLabels:        s.IDLabels,
-			SessionName:     s.SessionName,
-		}, nil
 	case TerminalLaunchStep:
 		return stepEnvelope{
 			Kind:   KindTerminalLaunch,
@@ -535,9 +432,9 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
 	case ImageRemoveStep:
 		return stepEnvelope{Kind: KindImageRemove, ImageRef: s.ImageRef, ImageIDs: s.ImageIDs}, nil
-	case ContainerAttachStep:
+	case AttachStep:
 		return stepEnvelope{
-			Kind:        KindContainerAttach,
+			Kind:        KindAttach,
 			Container:   s.Container,
 			User:        s.User,
 			WorkDir:     s.WorkDir,
@@ -574,35 +471,6 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return GitCommitStep{Dir: env.Dir, Files: env.Files, Message: env.Message}, nil
 	case KindCheckpoint:
 		return CheckpointStep{Label: env.Label}, nil
-	case KindRuntimeInstall:
-		return RuntimeInstallStep{
-			Name:            env.Name,
-			URL:             env.URL,
-			Checksum:        env.Checksum,
-			CacheFile:       env.CacheFile,
-			DestDir:         env.DestDir,
-			StripComponents: env.StripComponents,
-			VerifyCmd:       env.VerifyCmd,
-			ExpectedVersion: env.ExpectedVersion,
-		}, nil
-	case KindDevcontainerUp:
-		return DevcontainerUpStep{
-			NodeBin:         env.NodeBin,
-			CLIScript:       env.CLIScript,
-			WorkspaceFolder: env.WorkspaceFolder,
-			OverrideConfig:  env.OverrideConfig,
-			IDLabels:        env.IDLabels,
-			Recreate:        env.Recreate,
-		}, nil
-	case KindAttach:
-		return AttachStep{
-			NodeBin:         env.NodeBin,
-			CLIScript:       env.CLIScript,
-			WorkspaceFolder: env.WorkspaceFolder,
-			OverrideConfig:  env.OverrideConfig,
-			IDLabels:        env.IDLabels,
-			SessionName:     env.SessionName,
-		}, nil
 	case KindTerminalLaunch:
 		return TerminalLaunchStep{
 			Binary: env.Binary,
@@ -621,8 +489,8 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return ContainerRemoveStep{Container: env.Container}, nil
 	case KindImageRemove:
 		return ImageRemoveStep{ImageRef: env.ImageRef, ImageIDs: env.ImageIDs}, nil
-	case KindContainerAttach:
-		return ContainerAttachStep{
+	case KindAttach:
+		return AttachStep{
 			Container:   env.Container,
 			User:        env.User,
 			WorkDir:     env.WorkDir,

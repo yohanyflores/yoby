@@ -59,9 +59,9 @@
 
 ## 7. Quitar el motor anterior
 
-- [ ] 7.1 Borrar `internal/sys/devcontainer`, `internal/sys/download`, `internal/target/runtime.go`, `internal/sys/local/runtime.go` y sus tests, `RuntimeInstallStep`, `DevcontainerUpStep`, el `AttachStep` de H2b, la generación de `devcontainer.json` y los códigos `runtime.*`; quitar los dos paquetes de la lista blanca del test de fronteras. Verificar que `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `go test ./...` pasan, y que `grep -rn "devcontainer\|runtime\." internal/ cmd/` solo encuentra la spec de "Configuración generada por yoby" y su test.
+- [x] 7.1 Borrar `internal/sys/devcontainer`, `internal/sys/download`, `internal/target/runtime.go`, `internal/sys/local/runtime.go` y sus tests, `RuntimeInstallStep`, `DevcontainerUpStep`, el `AttachStep` de H2b, la generación de `devcontainer.json` y los códigos `runtime.*`; quitar los dos paquetes de la lista blanca del test de fronteras. Verificar que `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `go test ./...` pasan, y que `grep -rn "devcontainer\|runtime\." internal/ cmd/` solo encuentra la spec de "Configuración generada por yoby" y su test.
 - [ ] 7.2 Quitar del `PATH` aislado los binarios que el motor ya no necesita, según la tarea 1.2; verificar que los tests de `internal/cli` pasan con la lista nueva.
-- [ ] Tests: internal/archtest/archtest_test.go
+- [x] Tests: internal/archtest/archtest_test.go
 - [ ] Tests: internal/cli/isolatedpath_test.go
 
 ## 8. Integración

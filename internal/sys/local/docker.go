@@ -8,11 +8,10 @@ import (
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/plan"
-	"github.com/yohanyflores/yoby/internal/sys/devcontainer"
 	"github.com/yohanyflores/yoby/internal/sys/docker"
 )
 
-// Re-exportaciones de Docker y devcontainer para que internal/commands observe
+// Re-exportaciones de Docker para que internal/commands observe
 // y traduzca errores sin importar directamente los adaptadores hoja.
 var (
 	ErrDockerUnavailable        = docker.ErrUnavailable
@@ -21,7 +20,7 @@ var (
 )
 
 type ContainerInfo = docker.ContainerInfo
-type AttachError = devcontainer.AttachError
+type AttachError = docker.AttachError
 
 // DockerCheckAvailable verifica que docker esté en el PATH y que el daemon responda.
 func DockerCheckAvailable(ctx context.Context) error {
@@ -48,29 +47,6 @@ func DockerFindContainersByLabels(ctx context.Context, labels map[string]string)
 	return docker.FindContainersByLabels(ctx, labels)
 }
 
-func runDevcontainerUpStep(ctx context.Context, s plan.DevcontainerUpStep) error {
-	_, err := devcontainer.Up(ctx, devcontainer.UpOptions{
-		NodeBin:         s.NodeBin,
-		CLIScript:       s.CLIScript,
-		WorkspaceFolder: s.WorkspaceFolder,
-		OverrideConfig:  s.OverrideConfig,
-		IDLabels:        s.IDLabels,
-		Recreate:        s.Recreate,
-	})
-	return err
-}
-
-func runAttachStep(s plan.AttachStep) error {
-	return devcontainer.Attach(devcontainer.ExecOptions{
-		NodeBin:         s.NodeBin,
-		CLIScript:       s.CLIScript,
-		WorkspaceFolder: s.WorkspaceFolder,
-		OverrideConfig:  s.OverrideConfig,
-		IDLabels:        s.IDLabels,
-		Command:         []string{"zellij", "attach", "--create", s.SessionName},
-	})
-}
-
 func runComposeUpStep(ctx context.Context, s plan.ComposeUpStep) error {
 	return docker.ComposeUp(ctx, docker.ComposeUpOptions{
 		Project:    s.Project,
@@ -95,7 +71,7 @@ func runContainerRemoveStep(ctx context.Context, s plan.ContainerRemoveStep) err
 // Entre `image inspect` y `image rm` queda una ventana en la que la referencia
 // podría reasignarse: sin el SDK no hay un `rm` condicionado al ID. Se acepta
 // porque el paso corre bajo el lock del workspace, las referencias `vsc-…` solo
-// las crea el CLI de devcontainer y, en el peor caso, Docker se niega a borrar
+// las creaba el motor anterior (H2b) y, en el peor caso, Docker se niega a borrar
 // una imagen en uso.
 func runImageRemoveStep(ctx context.Context, s plan.ImageRemoveStep) (warning string, err error) {
 	id, err := docker.InspectImageID(ctx, s.ImageRef)
@@ -132,19 +108,12 @@ func imageRemoveFailure(ctx context.Context, ref string, err error) (string, err
 	return fmt.Sprintf("no se pudo quitar la referencia %s: %v", ref, err), nil
 }
 
-// runContainerAttachStep conecta la terminal a zellij con `docker exec`. Por
-// ahora traduce el error al AttachError de devcontainer, que es el que
-// re-exporta este paquete mientras conviven los dos motores.
-func runContainerAttachStep(s plan.ContainerAttachStep) error {
-	err := docker.Attach(docker.ExecOptions{
+// runAttachStep conecta la terminal a zellij con `docker exec`.
+func runAttachStep(s plan.AttachStep) error {
+	return docker.Attach(docker.ExecOptions{
 		Container: s.Container,
 		User:      s.User,
 		WorkDir:   s.WorkDir,
 		Command:   []string{"zellij", "attach", "--create", s.SessionName},
 	})
-	var attachErr *docker.AttachError
-	if errors.As(err, &attachErr) {
-		return &devcontainer.AttachError{ExitCode: attachErr.ExitCode, Err: attachErr.Err}
-	}
-	return err
 }
