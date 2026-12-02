@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/devcontainer"
@@ -83,28 +85,51 @@ func runContainerRemoveStep(ctx context.Context, s plan.ContainerRemoveStep) err
 	return docker.RemoveContainer(ctx, s.Container)
 }
 
-// runImageRemoveStep quita la referencia solo si todavía apunta al ID observado
-// al planificar. Devuelve un aviso (y ningún error) si la referencia fue
-// reasignada o si otro contenedor usa la imagen; nada si ya no existe.
+// runImageRemoveStep quita la referencia solo si todavía apunta a uno de los
+// IDs observados al planificar. Devuelve un aviso (y ningún error) si la
+// referencia fue reasignada, si otro contenedor usa la imagen o si Docker
+// rechazó la inspección o el borrado por cualquier otro motivo; nada si Docker
+// declara que ya no existe. Es un paso de limpieza: solo corta el plan si Docker
+// no está disponible o si se canceló el contexto.
+//
+// Entre `image inspect` y `image rm` queda una ventana en la que la referencia
+// podría reasignarse: sin el SDK no hay un `rm` condicionado al ID. Se acepta
+// porque el paso corre bajo el lock del workspace, las referencias `vsc-…` solo
+// las crea el CLI de devcontainer y, en el peor caso, Docker se niega a borrar
+// una imagen en uso.
 func runImageRemoveStep(ctx context.Context, s plan.ImageRemoveStep) (warning string, err error) {
 	id, err := docker.InspectImageID(ctx, s.ImageRef)
-	if errors.Is(err, docker.ErrImageMissing) {
-		return "", nil
-	}
 	if err != nil {
-		return "", err
+		if errors.Is(err, docker.ErrImageMissing) && ctx.Err() == nil {
+			return "", nil
+		}
+		return imageRemoveFailure(ctx, s.ImageRef, err)
 	}
-	if id != s.ImageID {
-		return fmt.Sprintf("no se quitó la referencia %s: ahora apunta a otra imagen (%s, se esperaba %s)", s.ImageRef, id, s.ImageID), nil
+	if !slices.Contains(s.ImageIDs, id) {
+		return fmt.Sprintf("no se quitó la referencia %s: ahora apunta a otra imagen (%s, se esperaba %s)",
+			s.ImageRef, id, strings.Join(s.ImageIDs, " o ")), nil
 	}
 	err = docker.RemoveImageRef(ctx, s.ImageRef)
 	switch {
-	case errors.Is(err, docker.ErrImageInUse):
-		return fmt.Sprintf("se conservó la imagen %s porque otro contenedor la usa", s.ImageRef), nil
+	case err == nil:
+		return "", nil
+	case ctx.Err() != nil:
+		return imageRemoveFailure(ctx, s.ImageRef, err)
 	case errors.Is(err, docker.ErrImageMissing):
 		return "", nil
+	case errors.Is(err, docker.ErrImageInUse):
+		return fmt.Sprintf("se conservó la imagen %s porque otro contenedor la usa", s.ImageRef), nil
 	}
-	return "", err
+	return imageRemoveFailure(ctx, s.ImageRef, err)
+}
+
+// imageRemoveFailure convierte un fallo de la limpieza en aviso, salvo que
+// Docker no esté disponible o que el contexto se haya cancelado.
+func imageRemoveFailure(ctx context.Context, ref string, err error) (string, error) {
+	if errors.Is(err, docker.ErrUnavailable) || ctx.Err() != nil {
+		return "", err
+	}
+	return fmt.Sprintf("no se pudo quitar la referencia %s: %v", ref, err), nil
 }
 
 // runContainerAttachStep conecta la terminal a zellij con `docker exec`. Por

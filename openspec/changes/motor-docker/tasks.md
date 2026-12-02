@@ -40,14 +40,14 @@
 ## 4. Plan y ejecutor
 
 - [x] 4.1 Sumar a `internal/plan` `ComposeUpStep`, `ContainerRemoveStep` e `ImageRemoveStep`, y un `AttachStep` para `docker exec` (contenedor, usuario, carpeta de trabajo y sesión), sin quitar todavía los pasos de H2b; verificar que se serializan y se leen de vuelta sin pérdida.
-- [x] 4.2 Ejecutar los pasos nuevos en `internal/sys/local`: `ImageRemoveStep` comprueba antes que la referencia siga apuntando al ID observado (si no, no borra y avisa) y convierte "la usa otro contenedor" en aviso y no en error, y `ComposeUpStep` no tiene deshacer; verificar con un `docker` falso que se invocan en orden, los dos avisos, y que con la referencia reasignada no se ejecuta `image rm`.
+- [x] 4.2 Ejecutar los pasos nuevos en `internal/sys/local`: `ImageRemoveStep` comprueba antes que la referencia siga apuntando a alguno de los IDs observados (si no, no borra y avisa) y convierte "la usa otro contenedor" en aviso y no en error, y `ComposeUpStep` no tiene deshacer; verificar con un `docker` falso que se invocan en orden, los dos avisos, y que con la referencia reasignada no se ejecuta `image rm`.
 - [x] Tests: internal/plan/plan_test.go
 - [x] Tests: internal/sys/local/executor_test.go
 
 ## 5. Núcleo del workspace
 
 - [x] 5.1 En `internal/workspace`, generar `.yoby/compose.json` y `.yoby/compose.env` (vacío) según `design.md` §Configuración de compose, con el nombre de proyecto `yoby-<uid>-<ws>`, cada `$` escapado como `$$` y el hash sin la etiqueta `yoby.config`; verificar contra archivos de referencia (sin repositorios, con dos y con una raíz que contiene `$`) en `internal/workspace/testdata/`, que el hash no cambia si solo cambia el ID de la imagen, y que los cinco montajes llevan `create_host_path: false`.
-- [x] 5.2 Plan de `open` sin runtime y con el motor nuevo (`design.md` §Plan del target), con `ContainerRemoveStep` e `ImageRemoveStep` solo si hay un contenedor anterior y `--recreate`, e `ImageRemoveStep` solo si su `Config.Image` empieza con `vsc-`, con la referencia y el ID de imagen observados; y el plan de `attach` con el `AttachStep` nuevo y el contenedor que se le pasa. Verificar el plan con y sin repositorios que clonar, con y sin contenedor anterior (con referencia `vsc-…` y con otra), y con `--recreate`.
+- [x] 5.2 Plan de `open` sin runtime y con el motor nuevo (`design.md` §Plan del target), con `ContainerRemoveStep` e `ImageRemoveStep` solo si hay un contenedor anterior y `--recreate`, e `ImageRemoveStep` solo si su `Config.Image` empieza con `vsc-`, con la referencia y los IDs de imagen observados (un solo paso por referencia, después de quitar todos los contenedores anteriores); y el plan de `attach` con el `AttachStep` nuevo y el contenedor que se le pasa. Verificar el plan con y sin repositorios que clonar, con y sin contenedor anterior (con referencia `vsc-…` y con otra), y con `--recreate`.
 - [x] 5.3 Funciones puras que clasifican los contenedores encontrados por etiquetas (del proyecto, del motor anterior o ninguno), eligen el contenedor listo para conectarse (del proyecto, en marcha y `healthy`) y comparan el desactualizado por `Image` y `yoby.config`. Verificar cada caso, incluidos uno en marcha pero `starting` y uno detenido, y que un UID distinto del de la imagen no da aviso.
 - [x] Tests: internal/workspace/open_test.go
 

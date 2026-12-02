@@ -616,7 +616,7 @@ func TestPlanOpenComposeLegacyContainer(t *testing.T) {
 		if got[1] != (plan.ContainerRemoveStep{Container: "legacy1"}) {
 			t.Errorf("paso = %#v, esperaba ContainerRemoveStep(legacy1)", got[1])
 		}
-		if got[2] != (plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageID: testImageID1}) {
+		if !reflect.DeepEqual(got[2], plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{testImageID1}}) {
 			t.Errorf("paso = %#v, esperaba ImageRemoveStep con la referencia y el ID observados", got[2])
 		}
 		if up, ok := got[3].(plan.ComposeUpStep); !ok || !up.Recreate {
@@ -637,6 +637,29 @@ func TestPlanOpenComposeLegacyContainer(t *testing.T) {
 			if k == plan.KindImageRemove {
 				t.Errorf("no debe quitar una imagen que no es vsc-…")
 			}
+		}
+	})
+
+	t.Run("varios contenedores con la misma referencia: primero todos los contenedores, después un solo paso con cada ID", func(t *testing.T) {
+		// legacy3 se creó con la misma referencia después de reasignarla
+		// (otro ID); legacy4 la comparte con legacy1 (mismo ID).
+		reassigned := Container{ID: "legacy3", ImageID: testImageID2, ImageRef: "vsc-yoby-abc-uid", Labels: map[string]string{LabelWorkspace: "api-fix"}}
+		sameID := Container{ID: "legacy4", ImageID: testImageID1, ImageRef: "vsc-yoby-abc-uid", Labels: map[string]string{LabelWorkspace: "api-fix"}}
+		in := base
+		in.Recreate = true
+		in.Legacy = []Container{derived, reassigned, sameID}
+		got := tail(t, in, 5)
+		want := []plan.Step{
+			plan.ContainerRemoveStep{Container: "legacy1"},
+			plan.ContainerRemoveStep{Container: "legacy3"},
+			plan.ContainerRemoveStep{Container: "legacy4"},
+			plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{testImageID1, testImageID2}},
+		}
+		if !reflect.DeepEqual(got[:4], want) {
+			t.Fatalf("pasos = %#v, esperaba %#v", got[:4], want)
+		}
+		if got[4].Kind() != plan.KindComposeUp {
+			t.Errorf("último paso = %#v, esperaba ComposeUpStep", got[4])
 		}
 	})
 

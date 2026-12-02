@@ -115,6 +115,9 @@ type StepError struct {
 	Index int
 	Step  plan.Step
 	Err   error
+	// Warnings son los avisos de los pasos anteriores, que terminaron bien (por
+	// ejemplo, una imagen que se conservó antes de que fallara compose up).
+	Warnings []string
 }
 
 func (e *StepError) Error() string {
@@ -214,10 +217,19 @@ func NewExecutor() *Executor {
 }
 
 // Apply ejecuta cada paso del plan en orden. Si un paso falla:
-// 1. Corre todos los AlwaysSteps (por ejemplo, detener agentes y borrar configs temporales).
-// 2. Deshace en orden inverso únicamente lo creado en esta ejecución.
-// 3. Si el deshacer falla, devuelve *RollbackError con la causa original y las rutas afectadas.
-// Si todos los pasos tienen éxito, corre los AlwaysSteps al final.
+//  1. Corre todos los AlwaysSteps (por ejemplo, detener agentes y borrar configs temporales).
+//  2. Ejecuta en orden inverso las acciones de deshacer que registraron los
+//     pasos de esta ejecución: quitar lo que crearon y reponer lo que
+//     reemplazaron (por ejemplo, WriteFileStep repone el archivo que existía).
+//  3. Devuelve *StepError, o *RollbackError (con el *StepError como causa) si
+//     falla algún AlwaysStep o alguna acción de deshacer. El *StepError lleva los
+//     avisos de los pasos anteriores.
+//
+// Si todos los pasos tienen éxito, corre los AlwaysSteps al final y devuelve
+// *CleanupError si alguno falla (con los avisos), o *WarningsError si algún paso
+// dejó un aviso. *WarningsError no significa que el plan falló: quien aplique
+// pasos que pueden avisar (hoy, solo ImageRemoveStep) debe tratarlo como éxito y
+// mostrar los avisos.
 func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 	hasTTYFn := e.hasTerminal
 	if hasTTYFn == nil {
@@ -235,9 +247,10 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		}
 		if err != nil {
 			stepErr := &StepError{
-				Index: i,
-				Step:  step,
-				Err:   err,
+				Index:    i,
+				Step:     step,
+				Err:      err,
+				Warnings: state.warnings,
 			}
 
 			var failures []RollbackFailure

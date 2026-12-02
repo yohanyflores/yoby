@@ -294,11 +294,12 @@ func (s ContainerRemoveStep) Describe() string {
 func (s ContainerRemoveStep) isStep() {}
 
 // ImageRemoveStep quita la referencia ImageRef sin forzar, solo si todavía
-// apunta a ImageID (el ID observado al planificar). Si fue reasignada, o si
-// otro contenedor usa la imagen, no borra nada y lo deja como aviso.
+// apunta a uno de ImageIDs (los IDs observados al planificar en los
+// contenedores que la usaban). Si fue reasignada, o si otro contenedor usa la
+// imagen, no borra nada y lo deja como aviso.
 type ImageRemoveStep struct {
-	ImageRef string `json:"image_ref"`
-	ImageID  string `json:"image_id"`
+	ImageRef string   `json:"image_ref"`
+	ImageIDs []string `json:"image_ids"`
 }
 
 func (s ImageRemoveStep) Kind() StepKind   { return KindImageRemove }
@@ -362,7 +363,7 @@ type stepEnvelope struct {
 	ProjectDir      string            `json:"project_dir,omitempty"`
 	Container       string            `json:"container,omitempty"`
 	ImageRef        string            `json:"image_ref,omitempty"`
-	ImageID         string            `json:"image_id,omitempty"`
+	ImageIDs        []string          `json:"image_ids,omitempty"`
 	User            string            `json:"user,omitempty"`
 	WorkDir         string            `json:"work_dir,omitempty"`
 }
@@ -533,7 +534,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case ContainerRemoveStep:
 		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
 	case ImageRemoveStep:
-		return stepEnvelope{Kind: KindImageRemove, ImageRef: s.ImageRef, ImageID: s.ImageID}, nil
+		return stepEnvelope{Kind: KindImageRemove, ImageRef: s.ImageRef, ImageIDs: s.ImageIDs}, nil
 	case ContainerAttachStep:
 		return stepEnvelope{
 			Kind:        KindContainerAttach,
@@ -619,7 +620,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindContainerRemove:
 		return ContainerRemoveStep{Container: env.Container}, nil
 	case KindImageRemove:
-		return ImageRemoveStep{ImageRef: env.ImageRef, ImageID: env.ImageID}, nil
+		return ImageRemoveStep{ImageRef: env.ImageRef, ImageIDs: env.ImageIDs}, nil
 	case KindContainerAttach:
 		return ContainerAttachStep{
 			Container:   env.Container,

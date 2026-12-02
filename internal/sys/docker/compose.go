@@ -65,21 +65,36 @@ func ComposeUpArgs(opts ComposeUpOptions) []string {
 // ComposeUp ejecuta `docker compose up -d --wait` sin las variables COMPOSE_*
 // del entorno, para que no cambien el proyecto. Espera a que el healthcheck
 // del contenedor pase.
+//
+// Si falla, no interpreta la redacción de compose para saber si Docker dejó de
+// responder: compose mezcla líneas de progreso con el diagnóstico y lo envuelve
+// según su versión (v2 antepone "unable to get image '…': "; v5 no). En su lugar
+// se lo pregunta al daemon (probeDaemon, con un plazo propio), y solo si no
+// responde el error es ErrUnavailable. Si el contexto se cancela antes o
+// durante la consulta, el error es el del contexto; si la consulta agota su
+// plazo, queda el error de compose.
 func ComposeUp(ctx context.Context, opts ComposeUpOptions) error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
 	}
 	stdout, stderr, err := runDockerEnv(ctx, composeEnv(os.Environ()), ComposeUpArgs(opts)...)
-	if err != nil {
-		if looksLikeDaemonError(stderr) {
-			return fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
-		}
-		if tail := lastLines(stderr, stdout, 10); tail != "" {
-			return fmt.Errorf("docker compose up falló (%v):\n%s", err, tail)
-		}
-		return fmt.Errorf("docker compose up falló: %w", err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if ctx.Err() != nil {
+		return fmt.Errorf("docker compose up: %w", ctx.Err())
+	}
+	failure := fmt.Errorf("docker compose up falló: %w", err)
+	if tail := lastLines(stderr, stdout, 10); tail != "" {
+		failure = fmt.Errorf("docker compose up falló (%v):\n%s", err, tail)
+	}
+	if probeErr := probeDaemon(ctx); probeErr != nil {
+		if errors.Is(probeErr, ErrUnavailable) {
+			return fmt.Errorf("%w\n%v", probeErr, failure)
+		}
+		return fmt.Errorf("docker compose up: %w", probeErr)
+	}
+	return failure
 }
 
 // RemoveContainer elimina un contenedor, en marcha o detenido (`docker rm -f`).
@@ -107,33 +122,21 @@ func RemoveImageRef(ctx context.Context, ref string) error {
 	}
 	_, stderr, err := runDocker(ctx, "image", "rm", ref)
 	if err != nil {
-		detail := strings.TrimSpace(stderr)
-		lower := strings.ToLower(detail)
-		switch {
-		case looksLikeDaemonError(stderr):
-			return fmt.Errorf("%w: %s", ErrUnavailable, detail)
-		case strings.Contains(lower, "conflict") && strings.Contains(lower, "is using"):
-			return fmt.Errorf("%w: %s", ErrImageInUse, detail)
-		case strings.Contains(lower, "no such image"):
-			return fmt.Errorf("%w: %s", ErrImageMissing, ref)
-		}
-		return fmt.Errorf("docker image rm %s: %w: %s", ref, err, detail)
+		return imageError(ctx, "docker image rm", ref, stderr, err, true)
 	}
 	return nil
 }
 
 // ImageLabels devuelve las etiquetas de una imagen local (vacío si no tiene),
-// o ErrImageMissing si no existe. Nunca descarga imágenes.
+// o ErrImageMissing si no existe. Cualquier otro fallo conserva su causa (ver
+// imageError). Nunca descarga imágenes.
 func ImageLabels(ctx context.Context, ref string) (map[string]string, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
 	}
 	stdout, stderr, err := runDocker(ctx, "image", "inspect", ref)
 	if err != nil {
-		if looksLikeDaemonError(stderr) {
-			return nil, fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
-		}
-		return nil, fmt.Errorf("%w: %s", ErrImageMissing, ref)
+		return nil, imageError(ctx, "docker image inspect", ref, stderr, err, false)
 	}
 	return parseImageLabels([]byte(stdout))
 }

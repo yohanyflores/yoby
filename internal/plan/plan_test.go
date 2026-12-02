@@ -110,7 +110,7 @@ func TestStepRoundTripJSON(t *testing.T) {
 			Recreate:   true,
 		},
 		ContainerRemoveStep{Container: "0123456789abcdef"},
-		ImageRemoveStep{ImageRef: "vsc-yoby-0123-uid", ImageID: "sha256:abcdef"},
+		ImageRemoveStep{ImageRef: "vsc-yoby-0123-uid", ImageIDs: []string{"sha256:abcdef", "sha256:012345"}},
 		ContainerAttachStep{
 			Container:   "fedcba9876543210",
 			User:        "yoby",
@@ -151,7 +151,7 @@ func TestPlanRoundTripJSONComposeEngine(t *testing.T) {
 		WriteFileStep{Path: "/r/workspaces/api-fix/.yoby/compose.json", Content: "{}\n", Perm: 0o644, Atomic: true},
 		WriteFileStep{Path: "/r/workspaces/api-fix/.yoby/compose.env", Perm: 0o644, Atomic: true},
 		ContainerRemoveStep{Container: "legacy"},
-		ImageRemoveStep{ImageRef: "vsc-yoby-x-uid", ImageID: "sha256:1"},
+		ImageRemoveStep{ImageRef: "vsc-yoby-x-uid", ImageIDs: []string{"sha256:1"}},
 		ComposeUpStep{Project: "yoby-1000-api-fix", File: "f", EnvFile: "e", ProjectDir: "d"},
 	)
 	data, err := json.Marshal(original)
@@ -164,6 +164,28 @@ func TestPlanRoundTripJSONComposeEngine(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, original) {
 		t.Fatalf("Plan tras round-trip difiere:\nobtuvo:   %#v\nesperaba: %#v", decoded, original)
+	}
+}
+
+// La ida y vuelta no detecta un cambio de clave hecho en los dos sentidos: se
+// fija la representación literal de ImageRemoveStep, con `image_ids` como lista.
+func TestImageRemoveStepJSONLiteral(t *testing.T) {
+	const literal = `{"kind":"image_remove","image_ref":"vsc-yoby-0123-uid","image_ids":["sha256:abcdef","sha256:012345"]}`
+	step := ImageRemoveStep{ImageRef: "vsc-yoby-0123-uid", ImageIDs: []string{"sha256:abcdef", "sha256:012345"}}
+
+	raw, err := MarshalStep(step)
+	if err != nil {
+		t.Fatalf("MarshalStep falló: %v", err)
+	}
+	if string(raw) != literal {
+		t.Errorf("JSON:\n got  %s\n want %s", raw, literal)
+	}
+	got, err := UnmarshalStep([]byte(literal))
+	if err != nil {
+		t.Fatalf("UnmarshalStep falló: %v", err)
+	}
+	if !reflect.DeepEqual(got, step) {
+		t.Errorf("paso leído:\n got  %#v\n want %#v", got, step)
 	}
 }
 

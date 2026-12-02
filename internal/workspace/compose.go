@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -326,13 +327,24 @@ func PlanOpenCompose(in ComposeOpenPlanInput) (ComposeOpenPlanResult, error) {
 		for _, c := range in.Legacy {
 			p.Add(plan.ContainerRemoveStep{Container: c.ID})
 		}
-		seen := map[string]bool{}
+		// Un paso por referencia, con todos los IDs observados: si la referencia
+		// se reasignó entre la creación de dos contenedores, cualquiera de los
+		// dos IDs corresponde a un contenedor que se acaba de borrar.
+		var refs []string
+		ids := map[string][]string{}
 		for _, c := range in.Legacy {
-			if !strings.HasPrefix(c.ImageRef, legacyDerivedImagePrefix) || seen[c.ImageRef] {
+			if !strings.HasPrefix(c.ImageRef, legacyDerivedImagePrefix) {
 				continue
 			}
-			seen[c.ImageRef] = true
-			p.Add(plan.ImageRemoveStep{ImageRef: c.ImageRef, ImageID: c.ImageID})
+			if _, ok := ids[c.ImageRef]; !ok {
+				refs = append(refs, c.ImageRef)
+			}
+			if !slices.Contains(ids[c.ImageRef], c.ImageID) {
+				ids[c.ImageRef] = append(ids[c.ImageRef], c.ImageID)
+			}
+		}
+		for _, ref := range refs {
+			p.Add(plan.ImageRemoveStep{ImageRef: ref, ImageIDs: ids[ref]})
 		}
 	}
 

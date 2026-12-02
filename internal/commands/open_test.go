@@ -617,6 +617,39 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 	})
 
+	// Un fallo de lectura del almacén o la negativa de un plugin al leer el ID o
+	// las etiquetas no es una imagen ausente: docker.error con el detalle, sin
+	// sugerir construirla y sin aplicar ningún plan.
+	for _, failing := range []string{"ID", "etiquetas"} {
+		t.Run("fallo genérico al leer "+failing+" de la imagen: docker.error sin aplicar planes", func(t *testing.T) {
+			fx := readyFixture(t)
+			applier := &openRecordingApplier{}
+			deps := makeTestDeps(fx, applier, applier)
+			cause := errors.New("docker image inspect localhost/yoby/experience:dev: exit status 1: Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected")
+			if failing == "ID" {
+				deps.dockerInspectImage = func(ctx context.Context, imageRef string) (string, error) {
+					return "", cause
+				}
+			} else {
+				deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
+					return nil, cause
+				}
+			}
+			deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
+				t.Fatal("con un fallo al leer la imagen no debe llegar a observar contenedores")
+				return nil, nil
+			}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr, ok := AsError(err)
+			if !ok || cmdErr.Code != "docker.error" || !strings.Contains(cmdErr.Message, "authorization denied by plugin") {
+				t.Fatalf("esperaba docker.error con el detalle de Docker, obtuvo %#v", err)
+			}
+			if len(applier.plans) != 0 {
+				t.Errorf("no debía aplicar ningún plan; aplicó %d", len(applier.plans))
+			}
+		})
+	}
+
 	for name, labels := range map[string]map[string]string{
 		"imagen de una versión anterior (sin contrato)": {},
 		"imagen con otra versión del contrato":          {experience.ContractLabel: "99"},
@@ -679,7 +712,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		tail := steps[len(steps)-3:]
 		want := []plan.Step{
 			plan.ContainerRemoveStep{Container: "cid-legacy"},
-			plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageID: "sha256:derived999"},
+			plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{"sha256:derived999"}},
 		}
 		if !reflect.DeepEqual(tail[:2], want) || tail[2].Kind() != plan.KindComposeUp {
 			t.Fatalf("final del plan del target = %#v", tail)
@@ -716,9 +749,12 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 	})
 
-	for name, after := range map[string]func(context.Context, map[string]string) ([]local.ContainerInfo, error){
-		"ningún contenedor listo": findSequence(nil, []local.ContainerInfo{projectContainer("cid-start", true, "starting")}),
-		"falla la observación": func() func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+	for name, tc := range map[string]struct {
+		find     func(context.Context, map[string]string) ([]local.ContainerInfo, error)
+		recreate bool
+	}{
+		"ningún contenedor listo": {find: findSequence(nil, []local.ContainerInfo{projectContainer("cid-start", true, "starting")})},
+		"falla la observación": {find: func() func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 			calls := 0
 			return func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
 				calls++
@@ -727,14 +763,23 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 				}
 				return nil, errors.New("docker inspect: boom")
 			}
-		}(),
+		}()},
+		// Con --recreate nunca se vuelve al contenedor anterior, aunque estuviera
+		// sano y el nuevo siga arrancando.
+		"con --recreate, solo el nuevo y arrancando": {
+			find: findSequence(
+				[]local.ContainerInfo{projectContainer("cid-old", true, "healthy")},
+				[]local.ContainerInfo{projectContainer("cid-new", true, "starting")},
+			),
+			recreate: true,
+		},
 	} {
 		t.Run("después de levantarlo, "+name+": docker.error sin conectarse", func(t *testing.T) {
 			fx := readyFixture(t)
 			hostApp := &openRecordingApplier{}
 			deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
-			deps.dockerFindContainers = after
-			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+			deps.dockerFindContainers = tc.find
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true, Recreate: tc.recreate}, deps)
 			if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "docker.error" {
 				t.Fatalf("esperaba docker.error, obtuvo %#v", err)
 			}
@@ -756,6 +801,69 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "otro contenedor la usa") {
 			t.Errorf("Warnings = %v", res.Warnings)
+		}
+	})
+
+	t.Run("si falla un paso posterior, el error conserva los avisos anteriores", func(t *testing.T) {
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			return &local.StepError{
+				Index:    len(p.Steps) - 1,
+				Step:     p.Steps[len(p.Steps)-1],
+				Err:      errors.New("dependency failed to start: container is unhealthy"),
+				Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
+			}
+		}}
+		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "workspace.open_failed" {
+			t.Fatalf("esperaba workspace.open_failed, obtuvo %#v", err)
+		}
+		if !strings.Contains(cmdErr.Message, "container is unhealthy") || !strings.Contains(cmdErr.Message, "otro contenedor la usa") {
+			t.Errorf("el mensaje debe llevar la causa y el aviso; obtuvo %q", cmdErr.Message)
+		}
+	})
+
+	t.Run("si además falla la limpieza, el error lleva la causa, el aviso y el fallo de limpieza", func(t *testing.T) {
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			return &local.RollbackError{
+				Cause: &local.StepError{
+					Index:    len(p.Steps) - 1,
+					Step:     p.Steps[len(p.Steps)-1],
+					Err:      errors.New("dependency failed to start: container is unhealthy"),
+					Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
+				},
+				Failures: []local.RollbackFailure{{Path: "/w/.yoby/agent.sock", Err: errors.New("device or resource busy")}},
+			}
+		}}
+		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "workspace.open_failed" {
+			t.Fatalf("esperaba workspace.open_failed, obtuvo %#v", err)
+		}
+		for _, want := range []string{"container is unhealthy", "otro contenedor la usa", "/w/.yoby/agent.sock", "device or resource busy"} {
+			if !strings.Contains(cmdErr.Message, want) {
+				t.Errorf("el mensaje debe llevar %q; obtuvo %q", want, cmdErr.Message)
+			}
+		}
+	})
+
+	t.Run("contenedor reemplazado por fuera de yoby entre las dos observaciones: created", func(t *testing.T) {
+		fx := readyFixture(t)
+		deps := makeTestDeps(fx, &openRecordingApplier{}, &openRecordingApplier{})
+		deps.dockerFindContainers = findSequence(
+			[]local.ContainerInfo{projectContainer("cid-before", true, "healthy")},
+			[]local.ContainerInfo{projectContainer("cid-other", true, "healthy")},
+		)
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if res.Container.ID != "cid-other" || res.Container.State != "created" {
+			t.Errorf("Container = %+v, esperaba cid-other created", res.Container)
 		}
 	})
 }

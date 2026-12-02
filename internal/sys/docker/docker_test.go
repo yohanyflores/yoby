@@ -75,11 +75,27 @@ func TestParseInspectOutput(t *testing.T) {
 func fakeDocker(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	// Con FAKE_INFO_EXIT definido, `docker info` responde aparte (sale con ese
+	// código y FAKE_INFO_STDERR, o se queda esperando con FAKE_INFO_HANG=1) y no
+	// pisa los argumentos anotados del comando anterior: así se prueba la
+	// consulta al daemon después de un fallo. Con FAKE_PS_STDOUT definido, `ps`
+	// lo escribe y termina bien, para probar el `inspect` posterior.
 	script := `#!/bin/sh
+if [ "$1" = info ] && [ -n "$FAKE_INFO_EXIT" ]; then
+  echo info >> "$FAKE_DOCKER_DIR/probes"
+  [ "$FAKE_INFO_HANG" = 1 ] && exec /bin/sleep 5
+  [ -n "$FAKE_INFO_STDERR" ] && printf '%s' "$FAKE_INFO_STDERR" >&2
+  exit "$FAKE_INFO_EXIT"
+fi
+if [ "$1" = ps ] && [ -n "$FAKE_PS_STDOUT" ]; then
+  printf '%s' "$FAKE_PS_STDOUT"
+  exit 0
+fi
 printf '%s\n' "$@" > "$FAKE_DOCKER_DIR/args"
 export -p > "$FAKE_DOCKER_DIR/env"
 [ -n "$FAKE_DOCKER_STDOUT" ] && printf '%s' "$FAKE_DOCKER_STDOUT"
 [ -n "$FAKE_DOCKER_STDERR" ] && printf '%s' "$FAKE_DOCKER_STDERR" >&2
+[ -n "$FAKE_DOCKER_HANG" ] && exec /bin/sleep 5
 exit "${FAKE_DOCKER_EXIT:-0}"
 `
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
@@ -146,6 +162,7 @@ func TestComposeUpWithoutComposeEnv(t *testing.T) {
 
 func TestComposeUpFailureShowsStderr(t *testing.T) {
 	fakeDocker(t)
+	t.Setenv("FAKE_INFO_EXIT", "0")
 	t.Setenv("FAKE_DOCKER_EXIT", "1")
 	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: /w/inbox\n")
 	err := ComposeUp(context.Background(), ComposeUpOptions{Project: "p", File: "f", EnvFile: "e", ProjectDir: "d"})
@@ -155,6 +172,184 @@ func TestComposeUpFailureShowsStderr(t *testing.T) {
 	if errors.Is(err, ErrUnavailable) {
 		t.Errorf("un error de compose no es ErrUnavailable: %v", err)
 	}
+}
+
+// Compose escribe la desconexión según su versión: v5 con el prefijo directo
+// del cliente, v2 envuelta en "unable to get image '…': ", y mezclada con líneas
+// de progreso. ComposeUp no interpreta esa redacción: le pregunta al daemon.
+func TestComposeUpUnavailableAsksTheDaemon(t *testing.T) {
+	opts := ComposeUpOptions{Project: "p", File: "f", EnvFile: "e", ProjectDir: "d"}
+	const v29Down = "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory"
+	stderrs := map[string]string{
+		"compose v5, prefijo directo": v29Down + "\n",
+		"compose v2, envuelto":        "unable to get image 'localhost/yoby/experience:dev': " + v29Down + "\n",
+		"compose v2, desconexión durante la inspección": " Container yoby-1000-ws-workspace-1  Recreate\n" +
+			"unable to get image 'localhost/yoby/experience:dev': error during connect: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.47/images/localhost/yoby/experience:dev/json\": EOF\n",
+		"compose v2, denegación envuelta": "unable to get image 'localhost/yoby/experience:dev': permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\n",
+	}
+	for name, stderr := range stderrs {
+		t.Run(name+", daemon caído: ErrUnavailable", func(t *testing.T) {
+			dir := fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", stderr)
+			t.Setenv("FAKE_INFO_EXIT", "1")
+			t.Setenv("FAKE_INFO_STDERR", v29Down+"\n")
+			err := ComposeUp(context.Background(), opts)
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("esperaba ErrUnavailable, obtuvo %v", err)
+			}
+			if !strings.Contains(err.Error(), strings.TrimSpace(strings.Split(strings.TrimSpace(stderr), "\n")[0])) {
+				t.Errorf("el error debe conservar la salida de compose; obtuvo %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "probes")); statErr != nil {
+				t.Errorf("debía preguntarle al daemon con docker info")
+			}
+		})
+		t.Run(name+", el daemon responde: error de compose", func(t *testing.T) {
+			fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", stderr)
+			t.Setenv("FAKE_INFO_EXIT", "0")
+			err := ComposeUp(context.Background(), opts)
+			if err == nil || errors.Is(err, ErrUnavailable) {
+				t.Fatalf("con el daemon respondiendo no es ErrUnavailable; obtuvo %v", err)
+			}
+		})
+	}
+
+	t.Run("contexto cancelado: no consulta el daemon", func(t *testing.T) {
+		dir := fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", v29Down+"\n")
+		t.Setenv("FAKE_INFO_EXIT", "1")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := ComposeUp(ctx, opts)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba context.Canceled y no ErrUnavailable, obtuvo %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "probes")); statErr == nil {
+			t.Errorf("con el contexto cancelado no debía consultar el daemon")
+		}
+	})
+
+	t.Run("contexto cancelado durante la consulta: context.Canceled", func(t *testing.T) {
+		dir := fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", v29Down+"\n")
+		t.Setenv("FAKE_INFO_EXIT", "1")
+		t.Setenv("FAKE_INFO_HANG", "1")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Cancela en cuanto `docker info` arrancó.
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(filepath.Join(dir, "probes")); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		err := ComposeUp(ctx, opts)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba context.Canceled y no ErrUnavailable, obtuvo %v", err)
+		}
+	})
+
+	t.Run("consulta sin respuesta: agota su plazo y queda el error de compose", func(t *testing.T) {
+		fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", v29Down+"\n")
+		t.Setenv("FAKE_INFO_EXIT", "1")
+		t.Setenv("FAKE_INFO_HANG", "1")
+		setProbeTimeout(t, 200*time.Millisecond)
+		start := time.Now()
+		err := ComposeUp(context.Background(), opts)
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Errorf("la consulta debía cortarse a su plazo; tardó %v", elapsed)
+		}
+		if err == nil || errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "failed to connect to the docker API") {
+			t.Fatalf("esperaba el error original de compose, obtuvo %v", err)
+		}
+	})
+}
+
+func setProbeTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := daemonProbeTimeout
+	daemonProbeTimeout = d
+	t.Cleanup(func() { daemonProbeTimeout = old })
+}
+
+// Con varios IDs, `docker inspect` junta un diagnóstico por referencia: el de
+// un contenedor que desapareció después de `ps` puede tapar la desconexión del
+// siguiente. FindContainersByLabels le pregunta al daemon en ese caso.
+func TestFindContainersGroupedInspectFailure(t *testing.T) {
+	labels := map[string]string{"yoby.workspace": "api-fix"}
+	grouped := "error: no such object: one\nerror during connect: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.52/containers/two/json\": EOF\n"
+	// Un 403 de varias líneas cuya continuación parece una desconexión.
+	denied := "Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nerror during connect: EOF\n"
+
+	setup := func(t *testing.T, ps, stderr, infoExit string) string {
+		dir := fakeDocker(t)
+		t.Setenv("FAKE_PS_STDOUT", ps)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", stderr)
+		t.Setenv("FAKE_INFO_EXIT", infoExit)
+		return dir
+	}
+
+	t.Run("dos IDs y el daemon caído: ErrUnavailable", func(t *testing.T) {
+		setup(t, "one\ntwo\n", grouped, "1")
+		_, err := FindContainersByLabels(context.Background(), labels)
+		if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "no such object: one") {
+			t.Fatalf("esperaba ErrUnavailable con el diagnóstico de inspect, obtuvo %v", err)
+		}
+	})
+	t.Run("dos IDs y el daemon responde: error genérico", func(t *testing.T) {
+		setup(t, "one\ntwo\n", grouped, "0")
+		_, err := FindContainersByLabels(context.Background(), labels)
+		if err == nil || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba un error genérico, obtuvo %v", err)
+		}
+	})
+	t.Run("dos IDs y un 403 con continuación de desconexión: error genérico", func(t *testing.T) {
+		setup(t, "one\ntwo\n", denied, "0")
+		_, err := FindContainersByLabels(context.Background(), labels)
+		if err == nil || errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "authorization denied") {
+			t.Fatalf("esperaba el error genérico de la denegación, obtuvo %v", err)
+		}
+	})
+	t.Run("un solo ID: decide el diagnóstico principal, sin consultar", func(t *testing.T) {
+		dir := setup(t, "one\n", "error: no such object: one\n", "1")
+		_, err := FindContainersByLabels(context.Background(), labels)
+		if err == nil || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba un error genérico, obtuvo %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "probes")); statErr == nil {
+			t.Errorf("con un solo ID no debía consultar el daemon")
+		}
+	})
+	t.Run("dos IDs y cancelación durante la consulta: context.Canceled", func(t *testing.T) {
+		dir := setup(t, "one\ntwo\n", grouped, "1")
+		t.Setenv("FAKE_INFO_HANG", "1")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(filepath.Join(dir, "probes")); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		_, err := FindContainersByLabels(ctx, labels)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba context.Canceled y no ErrUnavailable, obtuvo %v", err)
+		}
+	})
 }
 
 func TestCheckCompose(t *testing.T) {
@@ -201,6 +396,11 @@ func TestRemoveImageRef(t *testing.T) {
 	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageInUse) {
 		t.Errorf("imagen usada por un contenedor: esperaba ErrImageInUse, obtuvo %v", err)
 	}
+	// Redacción de Docker anteriores a 25.
+	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: conflict: unable to remove repository reference \"vsc-yoby-abc-uid\" (must force) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc\n")
+	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageInUse) {
+		t.Errorf("imagen usada por un contenedor (Docker < 25): esperaba ErrImageInUse, obtuvo %v", err)
+	}
 	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: No such image: vsc-yoby-abc-uid\n")
 	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageMissing) {
 		t.Errorf("referencia inexistente: esperaba ErrImageMissing, obtuvo %v", err)
@@ -237,6 +437,95 @@ func TestImageLabels(t *testing.T) {
 	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: No such image: localhost/yoby/experience:dev\n")
 	if _, err := ImageLabels(context.Background(), "localhost/yoby/experience:dev"); !errors.Is(err, ErrImageMissing) {
 		t.Errorf("imagen ausente: esperaba ErrImageMissing, obtuvo %v", err)
+	}
+}
+
+// Solo una ausencia que Docker declara es ErrImageMissing. Un fallo de lectura
+// del almacén, la negativa de un plugin de autorización o la cancelación no
+// pueden pasar por una imagen ausente: conservan su causa y el detalle.
+func TestImageCommandsErrorClassification(t *testing.T) {
+	const ref = "vsc-yoby-abc-uid"
+	commands := map[string]func(context.Context) error{
+		"InspectImageID": func(ctx context.Context) error { _, err := InspectImageID(ctx, ref); return err },
+		"ImageLabels":    func(ctx context.Context) error { _, err := ImageLabels(ctx, ref); return err },
+		"RemoveImageRef": func(ctx context.Context) error { return RemoveImageRef(ctx, ref) },
+	}
+	for name, run := range commands {
+		t.Run(name, func(t *testing.T) {
+			fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+
+			t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: No such image: "+ref+"\n")
+			if err := run(context.Background()); !errors.Is(err, ErrImageMissing) {
+				t.Errorf("ausencia explícita: esperaba ErrImageMissing, obtuvo %v", err)
+			}
+
+			for _, stderr := range []string{
+				"Error response from daemon: failed to get image " + ref + ": read /var/lib/docker/containerd/...: input/output error\n",
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected\n",
+				// Negativas con las palabras de la ausencia, del conflicto o de la
+				// indisponibilidad dentro del detalle: no son ninguna de las tres.
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: No such image in policy inventory\n",
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: policy conflict: user is using a restricted context\n",
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: cannot connect to the docker daemon policy store\n",
+				// Denegaciones de varias líneas (Moby interpola el mensaje libre del
+				// plugin): la continuación nunca decide, aunque tenga la forma exacta
+				// de una ausencia, de un conflicto o de una desconexión.
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nError response from daemon: No such image: " + ref + "\n",
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nError response from daemon: conflict: unable to delete " + ref + " (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc\n",
+				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nfailed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running\n",
+			} {
+				t.Setenv("FAKE_DOCKER_STDERR", stderr)
+				err := run(context.Background())
+				if err == nil || errors.Is(err, ErrImageMissing) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrImageInUse) {
+					t.Errorf("fallo genérico %q: obtuvo %v", stderr, err)
+					continue
+				}
+				if !strings.Contains(err.Error(), strings.TrimSpace(stderr)) {
+					t.Errorf("el error debe conservar el detalle de Docker; obtuvo %v", err)
+				}
+			}
+
+			for _, stderr := range []string{
+				// Acceso denegado y socket inexistente, tal como los escribe el cliente 29.
+				"permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\n",
+				"failed to connect to the docker API at unix:///run/docker.sock; check if the path is correct and if the daemon is running: dial unix /run/docker.sock: connect: no such file or directory\n",
+				// La indisponibilidad gana aunque la ruta del socket contenga las
+				// palabras de la ausencia o del conflicto.
+				"permission denied while trying to connect to the docker API at unix:///tmp/conflict: unable to - container is using its referenced image /No such image: x/docker.sock\n",
+			} {
+				t.Setenv("FAKE_DOCKER_STDERR", stderr)
+				if err := run(context.Background()); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrImageInUse) || errors.Is(err, ErrImageMissing) {
+					t.Errorf("daemon no disponible %q: esperaba solo ErrUnavailable, obtuvo %v", stderr, err)
+				}
+			}
+
+			// Un aviso del cliente antes del diagnóstico no lo tapa.
+			t.Setenv("FAKE_DOCKER_STDERR", "WARNING: Error loading config file: /home/u/.docker/config.json: permission denied\nError response from daemon: No such image: "+ref+"\n")
+			if err := run(context.Background()); !errors.Is(err, ErrImageMissing) {
+				t.Errorf("ausencia después de un aviso del cliente: esperaba ErrImageMissing, obtuvo %v", err)
+			}
+
+			// La cancelación gana sobre cualquier diagnóstico, también sobre la
+			// desconexión. El docker falso escribe el diagnóstico y se queda
+			// esperando, y el contexto se cancela mientras corre: así el stderr
+			// llega a clasificarse.
+			t.Setenv("FAKE_DOCKER_HANG", "1")
+			for _, stderr := range []string{
+				"Error response from daemon: No such image: " + ref + "\n",
+				"failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running\n",
+			} {
+				t.Setenv("FAKE_DOCKER_STDERR", stderr)
+				ctx, cancel := context.WithCancel(context.Background())
+				timer := time.AfterFunc(200*time.Millisecond, cancel)
+				err := run(ctx)
+				timer.Stop()
+				cancel()
+				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrImageMissing) || errors.Is(err, ErrUnavailable) {
+					t.Errorf("contexto cancelado con %q: esperaba solo context.Canceled, obtuvo %v", stderr, err)
+				}
+			}
+		})
 	}
 }
 
@@ -438,6 +727,12 @@ func TestIntegrationDockerAdapter(t *testing.T) {
 	}
 	if found[0].ImageRef != imageRef {
 		t.Errorf("ImageRef = %q, esperaba %q", found[0].ImageRef, imageRef)
+	}
+	// El Image del contenedor y el Id de `docker image inspect` deben coincidir
+	// (también con el almacén de containerd): de eso dependen la protección de
+	// ImageRemoveStep y el aviso de contenedor desactualizado.
+	if found[0].ImageID != imgID {
+		t.Errorf("ImageID del contenedor = %q, esperaba el Id de la imagen %q", found[0].ImageID, imgID)
 	}
 	if found[0].Health != "" {
 		t.Errorf("sin healthcheck, Health = %q, esperaba vacío", found[0].Health)

@@ -414,8 +414,10 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, NewError(CategoryGeneral, "docker.error",
 			fmt.Sprintf("el contenedor de %s no quedó en marcha y listo después de levantarlo", wsID))
 	}
+	// "running" o "started" solo si el contenedor listo es el que había antes:
+	// si otro proceso lo reemplazó por fuera del lock de yoby, es uno nuevo.
 	containerState := "created"
-	if !opts.Recreate && existing != nil {
+	if !opts.Recreate && existing != nil && existing.ID == ready.ID {
 		if existing.Running {
 			containerState = "running"
 		} else {

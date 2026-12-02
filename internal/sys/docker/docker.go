@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -52,24 +53,122 @@ func CheckAvailable(ctx context.Context) error {
 	return nil
 }
 
+// daemonProbeTimeout es el plazo propio de probeDaemon: la consulta corre en
+// la ruta de error, con el lock del workspace tomado, y no debe demorar el
+// diagnóstico original. Es una variable para los tests.
+var daemonProbeTimeout = 5 * time.Second
+
+// probeDaemon pregunta al daemon si responde (CheckAvailable) cuando un comando
+// falló con un diagnóstico que no basta para saberlo. Devuelve el error del
+// contexto padre si se canceló durante la consulta, el error de CheckAvailable
+// (que envuelve ErrUnavailable) si el daemon no responde, y nil si responde o si
+// la consulta agotó su plazo: en ese caso no se sabe, y quien llama conserva su
+// diagnóstico original.
+func probeDaemon(ctx context.Context) error {
+	probeCtx, cancel := context.WithTimeout(ctx, daemonProbeTimeout)
+	defer cancel()
+	err := CheckAvailable(probeCtx)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case probeCtx.Err() != nil:
+		return nil
+	case errors.Is(err, ErrUnavailable):
+		return err
+	}
+	return nil
+}
+
 // InspectImageID devuelve el ID (sha256:...) de imageRef en el Docker local,
-// o ErrImageMissing si no existe. Nunca descarga imágenes.
+// o ErrImageMissing si no existe. Cualquier otro fallo conserva su causa (ver
+// imageError). Nunca descarga imágenes.
 func InspectImageID(ctx context.Context, imageRef string) (string, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return "", fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
 	}
 	stdout, stderr, err := runDocker(ctx, "image", "inspect", "--format", "{{.Id}}", imageRef)
 	if err != nil {
-		if looksLikeDaemonError(stderr) {
-			return "", fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
-		}
-		return "", fmt.Errorf("%w: %s", ErrImageMissing, imageRef)
+		return "", imageError(ctx, "docker image inspect", imageRef, stderr, err, false)
 	}
 	id := strings.TrimSpace(stdout)
 	if id == "" {
-		return "", fmt.Errorf("%w: %s", ErrImageMissing, imageRef)
+		return "", fmt.Errorf("docker image inspect %s no devolvió el ID de la imagen", imageRef)
 	}
 	return id, nil
+}
+
+// imageError clasifica el fallo de un comando de imagen, en este orden: el
+// contexto cancelado, Docker no disponible, una imagen en uso (solo si inUse,
+// para `image rm`), una ausencia que Docker declara y, por último, cualquier
+// otro fallo con su causa y el stderr completo. Solo decide el diagnóstico
+// principal (ver primaryDiagnostic), y la ausencia y el conflicto se reconocen
+// por la forma del mensaje del daemon, no por subcadenas: un fallo de lectura
+// del almacén o la negativa de un plugin de autorización no pueden pasar por una
+// imagen ausente o en uso aunque su detalle contenga esas palabras o esas líneas.
+func imageError(ctx context.Context, op, ref, stderr string, err error, inUse bool) error {
+	detail := strings.TrimSpace(stderr)
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("%s %s: %w", op, ref, ctx.Err())
+	case looksLikeDaemonError(stderr):
+		return fmt.Errorf("%w: %s", ErrUnavailable, detail)
+	case inUse && isImageInUse(stderr):
+		return fmt.Errorf("%w: %s", ErrImageInUse, detail)
+	case isNoSuchImage(stderr):
+		return fmt.Errorf("%w: %s", ErrImageMissing, ref)
+	case detail == "":
+		return fmt.Errorf("%s %s: %w", op, ref, err)
+	}
+	return fmt.Errorf("%s %s: %w: %s", op, ref, err, detail)
+}
+
+// primaryDiagnostic devuelve, en minúsculas, la primera línea no vacía de
+// stderr que no sea un aviso del cliente ("WARNING: …"). El cliente escribe ahí
+// su diagnóstico; las líneas siguientes son su continuación (por ejemplo, el
+// mensaje libre de un plugin de autorización, que Moby interpola en la
+// denegación y puede ocupar varias líneas) y nunca deciden la clasificación.
+func primaryDiagnostic(stderr string) string {
+	for _, line := range strings.Split(strings.ToLower(stderr), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "warning:") {
+			continue
+		}
+		return line
+	}
+	return ""
+}
+
+// daemonMessage devuelve el diagnóstico principal sin el prefijo de una
+// respuesta del daemon ("Error response from daemon: …"), y false si no es una
+// respuesta del daemon. El cliente anterior a 23 escribía "Error: No such
+// image: …" en `image inspect`, que también se acepta.
+func daemonMessage(stderr string) (string, bool) {
+	line := primaryDiagnostic(stderr)
+	for _, prefix := range []string{"error response from daemon: ", "error: "} {
+		if msg, ok := strings.CutPrefix(line, prefix); ok {
+			return msg, true
+		}
+	}
+	return "", false
+}
+
+// isNoSuchImage reconoce "Error response from daemon: No such image: <ref>".
+// Un mensaje que solo contiene esas palabras (por ejemplo, la negativa de un
+// plugin que menciona "No such image in policy inventory") no cuenta.
+func isNoSuchImage(stderr string) bool {
+	msg, ok := daemonMessage(stderr)
+	return ok && (msg == "no such image" || strings.HasPrefix(msg, "no such image: "))
+}
+
+// isImageInUse reconoce el conflicto de `docker image rm` con la última
+// referencia de una imagen que usa un contenedor: "conflict: unable to delete
+// <ref> (must be forced) - container <id> is using its referenced image <id>"
+// (y "unable to remove repository reference …" en Docker anteriores a 25).
+func isImageInUse(stderr string) bool {
+	msg, ok := daemonMessage(stderr)
+	return ok && strings.HasPrefix(msg, "conflict: unable to ") &&
+		strings.Contains(msg, " - container ") &&
+		strings.Contains(msg, " is using its referenced image ")
 }
 
 // FindContainersByLabels busca todos los contenedores (en marcha o detenidos) que
@@ -103,10 +202,27 @@ func FindContainersByLabels(ctx context.Context, labels map[string]string) ([]Co
 	inspectArgs := append([]string{"inspect"}, ids...)
 	inspectOut, inspectErr, err := runDocker(ctx, inspectArgs...)
 	if err != nil {
-		if looksLikeDaemonError(inspectErr) {
-			return nil, fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(inspectErr))
+		detail := strings.TrimSpace(inspectErr)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("docker inspect: %w", ctx.Err())
 		}
-		return nil, fmt.Errorf("docker inspect: %w: %s", err, strings.TrimSpace(inspectErr))
+		if looksLikeDaemonError(inspectErr) {
+			return nil, fmt.Errorf("%w: %s", ErrUnavailable, detail)
+		}
+		failure := fmt.Errorf("docker inspect: %w: %s", err, detail)
+		// Con varios IDs, Docker junta un diagnóstico por referencia: el del
+		// primero (por ejemplo, un contenedor que desapareció después de `ps`)
+		// puede tapar la desconexión del segundo. El diagnóstico principal no
+		// alcanza, así que se le pregunta al daemon.
+		if len(ids) > 1 {
+			if probeErr := probeDaemon(ctx); probeErr != nil {
+				if errors.Is(probeErr, ErrUnavailable) {
+					return nil, fmt.Errorf("%w\n%v", probeErr, failure)
+				}
+				return nil, fmt.Errorf("docker inspect: %w", probeErr)
+			}
+		}
+		return nil, failure
 	}
 	return parseInspectOutput([]byte(inspectOut))
 }
@@ -174,10 +290,29 @@ func runDockerEnv(ctx context.Context, env []string, args ...string) (string, st
 	return stdout.String(), stderr.String(), err
 }
 
+// looksLikeDaemonError reconoce los mensajes con que el cliente dice que no
+// pudo hablar con el daemon: no responde ("Cannot connect to the Docker daemon
+// at …" en clientes anteriores, "failed to connect to the docker API at …" en el
+// 29), niega el acceso al socket ("permission denied while trying to connect to
+// the Docker daemon socket …" o "… to the docker API …" en el 29) o falla la
+// conexión remota ("error during connect: …"). Solo mira el diagnóstico
+// principal (ver primaryDiagnostic): una respuesta del daemon ("Error response
+// from daemon: …") nunca es indisponibilidad, aunque su continuación mencione
+// esas palabras. No sirve para `docker compose`, que mezcla líneas de progreso
+// y envuelve el diagnóstico según su versión (ver ComposeUp).
 func looksLikeDaemonError(stderr string) bool {
-	lower := strings.ToLower(stderr)
-	return strings.Contains(lower, "cannot connect to the docker daemon") ||
-		strings.Contains(lower, "is the docker daemon running") ||
-		strings.Contains(lower, "permission denied while trying to connect to the docker daemon") ||
-		strings.Contains(lower, "error during connect")
+	line := primaryDiagnostic(stderr)
+	for _, prefix := range daemonErrorPrefixes {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+var daemonErrorPrefixes = []string{
+	"cannot connect to the docker daemon",
+	"failed to connect to the docker api",
+	"permission denied while trying to connect to the docker",
+	"error during connect",
 }
