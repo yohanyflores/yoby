@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,9 @@ import (
 
 const (
 	integrationExperienceRef = "localhost/yoby/experience:dev"
-	derivedImagePrefix       = "vsc-yoby-"
+	// legacyRefPrefix es el prefijo de las referencias `vsc-…-uid` que el test
+	// crea para simular la imagen derivada de un contenedor del motor anterior.
+	legacyRefPrefix = "vsc-yoby-"
 )
 
 // TestIntegrationOpen prueba de punta a punta `yoby open` y `yoby attach` contra
@@ -32,8 +35,10 @@ const (
 // AVISO (I1): esta suite reconstruye y reetiqueta temporalmente la imagen local
 // `localhost/yoby/experience:dev` en el daemon de Docker del host. Usa nombres
 // únicos por ejecución (`it<aleatorio>-*`) para workspace y proyecto, comprueba
-// antes de empezar que no chocan con contenedores existentes del usuario y limpia
-// al terminar sus contenedores y sus imágenes derivadas `vsc-yoby-*`.
+// antes de empezar que no chocan con contenedores existentes del usuario y, al
+// terminar, quita sus proyectos de compose (contenedores y red), los contenedores
+// que simulan el motor anterior y sus referencias `vsc-yoby-it…`, y comprueba que
+// no quedó nada.
 func TestIntegrationOpen(t *testing.T) {
 	if os.Getenv("YOBY_INTEGRATION") != "1" {
 		t.Skip("test de integración omitido (define YOBY_INTEGRATION=1 para ejecutarlo; nota: reconstruye localhost/yoby/experience:dev)")
@@ -54,7 +59,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsClon := runPrefix + "-clon"
 	wsRec := runPrefix + "-rec"
 	wsPTY := runPrefix + "-pty"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY}
+	wsLeg := runPrefix + "-leg"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsLeg}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -77,9 +83,6 @@ func TestIntegrationOpen(t *testing.T) {
 		t.Fatalf("falló la compilación del binario yoby: %v\n%s", err, out)
 	}
 
-	// Caché de descargas compartida entre los subtests (reutiliza YOBY_INTEGRATION_CACHE si existe).
-	sharedCacheHome := prepareSharedCacheHome(t)
-
 	// Serializar los scripts de integración porque varios prueban cambios sobre la
 	// referencia fija localhost/yoby/experience:dev (imagen ausente / reconstruida).
 	var serialMu sync.Mutex
@@ -94,7 +97,8 @@ func TestIntegrationOpen(t *testing.T) {
 				xdgDir := filepath.Join(env.WorkDir, "xdg")
 				homeDir := filepath.Join(env.WorkDir, "home")
 				runDir := filepath.Join(env.WorkDir, "run")
-				for _, d := range []string{xdgDir, homeDir, runDir} {
+				cacheDir := filepath.Join(env.WorkDir, "cache")
+				for _, d := range []string{xdgDir, homeDir, runDir, cacheDir} {
 					if err := os.MkdirAll(d, 0o700); err != nil {
 						return err
 					}
@@ -123,17 +127,17 @@ func TestIntegrationOpen(t *testing.T) {
 					return err
 				}
 
-				// Limpiar al terminar cualquier contenedor e imagen derivada vsc-yoby-* creados por este script.
+				// Limpiar al terminar los workspaces y las referencias `vsc-…` de este script.
 				var trackedWS []string
-				var trackedImgs []string
+				var trackedRefs []string
 				env.Values["trackedWS"] = &trackedWS
-				env.Values["trackedImgs"] = &trackedImgs
+				env.Values["trackedRefs"] = &trackedRefs
 				env.Defer(func() {
 					for _, ws := range trackedWS {
-						cleanupContainersByWorkspace(ws)
+						cleanupWorkspace(ws)
 					}
-					for _, img := range trackedImgs {
-						removeDerivedImageRef(img)
+					for _, ref := range trackedRefs {
+						_ = exec.Command("docker", "image", "rm", ref).Run()
 					}
 				})
 
@@ -155,7 +159,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"YOBY_ISOLATED_BIN="+isolatedBinDir,
 					"HOME="+homeDir,
 					"XDG_CONFIG_HOME="+xdgDir,
-					"XDG_CACHE_HOME="+sharedCacheHome,
+					"XDG_CACHE_HOME="+cacheDir,
 					"XDG_RUNTIME_DIR="+runDir,
 					"GIT_CONFIG_GLOBAL="+gitCfgPath,
 					"GIT_CONFIG_NOSYSTEM=1",
@@ -168,6 +172,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_AJENO="+wsAjeno,
 					"IT_WS_CLON="+wsClon,
 					"IT_WS_REC="+wsRec,
+					"IT_WS_LEG="+wsLeg,
+					"IT_LEGACY_REF="+legacyRefPrefix+wsLeg+"-uid",
 				)
 				env.Vars = filtered
 				return nil
@@ -176,7 +182,6 @@ func TestIntegrationOpen(t *testing.T) {
 				"exitcode":            cmdExitCode,
 				"faketerm":            cmdFakeTerm,
 				"trackws":             cmdTrackWS,
-				"poisondevcontainer":  cmdPoisonDevcontainer,
 				"hideexperience":      cmdHideExperience,
 				"restoreexperience":   cmdRestoreExperience,
 				"rebuildchangedimage": cmdRebuildChangedImage,
@@ -187,9 +192,15 @@ func TestIntegrationOpen(t *testing.T) {
 				"savecid":             cmdSaveCID,
 				"stopws":              cmdStopWS,
 				"dexec":               cmdDockerExecWS,
-				"dcexec":              cmdDevcontainerExecWS,
 				"livehistoryrecreate": cmdLiveHistoryRecreate,
 				"waitfile":            cmdWaitFile,
+				"saveimages":          cmdSaveImages,
+				"checkimages":         cmdCheckImages,
+				"checkproject":        cmdCheckProject,
+				"checkservices":       cmdCheckServices,
+				"legacycontainer":     cmdLegacyContainer,
+				"checklegacy":         cmdCheckLegacy,
+				"checkref":            cmdCheckRef,
 			},
 		})
 	})
@@ -197,8 +208,49 @@ func TestIntegrationOpen(t *testing.T) {
 	t.Run("pty_here_and_attach_detach", func(t *testing.T) {
 		serialMu.Lock()
 		defer serialMu.Unlock()
-		runIntegrationOpenHereAndAttachPTY(t, binPath, sharedCacheHome, wsPTY, projName)
+		runIntegrationOpenHereAndAttachPTY(t, binPath, wsPTY, projName)
 	})
+
+	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar
+	// nada del test en Docker.
+	assertNoLeftovers(t, runPrefix, allTestWS)
+}
+
+// composeProject es el nombre del proyecto de compose de un workspace del test
+// (`yoby-<UID>-<ws>`, ADR-0013).
+func composeProject(ws string) string {
+	return fmt.Sprintf("yoby-%d-%s", os.Getuid(), ws)
+}
+
+// assertNoLeftovers comprueba que no quedaron contenedores de los workspaces
+// del test (de compose o del motor anterior simulado), redes de sus proyectos
+// ni referencias `vsc-yoby-it…` creadas por el test.
+func assertNoLeftovers(t *testing.T, runPrefix string, testWS []string) {
+	t.Helper()
+	for _, ws := range testWS {
+		out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label=yoby.workspace="+ws).Output()
+		if err != nil {
+			t.Errorf("docker ps para %s: %v", ws, err)
+		} else if ids := strings.Fields(string(out)); len(ids) > 0 {
+			t.Errorf("quedaron contenedores del workspace %s: %v", ws, ids)
+		}
+		out, err = exec.Command("docker", "network", "ls", "-q", "--filter", "label=com.docker.compose.project="+composeProject(ws)).Output()
+		if err != nil {
+			t.Errorf("docker network ls para %s: %v", ws, err)
+		} else if ids := strings.Fields(string(out)); len(ids) > 0 {
+			t.Errorf("quedaron redes del proyecto %s: %v", composeProject(ws), ids)
+		}
+	}
+	out, err := exec.Command("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").Output()
+	if err != nil {
+		t.Errorf("docker image ls: %v", err)
+		return
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		if strings.HasPrefix(ref, legacyRefPrefix+runPrefix) {
+			t.Errorf("quedó la referencia %s", ref)
+		}
+	}
 }
 
 func randomRunPrefix() string {
@@ -243,42 +295,11 @@ func findConflictingWorkspaceContainers(dockerPSLines string, testWS []string) [
 	return conflicts
 }
 
-func prepareSharedCacheHome(t *testing.T) string {
-	t.Helper()
-	cacheHome := t.TempDir()
-	downloadsDir := filepath.Join(cacheHome, "yoby", "downloads")
-	if err := os.MkdirAll(downloadsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if ext := strings.TrimSpace(os.Getenv("YOBY_INTEGRATION_CACHE")); ext != "" {
-		if entries, err := os.ReadDir(ext); err == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				_ = os.Symlink(filepath.Join(ext, e.Name()), filepath.Join(downloadsDir, e.Name()))
-			}
-		}
-	} else {
-		// Si ya existen descargas previas en ~/.cache/yoby/downloads, reutilizarlas por symlink
-		// para evitar descargar ~50 MB en cada corrida local.
-		if home, err := os.UserHomeDir(); err == nil {
-			userCache := filepath.Join(home, ".cache", "yoby", "downloads")
-			if entries, err := os.ReadDir(userCache); err == nil {
-				for _, e := range entries {
-					if e.IsDir() {
-						continue
-					}
-					_ = os.Symlink(filepath.Join(userCache, e.Name()), filepath.Join(downloadsDir, e.Name()))
-				}
-			}
-		}
-	}
-	return cacheHome
-}
-
-func cleanupContainersByWorkspace(ws string) {
+// cleanupWorkspace quita el proyecto de compose de un workspace del test (sus
+// contenedores y su red) y cualquier otro contenedor del usuario con la etiqueta
+// del workspace, como el que simula el motor anterior.
+func cleanupWorkspace(ws string) {
+	_ = exec.Command("docker", "compose", "-p", composeProject(ws), "down", "--remove-orphans", "--timeout", "1").Run()
 	out, err := exec.Command("docker", "ps", "-a", "-q",
 		"--filter", "label=yoby.workspace="+ws,
 		"--filter", fmt.Sprintf("label=yoby.owner=%d", os.Getuid()),
@@ -286,56 +307,10 @@ func cleanupContainersByWorkspace(ws string) {
 	if err != nil {
 		return
 	}
-	ids := strings.Fields(string(out))
-	var derivedImages []string
-	for _, id := range ids {
-		if img := inspectContainerImageID(id); img != "" {
-			derivedImages = append(derivedImages, img)
-		}
-	}
-	for _, id := range ids {
+	for _, id := range strings.Fields(string(out)) {
 		_ = exec.Command("docker", "rm", "-f", id).Run()
 	}
-	for _, img := range derivedImages {
-		removeDerivedImageRef(img)
-	}
-}
-
-func inspectContainerImageID(containerID string) string {
-	out, err := exec.Command("docker", "inspect", "--format", "{{.Image}}", containerID).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-// removeDerivedImageRef borra únicamente tags de imágenes derivadas que empiezan
-// con `vsc-yoby-` (nunca borra localhost/yoby/experience:dev ni otras imágenes).
-func removeDerivedImageRef(imageID string) {
-	if imageID == "" {
-		return
-	}
-	out, err := exec.Command("docker", "image", "inspect", "--format", "{{json .RepoTags}}", imageID).Output()
-	if err != nil {
-		return
-	}
-	var tags []string
-	if err := json.Unmarshal(bytes.TrimSpace(out), &tags); err != nil {
-		return
-	}
-	for _, tag := range derivedTagsToRemove(tags) {
-		_ = exec.Command("docker", "rmi", tag).Run()
-	}
-}
-
-func derivedTagsToRemove(repoTags []string) []string {
-	var removable []string
-	for _, tag := range repoTags {
-		if strings.HasPrefix(tag, derivedImagePrefix) {
-			removable = append(removable, tag)
-		}
-	}
-	return removable
+	_ = exec.Command("docker", "network", "rm", composeProject(ws)+"_default").Run()
 }
 
 func findSingleWSContainer(ts *testscript.TestScript, ws string) string {
@@ -359,17 +334,6 @@ func cmdTrackWS(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	list := ts.Value("trackedWS").(*[]string)
 	*list = append(*list, args[0])
-}
-
-func cmdPoisonDevcontainer(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) != 1 {
-		ts.Fatalf("uso: poisondevcontainer <archivo-marca>")
-	}
-	binDir := ts.Getenv("YOBY_ISOLATED_BIN")
-	script := fmt.Sprintf("#!/bin/sh\necho POISONED > %q\nexit 99\n", args[0])
-	if err := os.WriteFile(filepath.Join(binDir, "devcontainer"), []byte(script), 0o755); err != nil {
-		ts.Fatalf("escribir devcontainer trampa: %v", err)
-	}
 }
 
 func cmdHideExperience(ts *testscript.TestScript, neg bool, args []string) {
@@ -413,24 +377,20 @@ func cmdRebuildChangedImage(ts *testscript.TestScript, neg bool, args []string) 
 		_ = exec.Command(buildScript).Run()
 	})
 
+	// Copiar todo el contexto de la experiencia (Dockerfile, entrypoint y
+	// configuración de zellij) y cambiar solo el Dockerfile.
 	ctxCopy := filepath.Join(ts.Getenv("WORK"), "exp-changed")
-	if err := os.MkdirAll(filepath.Join(ctxCopy, "zellij"), 0o755); err != nil {
-		ts.Fatalf("mkdir ctxCopy: %v", err)
+	if out, err := exec.Command("cp", "-r", filepath.Join(modRoot, "experience"), ctxCopy).CombinedOutput(); err != nil {
+		ts.Fatalf("copiar experience/: %v\n%s", err, out)
 	}
-	dfBytes, err := os.ReadFile(filepath.Join(modRoot, "experience", "Dockerfile"))
+	dfPath := filepath.Join(ctxCopy, "Dockerfile")
+	dfBytes, err := os.ReadFile(dfPath)
 	if err != nil {
 		ts.Fatalf("leer Dockerfile: %v", err)
 	}
-	cfgBytes, err := os.ReadFile(filepath.Join(modRoot, "experience", "zellij", "config.kdl"))
-	if err != nil {
-		ts.Fatalf("leer config.kdl: %v", err)
-	}
 	changedDF := string(dfBytes) + "\nLABEL yoby.test.rebuilt=\"1\"\n"
-	if err := os.WriteFile(filepath.Join(ctxCopy, "Dockerfile"), []byte(changedDF), 0o644); err != nil {
+	if err := os.WriteFile(dfPath, []byte(changedDF), 0o644); err != nil {
 		ts.Fatalf("escribir Dockerfile modificado: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(ctxCopy, "zellij", "config.kdl"), cfgBytes, 0o644); err != nil {
-		ts.Fatalf("escribir config.kdl: %v", err)
 	}
 	if out, err := exec.Command("docker", "build", "-t", integrationExperienceRef, ctxCopy).CombinedOutput(); err != nil {
 		ts.Fatalf("docker build imagen modificada falló: %v\n%s", err, out)
@@ -516,10 +476,6 @@ func cmdSaveCID(ts *testscript.TestScript, neg bool, args []string) {
 		ts.Fatalf("uso: savecid <ws> <archivo>")
 	}
 	cid := findSingleWSContainer(ts, args[0])
-	if img := inspectContainerImageID(cid); img != "" {
-		list := ts.Value("trackedImgs").(*[]string)
-		*list = append(*list, img)
-	}
 	if err := os.WriteFile(ts.MkAbs(args[1]), []byte(cid+"\n"), 0o644); err != nil {
 		ts.Fatalf("guardar cid: %v", err)
 	}
@@ -569,36 +525,6 @@ func cmdDockerExecWS(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	if err != nil {
 		ts.Fatalf("docker %v falló: %v", dockerArgs, err)
-	}
-}
-
-func cmdDevcontainerExecWS(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) < 3 {
-		ts.Fatalf("uso: dcexec <ws> <project> <cmd> [args...]")
-	}
-	ws := args[0]
-	proj := args[1]
-	root := ts.Getenv("YOBY_TEST_ROOT")
-	rtDir := filepath.Join(root, "user", "runtime")
-
-	nodeMatches, _ := filepath.Glob(filepath.Join(rtDir, "node-*", "bin", "node"))
-	cliMatches, _ := filepath.Glob(filepath.Join(rtDir, "devcontainer-cli-*", "package", "devcontainer.js"))
-	if len(nodeMatches) == 0 || len(cliMatches) == 0 {
-		ts.Fatalf("no se encontró runtime instalado en %s", rtDir)
-	}
-	wsDir := filepath.Join(root, "workspaces", ws)
-	dcArgs := []string{
-		cliMatches[0],
-		"exec",
-		"--workspace-folder", filepath.Join(wsDir, ".yoby"),
-		"--override-config", filepath.Join(wsDir, ".yoby", "devcontainer.json"),
-		"--id-label", "yoby.workspace=" + ws,
-		"--id-label", "yoby.project=" + proj,
-		"--id-label", "yoby.owner=" + ts.Getenv("YOBY_HOST_UID"),
-	}
-	dcArgs = append(dcArgs, args[2:]...)
-	if err := ts.Exec(nodeMatches[0], dcArgs...); err != nil {
-		ts.Fatalf("devcontainer exec falló: %v", err)
 	}
 }
 
@@ -689,17 +615,215 @@ func cmdWaitFile(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Fatalf("timeout esperando contenido en %s", path)
 }
 
-// runIntegrationOpenHereAndAttachPTY prueba los escenarios "Sin terminal gráfica"
-// y "Desconectarse" bajo un PTY real de Linux, sin kitty ni ghostty en el PATH aislado,
-// desconectando con Ctrl+o d (\x0fd) y comprobando que la sesión sigue viva en zellij list-sessions.
-func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, sharedCacheHome, wsName, projName string) {
+// listImages devuelve las imágenes locales ("<ID> <repo>:<tag>"), ordenadas.
+func listImages(ts *testscript.TestScript) []string {
+	out, err := exec.Command("docker", "image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}").CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker image ls: %v\n%s", err, out)
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+func cmdSaveImages(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: saveimages <archivo>")
+	}
+	data := strings.Join(listImages(ts), "\n") + "\n"
+	if err := os.WriteFile(ts.MkAbs(args[0]), []byte(data), 0o644); err != nil {
+		ts.Fatalf("guardar imágenes: %v", err)
+	}
+}
+
+// cmdCheckImages comprueba que la lista de imágenes es la misma que la guardada
+// (escenario "Imágenes después de abrir": yoby no crea imágenes por workspace).
+func cmdCheckImages(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: checkimages <archivo>")
+	}
+	saved, err := os.ReadFile(ts.MkAbs(args[0]))
+	if err != nil {
+		ts.Fatalf("leer imágenes guardadas: %v", err)
+	}
+	got := strings.Join(listImages(ts), "\n") + "\n"
+	if got != string(saved) {
+		ts.Fatalf("la lista de imágenes cambió:\nantes:\n%s\ndespués:\n%s", saved, got)
+	}
+}
+
+// cmdCheckProject comprueba que `docker compose ls` muestra el proyecto del
+// workspace en marcha, que su contenedor pertenece a ese proyecto y que usa la
+// imagen de experiencia.
+func cmdCheckProject(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: checkproject <ws>")
+	}
+	project := composeProject(args[0])
+	out, err := exec.Command("docker", "compose", "ls", "--format", "json").CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker compose ls: %v\n%s", err, out)
+	}
+	var projects []struct {
+		Name   string `json:"Name"`
+		Status string `json:"Status"`
+	}
+	if err := json.Unmarshal(out, &projects); err != nil {
+		ts.Fatalf("parsear docker compose ls: %v (%s)", err, out)
+	}
+	found := false
+	for _, p := range projects {
+		if p.Name == project {
+			found = true
+			if !strings.HasPrefix(p.Status, "running") {
+				ts.Fatalf("el proyecto %s no está en marcha: %q", project, p.Status)
+			}
+		}
+	}
+	if !found {
+		ts.Fatalf("docker compose ls no muestra el proyecto %s:\n%s", project, out)
+	}
+
+	cid := findSingleWSContainer(ts, args[0])
+	out, err = exec.Command("docker", "inspect", "--format", `{{index .Config.Labels "com.docker.compose.project"}} {{.Image}}`, cid).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker inspect %s: %v\n%s", cid, err, out)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 || fields[0] != project {
+		ts.Fatalf("el contenedor %s debía pertenecer a %s; obtuvo %q", cid, project, out)
+	}
+	expID, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", integrationExperienceRef).Output()
+	if err != nil {
+		ts.Fatalf("docker image inspect %s: %v", integrationExperienceRef, err)
+	}
+	if fields[1] != strings.TrimSpace(string(expID)) {
+		ts.Fatalf("el contenedor usa la imagen %s y no la de experiencia (%s)", fields[1], strings.TrimSpace(string(expID)))
+	}
+}
+
+// cmdCheckServices comprueba que el proyecto de compose del workspace solo tiene
+// el servicio `workspace` (escenario "Repositorio con su propio compose").
+func cmdCheckServices(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: checkservices <ws>")
+	}
+	project := composeProject(args[0])
+	out, err := exec.Command("docker", "ps", "-a",
+		"--filter", "label=com.docker.compose.project="+project,
+		"--format", `{{.Label "com.docker.compose.service"}}`,
+	).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker ps del proyecto %s: %v\n%s", project, err, out)
+	}
+	if services := strings.Fields(string(out)); !slices.Equal(services, []string{"workspace"}) {
+		ts.Fatalf("el proyecto %s debía tener solo el servicio workspace; tiene %v", project, services)
+	}
+}
+
+// cmdLegacyContainer simula un contenedor del motor anterior: etiqueta la
+// imagen de experiencia con la referencia $IT_LEGACY_REF (`vsc-…-uid`) y crea
+// con ella un contenedor en marcha con las etiquetas de identidad del workspace
+// y sin proyecto de compose. Guarda su ID en <archivo>.
+func cmdLegacyContainer(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 3 {
+		ts.Fatalf("uso: legacycontainer <ws> <proyecto> <archivo>")
+	}
+	ref := ts.Getenv("IT_LEGACY_REF")
+	if !strings.HasPrefix(ref, legacyRefPrefix) {
+		ts.Fatalf("IT_LEGACY_REF inválido: %q", ref)
+	}
+	list := ts.Value("trackedRefs").(*[]string)
+	*list = append(*list, ref)
+	if out, err := exec.Command("docker", "tag", integrationExperienceRef, ref).CombinedOutput(); err != nil {
+		ts.Fatalf("docker tag %s: %v\n%s", ref, err, out)
+	}
+	out, err := exec.Command("docker", "run", "-d",
+		"--label", "yoby.workspace="+args[0],
+		"--label", "yoby.project="+args[1],
+		"--label", "yoby.owner="+ts.Getenv("YOBY_HOST_UID"),
+		ref,
+	).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker run del contenedor anterior: %v\n%s", err, out)
+	}
+	cid := strings.TrimSpace(string(out))
+	if err := os.WriteFile(ts.MkAbs(args[2]), []byte(cid+"\n"), 0o644); err != nil {
+		ts.Fatalf("guardar cid: %v", err)
+	}
+}
+
+func readCID(ts *testscript.TestScript, file string) string {
+	data, err := os.ReadFile(ts.MkAbs(file))
+	if err != nil {
+		ts.Fatalf("leer cid: %v", err)
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// cmdCheckLegacy comprueba el estado del contenedor guardado en <archivo>
+// (`running`, `exited`), o con `!` que ya no existe. Con `stop`, lo detiene.
+func cmdCheckLegacy(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) < 1 || len(args) > 2 {
+		ts.Fatalf("uso: [!] checklegacy <archivo> [running|exited|stop]")
+	}
+	cid := readCID(ts, args[0])
+	if neg {
+		if exec.Command("docker", "inspect", cid).Run() == nil {
+			ts.Fatalf("el contenedor %s todavía existe", cid)
+		}
+		return
+	}
+	if len(args) != 2 {
+		ts.Fatalf("uso: checklegacy <archivo> <running|exited|stop>")
+	}
+	if args[1] == "stop" {
+		if out, err := exec.Command("docker", "stop", "-t", "1", cid).CombinedOutput(); err != nil {
+			ts.Fatalf("docker stop %s: %v\n%s", cid, err, out)
+		}
+		return
+	}
+	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Status}}", cid).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("el contenedor %s debía existir: %v\n%s", cid, err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != args[1] {
+		ts.Fatalf("el contenedor %s está %q, esperaba %q", cid, got, args[1])
+	}
+}
+
+// cmdCheckRef comprueba que la referencia de imagen existe, o con `!` que no.
+func cmdCheckRef(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) != 1 {
+		ts.Fatalf("uso: [!] checkref <referencia>")
+	}
+	exists := exec.Command("docker", "image", "inspect", args[0]).Run() == nil
+	if !neg && !exists {
+		ts.Fatalf("la referencia %s no existe", args[0])
+	}
+	if neg && exists {
+		ts.Fatalf("la referencia %s todavía existe", args[0])
+	}
+}
+
+// runIntegrationOpenHereAndAttachPTY prueba los escenarios "Sin terminal gráfica",
+// "Directorio inicial", "Desconectarse" y "Recrear y conectarse" bajo un PTY real
+// de Linux, sin kitty ni ghostty en el PATH aislado, desconectando con Ctrl+o d
+// (\x0fd) y comprobando que la sesión sigue viva en zellij list-sessions.
+func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, wsName, projName string) {
 	t.Helper()
 
 	workDir := t.TempDir()
 	xdgDir := filepath.Join(workDir, "xdg")
 	homeDir := filepath.Join(workDir, "home")
 	runDir := filepath.Join(workDir, "run")
-	for _, d := range []string{xdgDir, homeDir, runDir} {
+	cacheDir := filepath.Join(workDir, "cache")
+	for _, d := range []string{xdgDir, homeDir, runDir, cacheDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -732,7 +856,7 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, sharedCacheHome, 
 		"PATH=" + pathVal,
 		"HOME=" + homeDir,
 		"XDG_CONFIG_HOME=" + xdgDir,
-		"XDG_CACHE_HOME=" + sharedCacheHome,
+		"XDG_CACHE_HOME=" + cacheDir,
 		"XDG_RUNTIME_DIR=" + runDir,
 		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
 		"GIT_CONFIG_NOSYSTEM=1",
@@ -748,7 +872,7 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, sharedCacheHome, 
 		}
 	}
 
-	t.Cleanup(func() { cleanupContainersByWorkspace(wsName) })
+	t.Cleanup(func() { cleanupWorkspace(wsName) })
 
 	runYoby("init")
 	runYoby("identity", "add", "cliente")
@@ -764,34 +888,85 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, sharedCacheHome, 
 	// sin kitty ni ghostty en PATH aislado; desconectar con Ctrl+o + d (\x0fd).
 	runPTYDetach(t, binPath, []string{"open", wsName, "--here"}, baseEnv)
 
-	cidOut, err := exec.Command("docker", "ps", "-a", "-q", "--no-trunc",
-		"--filter", "label=yoby.workspace="+wsName,
+	cid := wsContainerID(t, wsName)
+
+	// Comprobar que la sesión de zellij sigue viva tras desconectar.
+	assertZellijSession(t, cid, wsName, "tras desconectar de --here")
+
+	// Escenario "Directorio inicial": el proyecto no tiene repositorios, así que
+	// la sesión arranca en /workspace/repositories.
+	assertZellijCwd(t, cid, "/workspace/repositories")
+
+	// 2. Escenario "Desconectarse" en `yoby attach <ws>`: reconectar y volver a desconectar con \x0fd.
+	runPTYDetach(t, binPath, []string{"attach", wsName}, baseEnv)
+
+	assertZellijSession(t, cid, wsName, "tras desconectar de attach")
+
+	// 3. Escenario "Recrear y conectarse": con el contenedor en marcha,
+	// `yoby open <ws> --here --recreate` conecta la terminal a la sesión del
+	// contenedor nuevo. El anterior ya no existe, y la sesión viva está en el nuevo.
+	runPTYDetach(t, binPath, []string{"open", wsName, "--here", "--recreate"}, baseEnv)
+	newCID := wsContainerID(t, wsName)
+	if newCID == cid {
+		t.Fatalf("--recreate debía crear un contenedor nuevo; sigue siendo %s", cid)
+	}
+	assertZellijSession(t, newCID, wsName, "tras --here --recreate")
+	assertZellijCwd(t, newCID, "/workspace/repositories")
+
+	// Limpieza explícita de la sesión con kill-session.
+	_ = exec.Command("docker", "exec", "-u", "yoby", newCID, "zellij", "kill-session", wsName).Run()
+}
+
+// wsContainerID devuelve el ID del único contenedor del workspace.
+func wsContainerID(t *testing.T, ws string) string {
+	t.Helper()
+	out, err := exec.Command("docker", "ps", "-a", "-q", "--no-trunc",
+		"--filter", "label=yoby.workspace="+ws,
 		"--filter", fmt.Sprintf("label=yoby.owner=%d", os.Getuid()),
 	).Output()
 	if err != nil {
 		t.Fatalf("docker ps: %v", err)
 	}
-	cid := strings.TrimSpace(string(cidOut))
-	if cid == "" {
-		t.Fatal("el contenedor no quedó creado/en marcha tras yoby open --here")
+	ids := strings.Fields(string(out))
+	if len(ids) != 1 {
+		t.Fatalf("esperaba exactamente 1 contenedor para %s, obtuvo %v", ws, ids)
 	}
+	return ids[0]
+}
 
-	// Comprobar que la sesión de zellij sigue viva tras desconectar.
-	sessOut, err := exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "list-sessions", "--no-formatting").CombinedOutput()
-	if err != nil || !strings.Contains(string(sessOut), wsName) {
-		t.Fatalf("tras desconectar de --here, zellij list-sessions debía mostrar %q: err=%v out=%q", wsName, err, string(sessOut))
+// assertZellijSession comprueba que la sesión de zellij del workspace sigue viva
+// en el contenedor.
+func assertZellijSession(t *testing.T, cid, ws, when string) {
+	t.Helper()
+	out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "list-sessions", "--no-formatting").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), ws) {
+		t.Fatalf("%s, zellij list-sessions debía mostrar %q en %s: err=%v out=%q", when, ws, cid, err, string(out))
 	}
+}
 
-	// 2. Escenario "Desconectarse" en `yoby attach <ws>`: reconectar y volver a desconectar con \x0fd.
-	runPTYDetach(t, binPath, []string{"attach", wsName}, baseEnv)
-
-	sessOut2, err := exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "list-sessions", "--no-formatting").CombinedOutput()
-	if err != nil || !strings.Contains(string(sessOut2), wsName) {
-		t.Fatalf("tras desconectar de attach, zellij list-sessions debía seguir mostrando %q: err=%v out=%q", wsName, err, string(sessOut2))
+// assertZellijCwd comprueba que los procesos de zellij del contenedor (el
+// servidor de la sesión) corren en want: la carpeta donde arranca la sesión.
+func assertZellijCwd(t *testing.T, cid, want string) {
+	t.Helper()
+	const script = `for d in /proc/[0-9]*; do
+  [ "$d" = "/proc/$$" ] && continue
+  case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+    zellij*|*/zellij*) readlink "$d/cwd" ;;
+  esac
+done`
+	out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("leer la carpeta de zellij en %s: %v\n%s", cid, err, out)
 	}
-
-	// Limpieza explícita de la sesión con kill-session.
-	_ = exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "kill-session", wsName).Run()
+	cwds := strings.Fields(string(out))
+	if len(cwds) == 0 {
+		t.Fatalf("no se encontró ningún proceso de zellij en %s", cid)
+	}
+	for _, cwd := range cwds {
+		if cwd != want {
+			t.Fatalf("la sesión de zellij corre en %q, esperaba %q (todas: %v)", cwd, want, cwds)
+		}
+	}
 }
 
 func openLinuxPTY(t *testing.T) (master, slave *os.File) {
@@ -931,7 +1106,7 @@ func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 	<-readDone
 }
 
-func TestIntegrationGuardsAndDerivedImageFilter(t *testing.T) {
+func TestIntegrationGuards(t *testing.T) {
 	t.Run("guarda detecta colisión con contenedores del usuario y acepta nombres distintos", func(t *testing.T) {
 		ps := "aaa111 api-fix\nbbb222 itdeadbeef-fix\n"
 		conflicts := findConflictingWorkspaceContainers(ps, []string{"itdeadbeef-fix", "itdeadbeef-rec"})
@@ -941,17 +1116,6 @@ func TestIntegrationGuardsAndDerivedImageFilter(t *testing.T) {
 		none := findConflictingWorkspaceContainers(ps, []string{"it11223344-fix"})
 		if len(none) != 0 {
 			t.Fatalf("no debía reportar conflictos, obtuvo %v", none)
-		}
-	})
-
-	t.Run("filtro de imágenes derivadas solo selecciona vsc-yoby-* y nunca la experiencia", func(t *testing.T) {
-		got := derivedTagsToRemove([]string{
-			"localhost/yoby/experience:dev",
-			"vsc-yoby-123456-uid:latest",
-			"debian:trixie-slim",
-		})
-		if len(got) != 1 || got[0] != "vsc-yoby-123456-uid:latest" {
-			t.Fatalf("derivedTagsToRemove = %v, esperaba solo vsc-yoby-123456-uid:latest", got)
 		}
 	})
 }

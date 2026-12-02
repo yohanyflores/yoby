@@ -38,12 +38,16 @@ type ContainerInfo struct {
 }
 
 // CheckAvailable verifica que el binario docker exista en el PATH y que el daemon responda.
+// Si se cancela el contexto, devuelve su error y no ErrUnavailable.
 func CheckAvailable(ctx context.Context) error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
 	}
 	_, stderr, err := runDocker(ctx, "info", "--format", "{{.ServerVersion}}")
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("docker info: %w", ctx.Err())
+		}
 		detail := strings.TrimSpace(stderr)
 		if detail != "" {
 			return fmt.Errorf("%w: el daemon de Docker no responde: %s", ErrUnavailable, detail)
@@ -183,6 +187,9 @@ func FindContainersByLabels(ctx context.Context, labels map[string]string) ([]Co
 	}
 	stdout, stderr, err := runDocker(ctx, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("docker ps: %w", ctx.Err())
+		}
 		if looksLikeDaemonError(stderr) {
 			return nil, fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
 		}

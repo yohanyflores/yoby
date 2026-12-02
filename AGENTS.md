@@ -24,7 +24,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 | `openspec/changes/` | **Trabajo activo** (`proposal.md`, `design.md`, `specs/`, `tasks.md`) e historial en `archive/`. | Efímero mientras está activo; inmutable en `archive/`. |
 | `docs/ARCHITECTURE.md` | **Mapa global del sistema** (módulos, fronteras y flujos; máx. 1–2 páginas). | Vivo; se revisa antes de archivar cada cambio. |
 | `docs/ROADMAP.md` | **Backlog:** hitos, orden, estado y fases futuras. | Vivo; se actualiza al archivar cada cambio. |
-| `docs/adr/NNNN-*.md` | **Decisiones duraderas de arquitectura** y sus *trade-offs*. | Editable mientras no exista implementación, es decir, hasta que se archive el primer cambio de OpenSpec con código. Desde entonces es inmutable: para cambiar una decisión se crea un ADR nuevo, y en el anterior solo se edita `Estado` → `Reemplazado por ADR-XXXX`. |
+| `docs/adr/NNNN-*.md` | **Decisiones duraderas de arquitectura** y sus *trade-offs*. | Editable mientras no exista implementación, es decir, hasta que se archive el primer cambio de OpenSpec con código. Desde entonces es inmutable: para cambiar una decisión se crea un ADR nuevo, y en el anterior solo se edita `Estado` → `Reemplazado por ADR-XXXX`, o `Reemplazado en parte por ADR-XXXX` si el nuevo cambia solo una parte y el resto sigue vigente. |
 
 ## 3. Flujo de Trabajo y Reglas Innegociables
 
@@ -48,7 +48,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 - Si la respuesta es **sí**, actualizar `docs/ARCHITECTURE.md` antes de archivar. Mantenerlo siempre entre 1 y 2 páginas como mapa estructural, nunca como tutorial.
 
 ### 3.5 Reglas de código (aplican también en fast-track)
-- **Procesos externos:** usar los binarios del sistema (`ssh`, `scp`, `docker`, `devcontainer`, `git`) mediante `os/exec`. Prohibido usar el SDK de Docker, `golang.org/x/crypto/ssh` o reimplementar sus protocolos ([ADR-0002](docs/adr/0002-lenguaje-y-runtime-del-launcher.md)).
+- **Procesos externos:** usar los binarios del sistema (`ssh`, `scp`, `docker`, `docker compose`, `git`) mediante `os/exec`. Prohibido usar el SDK de Docker, `golang.org/x/crypto/ssh` o reimplementar sus protocolos ([ADR-0002](docs/adr/0002-lenguaje-y-runtime-del-launcher.md)).
 - **`os/exec` solo en `internal/sys/*`:** en código de producción (archivos que no son `_test.go`), ningún otro paquete importa directamente `os/exec` ([ADR-0009](docs/adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Planes:** el núcleo de cada slice es puro y devuelve un plan como datos; el borde de la slice solo lee y observa. **Solo `internal/commands` importa los ejecutores del plan y lo aplica** ([ADR-0009](docs/adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Entradas externas** (catálogo, `local.toml`, flags, salidas de binarios): se convierten una sola vez, en el borde, a tipos de dominio válidos por construcción (*parse, don't validate*).
@@ -83,10 +83,13 @@ Solo trampas **transversales** de entorno y herramientas, con un tope de unas 20
 - **sshd no borra los sockets viejos** de `ssh -R`; hay que limpiarlos.
 - **Un bind mount crea como root los directorios padres que falten.** La imagen y yoby deben crearlos antes, con el usuario correcto.
 - **Un symlink con ruta absoluta fuera de la carpeta montada da ENOENT** dentro del contenedor; usar symlinks relativos dentro de la misma carpeta.
-- **El CLI de devcontainer ajusta el UID a la máquina donde corre**: ejecutado localmente contra un Docker remoto, rompe los permisos si los UID no coinciden ([ADR-0003](docs/adr/0003-arquitectura-base-y-motor-de-ejecucion.md)).
+- **Compose interpola `$` y carga el `.env`** de la carpeta del proyecto: la configuración generada escapa cada `$` como `$$` y se pasa un `--env-file` propio y vacío ([ADR-0013](docs/adr/0013-motor-con-docker-compose.md)).
+- **`docker exec` funciona con el *healthcheck* en `starting`**, y `compose up --no-recreate` no recrea aunque cambie la imagen: "listo" y "desactualizado" los decide yoby.
+- **En `find`, el operador `,` tiene menos precedencia que `-o`**: después de `-prune -o`, agrupar las ramas con `\( … \)`, o se evalúan también sobre lo podado.
+- **Los mensajes del cliente de Docker cambian entre versiones** (el 29 dice `failed to connect to the docker API …`): clasificar por la forma de la primera línea, no por subcadenas, y ante un error ambiguo preguntarle al daemon con `docker info` y un plazo propio.
+- **docker-in-docker en el devcontainer, con un kernel solo nftables**, no arranca con `iptables-legacy`: `update-alternatives --set iptables /usr/sbin/iptables-nft` (y lo mismo para `ip6tables`).
 - **zellij:** `action write-chars` necesita un cliente conectado a la sesión, y con un `config.kdl` incompleto abre su asistente de configuración, que captura el texto.
 - **mise:** `install --locked` falla si una herramienta no tiene entrada en el lockfile; `copy` o `template` combinados con `merge` sobre el mismo archivo nunca se estabilizan; dos `merge = true` sobre la misma clave dan error; `merge = "missing"` deja defaults viejos si `~` persiste; y el `mise.toml` de un repo gana sobre el workspace salvo que se use `ignored_config_paths` ([ADR-0005](docs/adr/0005-mise-como-motor-de-capas.md)).
 - **`kitty <cmd>` y `kitty +kitten <cmd>` abren una ventana nueva** en el escritorio del usuario. La ayuda de launch se lee con `kitty @ launch --help`. En este host, `kitty` y `ghostty` viven en `/usr/bin` junto a `docker`/`git`/`tar`: todo test que pueda lanzar terminales usa un `PATH` aislado con guarda (nunca antepuesto).
-- **Con `updateRemoteUserUID: true`, `@devcontainers/cli` deriva una imagen `vsc-…-uid` incluso cuando el UID coincide con 1000**: para detectar contenedores desactualizados se comparan las etiquetas `yoby.image` y `yoby.config`, nunca `container.Image`.
 - **`/dev/null` tiene `os.ModeCharDevice` en Linux** y los hijos de `go test` heredan `/dev/tty`: detectar terminal con `ioctl(TCGETS)` y, sin terminal, lanzar `ssh-add`/`git` con `Setsid` y `SSH_ASKPASS_REQUIRE=never`.
 - **OpenSSH resuelve `UserKnownHostsFile` por defecto y `~` en un config con `/etc/passwd`, no con `$HOME`**: los configs generados con `-F` deben escribir rutas absolutas entre comillas ([ADR-0011](docs/adr/0011-configuracion-ssh-generada-por-perfil.md)).

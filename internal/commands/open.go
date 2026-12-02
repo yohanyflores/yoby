@@ -274,16 +274,16 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	// 9. El plugin de compose responde.
 	if err := deps.dockerCheckCompose(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
+		switch {
+		case errors.Is(err, local.ErrDockerUnavailable):
 			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		case errors.Is(err, local.ErrDockerComposeUnavailable):
+			// El error del adaptador ya empieza con "el plugin de compose de
+			// Docker no está disponible".
+			return OpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable", err.Error(), err)
 		}
-		// El error del adaptador ya empieza con "el plugin de compose de Docker
-		// no está disponible"; solo se antepone si viene sin esa causa.
-		msg := err.Error()
-		if !errors.Is(err, local.ErrDockerComposeUnavailable) {
-			msg = fmt.Sprintf("el plugin de compose de Docker no está disponible: %v", err)
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable", msg, err)
+		// Cualquier otro error, como una cancelación, no dice nada del plugin.
+		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
 	// 10. Imagen de experiencia existe localmente (nunca hace pull).
@@ -411,7 +411,11 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// de --recreate es el nuevo. Sin él, no se usa ningún otro ni un ID vacío.
 	afterContainers, err := deps.dockerFindContainers(ctx, idLabels)
 	if err != nil {
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.error",
+		code := "docker.error"
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			code = "docker.unavailable"
+		}
+		return OpenResult{}, WrapError(CategoryGeneral, code,
 			fmt.Sprintf("no se pudo observar el contenedor de %s después de levantarlo: %v", wsID, err), err)
 	}
 	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(afterContainers), project)
@@ -554,6 +558,12 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 func mapTargetApplyError(err error) error {
 	if errors.Is(err, local.ErrPassphraseRequired) {
 		return WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
+	}
+	// Docker dejó de responder durante el plan (al quitar el contenedor anterior,
+	// su imagen o en compose up): el mensaje conserva los avisos y los fallos de
+	// limpieza.
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)
 	}
 	return WrapError(CategoryGeneral, "workspace.open_failed", formatWorkspaceApplyError(err), err)
 }

@@ -361,12 +361,50 @@ func TestCheckCompose(t *testing.T) {
 	if got := fakeArgs(t, dir); !slices.Equal(got, []string{"compose", "version"}) {
 		t.Errorf("argumentos = %q", got)
 	}
+	env, err := os.ReadFile(filepath.Join(dir, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(env), "COMPOSE_") {
+		t.Errorf("el entorno de compose version no debe tener variables COMPOSE_*:\n%s", env)
+	}
 
 	t.Setenv("FAKE_DOCKER_EXIT", "1")
 	t.Setenv("FAKE_DOCKER_STDERR", "docker: 'compose' is not a docker command.\n")
-	err := CheckCompose(context.Background())
+	err = CheckCompose(context.Background())
 	if !errors.Is(err, ErrComposeUnavailable) || !strings.Contains(err.Error(), "is not a docker command") {
 		t.Fatalf("esperaba ErrComposeUnavailable con el detalle, obtuvo: %v", err)
+	}
+}
+
+// Con Ctrl-C, ninguna operación del adaptador puede informar que Docker o su
+// plugin no están disponibles: el error es el del contexto, aunque el docker
+// falso ya haya escrito un diagnóstico de indisponibilidad.
+func TestCancellationIsNotUnavailability(t *testing.T) {
+	const down = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"
+	ops := map[string]func(context.Context) error{
+		"CheckAvailable": CheckAvailable,
+		"CheckCompose":   CheckCompose,
+		"FindContainersByLabels": func(ctx context.Context) error {
+			_, err := FindContainersByLabels(ctx, map[string]string{"yoby.workspace": "api-fix"})
+			return err
+		},
+		"RemoveContainer": func(ctx context.Context) error { return RemoveContainer(ctx, "abc123") },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_STDERR", down)
+			t.Setenv("FAKE_DOCKER_HANG", "1")
+			ctx, cancel := context.WithCancel(context.Background())
+			timer := time.AfterFunc(200*time.Millisecond, cancel)
+			err := op(ctx)
+			timer.Stop()
+			cancel()
+			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrComposeUnavailable) {
+				t.Fatalf("esperaba solo context.Canceled, obtuvo %v", err)
+			}
+		})
 	}
 }
 

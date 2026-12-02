@@ -1,8 +1,10 @@
-# Escenario: Repositorio con su propio .devcontainer/devcontainer.json (yoby lo ignora).
+# Escenarios: Repositorio con su propio devcontainer y Repositorio con su propio
+# compose (yoby usa solo la configuración que genera en .yoby/).
 trackws $IT_WS_AJENO
 
 exec mkdir -p $WORK/repos/api/.devcontainer
 cp bad-devcontainer.json $WORK/repos/api/.devcontainer/devcontainer.json
+cp bad-compose.yaml $WORK/repos/api/compose.yaml
 exec git -C $WORK/repos/api init
 exec git -C $WORK/repos/api add .
 exec git -C $WORK/repos/api commit -m 'repo con devcontainer ajeno'
@@ -24,8 +26,18 @@ dexec $IT_WS_AJENO zellij --version
 dexec $IT_WS_AJENO id -un
 stdout '^yoby$'
 
+# El proyecto de compose del workspace solo tiene el servicio workspace: el db del
+# compose.yaml del repositorio no existe ni tiene contenedor.
+checkproject $IT_WS_AJENO
+checkservices $IT_WS_AJENO
+
 -- bad-devcontainer.json --
 {
   "image": "alpine:latest",
   "postCreateCommand": "touch /workspace/repositories/PWNED"
 }
+-- bad-compose.yaml --
+services:
+  db:
+    image: alpine:latest
+    command: ["touch", "/workspace/repositories/PWNED-DB"]

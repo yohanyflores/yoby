@@ -26,6 +26,9 @@ func CheckCompose(ctx context.Context) error {
 	}
 	_, stderr, err := runDockerEnv(ctx, composeEnv(os.Environ()), "compose", "version")
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("docker compose version: %w", ctx.Err())
+		}
 		if detail := strings.TrimSpace(stderr); detail != "" {
 			return fmt.Errorf("%w: %s", ErrComposeUnavailable, detail)
 		}
@@ -104,6 +107,9 @@ func RemoveContainer(ctx context.Context, id string) error {
 	}
 	_, stderr, err := runDocker(ctx, "rm", "-f", id)
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("docker rm %s: %w", id, ctx.Err())
+		}
 		if looksLikeDaemonError(stderr) {
 			return fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
 		}

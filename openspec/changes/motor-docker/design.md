@@ -111,7 +111,7 @@ Para el usuario de H2b, una sola vez:
 
 1. `experience/build.sh`, para reconstruir la imagen con el contrato nuevo. Sin este paso, `yoby open` falla con `experience.image_incompatible` sin tocar nada.
 2. `yoby open <ws> --recreate` en cada workspace creado con H2b. Reemplaza su contenedor y quita su referencia `vsc-…-uid`; si era la última referencia de la imagen, Docker la borra.
-3. Las imágenes `vsc-yoby-*` sin contenedor, que dejó H2b, se borran a mano: `docker images 'vsc-yoby-*'` y `docker image rm`.
+3. Las imágenes `vsc-yoby-<hash>-uid` sin contenedor, que dejó H2b, se borran a mano con `docker image rm`. El patrón `vsc-yoby-*` no alcanza para elegirlas: también incluye el devcontainer de cualquier repositorio en una carpeta llamada `yoby`, como el de este (`vsc-yoby-<hash>-features` y `vsc-yoby-<hash>-features-uid`). Para listarlas: `docker images --format '{{.Repository}}' 'vsc-yoby-*-uid' | grep -v -- '-features-uid$'`, y antes de borrar cada una, comprobar que `docker ps -a --filter ancestor=<imagen>` sale vacío.
 4. `<raíz>/user/runtime/` se puede borrar a mano.
 
 No hay vuelta atrás automática: volver a H2b es volver a su commit y recrear los contenedores.

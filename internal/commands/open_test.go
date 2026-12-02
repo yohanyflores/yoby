@@ -37,8 +37,6 @@ type openFixture struct {
 	localFile  string
 	rootDir    string
 	wsDir      string
-	cacheDir   string
-	runtimeDir string
 }
 
 func setupOpenFixture(t *testing.T, localTOML string, projectTOML string, branch string) openFixture {
@@ -56,7 +54,6 @@ func setupOpenFixture(t *testing.T, localTOML string, projectTOML string, branch
 
 	catDir := filepath.Join(xdg, "yoby", "catalog")
 	localFile := filepath.Join(xdg, "yoby", "local.toml")
-	cacheDir := filepath.Join(t.TempDir(), "cache")
 
 	if projectTOML == "" {
 		projectTOML = "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n"
@@ -100,8 +97,6 @@ func setupOpenFixture(t *testing.T, localTOML string, projectTOML string, branch
 		localFile:  localFile,
 		rootDir:    rootDir,
 		wsDir:      filepath.Join(rootDir, "workspaces", "api-fix"),
-		cacheDir:   cacheDir,
-		runtimeDir: filepath.Join(rootDir, "user", "runtime"),
 	}
 }
 
@@ -603,6 +598,26 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelación al comprobar compose: docker.error, no compose_unavailable", func(t *testing.T) {
+		fx := setupOpenFixture(t, "", "id = \"api\"\nidentities = [\"cliente\"]\n", "")
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.dockerCheckCompose = func(ctx context.Context) error {
+			return fmt.Errorf("docker compose version: %w", context.Canceled)
+		}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "docker.error" {
+			t.Fatalf("esperaba docker.error, obtuvo %#v", err)
+		}
+		if !errors.Is(err, context.Canceled) || strings.Contains(cmdErr.Message, "no está disponible") {
+			t.Errorf("debe conservar la cancelación sin hablar del plugin; obtuvo %q", cmdErr.Message)
+		}
+		if len(applier.plans) != 0 {
+			t.Errorf("no debía aplicar ningún plan")
+		}
+	})
+
 	t.Run("imagen ausente: experience.image_missing sin leer el contrato", func(t *testing.T) {
 		fx := readyFixture(t)
 		applier := &openRecordingApplier{}
@@ -804,6 +819,53 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "otro contenedor la usa") {
 			t.Errorf("Warnings = %v", res.Warnings)
+		}
+	})
+
+	t.Run("Docker deja de responder durante el plan: docker.unavailable con los avisos y la limpieza", func(t *testing.T) {
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			return &local.RollbackError{
+				Cause: &local.StepError{
+					Index:    len(p.Steps) - 1,
+					Step:     p.Steps[len(p.Steps)-1],
+					Err:      fmt.Errorf("%w: failed to connect to the docker API at unix:///var/run/docker.sock", local.ErrDockerUnavailable),
+					Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
+				},
+				Failures: []local.RollbackFailure{{Path: "/w/.yoby/agent.sock", Err: errors.New("device or resource busy")}},
+			}
+		}}
+		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "docker.unavailable" {
+			t.Fatalf("esperaba docker.unavailable, obtuvo %#v", err)
+		}
+		for _, want := range []string{"failed to connect to the docker API", "otro contenedor la usa", "device or resource busy"} {
+			if !strings.Contains(cmdErr.Message, want) {
+				t.Errorf("el mensaje debe llevar %q; obtuvo %q", want, cmdErr.Message)
+			}
+		}
+	})
+
+	t.Run("Docker deja de responder al observar después de levantarlo: docker.unavailable sin conectarse", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		calls := 0
+		deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
+			calls++
+			if calls == 1 {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("%w: failed to connect to the docker API", local.ErrDockerUnavailable)
+		}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+		if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "docker.unavailable" {
+			t.Fatalf("esperaba docker.unavailable, obtuvo %#v", err)
+		}
+		if len(hostApp.plans) != 0 {
+			t.Errorf("no debía conectarse")
 		}
 	})
 

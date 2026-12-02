@@ -66,16 +66,16 @@
 
 ## 8. Integración
 
-- [ ] 8.1 Actualizar `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` al motor nuevo: quitar la caché de descargas y el seguimiento de imágenes `vsc-yoby-*`, y sumar los escenarios "Proyecto después de abrir", "Imágenes después de abrir", "Repositorio con su propio compose", "Contenedor anterior sin --recreate", "Contenedor anterior detenido" y "Reemplazar el contenedor anterior" (contenedor simulado con `docker create` y las etiquetas, e imagen `vsc-…-uid` etiquetada por el test), "Recrear y conectarse" (bajo un PTY, como "Sin terminal gráfica" en H2b), "Proceso inmediato" y "Primera apertura en la máquina" de `targets`. Verificar con `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/` que pasan y que no quedan contenedores ni imágenes del test.
+- [x] 8.1 Actualizar `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` al motor nuevo: quitar la caché de descargas y el seguimiento de imágenes `vsc-yoby-*`, y sumar los escenarios "Proyecto después de abrir", "Imágenes después de abrir", "Repositorio con su propio compose", "Contenedor anterior sin --recreate", "Contenedor anterior detenido" y "Reemplazar el contenedor anterior" (contenedor simulado con `docker create` y las etiquetas, e imagen `vsc-…-uid` etiquetada por el test), "Recrear y conectarse" (bajo un PTY, como "Sin terminal gráfica" en H2b), "Proceso inmediato" y "Primera apertura en la máquina" de `targets`. Verificar con `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/` que pasan y que no quedan contenedores ni imágenes del test.
 - [x] 8.2 Revisar los escenarios de `internal/cli/testdata/script/` que dependían del runtime o de `devcontainer` y ajustarlos; verificar con `go test ./internal/cli/`.
-- [ ] Tests: internal/cli/open_integration_test.go
+- [x] Tests: internal/cli/open_integration_test.go
 - [x] Tests: internal/cli/e2e_test.go
 
 ## 9. Documentación y verificación en vivo
 
-- [ ] 9.1 `docs/ARCHITECTURE.md`: componentes, diagramas y tabla de paquetes con compose en lugar del CLI de devcontainer y sin runtime; verificar que sigue entre 1 y 2 páginas y que el diagrama Mermaid se renderiza.
-- [ ] 9.2 `AGENTS.md`: §2 reconoce `Reemplazado en parte por` en el `Estado` de un ADR (como ya usa el ADR-0003); §3.5 lista `docker compose` en lugar de `devcontainer`; §4 quita las dos trampas del CLI de devcontainer y suma las transversales que encontró la tarea 1.2. Verificar que §4 sigue en unas 20 líneas.
-- [ ] 9.3 `docs/GLOSARIO.md`: revisar los términos que nombran el runtime o el CLI de devcontainer; verificar con `grep -n -i "devcontainer\|runtime" docs/GLOSARIO.md`.
+- [x] 9.1 `docs/ARCHITECTURE.md`: componentes, diagramas y tabla de paquetes con compose en lugar del CLI de devcontainer y sin runtime; verificar que sigue entre 1 y 2 páginas y que el diagrama Mermaid se renderiza.
+- [x] 9.2 `AGENTS.md`: §2 reconoce `Reemplazado en parte por` en el `Estado` de un ADR (como ya usa el ADR-0003); §3.5 lista `docker compose` en lugar de `devcontainer`; §4 quita las dos trampas del CLI de devcontainer y suma las transversales que encontró la tarea 1.2. Verificar que §4 sigue en unas 20 líneas.
+- [x] 9.3 `docs/GLOSARIO.md`: revisar los términos que nombran el runtime o el CLI de devcontainer; verificar con `grep -n -i "devcontainer\|runtime" docs/GLOSARIO.md`.
 - [ ] 9.4 Verificación en vivo, **a cargo del usuario**, con un workspace creado con H2b y la imagen de H2b todavía instalada: `yoby open <ws> --recreate` falla con `experience.image_incompatible` sin tocar el contenedor; después de `experience/build.sh`, `yoby open <ws>` falla con `workspace.legacy_container`; `yoby open <ws> --recreate` abre la ventana de kitty y la de ghostty conectadas a la sesión, y quita su referencia `vsc-…-uid`. Después, los pasos manuales restantes de `design.md` §Migration Plan. El implementador lo deja indicado en `handoff.md` y se detiene hasta que el usuario lo confirme.
 
 ## 10. Cierre

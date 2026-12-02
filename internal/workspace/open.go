@@ -20,9 +20,8 @@ const (
 	LabelProject   = "yoby.project"
 	LabelOwner     = "yoby.owner"
 
-	// LabelImage y LabelConfig detectan un contenedor desactualizado: la
-	// imagen de experiencia y el hash de la configuración con que se creó.
-	LabelImage  = "yoby.image"
+	// LabelConfig lleva el hash de la configuración con que se creó el
+	// contenedor; junto con la imagen del contenedor detecta uno desactualizado.
 	LabelConfig = "yoby.config"
 
 	// ContainerRemoteUser es el usuario no-root dentro de la imagen de experiencia.

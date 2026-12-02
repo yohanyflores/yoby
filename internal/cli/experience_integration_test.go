@@ -70,6 +70,62 @@ func TestIntegrationExperienceUID(t *testing.T) {
 			runExperienceUIDCase(t, image, label, run+"-"+tc.name, tc.uid, tc.gid, tc.env)
 		})
 	}
+
+	t.Run("reintento-tras-corte", func(t *testing.T) {
+		runExperienceInterruptedCase(t, image, label, run+"-corte")
+	})
+}
+
+// runExperienceInterruptedCase corta el primer arranque a mitad del ajuste (un
+// `find` falso que falla la primera vez, como un contenedor detenido durante el
+// recorrido) y comprueba que el siguiente arranque termina el ajuste en vez de
+// dar por buenos los IDs: el contenedor no puede quedar listo con el home y los
+// padres de los montajes todavía con los IDs de la imagen.
+func runExperienceInterruptedCase(t *testing.T, image, label, name string) {
+	fakeBin := t.TempDir()
+	script := "#!/bin/sh\nif [ ! -e /opt/fakefind/cortado ]; then : > /opt/fakefind/cortado; exit 1; fi\nexec /usr/bin/find \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "find"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// El marcador lo crea root en el contenedor; abrir la carpeta para que el
+	// usuario del host pueda borrarlo al limpiar.
+	if err := os.Chmod(fakeBin, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	want := fmt.Sprintf("%d:%d", adjustedID, adjustedID)
+	out, err := exec.Command("docker", "create", "--init", "--name", name, "--label", label,
+		"-e", fmt.Sprintf("YOBY_UID=%d", adjustedID), "-e", fmt.Sprintf("YOBY_GID=%d", adjustedID),
+		"-e", "PATH=/opt/fakefind:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"--mount", "type=bind,src="+fakeBin+",dst=/opt/fakefind",
+		image).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker create falló: %v\n%s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+
+	// Primer arranque: el entrypoint falla en el recorrido y el contenedor termina.
+	if out, err := exec.Command("docker", "start", "-a", name).CombinedOutput(); err == nil {
+		t.Fatalf("el primer arranque debía fallar en el recorrido; terminó bien:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(fakeBin, "cortado")); err != nil {
+		t.Fatalf("el find falso no llegó a correr: %v", err)
+	}
+
+	// Segundo arranque: el ajuste debe completarse.
+	if out, err := exec.Command("docker", "start", name).CombinedOutput(); err != nil {
+		t.Fatalf("docker start falló: %v\n%s", err, out)
+	}
+	waitExperienceReady(t, name)
+	if got := dockerExec(t, name, "yoby", `printf '%s:%s' "$(id -u)" "$(id -g)"`); got != want {
+		t.Errorf("id de yoby = %s, se esperaba %s", got, want)
+	}
+	out2 := dockerExec(t, name, "root", `stat -c '%u:%g %n' "$@"`, "/home/yoby", "/home/yoby/.bashrc", "/workspace", "/persistent/state", "/run/yoby/agent")
+	for _, line := range strings.Split(out2, "\n") {
+		if owner, path, _ := strings.Cut(line, " "); owner != want {
+			t.Errorf("tras el reintento, dueño de %s = %s, se esperaba %s", path, owner, want)
+		}
+	}
 }
 
 func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int, withEnv bool) {

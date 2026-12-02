@@ -2,11 +2,11 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, runtime fijado, imagen mínima de experiencia, `yoby open` y `yoby attach` en local implementados (ADR-0001 a ADR-0012); capas de mise, targets remotos, interacción y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, imagen mínima de experiencia, `yoby open` y `yoby attach` en local con el motor de compose implementados (ADR-0001 a ADR-0011 y ADR-0013); capas de mise, targets remotos, interacción y TUI pendientes.
 
 ## 1. Visión del Sistema
 
-Yoby es una plataforma *terminal-first* de gestión de workspaces: entornos de trabajo aislados que corren en contenedores, en la máquina local o en servidores remotos, con la misma experiencia en ambos casos. Un launcher en el host personal orquesta los targets: el local de forma directa y los remotos por SSH. En cada target, el CLI de devcontainer crea el contenedor a partir de una configuración que genera yoby. El estado durable vive en carpetas del target y el contenedor es desechable.
+Yoby es una plataforma *terminal-first* de gestión de workspaces: entornos de trabajo aislados que corren en contenedores, en la máquina local o en servidores remotos, con la misma experiencia en ambos casos. Un launcher en el host personal orquesta los targets: el local de forma directa y los remotos por SSH. En cada target, `docker compose` crea el contenedor como un proyecto por workspace, a partir de una configuración que genera yoby. El estado durable vive en carpetas del target y el contenedor es desechable.
 
 ```mermaid
 flowchart LR
@@ -16,21 +16,22 @@ flowchart LR
         T["kitty / ghostty"]
     end
     subgraph TG["Target (local o remoto)"]
-        RT["runtime: Node + CLI devcontainer"]
+        DC["Docker + plugin de compose"]
         F["Carpetas de yoby (user/, projects/, workspaces/)"]
-        subgraph WS["Workspace (contenedor desechable)"]
-            Z["zellij + herramientas + agentes"]
+        subgraph PJ["Proyecto de compose yoby-UID-ws"]
+            subgraph WS["Workspace (contenedor desechable)"]
+                Z["zellij + herramientas + agentes"]
+            end
+            SV["Servicios auxiliares"]
         end
-        SV["Servicios (compose)"]
     end
     REG["Registro OCI (experiencia)"]
     L --> CAT
-    L -- "directo (local) / ssh (remoto)" --> RT
-    RT --> WS
-    RT --> SV
+    L -- "directo (local) / ssh (remoto)" --> DC
+    DC --> PJ
     F -- "bind mounts" --> WS
     REG -- "docker pull" --> WS
-    T -- "devcontainer exec (vía ssh en remoto)" --> Z
+    T -- "docker exec (vía ssh en remoto)" --> Z
 ```
 
 ## 2. Glosario
@@ -45,11 +46,10 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | TUI | Host personal (mismo binario) | Interfaz interactiva; solo invoca comandos del CLI | CLI |
 | Adaptadores del host | Host personal | Abrir la terminal con la identidad del workspace, portapapeles, atajos e integración de escritorio | SO y escritorio |
 | Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, publicado una vez por (target, perfil) en la carpeta `agent/`: con `ssh-agent -a` dentro de ella (local) o con `ssh -R` (remoto) | `ssh-agent` |
-| Runtime del target | Target, `user/runtime/` | Node y CLI de devcontainer en versiones fijadas por yoby | — |
-| Motor (CLI de devcontainer) | Target | Crear y recrear contenedores con la configuración de `.yoby/` | Docker |
-| Experiencia | Registro OCI → target | Imagen versionada con herramientas, defaults y `config.kdl` de zellij | — |
-| Contenedor del workspace | Target | Entorno aislado y desechable; mantiene la sesión de zellij | Experiencia, carpetas del target |
-| Servicios auxiliares | Target (compose) | Bases de datos y almacenamiento; datos en `services/` | Motor |
+| Motor (Docker Compose) | Target | Un proyecto por workspace con la configuración de `.yoby/compose.json`: crear, arrancar y recrear | Docker con el plugin de compose |
+| Experiencia | Registro OCI → target | Imagen versionada con herramientas, defaults, `config.kdl` de zellij y el *entrypoint* que ajusta el UID; declara la versión de su contrato con yoby | — |
+| Contenedor del workspace | Target | Entorno aislado y desechable; listo cuando su *healthcheck* pasa; mantiene la sesión de zellij | Experiencia, carpetas del target |
+| Servicios auxiliares | Target (mismo proyecto de compose) | Bases de datos y almacenamiento; datos en `services/` | Motor |
 | Supervisor de túneles | Dentro del contenedor (binario de yoby desde `user/bin/`, montado en `/opt/yoby/bin`) | Mantener los túneles de salida del proyecto, reconectarlos y recordar cuáles estaban activos | `ssh`, perfil de identidad |
 
 ### Paquetes del launcher (`go.mod`)
@@ -61,17 +61,15 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
 | `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
 | `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga, refs de `local.toml` y planes del catálogo | `internal/config`, `internal/plan` |
-| `internal/experience` | Slice | Núcleo puro: referencia local de la imagen de experiencia esperada | — |
-| `internal/target` | Slice | Núcleo puro: resuelve targets, rutas y versiones/checksums/plan del runtime (`user/runtime/`) | `internal/catalog`, `internal/config`, `internal/plan` |
+| `internal/experience` | Slice | Núcleo puro: referencia local de la imagen de experiencia y versión del contrato que yoby espera | — |
+| `internal/target` | Slice | Núcleo puro: resuelve targets y sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/terminal` | Slice | Núcleo puro: elección de terminal (`kitty`/`ghostty`), identidad de ventana y plan de lanzamiento | `internal/catalog`, `internal/config`, `internal/plan` |
-| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro de `workspace create`, `open` (`devcontainer.json`, etiquetas y plan) y `attach` | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, contenedores del motor anterior y plan) y `attach` (elección del contenedor listo) | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
 | `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, identidades) y edición atómica de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, runtime, devcontainer, attach y terminal) y `AlwaysSteps` | — |
-| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/devcontainer`, `internal/sys/docker`, `internal/sys/download`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
-| `internal/sys/docker` | Adaptador | Invocación de `docker` (`info`, `image inspect`, búsqueda e inspección de contenedores por etiqueta) | — |
-| `internal/sys/devcontainer` | Adaptador | Invocación del CLI de devcontainer fijado (`up` con `--log-format json`, `exec` y sesión interactiva con manejo de señales) | — |
-| `internal/sys/download` | Adaptador | Descarga con `net/http` a la caché local y verificación de checksums (SHA-256 y `sha512` SRI) | — |
+| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, borrado de contenedores e imágenes del motor anterior, attach y terminal) y `AlwaysSteps` | — |
+| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, avisos de pasos de limpieza, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
+| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`/`rm`, `rm`, búsqueda por etiqueta y `exec` interactivo con manejo de señales); clasifica sus errores | — |
 | `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `commit --only`) por `os/exec` | — |
 | `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |
@@ -84,7 +82,7 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 - **Aislamiento SSH por perfil:** toda conexión en nombre de un perfil usa un config temporal con `ssh -F` (`IdentityFile none`, `IdentityAgent` del perfil y `UserKnownHostsFile` absoluto), ignorando `~/.ssh/config` y las llaves por defecto ([ADR-0011](adr/0011-configuracion-ssh-generada-por-perfil.md)).
 - **Fuente de verdad:** el catálogo guarda lo deseado; lo observado se consulta en los targets y nunca se guarda.
 - **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
-- **Ejecución:** el CLI de devcontainer corre donde está Docker, y yoby nunca lee el `devcontainer.json` ni la configuración de mise de los repositorios.
+- **Ejecución:** compose corre donde está Docker, con un proyecto por workspace, y yoby nunca lee la configuración de compose, de devcontainer ni de mise de los repositorios. Los procesos del usuario solo corren en un contenedor listo, con `docker exec --user yoby`, y nunca se construye una imagen por workspace ([ADR-0013](adr/0013-motor-con-docker-compose.md)).
 - **Contenedor desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
 - **Secretos:** nunca en el catálogo ni en la imagen; cada workspace accede solo a las identidades que su proyecto permite; nunca se montan el home del host, `~/.ssh` ni el socket de Docker.
 - **Un solo dueño por cosa** y **nada se actualiza solo** ([ADR-0001](adr/0001-proposito-y-alcance.md)).
@@ -99,24 +97,23 @@ sequenceDiagram
     participant U as Usuario
     participant L as yoby (host)
     participant T as Target (directo o ssh)
-    participant D as CLI devcontainer + Docker
+    participant D as Docker Compose
     participant W as Workspace
     U->>L: yoby open sgaweb-issue-142
     L->>L: lee catálogo y local.toml
-    opt primer uso del target
-        L->>T: instala Node y el CLI de devcontainer fijados en user/runtime/ (ADR-0012)
-    end
+    L->>T: comprueba Docker, compose y el contrato de la imagen
     L->>T: sincroniza perfil a user/profile/
     L->>T: publica el agente del perfil (local: monta / remoto: ssh -R)
-    L->>T: genera .yoby/ (devcontainer.json, compose) y mise/
     opt primera vez o faltan repos
         T->>T: git clone en repositories/ con el agente del perfil
     end
-    T->>D: devcontainer up (si no está corriendo)
-    D->>W: crea el contenedor con los bind mounts
+    L->>T: genera .yoby/ (compose.json, compose.env) y mise/
+    T->>D: docker compose up --wait (proyecto yoby-UID-ws)
+    D->>W: crea o arranca el contenedor con los bind mounts
+    W->>W: el entrypoint ajusta el UID y marca el contenedor listo
     W->>W: aplica capas: experiencia, perfil, proyecto y workspace
     L->>U: abre kitty/ghostty con la identidad del workspace
-    U->>W: devcontainer exec (remoto: vía ssh) → zellij attach
+    U->>W: docker exec (remoto: vía ssh) → zellij attach
 ```
 
 ## 6. Decisiones Fundacionales (ADRs Vigentes)

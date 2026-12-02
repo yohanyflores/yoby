@@ -43,17 +43,10 @@ prune_mounts() {
 }
 
 if [[ $new_uid != "$old_uid" || $new_gid != "$old_gid" ]]; then
-    # Solo las bases de usuarios: `usermod -u/-g` recorrería el home por su
-    # cuenta y entraría en los montajes que caen bajo él. `groupmod -g` no
-    # cambia el dueño de ningún archivo.
-    if [[ $new_gid != "$old_gid" ]]; then
-        groupmod -o -g "$new_gid" "$user"
-    fi
-    awk -F: -v OFS=: -v u="$user" -v uid="$new_uid" -v gid="$new_gid" \
-        '$1 == u { $3 = uid; $4 = gid } { print }' /etc/passwd >/etc/passwd.yoby
-    chmod 0644 /etc/passwd.yoby
-    mv /etc/passwd.yoby /etc/passwd
-
+    # Primero los dueños y al final las bases de usuarios: el renombrado de
+    # /etc/passwd es el punto de confirmación. Si el arranque se corta antes,
+    # el siguiente vuelve a leer los IDs anteriores y retoma el recorrido; si
+    # se cortara después, ya no quedaría nada por ajustar.
     prune=()
     prune_mounts
     # Las dos ramas van agrupadas detrás de la poda: el operador `,` tiene menos
@@ -62,6 +55,21 @@ if [[ $new_uid != "$old_uid" || $new_gid != "$old_gid" ]]; then
     find "${roots[@]}" -xdev "${prune[@]}" \
         \( \( -uid "$old_uid" -exec chown -h "$new_uid" {} + \) , \
            \( -gid "$old_gid" -exec chgrp -h "$new_gid" {} + \) \)
+
+    # Solo las bases de usuarios: `usermod -u/-g` recorrería el home por su
+    # cuenta y entraría en los montajes que caen bajo él. `groupmod -g` no
+    # cambia el dueño de ningún archivo, pero sí el GID primario de los
+    # usuarios del grupo en /etc/passwd. Un corte después de `groupmod` no deja
+    # nada roto: si solo cambiaba el GID, ya no queda nada por ajustar; si
+    # también cambiaba el UID, el siguiente arranque vuelve a entrar por el
+    # UID, salta `groupmod` y termina con el renombrado.
+    if [[ $new_gid != "$old_gid" ]]; then
+        groupmod -o -g "$new_gid" "$user"
+    fi
+    awk -F: -v OFS=: -v u="$user" -v uid="$new_uid" -v gid="$new_gid" \
+        '$1 == u { $3 = uid; $4 = gid } { print }' /etc/passwd >/etc/passwd.yoby
+    chmod 0644 /etc/passwd.yoby
+    mv /etc/passwd.yoby /etc/passwd
 fi
 
 : >"$ready"

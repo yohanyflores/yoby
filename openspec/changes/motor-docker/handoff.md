@@ -1,18 +1,18 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** hasta la 7.1 commiteado (`c553209`). **7.2 y 8.2 hechas, sin commitear en `main`** (las commitea el usuario). Siguiente: 8.1.
+- **Tarea:** hasta la 8.2 commiteado (`8022291`). 8.1, 9.1 a 9.3, las correcciones de la revisión de agy y las de sus dos observaciones de la verificación, sin commitear en `main` (las commitea el usuario). Siguiente: 9.4, a cargo del usuario.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-02.
-- **Verificación (7.2 y 8.2):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan (fuera del sandbox). El `grep` de la 7.1 sigue encontrando solo la integración de `open` (`internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/`), que es la 8.1. **`TestIntegrationOpen` sigue roto hasta la 8.1.**
+- **Verificación (8.1):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan (fuera del sandbox). Con Docker 29.10 y compose 5.8, `YOBY_INTEGRATION=1 go test -count=1 -v -run 'TestIntegrationOpen|TestIntegrationGuards' ./internal/cli` pasa: los cinco scripts y la parte bajo PTY corren sin omisiones, y no quedan contenedores, redes ni referencias `vsc-yoby-it…`. El `grep` de la 7.1 ya solo encuentra `open-devcontainer-ajeno.txtar` (el test de "Configuración generada por yoby").
 - **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`). `.devcontainer/devcontainer-lock.json` y `mise.toml` quedan sin seguimiento; decide el usuario.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high). **Revisor de la planificación:** Codex.
 - **Implementador:** claude-code/opus-5.5 (asignado por el usuario el 2026-12-01).
-- **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01).
+- **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01) para los grupos 3 a 6. **Revisión del código del cambio completo:** agy (asignado por el usuario el 2026-12-02).
 
 ## Próximo paso
-Tarea 8.1: pasar `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` al motor nuevo (quitar la caché de descargas, el seguimiento de `vsc-yoby-*` y el `devcontainer exec pwd`; sumar los escenarios de la tarea) y verificar con `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/` fuera del sandbox, sin que queden contenedores ni imágenes del test.
+Revisión aprobada por agy. Siguiente: el usuario hace la verificación en vivo (9.4) y después sigue el grupo 10. Al 2026-12-02 no existe ningún contenedor de workspace de H2b en esta máquina: para la 9.4 hay que crear uno con un binario compilado en `fecd53f` (el último commit de H2b), con `:dev` apuntando a la imagen `:h2b`. En la 10.2, además de lo que dice la tarea, marcar el ADR-0012 como reemplazado en `docs/ARCHITECTURE.md` §6 y quitar "(propuesto)" del ADR-0013 en `AGENTS.md` §1.
 
 ## Revisiones
 El detalle de cada ronda está en el historial de git de este archivo (hasta `a594b6f`).
@@ -20,7 +20,7 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - **Implementación, grupos 3 a 6:** una revisión de claude-code y cinco rondas de Codex, la última con "correcciones aceptadas". Resultado: clasificación de errores de Docker por el diagnóstico principal; consulta acotada y cancelable a `docker info` (`probeDaemon`) tras fallar `compose up` o el `inspect` agrupado; la limpieza de la imagen anterior avisa y no corta el plan; avisos conservados en `StepError` y `CleanupError`; `ImageRemoveStep` con `image_ids`; `open` elige el contenedor listo después de aplicar. Cada caso tiene test y mutación que muere.
 
 ## Hallazgos
-- **Tarea 1.2** (Docker 29.10, compose 5.8, almacén de containerd), promovibles al archivar:
+- **Tarea 1.2** (Docker 29.10, compose 5.8, almacén de containerd). La interpolación y el `.env`, `docker exec` en `starting` y `--no-recreate` ya están en AGENTS.md §4 (9.2); el resto sigue promovible al archivar:
   - `--env-file` vacío evita cargar el `.env` del proyecto, y `$$` conserva las rutas literales.
   - `docker exec` funciona con el *healthcheck* en `starting`: "listo" lo decide yoby.
   - `--no-recreate` no recrea aunque cambie la imagen.
@@ -28,10 +28,10 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
   - `Config.Image` es la referencia y `Image` el ID, igual al `Id` de `image inspect`.
   - `docker image rm <ref>` sin forzar solo desetiqueta si hay otras referencias.
   - Versión mínima: compose v2.24.0 y Docker Engine 25, por `start_interval` → ADR-0013 y requisito "Dependencias del target".
-- **Trampa de `find`:** `,` tiene menos precedencia que `-o`; hay que agrupar las ramas UID y GID después de la poda → la cubre el test 2.2.
-- **Mensajes del cliente Docker 29:** socket inexistente → `failed to connect to the docker API at …`; acceso denegado → `permission denied while trying to connect to the docker API …`; Compose v2 envuelve el diagnóstico con `unable to get image '…': `. Están cubiertos por tests de `internal/sys/docker`; candidato a AGENTS.md §4 al archivar.
-- **docker-in-docker del devcontainer:** necesita `iptables-nft` en este kernel; el arreglo vive solo en el contenedor. Si se repite, llevarlo a `.devcontainer/post-create.sh`.
-- **`Reemplazado en parte por`:** ya se usa (ADR-0003 → ADR-0012); la tarea 9.2 lo formaliza.
+- **Trampa de `find`:** `,` tiene menos precedencia que `-o`; hay que agrupar las ramas UID y GID después de la poda → la cubre el test 2.2 y está en AGENTS.md §4.
+- **Mensajes del cliente Docker 29:** socket inexistente → `failed to connect to the docker API at …`; acceso denegado → `permission denied while trying to connect to the docker API …`; Compose v2 envuelve el diagnóstico con `unable to get image '…': `. Están cubiertos por tests de `internal/sys/docker` y en AGENTS.md §4.
+- **docker-in-docker del devcontainer:** necesita `iptables-nft` en este kernel; el arreglo vive solo en el contenedor → AGENTS.md §4. Si se repite, llevarlo a `.devcontainer/post-create.sh`.
+- **`Reemplazado en parte por`:** ya se usa (ADR-0003 → ADR-0012); formalizado en AGENTS.md §2 (9.2).
 
 ## Decisiones menores
 - Proyecto `yoby-<uid>-<ws>`; configuración en JSON; `--wait` espera el *healthcheck*; un contenedor anterior exige `--recreate`.
@@ -56,9 +56,171 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - **7.2:** `tar` y `gzip` salen del `PATH` aislado; un subtest de `TestIsolatedPathGuard` exige que no estén (ni `node`).
 - **8.2:** ningún script de `internal/cli/testdata/script/` dependía del runtime ni de devcontainer (no cambiaron desde H2b). Se sumó el escenario "Docker sin el plugin de compose" a `open-errores.txtar`, con el comando `fakedocker sin-compose` en `e2e_test.go` (Docker responde y `compose` no existe), porque el Docker real del host tiene el plugin. Ese escenario destapó que el mensaje de `docker.compose_unavailable` repetía "no está disponible"; arreglado en `internal/commands/open.go`, con aserción en `TestOpenComposeEngineChecks`.
 
+- **8.1:**
+  - Sin caché de descargas ni seguimiento de imágenes derivadas: la limpieza es por proyecto de compose (`docker compose -p … down`, más la red `<proyecto>_default`) y por etiqueta.
+  - `assertNoLeftovers` comprueba al final que no quede nada.
+  - El contenedor del motor anterior se simula con `docker run` sobre una referencia `vsc-yoby-<ws>-uid` creada por el test (`open-legacy.txtar`).
+  - "Directorio inicial" se comprueba bajo PTY leyendo `/proc/<pid>/cwd` de los procesos de zellij (la mutación sin `-w` lo detecta).
+  - "Recrear y conectarse" también corre bajo PTY.
+  - `rebuildchangedimage` copia todo `experience/`, porque el Dockerfile ahora copia el *entrypoint*.
+  - `TestIntegrationGuardsAndDerivedImageFilter` pasa a `TestIntegrationGuards`.
+- **"Proceso inmediato" en la integración** solo prueba con el UID del host, que aquí es 1000 como el de la imagen: no ejercita el ajuste. El ajuste con otros UID lo cubre `TestIntegrationExperienceUID` (con las variables del *entrypoint*, sin pasar por `yoby open`). Para probarlo por `yoby open` haría falta un host con otro UID; candidato para la 9.4.
+
+- **9.1 a 9.3:**
+  - `docs/ARCHITECTURE.md` cambia componentes, diagrama, tabla de paquetes, invariantes y el flujo de `open` al motor de compose, con un tamaño similar al anterior.
+  - El Mermaid no se pudo renderizar localmente: no hay `mmdc`, y no se mandó el contenido a ningún servicio. Queda por verificar con los links de Kroki que generó el implementador, o en GitHub.
+  - `AGENTS.md`: §2 suma `Reemplazado en parte por`; §3.5 usa `docker compose`; §4 pierde las dos trampas del CLI de devcontainer y suma cinco (19 líneas).
+  - `docs/GLOSARIO.md` no nombraba el runtime ni el CLI de devcontainer: sin cambios.
+
 ## Descartado
 - Watcher de señales y tab de control: fuera del cambio.
 - Reconocer el envoltorio de Compose v2 por su texto: se reemplazó por la consulta al daemon, porque compose mezcla líneas de progreso y cambia la redacción según la versión.
 
 ## Preguntas para el usuario
 - Ninguna por ahora.
+
+## Revisión del código del cambio (agy)
+
+- **Fecha:** 2026-12-02
+- **Veredicto:** **requiere cambios** (tres hallazgos `[P2]` y dos `[P3]`; sin hallazgos `[P1]`).
+
+### Hallazgos
+
+1. **`[P2]` `docker.unavailable` se pierde si Docker cae al aplicar el plan o al re-observar después de levantar**
+   - **Dónde:** `internal/commands/open.go:554-559` (`mapTargetApplyError`) y `internal/commands/open.go:412-416` (`openAt`, segunda llamada a `dockerFindContainers`).
+   - **Escenario que falla:** Si el daemon de Docker deja de responder durante `ContainerRemoveStep`, `ImageRemoveStep` o `ComposeUpStep` (donde `docker.ComposeUp` usa `probeDaemon` y `local.runImageRemoveStep` corta el plan devolviendo `ErrDockerUnavailable`), `mapTargetApplyError` devuelve `workspace.open_failed` en lugar de `docker.unavailable`. Lo mismo ocurre en `openAt:414`, que devuelve siempre `docker.error` aunque `afterContainers` falle con `local.ErrDockerUnavailable` (a diferencia de la primera observación en `open.go:334` y de `attachAt:536`).
+   - **Propuesta:** En `mapTargetApplyError`, comprobar `errors.Is(err, local.ErrDockerUnavailable)` y devolver `WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)` (conservando avisos previos y fallos de rollback). En `openAt:414`, mapear `local.ErrDockerUnavailable` a `docker.unavailable`. Agregar tests en `internal/commands/open_test.go`.
+
+2. **`[P2]` Cancelación (`Ctrl-C` / `ctx.Err()`) mal clasificada en cuatro funciones de `internal/sys/docker`**
+   - **Dónde:** `internal/sys/docker/docker.go:45-52` (`CheckAvailable`), `internal/sys/docker/compose.go:27-33` (`CheckCompose`), `internal/sys/docker/docker.go:184-190` (`FindContainersByLabels`, fase `docker ps`) y `internal/sys/docker/compose.go:105-111` (`RemoveContainer`).
+   - **Escenario que falla:** Si el usuario cancela el comando mientras corre `docker info`, `docker compose version`, `docker ps` o `docker rm -f`, `CheckAvailable` envuelve la terminación por señal como `ErrUnavailable` (sin `%w` de `ctx.Err()`), `CheckCompose` la envuelve como `ErrComposeUnavailable` (`docker.compose_unavailable`), y `ps`/`rm` no comprueban `ctx.Err() != nil` antes de clasificar `stderr` — en contraste con `imageError`, la fase `inspect` y `ComposeUp`, que sí priorizan `ctx.Err() != nil`.
+   - **Propuesta:** Comprobar `if ctx.Err() != nil { return fmt.Errorf("docker <op>: %w", ctx.Err()) }` antes de clasificar `stderr` en esas cuatro funciones y cubrirlo con un test de cancelación (`FAKE_DOCKER_HANG=1`) en `internal/sys/docker/docker_test.go`.
+
+3. **`[P2]` Interrupción durante el ajuste de UID/GID en el *entrypoint* deja el contenedor en estado intermedio irrecuperable al reintentar**
+   - **Dónde:** `experience/entrypoint.sh:45-65`.
+   - **Escenario que falla:** En el primer arranque con `YOBY_UID` o `YOBY_GID` distintos de `1000`, el *entrypoint* actualiza `/etc/group` y `/etc/passwd` (líneas 49–55) antes de ejecutar `find ... chown/chgrp` (líneas 62–64). Si el arranque se corta a mitad del `find` (por ejemplo, `Ctrl-C` durante `yoby open`), el contenedor queda detenido con `/etc/passwd` ya en `new_uid:new_gid` pero parte de `/home/yoby` o los padres todavía en `1000:1000`. En el siguiente `yoby open`, `compose up --no-recreate` arranca ese contenedor, `old_uid == new_uid && old_gid == new_gid` salta el ajuste, crea `/run/yoby/ready` y deja el contenedor `healthy` con carpetas que no pertenecen a `yoby`.
+   - **Propuesta:** Ejecutar el `find ... chown -h "$new_uid" ... chgrp -h "$new_gid"` **antes** de `groupmod` y de `mv /etc/passwd.yoby /etc/passwd`. Como `find` usa los IDs numéricos y `id -u`/`id -g` leen `/etc/passwd`, el renombrado atómico de `/etc/passwd` al final funciona como punto de confirmación y un reintento completa el ajuste.
+
+4. **`[P3]` `TestCheckCompose` fija `COMPOSE_PROFILES` pero no comprueba que `CheckCompose` lo filtre (mutante M8 sobrevive)**
+   - **Dónde:** `internal/sys/docker/docker_test.go:355-363`.
+   - **Escenario que falla:** El test declara `t.Setenv("COMPOSE_PROFILES", "db")` pero nunca inspecciona `<dir>/env`; si `CheckCompose` deja de pasar `composeEnv(os.Environ())`, el test sigue pasando.
+   - **Propuesta:** Leer `<dir>/env` en `TestCheckCompose` y verificar que no contiene `COMPOSE_` (igual que `TestComposeUpWithoutComposeEnv`).
+
+5. **`[P3]` Restos menores de código muerto de H2b**
+   - **Dónde:** `internal/workspace/open.go:23-25` (`LabelImage = "yoby.image"`, sin usos) y `internal/commands/open_test.go:40-41,59,103-104` (`cacheDir` y `runtimeDir` sin usar en `openFixture`).
+   - **Propuesta:** Eliminar `LabelImage` (ajustar el comentario de `LabelConfig`) y quitar esos campos sin uso de `openFixture`.
+
+### Qué se verificó y cómo
+
+- **Cumplimiento de las specs (`experiencia`, `targets`, `workspaces`):** revisión requisito por requisito y escenario por escenario contra implementación y tests. Todos los requisitos de los tres deltas tienen implementación y cobertura (con la salvedad conocida de `handoff.md` de que `Proceso inmediato` en `open.txtar` corre con UID 1000 del host y el ajuste a 1234 se prueba en `TestIntegrationExperienceUID`).
+- **Reglas del proyecto (`AGENTS.md` §3.5):** `grep` de `"os/exec"` en producción confirmó que solo se importa en `internal/sys/*` (`docker`, `git`, `sshagent`, `terminal`); `go.mod` no incluye SDK de Docker ni `golang.org/x/crypto/ssh`; `internal/archtest` hace cumplir fronteras y exclusividad de ejecutores en `internal/commands`; el núcleo de `internal/workspace/compose.go` es puro.
+- **Seguridad e integridad:**
+  - *Entrypoint:* `groupmod -o -g` + reescritura atómica de `/etc/passwd` (sin `usermod`) y `find -xdev` con poda de `/proc/self/mountinfo` y agrupación `\( ... , ... \)`; verificado con `TestIntegrationExperienceUID` y con mutación M7 contra Docker real (salvo el orden de confirmación del hallazgo `[P2]` #3).
+  - *Configuración literal:* `composeLiteral` escapa `$` → `$$` en `Image`, `Hostname`, `Labels` y `Volumes[].Source`; `.yoby/compose.env` vacío pasado con `--env-file`; `composeEnv` quita `COMPOSE_*`.
+  - *Montajes:* exactamente los cinco bind mounts de la spec con `create_host_path: false`, verificados en los golden files y en `cmdCheckMounts` contra Docker real.
+  - *Borrado seguro:* solo contenedores con las 3 etiquetas del workspace fuera del proyecto; `ImageRemoveStep` solo para referencias `vsc-…`, verificando `ImageIDs` antes de `docker image rm` sin `-f`. Además se probó contra Docker 29 real que `docker image rm` sobre una imagen en uso por un contenedor en marcha o detenido devuelve exactamente el formato que reconoce `isImageInUse`.
+  - *Contenedor listo:* `ReadyContainer` exige proyecto correcto, `Running == true` y `Health == "healthy"`; `openAt` y `attachAt` no ejecutan nada si `!ok`.
+- **Restos del motor anterior:** `grep -rn "devcontainer\|runtime\." internal/ cmd/` solo encontró `internal/cli/testdata/integration-open/open-devcontainer-ajeno.txtar`. `grep -n -i "devcontainer\|runtime" docs/GLOSARIO.md` sin coincidencias.
+- **Integración y limpieza:** antes y después de correr la integración contra Docker real (29.10.0 / Compose 5.8.0), `assertNoLeftovers` y una verificación directa con `docker ps -a`, `docker network ls` y `docker image ls` confirmaron 0 contenedores, 0 redes y 0 imágenes `vsc-yoby-it*`/`experience-it*` residuales.
+- **Documentación:** `docs/ARCHITECTURE.md` (137 líneas, tabla de paquetes coincidente 1:1 con `internal/archtest`, diagramas Mermaid válidos) y `AGENTS.md` (§2, §3.5 y §4 con 19 ítems) reflejan el código actual.
+
+### Mutaciones dirigidas y resultados
+
+Todas se hicieron respaldando el archivo en `/tmp` y restaurándolo con verificación `cmp` (sin usar `git restore`):
+
+- **M1** (`internal/workspace/compose.go`, quitar escape `$` → `$$` en `composeLiteral`): **matada** por `TestRenderComposeJSONMatchesGolden/raíz_con_$`.
+- **M2** (`internal/workspace/compose.go`, `ReadyContainer` acepta `starting`): **matada** por `TestClassifyAndReadyContainers` y `TestOpenComposeEngineChecks`.
+- **M3** (`internal/sys/local/docker.go`, omitir comprobación de `ImageIDs` en `runImageRemoveStep`): **matada** por `TestExecutorImageRemoveSkipsReassignedRef` y `TestExecutorCleanupErrorKeepsWarnings`.
+- **M4** (`internal/commands/open.go`, saltar validación de `experience.ContractVersion`): **matada** por `TestOpenComposeEngineChecks` (sin contrato y otra versión).
+- **M5** (`internal/sys/docker/compose.go`, `composeEnv` no filtra `COMPOSE_*`): **matada** por `TestComposeUpWithoutComposeEnv`.
+- **M6** (`internal/commands/open.go`, saltar chequeo `legacy` en `openAt`): **matada** por `TestOpenComposeEngineChecks` (el mensaje de error sin la sugerencia `yoby open api-fix --recreate` falló).
+- **M7** (`experience/entrypoint.sh`, quitar paréntesis exteriores alrededor de `,` en `find`): **matada** contra Docker real por `TestIntegrationExperienceUID/solo-gid` y `uid-y-gid` (`mise/.` y `sandbox/.` cambiaron de `1000:1000` a `1000:1234`).
+- **M8** (`internal/sys/docker/compose.go`, `CheckCompose` pasa `nil` en lugar de `composeEnv(os.Environ())`): **sobrevivió** → hallazgo `[P3]` #4.
+
+### Comandos corridos y resultados
+
+- `gofmt -l $(git ls-files '*.go')` → salida vacía (OK).
+- `go vet ./...` → OK.
+- `CGO_ENABLED=0 go build ./...` → OK.
+- `go test -count=1 ./...` → todos los paquetes PASS.
+- `mise exec -- openspec validate motor-docker --strict` → `Change 'motor-docker' is valid` (OK).
+- `grep -rn "devcontainer\|runtime\." internal/ cmd/` → solo `internal/cli/testdata/integration-open/open-devcontainer-ajeno.txtar` (OK).
+- `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` → PASS (`internal/cli` 73.87s, incluidos los 5 scripts, PTY y `TestIntegrationExperienceUID`; `internal/sys/docker` 5.17s; sin residuos en Docker).
+
+### Respuesta del implementador a la revisión de agy (claude-code/opus-5.5, 2026-12-02)
+Verifiqué los cinco hallazgos contra el código y los acepto todos. Sin commitear en `main`.
+- **[P2] 1, `docker.unavailable` después de las comprobaciones previas** (`internal/commands/open.go`). `mapTargetApplyError` da `docker.unavailable` si la causa es `ErrDockerUnavailable`, con el mensaje de `formatWorkspaceApplyError`, que conserva los avisos y los fallos de limpieza. La observación posterior a aplicar da `docker.unavailable` en ese caso y `docker.error` en los demás. Tests en `TestOpenComposeEngineChecks`: "Docker deja de responder durante el plan…", bajo `RollbackError` con aviso y fallo de limpieza, y "…al observar después de levantarlo…", sin plan del host. La mutación que quita las dos ramas hace fallar ambos casos.
+- **[P2] 2, cancelación** (`internal/sys/docker`). `CheckAvailable`, `CheckCompose`, la fase `ps` de `FindContainersByLabels` y `RemoveContainer` miran `ctx.Err()` antes de clasificar, y devuelven el error del contexto. `probeDaemon` sigue igual: si `CheckAvailable` agota el plazo propio de la consulta, devuelve `DeadlineExceeded` sin `ErrUnavailable`, y la consulta conserva el diagnóstico original. `TestCancellationIsNotUnavailability` cancela mientras el `docker` falso ya escribió un diagnóstico de indisponibilidad y espera. La mutación sin las cuatro ramas hace fallar los cuatro subtests.
+- **[P2] 3, *entrypoint* interrumpido** (`experience/entrypoint.sh`). Primero corre el recorrido con `find` (`chown`/`chgrp`), después `groupmod` y al final el renombrado de `/etc/passwd`, que es el punto de confirmación. Tras un corte, el siguiente arranque vuelve a leer los IDs anteriores y retoma el recorrido; `groupmod` es idempotente y el GID primario se lee de `/etc/passwd`. Test nuevo `TestIntegrationExperienceUID/reintento-tras-corte`: un `find` falso, montado y primero en el `PATH`, falla en el primer arranque; el segundo arranque debe dejar `yoby`, el home y los padres de los montajes en 1234:1234. **Con el *entrypoint* de `HEAD` falla** (home y padres en 1000:1000 tras el reintento); con el nuevo pasa. El contrato de la imagen no cambia (sigue en 1). Hace falta reconstruir `:dev` con `experience/build.sh` (lo hace `TestIntegrationOpen` y lo pide la 9.4).
+- **[P3] 4:** `TestCheckCompose` lee el entorno anotado por el `docker` falso y exige que no haya `COMPOSE_*`. Tu mutación M8 (`os.Environ()` sin filtrar) ahora muere.
+- **[P3] 5:** sale `LabelImage` (sin uso; lo desactualizado se decide con el `Image` del contenedor y `yoby.config`) y salen los campos `cacheDir`/`runtimeDir` del fixture de `internal/commands/open_test.go`.
+- **Verificación:**
+  - `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan, fuera del sandbox.
+  - `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` pasa con Docker 29.10 y compose 5.8, incluidos `TestIntegrationOpen`, `TestIntegrationExperienceUID` con el caso nuevo y `TestIntegrationDockerAdapter`. No quedaron contenedores, redes ni imágenes de prueba.
+  - El `grep` de la 7.1 solo encuentra `open-devcontainer-ajeno.txtar`.
+
+## Verificación de la respuesta (agy)
+
+- **Fecha:** 2026-12-02
+- **Veredicto:** **aprobado** (los cinco hallazgos previos quedaron cerrados; dos observaciones menores `[P3]` no bloqueantes).
+
+### Estado de los hallazgos
+
+| # | Prioridad | Hallazgo | Estado | Cómo se verificó |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `[P2]` | `docker.unavailable` al aplicar el plan y en la observación posterior | **Cerrado** | Lectura de `internal/commands/open.go:412-419,559-567` y `open_test.go:805-850`; mutaciones M9 y M10 matadas; `RollbackError`/`StepError` conservan avisos y fallos de limpieza; sin cambios en los demás códigos de error. |
+| 2 | `[P2]` | Cancelación (`ctx.Err()`) antes de clasificar en `internal/sys/docker` | **Cerrado** | Lectura de `docker.go:41-58,187-194` y `compose.go:23-38,107-115`; verificación de `probeDaemon` cuando se agota su plazo (`TestComposeUpUnavailableAsksTheDaemon` en verde); mutaciones M11a–M11d matadas por `TestCancellationIsNotUnavailability`. |
+| 3 | `[P2]` | Orden del *entrypoint* ante corte durante `find` | **Cerrado** | Lectura de `experience/entrypoint.sh:45-70`, análisis de todos los puntos de corte (abajo), prueba directa de idempotencia de `groupmod -o -g` en Debian trixie, `TestIntegrationExperienceUID/reintento-tras-corte` en verde y mutación M12 matada contra Docker real. |
+| 4 | `[P3]` | `TestCheckCompose` sin comprobar filtrado de `COMPOSE_*` | **Cerrado** | Lectura de `internal/sys/docker/docker_test.go:364-370` y repetición de mutación M8, ahora matada por `TestCheckCompose`. |
+| 5 | `[P3]` | Código muerto de H2b (`LabelImage`, `cacheDir`, `runtimeDir`) | **Cerrado** | `git diff` de `internal/workspace/open.go` e `internal/commands/open_test.go` + `grep -rn "LabelImage\|cacheDir\|runtimeDir" internal/workspace/ internal/commands/` vacío (exit 1). |
+
+### Análisis de puntos de corte en `experience/entrypoint.sh`
+
+- **Durante `find` (líneas 55–57):** `/etc/group` y `/etc/passwd` siguen en `1000:1000` y `/run/yoby/ready` no existe. Al reintentar, `old_uid != new_uid || old_gid != new_gid` sigue siendo cierto; `find` omite lo ya cambiado y termina el resto. Recuperable (cubierto por `reintento-tras-corte`).
+- **Entre `find` y `groupmod` (líneas 57–64):** los archivos ya tienen `new_uid:new_gid`, las bases siguen en `1000:1000`. Al reintentar, `find` no cambia nada y luego corren `groupmod` y `mv`. Recuperable.
+- **Durante `groupmod` (línea 64):** `shadow` escribe `/etc/group+` y renombra atómicamente. Solo un `SIGKILL` justo dentro de `groupmod` seguido de una colisión exacta de PID al reiniciar el contenedor podría dejar `/etc/group.lock` bloqueado (ventana teórica despreciable frente a `SIGTERM`).
+- **Entre `groupmod` y `mv /etc/passwd.yoby /etc/passwd` (líneas 65–69):** probado en la imagen Debian trixie real (`docker run ... groupmod -o -g 1234 yoby`): `groupmod -o -g` **sí** actualiza el campo 4 (GID primario) de `/etc/passwd` inmediatamente (y es idempotente al repetirse), sin tocar dueños de archivos. A pesar de ello, **no queda estado irrecuperable** en ningún caso:
+  - *Solo GID (`1000:1234`):* `find` ya terminó, `/etc/group` está en `1234` y `/etc/passwd` ya quedó en `1000:1234` (solo sobra `/etc/passwd.yoby`, inofensivo).
+  - *UID y GID (`1234:1234`):* `find` ya terminó, `/etc/group` está en `1234` y `/etc/passwd` está en `1000:1234`; al reintentar, `old_uid=1000 != 1234` entra al `if`, salta `groupmod` (`old_gid == 1234`) y completa `awk` + `mv`.
+  - *Solo UID (`1234:1000`):* `groupmod` no corre.
+- **Durante `mv /etc/passwd.yoby /etc/passwd` (línea 69):** `rename(2)` atómico dentro de `/etc`: o sigue el `/etc/passwd` viejo (recuperable como el punto anterior) o ya quedó el nuevo (todo migrado).
+- **Después de `mv` y antes de `: >"$ready"` (líneas 69–72):** todo migrado; el siguiente arranque solo crea `/run/yoby/ready`.
+
+### Hallazgos nuevos (no bloqueantes)
+
+1. **`[P3]` `openAt` sigue traduciendo `context.Canceled` de `dockerCheckCompose` a `docker.compose_unavailable`**
+   - **Dónde:** `internal/commands/open.go:276-287`.
+   - **Escenario:** Si el usuario cancela con `Ctrl-C` justo durante `docker compose version` (~15 ms, comando local de cliente), `docker.CheckCompose` ahora devuelve `context.Canceled` (sin `ErrComposeUnavailable`), pero `openAt:282-286` envuelve cualquier error que no sea `ErrDockerUnavailable` en `docker.compose_unavailable` (*"el plugin de compose de Docker no está disponible: docker compose version: context canceled"*), a diferencia de `dockerCheck` (`open.go:268-273`), que devuelve `docker.error`.
+   - **Propuesta:** Comprobar `if errors.Is(err, local.ErrDockerComposeUnavailable)` para devolver `docker.compose_unavailable` y, en el resto de errores (incluida la cancelación), devolver `docker.error`.
+
+2. **`[P3]` Comentario ligeramente inexacto sobre `groupmod -g` en `experience/entrypoint.sh`**
+   - **Dónde:** `experience/entrypoint.sh:61-62`.
+   - **Escenario:** El comentario afirma que el GID primario se lee de `/etc/passwd` y repetir `groupmod` tras un corte no cambia nada, omitiendo que `groupmod -g` actualiza también el campo 4 de `/etc/passwd` (en `solo-gid` ya deja el ajuste completo; en `uid-y-gid` el reintento entra por `old_uid != new_uid` y salta `groupmod`).
+   - **Propuesta:** Aclarar el comentario si se vuelve a tocar el archivo.
+
+### Mutaciones y resultados
+
+Todas respaldadas en `/tmp` y restauradas con verificación `cmp` (sin `git restore`):
+
+- **M8 (repetida)** (`internal/sys/docker/compose.go`, `CheckCompose` pasa `nil` en lugar de `composeEnv(os.Environ())`): **matada** por `TestCheckCompose`.
+- **M9** (`internal/commands/open.go`, quitar `ErrDockerUnavailable` en `mapTargetApplyError`): **matada** por `TestOpenComposeEngineChecks/Docker_deja_de_responder_durante_el_plan...`.
+- **M10** (`internal/commands/open.go`, quitar `ErrDockerUnavailable` en observación posterior de `openAt`): **matada** por `TestOpenComposeEngineChecks/Docker_deja_de_responder_al_observar_después_de_levantarlo...`.
+- **M11a–M11d** (`internal/sys/docker/docker.go` y `compose.go`, quitar cada chequeo `ctx.Err() != nil` en `CheckAvailable`, `CheckCompose`, `FindContainersByLabels` fase `ps` y `RemoveContainer`): **todas matadas** por su subtest correspondiente en `TestCancellationIsNotUnavailability`.
+- **M12** (`experience/entrypoint.sh`, volver al orden de `HEAD` con `/etc/passwd` antes de `find`): **matada** contra Docker real por `TestIntegrationExperienceUID/reintento-tras-corte`.
+
+### Comandos corridos y resultados
+
+- `gofmt -l $(git ls-files '*.go')` → salida vacía (OK).
+- `go vet ./...` → OK.
+- `CGO_ENABLED=0 go build ./...` → OK.
+- `go test -count=1 ./...` → todos los paquetes PASS.
+- `mise exec -- openspec validate motor-docker --strict` → `Change 'motor-docker' is valid` (OK).
+- `grep -rn "devcontainer\|runtime\." internal/ cmd/` → solo `internal/cli/testdata/integration-open/open-devcontainer-ajeno.txtar` (OK).
+- `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` → PASS (`internal/cli` 73.21s, incluidos `TestIntegrationExperienceUID/reintento-tras-corte`, los 5 scripts y PTY; `internal/sys/docker` 6.05s). Verificado con `docker ps -a`, `docker network ls`, `docker image ls` y `docker compose ls -a --format json`: 0 contenedores, 0 redes, 0 imágenes y 0 proyectos de compose residuales de la prueba.
+
+### Respuesta a las observaciones de la verificación (claude-code/opus-5.5, 2026-12-02)
+
+1. **[P3] Cancelación al comprobar compose:** `openAt` devuelve `docker.compose_unavailable` solo si el error envuelve `ErrDockerComposeUnavailable`; cualquier otro, como la cancelación, da `docker.error` (`internal/commands/open.go`). Test nuevo en `TestOpenComposeEngineChecks` ("cancelación al comprobar compose"); la mutación que vuelve al comportamiento anterior lo hace fallar.
+2. **[P3] Comentario de `groupmod`:** `experience/entrypoint.sh` ahora dice que `groupmod -g` cambia el GID primario en `/etc/passwd` y por qué un corte después de él no deja nada roto.
+3. **Plan de migración (`design.md`):** el patrón `vsc-yoby-*` también elegía las imágenes del devcontainer de este repositorio (`vsc-yoby-<hash>-features[-uid]`). El paso 3 ahora excluye `-features-uid` y pide comprobar que la imagen no tenga contenedor antes de borrarla.
+- **Verificación:** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`, `bash -n experience/entrypoint.sh` y `openspec validate motor-docker --strict` pasan.

@@ -15,9 +15,8 @@ exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
 exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
 exec yoby workspace create $IT_WS_OPEN --project $IT_PROJ
 
-# Poner un kitty falso y un devcontainer trampa en el PATH aislado.
+# Poner un kitty falso en el PATH aislado.
 faketerm kitty $WORK/kitty.log
-poisondevcontainer $WORK/devcontainer-poisoned
 
 # Escenario: Imagen ausente -> experience.image_missing sugiriendo experience/build.sh.
 hideexperience
@@ -25,14 +24,20 @@ exitcode 1 yoby open $IT_WS_OPEN --json
 stdout '"code":"experience.image_missing"'
 stdout 'experience/build.sh'
 
-# Escenario: Construir y abrir + Primera apertura en la máquina + CLI de devcontainer en el PATH.
+# Escenarios: Construir y abrir, Primera apertura en la máquina (sin runtime ni
+# descargas), Imágenes después de abrir, Proyecto después de abrir y Proceso inmediato.
 restoreexperience
+saveimages images-before.txt
 exec yoby open $IT_WS_OPEN --json
 stdout "workspace":"$IT_WS_OPEN"
-stdout '"runtime_installed":true'
+! stdout 'runtime_installed'
 stdout '"state":"created"'
 stdout '"terminal":"kitty"'
-! exists $WORK/devcontainer-poisoned
+dexec $IT_WS_OPEN id -u
+stdout $YOBY_HOST_UID
+! exists $YOBY_TEST_ROOT/user/runtime
+checkimages images-before.txt
+checkproject $IT_WS_OPEN
 savecid $IT_WS_OPEN cid1.txt
 
 # Comprobar que la terminal falsa recibió clase, título, YOBY_WORKSPACE y attach.
@@ -48,7 +53,6 @@ grep ARG=$IT_WS_OPEN kitty.log
 
 # Escenario: Un contenedor por workspace (segunda apertura reutiliza y no toca el catálogo).
 exec yoby open $IT_WS_OPEN --json
-stdout '"runtime_installed":false'
 stdout '"state":"running"'
 checkcid $IT_WS_OPEN cid1.txt
 exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
@@ -79,10 +83,6 @@ dexec $IT_WS_OPEN sh -c 'grep -q "^default_shell \"bash\"" /etc/yoby/zellij/conf
 checkhistsize $IT_WS_OPEN 100000 100000
 dexec $IT_WS_OPEN zellij setup --check
 stdout 'Well defined\.'
-
-# Escenario: Directorio inicial con devcontainer exec pwd.
-dcexec $IT_WS_OPEN $IT_PROJ pwd
-stdout '^/workspace/repositories/api$'
 
 # Escenario: Contenedor detenido (open lo arranca de nuevo sin crear otro).
 stopws $IT_WS_OPEN
