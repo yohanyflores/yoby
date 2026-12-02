@@ -65,11 +65,11 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `internal/target` | Slice | Núcleo puro: resuelve targets y sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/terminal` | Slice | Núcleo puro: elección de terminal (`kitty`/`ghostty`), identidad de ventana y plan de lanzamiento | `internal/catalog`, `internal/config`, `internal/plan` |
-| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, contenedores del motor anterior y plan) y `attach` (elección del contenedor listo) | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/workspace` | Slice | Borde (`os.Stat`) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas y plan) y `attach` (elección del contenedor listo) | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
 | `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, identidades) y edición atómica de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, borrado de contenedores e imágenes del motor anterior, attach y terminal) y `AlwaysSteps` | — |
-| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, avisos de pasos de limpieza, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
-| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`/`rm`, `rm`, búsqueda por etiqueta y `exec` interactivo con manejo de señales); clasifica sus errores | — |
+| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, attach y terminal) y `AlwaysSteps` | — |
+| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
+| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`, búsqueda por etiqueta y `exec` interactivo con manejo de señales); clasifica sus errores | — |
 | `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `commit --only`) por `os/exec` | — |
 | `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |

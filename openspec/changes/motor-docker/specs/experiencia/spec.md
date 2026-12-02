@@ -10,10 +10,10 @@
 ### Requirement: Imagen compatible con el motor
 Después de comprobar que existe la imagen de experiencia, y antes de modificar nada, `yoby open` MUST comprobar que la imagen declara la versión del contrato que espera su versión de yoby (ADR-0013). Si no la declara, o declara otra, MUST fallar con código 1 y el código de error `experience.image_incompatible`, indicando la imagen y sugiriendo `experience/build.sh`.
 
-#### Scenario: Imagen de una versión anterior
-- **WHEN** la imagen de experiencia es la que construyó una versión anterior de yoby, sin la versión del contrato, `api-fix` tiene un contenedor del motor anterior, y el usuario ejecuta `yoby open api-fix --recreate`
+#### Scenario: Imagen sin la versión del contrato
+- **WHEN** la imagen de experiencia no declara la versión del contrato, el contenedor de `api-fix` existe, y el usuario ejecuta `yoby open api-fix --recreate`
 - **THEN** el comando falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere `experience/build.sh`
-- **AND** el contenedor anterior sigue existiendo y no se modificó ninguna carpeta
+- **AND** el contenedor sigue existiendo y no se modificó ninguna carpeta
 
 ## MODIFIED Requirements
 

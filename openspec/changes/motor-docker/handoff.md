@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** hasta la 8.2 commiteado (`8022291`). 8.1, 9.1 a 9.3, las correcciones de la revisión de agy y las de sus dos observaciones de la verificación, sin commitear en `main` (las commitea el usuario). Siguiente: 9.4, a cargo del usuario.
+- **Tarea:** hasta la 9.3 y las correcciones de agy, commiteado (`537ccb9`). 9.5 (quitar el soporte de H2b), hecha y sin commitear en `main`. Pendiente: 9.4, a cargo del usuario.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-02.
-- **Verificación (8.1):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan (fuera del sandbox). Con Docker 29.10 y compose 5.8, `YOBY_INTEGRATION=1 go test -count=1 -v -run 'TestIntegrationOpen|TestIntegrationGuards' ./internal/cli` pasa: los cinco scripts y la parte bajo PTY corren sin omisiones, y no quedan contenedores, redes ni referencias `vsc-yoby-it…`. El `grep` de la 7.1 ya solo encuentra `open-devcontainer-ajeno.txtar` (el test de "Configuración generada por yoby").
+- **Verificación (9.5):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...` y `openspec validate motor-docker --strict` pasan. Con Docker 29.10 y compose 5.8, `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` pasa, y no quedan contenedores ni redes del test. Mutaciones que mueren: `open` y `attach` buscando sin la etiqueta del proyecto, y `ProjectContainerLabels` sin ella.
 - **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`). `.devcontainer/devcontainer-lock.json` y `mise.toml` quedan sin seguimiento; decide el usuario.
 
 ## Roles
@@ -12,12 +12,12 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01) para los grupos 3 a 6. **Revisión del código del cambio completo:** agy (asignado por el usuario el 2026-12-02).
 
 ## Próximo paso
-Revisión aprobada por agy. Siguiente: el usuario hace la verificación en vivo (9.4) y después sigue el grupo 10. Al 2026-12-02 no existe ningún contenedor de workspace de H2b en esta máquina: para la 9.4 hay que crear uno con un binario compilado en `fecd53f` (el último commit de H2b), con `:dev` apuntando a la imagen `:h2b`. En la 10.2, además de lo que dice la tarea, marcar el ADR-0012 como reemplazado en `docs/ARCHITECTURE.md` §6 y quitar "(propuesto)" del ADR-0013 en `AGENTS.md` §1.
+Revisión de la 9.5 aprobada por agy; sus tres observaciones `[P3]` ya están corregidas (ver la respuesta al final). El usuario commitea, hace la verificación en vivo (9.4) y después sigue el grupo 10. En la 10.2, además de lo que dice la tarea, marcar el ADR-0012 como reemplazado en `docs/ARCHITECTURE.md` §6 y quitar "(propuesto)" del ADR-0013 en `AGENTS.md` §1.
 
 ## Revisiones
 El detalle de cada ronda está en el historial de git de este archivo (hasta `a594b6f`).
 - **Planificación (Codex):** siete hallazgos, aceptados en dos rondas. Los contratos durables están en el ADR-0013.
-- **Implementación, grupos 3 a 6:** una revisión de claude-code y cinco rondas de Codex, la última con "correcciones aceptadas". Resultado: clasificación de errores de Docker por el diagnóstico principal; consulta acotada y cancelable a `docker info` (`probeDaemon`) tras fallar `compose up` o el `inspect` agrupado; la limpieza de la imagen anterior avisa y no corta el plan; avisos conservados en `StepError` y `CleanupError`; `ImageRemoveStep` con `image_ids`; `open` elige el contenedor listo después de aplicar. Cada caso tiene test y mutación que muere.
+- **Implementación, grupos 3 a 6:** una revisión de claude-code y cinco rondas de Codex, la última con "correcciones aceptadas". Resultado: clasificación de errores de Docker por el diagnóstico principal; consulta acotada y cancelable a `docker info` (`probeDaemon`) tras fallar `compose up` o el `inspect` agrupado; `open` elige el contenedor listo después de aplicar. Cada caso tiene test y mutación que muere. (La limpieza de la imagen de H2b y los avisos del ejecutor que salieron de esas rondas se quitaron en la 9.5.)
 
 ## Hallazgos
 - **Tarea 1.2** (Docker 29.10, compose 5.8, almacén de containerd). La interpolación y el `.env`, `docker exec` en `starting` y `--no-recreate` ya están en AGENTS.md §4 (9.2); el resto sigue promovible al archivar:
@@ -25,8 +25,7 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
   - `docker exec` funciona con el *healthcheck* en `starting`: "listo" lo decide yoby.
   - `--no-recreate` no recrea aunque cambie la imagen.
   - `create_host_path: false` y `pull_policy: never` hacen fallar `up` sin crear nada.
-  - `Config.Image` es la referencia y `Image` el ID, igual al `Id` de `image inspect`.
-  - `docker image rm <ref>` sin forzar solo desetiqueta si hay otras referencias.
+  - El `Image` de un contenedor es el ID, igual al `Id` de `image inspect` (lo usa el aviso de desactualizado).
   - Versión mínima: compose v2.24.0 y Docker Engine 25, por `start_interval` → ADR-0013 y requisito "Dependencias del target".
 - **Trampa de `find`:** `,` tiene menos precedencia que `-o`; hay que agrupar las ramas UID y GID después de la poda → la cubre el test 2.2 y está en AGENTS.md §4.
 - **Mensajes del cliente Docker 29:** socket inexistente → `failed to connect to the docker API at …`; acceso denegado → `permission denied while trying to connect to the docker API …`; Compose v2 envuelve el diagnóstico con `unable to get image '…': `. Están cubiertos por tests de `internal/sys/docker` y en AGENTS.md §4.
@@ -34,21 +33,18 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - **`Reemplazado en parte por`:** ya se usa (ADR-0003 → ADR-0012); formalizado en AGENTS.md §2 (9.2).
 
 ## Decisiones menores
-- Proyecto `yoby-<uid>-<ws>`; configuración en JSON; `--wait` espera el *healthcheck*; un contenedor anterior exige `--recreate`.
+- **Sin soporte de H2b** (decidido por el usuario el 2026-12-02, tareas 9.4 y 9.5): H2b nunca se desplegó, así que no se detectan ni se reemplazan sus contenedores, y la 9.4 no prueba ninguna migración. yoby solo mira los contenedores del proyecto de compose; lo que quede de H2b se borra a mano (`design.md` §Migration Plan).
+- Proyecto `yoby-<uid>-<ws>`; configuración en JSON; `--wait` espera el *healthcheck*.
 - *Healthcheck* (decidido por el usuario): `test -f /run/yoby/ready`, `interval: 30s`, `start_period: 60s`, `start_interval: 1s`, `retries: 3`.
 - El grupo 5 avanzó sin esperar la revisión de los grupos 3 y 4 (decidido por el usuario).
-- La imagen de H2b está respaldada como `localhost/yoby/experience:h2b`. Para la 9.4, `docker tag localhost/yoby/experience:h2b localhost/yoby/experience:dev` antes del primer paso; borrar `:h2b` después.
+- La imagen de H2b está respaldada como `localhost/yoby/experience:h2b`. La 9.4 ya no la usa: se borra al limpiar lo que dejó H2b.
 - El test 2.2 construye su propia referencia (`localhost/yoby/experience-it:<ejecución>`) y no toca `:dev`.
 - El *entrypoint* rechaza `YOBY_UID`/`YOBY_GID` no numéricos y escapa los metacaracteres de glob de los montajes.
 - `ImageLabels` parsea el JSON completo, porque la imagen de H2b no tiene etiquetas.
-- `RemoveContainer` usa `rm -f`.
-- `Apply` devuelve `*WarningsError` si todo terminó bien con avisos. Quien aplique pasos que avisan lo trata como éxito. La firma `(Report, error)` queda como mejora fuera del cambio.
-- `ImageRemoveStep` con una referencia inexistente no hace nada. La ventana entre `inspect` y `rm` se acepta: el paso corre bajo el lock y las referencias `vsc-…` solo las crea el CLI de devcontainer.
 - `workspace.Container` es el contenedor observado en el núcleo; `commands` lo convierte en el borde.
-- `PlanOpenCompose` devuelve `ErrLegacyContainer` como defensa.
 - `compose.json`: los cinco montajes de H2b en el mismo orden y `YOBY_UID`/`YOBY_GID` del usuario del target. El hash no incluye `yoby.config` ni el ID de la imagen. Las referencias se regeneran con `YOBY_UPDATE_GOLDEN=1`.
 - Orden de `open`: Docker → compose → imagen → contrato → lock → contenedores → plan. El estado `running`/`started` exige el mismo ID antes y después de aplicar.
-- `attach`: "listo" significa del proyecto, en marcha y `healthy`. Sin *healthcheck* o solo del motor anterior → `workspace.not_running`.
+- `attach`: "listo" significa del proyecto, en marcha y `healthy`. Sin *healthcheck* → `workspace.not_running`.
 - `probeDaemon` tiene un plazo de 5 s. Si se agota, se conserva el diagnóstico original. Codex lo verificó también con `DOCKER_HOST=ssh://…`.
 
 - **7.1:** el plan del motor de compose quedó como `PlanOpen`/`OpenPlanInput`/`OpenPlanResult` y `PlanAttach` en `internal/workspace/compose.go`, y el paso como `AttachStep` (kind `attach`). `local.AttachError` es alias de `docker.AttachError`, sin traducción. `OpenObservation` perdió `ConfigExists`. El caso "solo falta el segundo repositorio, no cambia la rama del principal" se portó al plan nuevo (`TestPlanOpenOnlySecondRepoMissing`). `TestAttachStepJSONLiteral` fija el kind `attach`. Los comentarios que nombraban el CLI de devcontainer hablan ahora del "motor anterior (H2b)".
@@ -59,7 +55,6 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - **8.1:**
   - Sin caché de descargas ni seguimiento de imágenes derivadas: la limpieza es por proyecto de compose (`docker compose -p … down`, más la red `<proyecto>_default`) y por etiqueta.
   - `assertNoLeftovers` comprueba al final que no quede nada.
-  - El contenedor del motor anterior se simula con `docker run` sobre una referencia `vsc-yoby-<ws>-uid` creada por el test (`open-legacy.txtar`).
   - "Directorio inicial" se comprueba bajo PTY leyendo `/proc/<pid>/cwd` de los procesos de zellij (la mutación sin `-w` lo detecta).
   - "Recrear y conectarse" también corre bajo PTY.
   - `rebuildchangedimage` copia todo `experience/`, porque el Dockerfile ahora copia el *entrypoint*.
@@ -224,3 +219,67 @@ Todas respaldadas en `/tmp` y restauradas con verificación `cmp` (sin `git rest
 2. **[P3] Comentario de `groupmod`:** `experience/entrypoint.sh` ahora dice que `groupmod -g` cambia el GID primario en `/etc/passwd` y por qué un corte después de él no deja nada roto.
 3. **Plan de migración (`design.md`):** el patrón `vsc-yoby-*` también elegía las imágenes del devcontainer de este repositorio (`vsc-yoby-<hash>-features[-uid]`). El paso 3 ahora excluye `-features-uid` y pide comprobar que la imagen no tenga contenedor antes de borrarla.
 - **Verificación:** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`, `bash -n experience/entrypoint.sh` y `openspec validate motor-docker --strict` pasan.
+
+## Revisión de la tarea 9.5 (agy)
+
+- **Fecha:** 2026-12-02
+- **Veredicto:** **aprobado** (sin hallazgos `[P1]` ni `[P2]`; tres observaciones menores `[P3]` no bloqueantes en documentación).
+
+### Qué se comprobó
+
+1. **Sin restos del soporte de H2b en código y tests:** `grep` sobre `internal/` y `cmd/` confirmó que no quedan referencias a `legacy`, `vsc-`, `ImageRemove`, `ContainerRemove`, `WarningsError`, `ErrImageInUse`, `isImageInUse`, `RemoveContainer`, `RemoveImageRef`, `ContainerInfo.ImageRef`, `ClassifyContainers`, `ErrLegacyContainer`, `workspace.legacy_container` ni `open-legacy.txtar`. El subtest del `PATH` aislado sin `tar`, `gzip` ni `node` (`internal/cli/isolatedpath_test.go:224-236`) sigue intacto como guarda.
+2. **Comportamiento ya verificado intacto:** se revisaron línea por línea `internal/commands/open.go`, `internal/commands/workspace.go`, `internal/sys/docker/{docker,compose}.go`, `internal/sys/local/{docker,executor}.go` e `internal/workspace/compose.go`. Siguen intactos: el orden de comprobaciones previas y sus códigos de error; `docker.unavailable` al aplicar el plan y en la observación posterior; la cancelación (`ctx.Err()`) antes de clasificar en `CheckAvailable`, `CheckCompose`, `FindContainersByLabels`, `imageError`, `ComposeUp` y `openAt`; `probeDaemon` con su plazo de 5 s; el cálculo de estado `created`/`started`/`running`; `--here --recreate` conectando al contenedor nuevo; `CleanupError` convertido en aviso en `open`; y los mensajes de `RollbackError`.
+3. **Búsqueda por proyecto de compose:** `grep` de `dockerFindContainers` / `FindContainersByLabels` confirmó que las tres observaciones de producción (`openAt` antes y después de aplicar, y `attachAt`) usan `workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID)`. Ningún camino depende de contenedores fuera del proyecto, y `ReadyContainer` sigue validando `LabelComposeProject == project`.
+4. **Coherencia de artefactos:** `openspec/changes/motor-docker/specs/workspaces/spec.md` (sin "Contenedor del motor anterior" y con la cláusula nueva en "Un proyecto de compose por workspace"), `specs/experiencia/spec.md` ("Imagen sin la versión del contrato"), `proposal.md` y `design.md` (§Contenedores de H2b, §Tests, §Risks, §Migration Plan) están alineados entre sí y con el código; solo quedaron tres desajustes menores de texto (`[P3]` abajo).
+
+### Hallazgos
+
+1. **`[P3]` `docs/ARCHITECTURE.md` todavía atribuye `image rm` y `rm` a `internal/sys/docker`**
+   - **Dónde:** `docs/ARCHITECTURE.md:72`.
+   - **Escenario:** La fila de `internal/sys/docker` en la tabla de paquetes dice *"(`info`, `compose up --wait`, `image inspect`/`rm`, `rm`, búsqueda por etiqueta y `exec` interactivo con manejo de señales)"*, pero `RemoveImageRef` (`image rm`) y `RemoveContainer` (`rm`) se eliminaron en la 9.5 (como ya refleja `design.md:28`).
+   - **Propuesta:** Actualizar esa celda a *"(`info`, `compose up --wait`, `image inspect`, búsqueda por etiqueta y `exec` interactivo con manejo de señales)"*.
+
+2. **`[P3]` `docs/adr/0013-motor-con-docker-compose.md` aún sugiere recrear los contenedores del CLI de devcontainer**
+   - **Dónde:** `docs/adr/0013-motor-con-docker-compose.md:36` (§Consecuencias).
+   - **Escenario:** La sección *Decisión* (línea 23) ya indica que *"yoby no mira ningún contenedor fuera de ese proyecto"*, pero *Consecuencias* sigue diciendo *"Los contenedores creados con el CLI de devcontainer no se reutilizan: hay que reconstruir la imagen con el contrato nuevo y recrearlos una vez"*, lo que puede hacer creer que `--recreate` reemplaza esos contenedores.
+   - **Propuesta:** Ajustar la frase antes de archivar (mientras el ADR sigue en estado *Propuesto*) para aclarar que no se detectan ni se reutilizan y que, si quedó alguno de H2b, se borra a mano.
+
+3. **`[P3]` Instrucción obsoleta de `docker tag` para la tarea 9.4 en `handoff.md`**
+   - **Dónde:** `openspec/changes/motor-docker/handoff.md:40` (§Decisiones menores).
+   - **Escenario:** Sigue indicando *"Para la 9.4, `docker tag localhost/yoby/experience:h2b localhost/yoby/experience:dev` antes del primer paso"*, aunque la tarea 9.4 (`tasks.md:79`) ya solo verifica con la imagen nueva de `experience/build.sh` y sin migración desde H2b.
+   - **Propuesta:** Quitar la instrucción de reetiquetar `:h2b` como `:dev` y dejar solo la nota de borrar `:h2b` al terminar la 9.4.
+
+### Mutaciones y resultados
+
+Todas respaldadas en `/tmp` y restauradas manualmente con verificación `cmp` (sin usar `git restore`):
+
+- **M13a** (`internal/commands/open.go:331`, `openAt` usa `ContainerIDLabels` en lugar de `ProjectContainerLabels`): **matada** por `TestOpenPreflightOrderAndErrors`, `TestOpenSecondCloneFailurePreservesFirstAndStructure`, `TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON`, `TestOpenErrorMappings` y `TestOpenComposeEngineChecks`.
+- **M13b** (`internal/commands/open.go:394`, solo la segunda observación `afterContainers` de `openAt` usa `ContainerIDLabels`): **matada** por los mismos cinco tests de `internal/commands`.
+- **M13c** (`internal/commands/open.go:519`, `attachAt` usa `ContainerIDLabels` en lugar de `ProjectContainerLabels`): **matada** por `TestAttachPreflightChecksAndNotRunning`.
+- **M14** (`internal/workspace/compose.go:193`, `ProjectContainerLabels` omite `LabelComposeProject`): **matada** por `TestProjectContainerLabels`.
+- **M15** (`internal/commands/open.go:385-389`, `CleanupError` falla `openAt` en vez de pasar a `Warnings`): **matada** por `TestOpenErrorMappings`.
+- **M16** (`internal/commands/open.go:545-547`, quitar `ErrDockerUnavailable` en `mapTargetApplyError`): **matada** por `TestOpenComposeEngineChecks`.
+- **M17** (`internal/commands/open.go:397-399`, quitar `ErrDockerUnavailable` en `afterContainers`): **matada** por `TestOpenComposeEngineChecks`.
+- **M18** (`internal/commands/open.go:280-286`, cancelación en `dockerCheckCompose` devuelve `docker.compose_unavailable`): **matada** por `TestOpenComposeEngineChecks`.
+- **M19** (`internal/commands/open.go:411`, quitar `existing.ID == ready.ID` en el cálculo de `containerState`): **matada** por `TestOpenComposeEngineChecks`.
+- **M20** (`internal/commands/workspace.go:307`, omitir formato de `RollbackError` en `formatWorkspaceApplyError`): **matada** por `TestOpenComposeEngineChecks`.
+- **M21** (`internal/sys/docker/docker.go:75-76`, timeout de `probeDaemon` devuelve `ErrUnavailable` en vez de `nil`): **matada** por `TestComposeUpUnavailableAsksTheDaemon`.
+- **M22** (`internal/sys/docker/docker.go:111-114`, `imageError` clasifica `ErrUnavailable` antes que `ctx.Err()`): **matada** por `TestImageCommandsErrorClassification`.
+
+### Comandos corridos y resultados
+
+- `gofmt -l $(git ls-files '*.go')` → salida vacía (OK).
+- `go vet ./...` → OK.
+- `CGO_ENABLED=0 go build ./...` → OK.
+- `go test -count=1 ./...` → todos los paquetes PASS.
+- `mise exec -- openspec validate motor-docker --strict` → `Change 'motor-docker' is valid` (OK).
+- `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` → PASS (`internal/cli` 59.95s, con los 4 scripts vigentes, PTY y los 5 casos de `TestIntegrationExperienceUID`; `internal/sys/docker` 3.87s). Verificado antes y después con `docker ps -a`, `docker network ls` y `docker compose ls -a --format json`: 0 contenedores, 0 redes y 0 proyectos de compose residuales del test.
+
+### Respuesta del implementador a la revisión de la 9.5 (claude-code/opus-5.5, 2026-12-02)
+
+Las tres observaciones `[P3]`, corregidas:
+1. `docs/ARCHITECTURE.md`: la fila de `internal/sys/docker` ya no nombra `image rm` ni `rm`.
+2. ADR-0013, Consecuencias: los contenedores del CLI de devcontainer no se reutilizan ni se detectan; los que queden se borran a mano.
+3. Handoff, Decisiones menores: la imagen `:h2b` ya no se usa en la 9.4; se borra al limpiar lo que dejó H2b.
+- **Verificación:** `openspec validate motor-docker --strict` pasa. Solo cambió documentación.
+

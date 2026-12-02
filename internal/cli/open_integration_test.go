@@ -22,12 +22,7 @@ import (
 	"github.com/rogpeppe/go-internal/testscript"
 )
 
-const (
-	integrationExperienceRef = "localhost/yoby/experience:dev"
-	// legacyRefPrefix es el prefijo de las referencias `vsc-…-uid` que el test
-	// crea para simular la imagen derivada de un contenedor del motor anterior.
-	legacyRefPrefix = "vsc-yoby-"
-)
+const integrationExperienceRef = "localhost/yoby/experience:dev"
 
 // TestIntegrationOpen prueba de punta a punta `yoby open` y `yoby attach` contra
 // Docker real.
@@ -36,8 +31,7 @@ const (
 // `localhost/yoby/experience:dev` en el daemon de Docker del host. Usa nombres
 // únicos por ejecución (`it<aleatorio>-*`) para workspace y proyecto, comprueba
 // antes de empezar que no chocan con contenedores existentes del usuario y, al
-// terminar, quita sus proyectos de compose (contenedores y red), los contenedores
-// que simulan el motor anterior y sus referencias `vsc-yoby-it…`, y comprueba que
+// terminar, quita sus proyectos de compose (contenedores y red) y comprueba que
 // no quedó nada.
 func TestIntegrationOpen(t *testing.T) {
 	if os.Getenv("YOBY_INTEGRATION") != "1" {
@@ -59,8 +53,7 @@ func TestIntegrationOpen(t *testing.T) {
 	wsClon := runPrefix + "-clon"
 	wsRec := runPrefix + "-rec"
 	wsPTY := runPrefix + "-pty"
-	wsLeg := runPrefix + "-leg"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsLeg}
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -127,17 +120,12 @@ func TestIntegrationOpen(t *testing.T) {
 					return err
 				}
 
-				// Limpiar al terminar los workspaces y las referencias `vsc-…` de este script.
+				// Limpiar al terminar los workspaces de este script.
 				var trackedWS []string
-				var trackedRefs []string
 				env.Values["trackedWS"] = &trackedWS
-				env.Values["trackedRefs"] = &trackedRefs
 				env.Defer(func() {
 					for _, ws := range trackedWS {
 						cleanupWorkspace(ws)
-					}
-					for _, ref := range trackedRefs {
-						_ = exec.Command("docker", "image", "rm", ref).Run()
 					}
 				})
 
@@ -172,8 +160,6 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_AJENO="+wsAjeno,
 					"IT_WS_CLON="+wsClon,
 					"IT_WS_REC="+wsRec,
-					"IT_WS_LEG="+wsLeg,
-					"IT_LEGACY_REF="+legacyRefPrefix+wsLeg+"-uid",
 				)
 				env.Vars = filtered
 				return nil
@@ -198,9 +184,6 @@ func TestIntegrationOpen(t *testing.T) {
 				"checkimages":         cmdCheckImages,
 				"checkproject":        cmdCheckProject,
 				"checkservices":       cmdCheckServices,
-				"legacycontainer":     cmdLegacyContainer,
-				"checklegacy":         cmdCheckLegacy,
-				"checkref":            cmdCheckRef,
 			},
 		})
 	})
@@ -213,7 +196,7 @@ func TestIntegrationOpen(t *testing.T) {
 
 	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar
 	// nada del test en Docker.
-	assertNoLeftovers(t, runPrefix, allTestWS)
+	assertNoLeftovers(t, allTestWS)
 }
 
 // composeProject es el nombre del proyecto de compose de un workspace del test
@@ -223,9 +206,8 @@ func composeProject(ws string) string {
 }
 
 // assertNoLeftovers comprueba que no quedaron contenedores de los workspaces
-// del test (de compose o del motor anterior simulado), redes de sus proyectos
-// ni referencias `vsc-yoby-it…` creadas por el test.
-func assertNoLeftovers(t *testing.T, runPrefix string, testWS []string) {
+// del test ni redes de sus proyectos.
+func assertNoLeftovers(t *testing.T, testWS []string) {
 	t.Helper()
 	for _, ws := range testWS {
 		out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "label=yoby.workspace="+ws).Output()
@@ -239,16 +221,6 @@ func assertNoLeftovers(t *testing.T, runPrefix string, testWS []string) {
 			t.Errorf("docker network ls para %s: %v", ws, err)
 		} else if ids := strings.Fields(string(out)); len(ids) > 0 {
 			t.Errorf("quedaron redes del proyecto %s: %v", composeProject(ws), ids)
-		}
-	}
-	out, err := exec.Command("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").Output()
-	if err != nil {
-		t.Errorf("docker image ls: %v", err)
-		return
-	}
-	for _, ref := range strings.Fields(string(out)) {
-		if strings.HasPrefix(ref, legacyRefPrefix+runPrefix) {
-			t.Errorf("quedó la referencia %s", ref)
 		}
 	}
 }
@@ -296,8 +268,8 @@ func findConflictingWorkspaceContainers(dockerPSLines string, testWS []string) [
 }
 
 // cleanupWorkspace quita el proyecto de compose de un workspace del test (sus
-// contenedores y su red) y cualquier otro contenedor del usuario con la etiqueta
-// del workspace, como el que simula el motor anterior.
+// contenedores y su red) y, por si acaso, cualquier otro contenedor del usuario
+// con la etiqueta del workspace.
 func cleanupWorkspace(ws string) {
 	_ = exec.Command("docker", "compose", "-p", composeProject(ws), "down", "--remove-orphans", "--timeout", "1").Run()
 	out, err := exec.Command("docker", "ps", "-a", "-q",
@@ -723,91 +695,6 @@ func cmdCheckServices(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	if services := strings.Fields(string(out)); !slices.Equal(services, []string{"workspace"}) {
 		ts.Fatalf("el proyecto %s debía tener solo el servicio workspace; tiene %v", project, services)
-	}
-}
-
-// cmdLegacyContainer simula un contenedor del motor anterior: etiqueta la
-// imagen de experiencia con la referencia $IT_LEGACY_REF (`vsc-…-uid`) y crea
-// con ella un contenedor en marcha con las etiquetas de identidad del workspace
-// y sin proyecto de compose. Guarda su ID en <archivo>.
-func cmdLegacyContainer(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) != 3 {
-		ts.Fatalf("uso: legacycontainer <ws> <proyecto> <archivo>")
-	}
-	ref := ts.Getenv("IT_LEGACY_REF")
-	if !strings.HasPrefix(ref, legacyRefPrefix) {
-		ts.Fatalf("IT_LEGACY_REF inválido: %q", ref)
-	}
-	list := ts.Value("trackedRefs").(*[]string)
-	*list = append(*list, ref)
-	if out, err := exec.Command("docker", "tag", integrationExperienceRef, ref).CombinedOutput(); err != nil {
-		ts.Fatalf("docker tag %s: %v\n%s", ref, err, out)
-	}
-	out, err := exec.Command("docker", "run", "-d",
-		"--label", "yoby.workspace="+args[0],
-		"--label", "yoby.project="+args[1],
-		"--label", "yoby.owner="+ts.Getenv("YOBY_HOST_UID"),
-		ref,
-	).CombinedOutput()
-	if err != nil {
-		ts.Fatalf("docker run del contenedor anterior: %v\n%s", err, out)
-	}
-	cid := strings.TrimSpace(string(out))
-	if err := os.WriteFile(ts.MkAbs(args[2]), []byte(cid+"\n"), 0o644); err != nil {
-		ts.Fatalf("guardar cid: %v", err)
-	}
-}
-
-func readCID(ts *testscript.TestScript, file string) string {
-	data, err := os.ReadFile(ts.MkAbs(file))
-	if err != nil {
-		ts.Fatalf("leer cid: %v", err)
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// cmdCheckLegacy comprueba el estado del contenedor guardado en <archivo>
-// (`running`, `exited`), o con `!` que ya no existe. Con `stop`, lo detiene.
-func cmdCheckLegacy(ts *testscript.TestScript, neg bool, args []string) {
-	if len(args) < 1 || len(args) > 2 {
-		ts.Fatalf("uso: [!] checklegacy <archivo> [running|exited|stop]")
-	}
-	cid := readCID(ts, args[0])
-	if neg {
-		if exec.Command("docker", "inspect", cid).Run() == nil {
-			ts.Fatalf("el contenedor %s todavía existe", cid)
-		}
-		return
-	}
-	if len(args) != 2 {
-		ts.Fatalf("uso: checklegacy <archivo> <running|exited|stop>")
-	}
-	if args[1] == "stop" {
-		if out, err := exec.Command("docker", "stop", "-t", "1", cid).CombinedOutput(); err != nil {
-			ts.Fatalf("docker stop %s: %v\n%s", cid, err, out)
-		}
-		return
-	}
-	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Status}}", cid).CombinedOutput()
-	if err != nil {
-		ts.Fatalf("el contenedor %s debía existir: %v\n%s", cid, err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != args[1] {
-		ts.Fatalf("el contenedor %s está %q, esperaba %q", cid, got, args[1])
-	}
-}
-
-// cmdCheckRef comprueba que la referencia de imagen existe, o con `!` que no.
-func cmdCheckRef(ts *testscript.TestScript, neg bool, args []string) {
-	if len(args) != 1 {
-		ts.Fatalf("uso: [!] checkref <referencia>")
-	}
-	exists := exec.Command("docker", "image", "inspect", args[0]).Run() == nil
-	if !neg && !exists {
-		ts.Fatalf("la referencia %s no existe", args[0])
-	}
-	if neg && exists {
-		ts.Fatalf("la referencia %s todavía existe", args[0])
 	}
 }
 

@@ -4,10 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -32,15 +30,7 @@ const (
 	// ReadyMarker es la marca que crea el entrypoint de la imagen al terminar
 	// de ajustar el usuario; el healthcheck comprueba que exista (ADR-0013).
 	ReadyMarker = "/run/yoby/ready"
-
-	// legacyDerivedImagePrefix es el prefijo de las imágenes derivadas que
-	// creaba el motor anterior (H2b) para ajustar el UID (`vsc-…-uid`).
-	legacyDerivedImagePrefix = "vsc-"
 )
-
-// ErrLegacyContainer indica que el workspace tiene un contenedor del motor
-// anterior y que reemplazarlo requiere --recreate.
-var ErrLegacyContainer = errors.New("el workspace tiene un contenedor de una versión anterior de yoby")
 
 // ComposeProjectName devuelve el nombre del proyecto de compose de un
 // workspace: `yoby-<UID del usuario del target>-<ws>`.
@@ -188,26 +178,20 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 // Container es lo que el núcleo necesita saber de un contenedor encontrado
 // por las etiquetas de identidad del workspace.
 type Container struct {
-	ID       string
-	ImageID  string
-	ImageRef string
-	Labels   map[string]string
-	Running  bool
-	Health   string
+	ID      string
+	ImageID string
+	Labels  map[string]string
+	Running bool
+	Health  string
 }
 
-// ClassifyContainers separa los contenedores del proyecto de compose del
-// workspace de los del motor anterior (con las etiquetas de yoby, pero de otro
-// proyecto o de ninguno).
-func ClassifyContainers(containers []Container, project string) (current, legacy []Container) {
-	for _, c := range containers {
-		if c.Labels[LabelComposeProject] == project {
-			current = append(current, c)
-		} else {
-			legacy = append(legacy, c)
-		}
-	}
-	return current, legacy
+// ProjectContainerLabels devuelve las etiquetas que identifican los
+// contenedores del proyecto de compose de un workspace: las de yoby y la del
+// proyecto. yoby solo mira esos contenedores (ADR-0013).
+func ProjectContainerLabels(wsID, projID catalog.ID, ownerUID int) map[string]string {
+	labels := ContainerIDLabels(wsID, projID, ownerUID)
+	labels[LabelComposeProject] = ComposeProjectName(ownerUID, wsID)
+	return labels
 }
 
 // ReadyContainer elige el contenedor listo para conectarse: del proyecto, en
@@ -242,9 +226,6 @@ type OpenPlanInput struct {
 	SSHConfigDir string
 	HomeDir      string
 	Recreate     bool
-	// Legacy son los contenedores del motor anterior del workspace. Solo se
-	// admiten con Recreate: el plan los elimina antes de `compose up`.
-	Legacy []Container
 }
 
 // OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
@@ -263,17 +244,11 @@ type OpenPlanResult struct {
 //  1. Estructura de carpetas (raíz con 0700 primero) + CheckpointStep.
 //  2. Agente temporal y clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
 //  3. Escritura atómica de `.yoby/compose.json` y `.yoby/compose.env`.
-//  4. Solo con Recreate, los contenedores del motor anterior y la referencia
-//     `vsc-…` de su imagen derivada.
-//  5. `docker compose up`.
+//  4. `docker compose up`.
 func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	if in.Target.Kind != target.KindThisMachine {
 		return OpenPlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
 	}
-	if len(in.Legacy) > 0 && !in.Recreate {
-		return OpenPlanResult{}, ErrLegacyContainer
-	}
-
 	wsID := in.Workspace.ID()
 	rootDir := in.Target.RootDir
 	wsDir := in.Target.WorkspaceDir(wsID)
@@ -322,31 +297,6 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		plan.WriteFileStep{Path: composePath, Content: cfgContent, Perm: 0o644, Atomic: true},
 		plan.WriteFileStep{Path: envPath, Content: "", Perm: 0o644, Atomic: true},
 	)
-
-	if in.Recreate {
-		for _, c := range in.Legacy {
-			p.Add(plan.ContainerRemoveStep{Container: c.ID})
-		}
-		// Un paso por referencia, con todos los IDs observados: si la referencia
-		// se reasignó entre la creación de dos contenedores, cualquiera de los
-		// dos IDs corresponde a un contenedor que se acaba de borrar.
-		var refs []string
-		ids := map[string][]string{}
-		for _, c := range in.Legacy {
-			if !strings.HasPrefix(c.ImageRef, legacyDerivedImagePrefix) {
-				continue
-			}
-			if _, ok := ids[c.ImageRef]; !ok {
-				refs = append(refs, c.ImageRef)
-			}
-			if !slices.Contains(ids[c.ImageRef], c.ImageID) {
-				ids[c.ImageRef] = append(ids[c.ImageRef], c.ImageID)
-			}
-		}
-		for _, ref := range refs {
-			p.Add(plan.ImageRemoveStep{ImageRef: ref, ImageIDs: ids[ref]})
-		}
-	}
 
 	project := ComposeProjectName(in.OwnerUID, wsID)
 	p.Add(plan.ComposeUpStep{

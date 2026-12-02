@@ -25,9 +25,6 @@ var (
 type ContainerInfo struct {
 	ID      string
 	ImageID string
-	// ImageRef es la referencia con la que se creó el contenedor (Config.Image),
-	// por ejemplo `vsc-yoby-…-uid` en un contenedor del motor anterior.
-	ImageRef string
 	// Health es el estado del healthcheck (starting, healthy, unhealthy), o
 	// vacío si el contenedor no tiene healthcheck.
 	Health        string
@@ -92,7 +89,7 @@ func InspectImageID(ctx context.Context, imageRef string) (string, error) {
 	}
 	stdout, stderr, err := runDocker(ctx, "image", "inspect", "--format", "{{.Id}}", imageRef)
 	if err != nil {
-		return "", imageError(ctx, "docker image inspect", imageRef, stderr, err, false)
+		return "", imageError(ctx, "docker image inspect", imageRef, stderr, err)
 	}
 	id := strings.TrimSpace(stdout)
 	if id == "" {
@@ -102,22 +99,19 @@ func InspectImageID(ctx context.Context, imageRef string) (string, error) {
 }
 
 // imageError clasifica el fallo de un comando de imagen, en este orden: el
-// contexto cancelado, Docker no disponible, una imagen en uso (solo si inUse,
-// para `image rm`), una ausencia que Docker declara y, por último, cualquier
-// otro fallo con su causa y el stderr completo. Solo decide el diagnóstico
-// principal (ver primaryDiagnostic), y la ausencia y el conflicto se reconocen
-// por la forma del mensaje del daemon, no por subcadenas: un fallo de lectura
-// del almacén o la negativa de un plugin de autorización no pueden pasar por una
-// imagen ausente o en uso aunque su detalle contenga esas palabras o esas líneas.
-func imageError(ctx context.Context, op, ref, stderr string, err error, inUse bool) error {
+// contexto cancelado, Docker no disponible, una ausencia que Docker declara y,
+// por último, cualquier otro fallo con su causa y el stderr completo. Solo
+// decide el diagnóstico principal (ver primaryDiagnostic), y la ausencia se
+// reconoce por la forma del mensaje del daemon, no por subcadenas: un fallo de
+// lectura del almacén o la negativa de un plugin de autorización no pueden pasar
+// por una imagen ausente aunque su detalle contenga esas palabras o esas líneas.
+func imageError(ctx context.Context, op, ref, stderr string, err error) error {
 	detail := strings.TrimSpace(stderr)
 	switch {
 	case ctx.Err() != nil:
 		return fmt.Errorf("%s %s: %w", op, ref, ctx.Err())
 	case looksLikeDaemonError(stderr):
 		return fmt.Errorf("%w: %s", ErrUnavailable, detail)
-	case inUse && isImageInUse(stderr):
-		return fmt.Errorf("%w: %s", ErrImageInUse, detail)
 	case isNoSuchImage(stderr):
 		return fmt.Errorf("%w: %s", ErrImageMissing, ref)
 	case detail == "":
@@ -162,17 +156,6 @@ func daemonMessage(stderr string) (string, bool) {
 func isNoSuchImage(stderr string) bool {
 	msg, ok := daemonMessage(stderr)
 	return ok && (msg == "no such image" || strings.HasPrefix(msg, "no such image: "))
-}
-
-// isImageInUse reconoce el conflicto de `docker image rm` con la última
-// referencia de una imagen que usa un contenedor: "conflict: unable to delete
-// <ref> (must be forced) - container <id> is using its referenced image <id>"
-// (y "unable to remove repository reference …" en Docker anteriores a 25).
-func isImageInUse(stderr string) bool {
-	msg, ok := daemonMessage(stderr)
-	return ok && strings.HasPrefix(msg, "conflict: unable to ") &&
-		strings.Contains(msg, " - container ") &&
-		strings.Contains(msg, " is using its referenced image ")
 }
 
 // FindContainersByLabels busca todos los contenedores (en marcha o detenidos) que
@@ -245,7 +228,6 @@ type rawContainerInspect struct {
 		} `json:"Health"`
 	} `json:"State"`
 	Config struct {
-		Image  string            `json:"Image"`
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	HostConfig struct {
@@ -271,7 +253,6 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 		out = append(out, ContainerInfo{
 			ID:            c.ID,
 			ImageID:       c.Image,
-			ImageRef:      c.Config.Image,
 			Health:        health,
 			Labels:        labels,
 			Running:       c.State.Running,

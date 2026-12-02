@@ -10,14 +10,8 @@ import (
 	"strings"
 )
 
-var (
-	// ErrComposeUnavailable indica que el plugin de compose de Docker no responde.
-	ErrComposeUnavailable = errors.New("el plugin de compose de Docker no está disponible")
-
-	// ErrImageInUse indica que Docker se negó a quitar la última referencia de
-	// una imagen porque un contenedor la usa.
-	ErrImageInUse = errors.New("la imagen la usa un contenedor")
-)
+// ErrComposeUnavailable indica que el plugin de compose de Docker no responde.
+var ErrComposeUnavailable = errors.New("el plugin de compose de Docker no está disponible")
 
 // CheckCompose verifica que responda el plugin de compose (`docker compose version`).
 func CheckCompose(ctx context.Context) error {
@@ -100,39 +94,6 @@ func ComposeUp(ctx context.Context, opts ComposeUpOptions) error {
 	return failure
 }
 
-// RemoveContainer elimina un contenedor, en marcha o detenido (`docker rm -f`).
-func RemoveContainer(ctx context.Context, id string) error {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
-	}
-	_, stderr, err := runDocker(ctx, "rm", "-f", id)
-	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("docker rm %s: %w", id, ctx.Err())
-		}
-		if looksLikeDaemonError(stderr) {
-			return fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr))
-		}
-		return fmt.Errorf("docker rm %s: %w: %s", id, err, strings.TrimSpace(stderr))
-	}
-	return nil
-}
-
-// RemoveImageRef quita una referencia de imagen sin forzar (`docker image rm`).
-// Si la imagen tiene otras referencias, Docker solo quita esta; si era la
-// última, borra la imagen. Devuelve ErrImageInUse si es la última y un
-// contenedor la usa, y ErrImageMissing si la referencia no existe.
-func RemoveImageRef(ctx context.Context, ref string) error {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
-	}
-	_, stderr, err := runDocker(ctx, "image", "rm", ref)
-	if err != nil {
-		return imageError(ctx, "docker image rm", ref, stderr, err, true)
-	}
-	return nil
-}
-
 // ImageLabels devuelve las etiquetas de una imagen local (vacío si no tiene),
 // o ErrImageMissing si no existe. Cualquier otro fallo conserva su causa (ver
 // imageError). Nunca descarga imágenes.
@@ -142,7 +103,7 @@ func ImageLabels(ctx context.Context, ref string) (map[string]string, error) {
 	}
 	stdout, stderr, err := runDocker(ctx, "image", "inspect", ref)
 	if err != nil {
-		return nil, imageError(ctx, "docker image inspect", ref, stderr, err, false)
+		return nil, imageError(ctx, "docker image inspect", ref, stderr, err)
 	}
 	return parseImageLabels([]byte(stdout))
 }

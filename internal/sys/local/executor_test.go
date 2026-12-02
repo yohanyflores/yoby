@@ -507,26 +507,13 @@ func TestExecutorAtomicWriteLeavesNoTempFiles(t *testing.T) {
 }
 
 // fakeDockerCalls instala un `docker` falso como único binario del PATH, que
-// anota cada invocación en <dir>/calls (una por línea). `image inspect`
-// falla con FAKE_INSPECT_STDERR si está definido, se queda esperando si
-// FAKE_INSPECT_HANG=1, o responde FAKE_IMAGE_ID (o "No such image" si está
-// vacío); `image rm` falla con FAKE_RMI_STDERR si está definido; `compose`
-// falla si FAKE_COMPOSE_FAIL=1; `exec` sale con FAKE_EXEC_EXIT.
+// anota cada invocación en <dir>/calls (una por línea). `compose` falla si
+// FAKE_COMPOSE_FAIL=1; `exec` sale con FAKE_EXEC_EXIT.
 func fakeDockerCalls(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_DIR/calls"
-case "$1 $2" in
-"image inspect")
-  if [ -n "$FAKE_INSPECT_STDERR" ]; then echo "$FAKE_INSPECT_STDERR" >&2; exit 1; fi
-  if [ "$FAKE_INSPECT_HANG" = 1 ]; then exec /bin/sleep 5; fi
-  if [ -n "$FAKE_IMAGE_ID" ]; then echo "$FAKE_IMAGE_ID"; exit 0; fi
-  echo "Error response from daemon: No such image" >&2; exit 1 ;;
-"image rm")
-  if [ -n "$FAKE_RMI_STDERR" ]; then echo "$FAKE_RMI_STDERR" >&2; exit 1; fi
-  echo "Untagged: $3" ;;
-esac
 if [ "$1" = exec ]; then exit "${FAKE_EXEC_EXIT:-0}"; fi
 if [ "$1" = compose ] && [ "$FAKE_COMPOSE_FAIL" = 1 ]; then
   echo "dependency failed to start: container is unhealthy" >&2; exit 1
@@ -550,271 +537,19 @@ func dockerCalls(t *testing.T, dir string) []string {
 	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 }
 
-func composeEnginePlan() plan.Plan {
+func TestExecutorComposeUpStep(t *testing.T) {
+	dir := fakeDockerCalls(t)
 	var p plan.Plan
-	p.Add(
-		plan.ContainerRemoveStep{Container: "legacy123"},
-		plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{"sha256:old"}},
-		plan.ComposeUpStep{Project: "yoby-1000-api-fix", File: "/w/.yoby/compose.json", EnvFile: "/w/.yoby/compose.env", ProjectDir: "/w/.yoby", Recreate: true},
-	)
-	return p
-}
-
-func TestExecutorComposeEngineStepsInOrder(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
-
-	if err := NewExecutor().Apply(context.Background(), composeEnginePlan()); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	want := []string{
-		"rm -f legacy123",
-		"image inspect --format {{.Id}} vsc-yoby-abc-uid",
-		"image rm vsc-yoby-abc-uid",
-		"compose -p yoby-1000-api-fix -f /w/.yoby/compose.json --env-file /w/.yoby/compose.env --project-directory /w/.yoby up -d --wait --force-recreate",
-	}
-	if got := dockerCalls(t, dir); !reflect.DeepEqual(got, want) {
-		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
-	}
-}
-
-func TestExecutorImageRemoveInUseIsWarning(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
-	t.Setenv("FAKE_RMI_STDERR", "Error response from daemon: conflict: unable to delete vsc-yoby-abc-uid (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc")
-
-	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-	var warnErr *WarningsError
-	if !errors.As(err, &warnErr) {
-		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
-	}
-	if len(warnErr.Warnings) != 1 || !strings.Contains(warnErr.Warnings[0], "otro contenedor la usa") {
-		t.Errorf("avisos = %q", warnErr.Warnings)
-	}
-	calls := dockerCalls(t, dir)
-	if last := calls[len(calls)-1]; !strings.HasPrefix(last, "compose ") {
-		t.Errorf("compose up debía correr después del aviso; llamadas: %q", calls)
-	}
-}
-
-// Un fallo no clasificado de `image rm` (otra redacción del daemon, imágenes
-// hijas, un error transitorio del almacén) no debe dejar el workspace sin
-// contenedor: el contenedor anterior ya se borró, así que compose up corre igual.
-func TestExecutorImageRemoveUnknownFailureIsWarning(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
-	t.Setenv("FAKE_RMI_STDERR", "Error response from daemon: conflict: unable to delete 4f5be9928dcc (cannot be forced) - image has dependent child images")
-
-	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-	var warnErr *WarningsError
-	if !errors.As(err, &warnErr) {
-		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
-	}
-	if len(warnErr.Warnings) != 1 ||
-		!strings.Contains(warnErr.Warnings[0], "no se pudo quitar la referencia vsc-yoby-abc-uid") ||
-		!strings.Contains(warnErr.Warnings[0], "dependent child images") {
-		t.Errorf("el aviso debe nombrar la referencia y el detalle de Docker; avisos = %q", warnErr.Warnings)
-	}
-	calls := dockerCalls(t, dir)
-	if last := calls[len(calls)-1]; !strings.HasPrefix(last, "compose ") {
-		t.Errorf("compose up debía correr después del aviso; llamadas: %q", calls)
-	}
-}
-
-// Con el daemon caído, en cambio, el plan se corta en ImageRemoveStep: compose
-// up fallaría igual. Vale para `image inspect` y para `image rm`, y para los
-// mensajes del cliente anterior y del 29 (socket inexistente o acceso denegado).
-func TestExecutorImageRemoveDockerUnavailableFails(t *testing.T) {
-	const (
-		oldDown = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
-		v29Down = "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory"
-		v29Perm = "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"
-		inspect = "FAKE_INSPECT_STDERR"
-		imageRm = "FAKE_RMI_STDERR"
-	)
-	cases := []struct{ name, env, stderr string }{
-		{"rm, cliente anterior", imageRm, oldDown},
-		{"rm, socket inexistente (29)", imageRm, v29Down},
-		{"inspect, socket inexistente (29)", inspect, v29Down},
-		{"inspect, acceso denegado (29)", inspect, v29Perm},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := fakeDockerCalls(t)
-			t.Setenv("FAKE_IMAGE_ID", "sha256:old")
-			t.Setenv(tc.env, tc.stderr)
-
-			err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-			if !errors.Is(err, ErrDockerUnavailable) {
-				t.Fatalf("esperaba ErrDockerUnavailable, obtuvo %T: %v", err, err)
-			}
-			var stepErr *StepError
-			if !errors.As(err, &stepErr) {
-				t.Fatalf("esperaba *StepError, obtuvo %T: %v", err, err)
-			}
-			if _, ok := stepErr.Step.(plan.ImageRemoveStep); !ok {
-				t.Errorf("el plan debía cortarse en ImageRemoveStep; se cortó en %T", stepErr.Step)
-			}
-			if len(stepErr.Warnings) != 0 {
-				t.Errorf("la indisponibilidad no es un aviso; avisos = %q", stepErr.Warnings)
-			}
-			for _, c := range dockerCalls(t, dir) {
-				if strings.HasPrefix(c, "compose ") {
-					t.Fatalf("con Docker caído no debe correr compose up; llamadas: %q", dockerCalls(t, dir))
-				}
-			}
-		})
-	}
-}
-
-func TestExecutorImageRemoveSkipsReassignedRef(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:new")
-
-	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-	var warnErr *WarningsError
-	if !errors.As(err, &warnErr) {
-		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
-	}
-	if len(warnErr.Warnings) != 1 || !strings.Contains(warnErr.Warnings[0], "ahora apunta a otra imagen") {
-		t.Errorf("avisos = %q", warnErr.Warnings)
-	}
-	for _, c := range dockerCalls(t, dir) {
-		if strings.HasPrefix(c, "image rm") {
-			t.Fatalf("con la referencia reasignada no debe ejecutarse image rm; llamadas: %q", dockerCalls(t, dir))
-		}
-	}
-}
-
-func TestExecutorImageRemoveMissingRefIsNoop(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	if err := NewExecutor().Apply(context.Background(), composeEnginePlan()); err != nil {
-		t.Fatalf("una referencia que ya no existe no es error ni aviso: %v", err)
-	}
-	for _, c := range dockerCalls(t, dir) {
-		if strings.HasPrefix(c, "image rm") {
-			t.Fatalf("sin referencia no debe ejecutarse image rm; llamadas: %q", dockerCalls(t, dir))
-		}
-	}
-}
-
-// Si la referencia apunta a otro de los IDs observados (otro contenedor
-// anterior se creó con ella después de reasignarla), se quita igual.
-func TestExecutorImageRemoveAcceptsAnyObservedID(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:second")
-	var p plan.Plan
-	p.Add(plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{"sha256:first", "sha256:second"}})
+	p.Add(plan.ComposeUpStep{Project: "yoby-1000-api-fix", File: "/w/.yoby/compose.json", EnvFile: "/w/.yoby/compose.env", ProjectDir: "/w/.yoby", Recreate: true})
 
 	if err := NewExecutor().Apply(context.Background(), p); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if calls := dockerCalls(t, dir); calls[len(calls)-1] != "image rm vsc-yoby-abc-uid" {
-		t.Errorf("debía quitarse la referencia; llamadas: %q", calls)
+	want := []string{
+		"compose -p yoby-1000-api-fix -f /w/.yoby/compose.json --env-file /w/.yoby/compose.env --project-directory /w/.yoby up -d --wait --force-recreate",
 	}
-}
-
-// Un fallo de `image inspect` que no es una ausencia declarada (almacén
-// ilegible, plugin de autorización) no puede pasar por "ya no existe": es un
-// aviso con el detalle, y compose up corre igual.
-func TestExecutorImageRemoveInspectFailureIsWarning(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_INSPECT_STDERR", "Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected")
-
-	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-	var warnErr *WarningsError
-	if !errors.As(err, &warnErr) {
-		t.Fatalf("esperaba *WarningsError, obtuvo %T: %v", err, err)
-	}
-	if len(warnErr.Warnings) != 1 ||
-		!strings.Contains(warnErr.Warnings[0], "no se pudo quitar la referencia vsc-yoby-abc-uid") ||
-		!strings.Contains(warnErr.Warnings[0], "authorization denied by plugin") {
-		t.Errorf("avisos = %q", warnErr.Warnings)
-	}
-	calls := dockerCalls(t, dir)
-	for _, c := range calls {
-		if strings.HasPrefix(c, "image rm") {
-			t.Fatalf("sin saber a qué apunta la referencia no debe ejecutarse image rm; llamadas: %q", calls)
-		}
-	}
-	if last := calls[len(calls)-1]; !strings.HasPrefix(last, "compose ") {
-		t.Errorf("compose up debía correr después del aviso; llamadas: %q", calls)
-	}
-}
-
-// Cancelar durante `image inspect` corta el plan en ese paso, sin tomarlo por
-// una referencia ausente.
-func TestExecutorImageRemoveCancelledDuringInspect(t *testing.T) {
-	dir := fakeDockerCalls(t)
-	t.Setenv("FAKE_INSPECT_HANG", "1")
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-
-	err := NewExecutor().Apply(ctx, composeEnginePlan())
-	var stepErr *StepError
-	if !errors.As(err, &stepErr) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("esperaba *StepError por la cancelación, obtuvo %T: %v", err, err)
-	}
-	if _, ok := stepErr.Step.(plan.ImageRemoveStep); !ok {
-		t.Errorf("el plan debía cortarse en ImageRemoveStep, se cortó en %#v", stepErr.Step)
-	}
-	for _, c := range dockerCalls(t, dir) {
-		if strings.HasPrefix(c, "compose ") || strings.HasPrefix(c, "image rm") {
-			t.Fatalf("tras cancelar no debe correr nada más; llamadas: %q", dockerCalls(t, dir))
-		}
-	}
-}
-
-// Si compose up falla después de un aviso de limpieza, el error conserva el
-// aviso: el usuario se entera de que la imagen quedó.
-func TestExecutorStepErrorKeepsEarlierWarnings(t *testing.T) {
-	fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:old")
-	t.Setenv("FAKE_RMI_STDERR", "Error response from daemon: conflict: unable to delete vsc-yoby-abc-uid (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc")
-	t.Setenv("FAKE_COMPOSE_FAIL", "1")
-
-	err := NewExecutor().Apply(context.Background(), composeEnginePlan())
-	var stepErr *StepError
-	if !errors.As(err, &stepErr) {
-		t.Fatalf("esperaba *StepError, obtuvo %T: %v", err, err)
-	}
-	if len(stepErr.Warnings) != 1 || !strings.Contains(stepErr.Warnings[0], "otro contenedor la usa") {
-		t.Errorf("StepError.Warnings = %q, esperaba el aviso de la imagen conservada", stepErr.Warnings)
-	}
-}
-
-// Si todos los pasos terminan bien pero falla un AlwaysStep, el CleanupError
-// conserva los avisos de los pasos principales.
-func TestExecutorCleanupErrorKeepsWarnings(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("como root los permisos de directorio no impiden borrar")
-	}
-	fakeDockerCalls(t)
-	t.Setenv("FAKE_IMAGE_ID", "sha256:new")
-
-	lockedParent := filepath.Join(t.TempDir(), "locked")
-	lockedChild := filepath.Join(lockedParent, "temp.txt")
-	if err := os.MkdirAll(lockedParent, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(lockedChild, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(lockedParent, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o755) })
-
-	p := composeEnginePlan()
-	p.AddAlways(plan.RemoveStep{Path: lockedChild})
-
-	err := NewExecutor().Apply(context.Background(), p)
-	var cleanErr *CleanupError
-	if !errors.As(err, &cleanErr) {
-		t.Fatalf("esperaba *CleanupError, obtuvo %T: %v", err, err)
-	}
-	if len(cleanErr.Warnings) != 1 || !strings.Contains(cleanErr.Warnings[0], "ahora apunta a otra imagen") {
-		t.Errorf("CleanupError.Warnings = %q, esperaba el aviso de la referencia reasignada", cleanErr.Warnings)
+	if got := dockerCalls(t, dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
 	}
 }
 

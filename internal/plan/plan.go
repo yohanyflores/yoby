@@ -26,10 +26,8 @@ const (
 	KindTerminalLaunch  StepKind = "terminal_launch"
 
 	// Motor con Docker Compose (ADR-0013).
-	KindComposeUp       StepKind = "compose_up"
-	KindContainerRemove StepKind = "container_remove"
-	KindImageRemove     StepKind = "image_remove"
-	KindAttach          StepKind = "attach"
+	KindComposeUp StepKind = "compose_up"
+	KindAttach    StepKind = "attach"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -223,30 +221,6 @@ func (s ComposeUpStep) Kind() StepKind   { return KindComposeUp }
 func (s ComposeUpStep) Describe() string { return fmt.Sprintf("compose_up %s", s.Project) }
 func (s ComposeUpStep) isStep()          {}
 
-// ContainerRemoveStep elimina un contenedor, en marcha o detenido. No tiene deshacer.
-type ContainerRemoveStep struct {
-	Container string `json:"container"`
-}
-
-func (s ContainerRemoveStep) Kind() StepKind { return KindContainerRemove }
-func (s ContainerRemoveStep) Describe() string {
-	return fmt.Sprintf("container_remove %s", s.Container)
-}
-func (s ContainerRemoveStep) isStep() {}
-
-// ImageRemoveStep quita la referencia ImageRef sin forzar, solo si todavía
-// apunta a uno de ImageIDs (los IDs observados al planificar en los
-// contenedores que la usaban). Si fue reasignada, o si otro contenedor usa la
-// imagen, no borra nada y lo deja como aviso.
-type ImageRemoveStep struct {
-	ImageRef string   `json:"image_ref"`
-	ImageIDs []string `json:"image_ids"`
-}
-
-func (s ImageRemoveStep) Kind() StepKind   { return KindImageRemove }
-func (s ImageRemoveStep) Describe() string { return fmt.Sprintf("image_remove %s", s.ImageRef) }
-func (s ImageRemoveStep) isStep()          {}
-
 // AttachStep conecta la terminal interactiva actual a la sesión de zellij del
 // workspace con `docker exec`, como User y en WorkDir.
 type AttachStep struct {
@@ -291,8 +265,6 @@ type stepEnvelope struct {
 	EnvFile         string            `json:"env_file,omitempty"`
 	ProjectDir      string            `json:"project_dir,omitempty"`
 	Container       string            `json:"container,omitempty"`
-	ImageRef        string            `json:"image_ref,omitempty"`
-	ImageIDs        []string          `json:"image_ids,omitempty"`
 	User            string            `json:"user,omitempty"`
 	WorkDir         string            `json:"work_dir,omitempty"`
 }
@@ -428,10 +400,6 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			ProjectDir: s.ProjectDir,
 			Recreate:   s.Recreate,
 		}, nil
-	case ContainerRemoveStep:
-		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
-	case ImageRemoveStep:
-		return stepEnvelope{Kind: KindImageRemove, ImageRef: s.ImageRef, ImageIDs: s.ImageIDs}, nil
 	case AttachStep:
 		return stepEnvelope{
 			Kind:        KindAttach,
@@ -485,10 +453,6 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			ProjectDir: env.ProjectDir,
 			Recreate:   env.Recreate,
 		}, nil
-	case KindContainerRemove:
-		return ContainerRemoveStep{Container: env.Container}, nil
-	case KindImageRemove:
-		return ImageRemoveStep{ImageRef: env.ImageRef, ImageIDs: env.ImageIDs}, nil
 	case KindAttach:
 		return AttachStep{
 			Container:   env.Container,

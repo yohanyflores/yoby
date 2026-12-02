@@ -319,18 +319,13 @@ func formatWorkspaceApplyError(err error) string {
 	return formatWorkspaceStepError(err)
 }
 
-// formatWorkspaceStepError devuelve la causa del paso que falló y, si los pasos
-// anteriores dejaron avisos, los agrega para que no se pierdan.
+// formatWorkspaceStepError devuelve la causa del paso que falló.
 func formatWorkspaceStepError(err error) string {
 	var stepErr *local.StepError
 	if !errors.As(err, &stepErr) {
 		return err.Error()
 	}
-	msg := stepErr.Err.Error()
-	if len(stepErr.Warnings) > 0 {
-		msg += "; antes de fallar: " + strings.Join(stepErr.Warnings, "; ")
-	}
-	return msg
+	return stepErr.Err.Error()
 }
 
 func randomSuffix() string {

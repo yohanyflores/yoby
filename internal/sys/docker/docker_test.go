@@ -32,7 +32,7 @@ func TestParseInspectOutput(t *testing.T) {
 			"Id": "abc123",
 			"Image": "sha256:derived",
 			"State": {"Status": "running", "Running": true},
-			"Config": {"Image": "vsc-yoby-abc-uid", "Labels": {"yoby.workspace": "api-fix", "yoby.image": "sha256:base", "yoby.config": "deadbeef"}},
+			"Config": {"Image": "localhost/yoby/experience:dev", "Labels": {"yoby.workspace": "api-fix", "yoby.image": "sha256:base", "yoby.config": "deadbeef"}},
 			"HostConfig": {"RestartPolicy": {"Name": "no"}}
 		},
 		{
@@ -57,15 +57,12 @@ func TestParseInspectOutput(t *testing.T) {
 	if c.Labels["yoby.image"] != "sha256:base" || c.Labels["yoby.config"] != "deadbeef" {
 		t.Fatalf("etiquetas inesperadas: %+v", c.Labels)
 	}
-	if c.ImageRef != "vsc-yoby-abc-uid" {
-		t.Errorf("ImageRef = %q, esperaba la referencia de Config.Image", c.ImageRef)
-	}
 	if c.Health != "" {
 		t.Errorf("sin healthcheck, Health = %q, esperaba vacío", c.Health)
 	}
 	h := got[1]
-	if h.ImageRef != "localhost/yoby/experience:dev" || h.Health != "starting" {
-		t.Errorf("con healthcheck: ImageRef=%q Health=%q", h.ImageRef, h.Health)
+	if h.Health != "starting" {
+		t.Errorf("con healthcheck: Health=%q", h.Health)
 	}
 }
 
@@ -389,7 +386,6 @@ func TestCancellationIsNotUnavailability(t *testing.T) {
 			_, err := FindContainersByLabels(ctx, map[string]string{"yoby.workspace": "api-fix"})
 			return err
 		},
-		"RemoveContainer": func(ctx context.Context) error { return RemoveContainer(ctx, "abc123") },
 	}
 	for name, op := range ops {
 		t.Run(name, func(t *testing.T) {
@@ -405,47 +401,6 @@ func TestCancellationIsNotUnavailability(t *testing.T) {
 				t.Fatalf("esperaba solo context.Canceled, obtuvo %v", err)
 			}
 		})
-	}
-}
-
-func TestRemoveContainer(t *testing.T) {
-	dir := fakeDocker(t)
-	if err := RemoveContainer(context.Background(), "abc123"); err != nil {
-		t.Fatalf("RemoveContainer: %v", err)
-	}
-	if got := fakeArgs(t, dir); !slices.Equal(got, []string{"rm", "-f", "abc123"}) {
-		t.Errorf("argumentos = %q", got)
-	}
-}
-
-func TestRemoveImageRef(t *testing.T) {
-	dir := fakeDocker(t)
-	ref := "vsc-yoby-abc-uid"
-	if err := RemoveImageRef(context.Background(), ref); err != nil {
-		t.Fatalf("RemoveImageRef: %v", err)
-	}
-	if got := fakeArgs(t, dir); !slices.Equal(got, []string{"image", "rm", ref}) {
-		t.Errorf("argumentos = %q (no debe forzar)", got)
-	}
-
-	// Mensajes reales de Docker 29 (tarea 1.2).
-	t.Setenv("FAKE_DOCKER_EXIT", "1")
-	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: conflict: unable to delete vsc-yoby-abc-uid (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc\n")
-	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageInUse) {
-		t.Errorf("imagen usada por un contenedor: esperaba ErrImageInUse, obtuvo %v", err)
-	}
-	// Redacción de Docker anteriores a 25.
-	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: conflict: unable to remove repository reference \"vsc-yoby-abc-uid\" (must force) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc\n")
-	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageInUse) {
-		t.Errorf("imagen usada por un contenedor (Docker < 25): esperaba ErrImageInUse, obtuvo %v", err)
-	}
-	t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: No such image: vsc-yoby-abc-uid\n")
-	if err := RemoveImageRef(context.Background(), ref); !errors.Is(err, ErrImageMissing) {
-		t.Errorf("referencia inexistente: esperaba ErrImageMissing, obtuvo %v", err)
-	}
-	t.Setenv("FAKE_DOCKER_STDERR", "otro error\n")
-	if err := RemoveImageRef(context.Background(), ref); err == nil || errors.Is(err, ErrImageInUse) || errors.Is(err, ErrImageMissing) {
-		t.Errorf("otro error: obtuvo %v", err)
 	}
 }
 
@@ -482,11 +437,10 @@ func TestImageLabels(t *testing.T) {
 // del almacén, la negativa de un plugin de autorización o la cancelación no
 // pueden pasar por una imagen ausente: conservan su causa y el detalle.
 func TestImageCommandsErrorClassification(t *testing.T) {
-	const ref = "vsc-yoby-abc-uid"
+	const ref = "localhost/yoby/experience:dev"
 	commands := map[string]func(context.Context) error{
 		"InspectImageID": func(ctx context.Context) error { _, err := InspectImageID(ctx, ref); return err },
 		"ImageLabels":    func(ctx context.Context) error { _, err := ImageLabels(ctx, ref); return err },
-		"RemoveImageRef": func(ctx context.Context) error { return RemoveImageRef(ctx, ref) },
 	}
 	for name, run := range commands {
 		t.Run(name, func(t *testing.T) {
@@ -501,21 +455,20 @@ func TestImageCommandsErrorClassification(t *testing.T) {
 			for _, stderr := range []string{
 				"Error response from daemon: failed to get image " + ref + ": read /var/lib/docker/containerd/...: input/output error\n",
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected\n",
-				// Negativas con las palabras de la ausencia, del conflicto o de la
-				// indisponibilidad dentro del detalle: no son ninguna de las tres.
+				// Negativas con las palabras de la ausencia o de la
+				// indisponibilidad dentro del detalle: no son ninguna de las dos.
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: No such image in policy inventory\n",
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: policy conflict: user is using a restricted context\n",
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: cannot connect to the docker daemon policy store\n",
 				// Denegaciones de varias líneas (Moby interpola el mensaje libre del
 				// plugin): la continuación nunca decide, aunque tenga la forma exacta
-				// de una ausencia, de un conflicto o de una desconexión.
+				// de una ausencia o de una desconexión.
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nError response from daemon: No such image: " + ref + "\n",
-				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nError response from daemon: conflict: unable to delete " + ref + " (must be forced) - container 19bb87117cf8 is using its referenced image 4f5be9928dcc\n",
 				"Error response from daemon: authorization denied by plugin opa-docker-authz: request rejected:\nfailed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running\n",
 			} {
 				t.Setenv("FAKE_DOCKER_STDERR", stderr)
 				err := run(context.Background())
-				if err == nil || errors.Is(err, ErrImageMissing) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrImageInUse) {
+				if err == nil || errors.Is(err, ErrImageMissing) || errors.Is(err, ErrUnavailable) {
 					t.Errorf("fallo genérico %q: obtuvo %v", stderr, err)
 					continue
 				}
@@ -529,11 +482,11 @@ func TestImageCommandsErrorClassification(t *testing.T) {
 				"permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\n",
 				"failed to connect to the docker API at unix:///run/docker.sock; check if the path is correct and if the daemon is running: dial unix /run/docker.sock: connect: no such file or directory\n",
 				// La indisponibilidad gana aunque la ruta del socket contenga las
-				// palabras de la ausencia o del conflicto.
-				"permission denied while trying to connect to the docker API at unix:///tmp/conflict: unable to - container is using its referenced image /No such image: x/docker.sock\n",
+				// palabras de la ausencia.
+				"permission denied while trying to connect to the docker API at unix:///tmp/No such image: x/docker.sock\n",
 			} {
 				t.Setenv("FAKE_DOCKER_STDERR", stderr)
-				if err := run(context.Background()); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrImageInUse) || errors.Is(err, ErrImageMissing) {
+				if err := run(context.Background()); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrImageMissing) {
 					t.Errorf("daemon no disponible %q: esperaba solo ErrUnavailable, obtuvo %v", stderr, err)
 				}
 			}
@@ -763,12 +716,9 @@ func TestIntegrationDockerAdapter(t *testing.T) {
 	if found[0].Labels["yoby.image"] != imgID || found[0].Labels["yoby.config"] != "testhash" {
 		t.Errorf("etiquetas inesperadas: %+v", found[0].Labels)
 	}
-	if found[0].ImageRef != imageRef {
-		t.Errorf("ImageRef = %q, esperaba %q", found[0].ImageRef, imageRef)
-	}
 	// El Image del contenedor y el Id de `docker image inspect` deben coincidir
-	// (también con el almacén de containerd): de eso dependen la protección de
-	// ImageRemoveStep y el aviso de contenedor desactualizado.
+	// (también con el almacén de containerd): de eso depende el aviso de
+	// contenedor desactualizado.
 	if found[0].ImageID != imgID {
 		t.Errorf("ImageID del contenedor = %q, esperaba el Id de la imagen %q", found[0].ImageID, imgID)
 	}

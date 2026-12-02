@@ -8,7 +8,7 @@ Después de comprobar que Docker responde, y antes de comprobar la imagen de exp
 - **THEN** el comando falla con código 1, `error.code` vale `docker.compose_unavailable` y no se crea ninguna carpeta ni contenedor
 
 ### Requirement: Un proyecto de compose por workspace
-El contenedor de cada workspace SHALL pertenecer a un proyecto de `docker compose` propio, cuya configuración genera yoby en `.yoby/`, con el nombre `yoby-<UID del usuario del target>-<ws>`. Crear, arrancar y recrear el contenedor del workspace SHALL hacerse sobre ese proyecto.
+El contenedor de cada workspace SHALL pertenecer a un proyecto de `docker compose` propio, cuya configuración genera yoby en `.yoby/`, con el nombre `yoby-<UID del usuario del target>-<ws>`. Crear, arrancar y recrear el contenedor del workspace SHALL hacerse sobre ese proyecto, y `yoby open` y `yoby attach` SHALL considerar contenedor del workspace solo al de ese proyecto.
 
 #### Scenario: Proyecto después de abrir
 - **WHEN** el UID del usuario del target es `1000` y el usuario ejecuta `yoby open api-fix`
@@ -22,23 +22,6 @@ El contenedor de cada workspace SHALL pertenecer a un proyecto de `docker compos
 - **WHEN** el usuario ejecuta `yoby open api-fix` por primera vez
 - **THEN** la lista de imágenes de Docker es la misma que antes del comando
 - **AND** el contenedor de `api-fix` usa la imagen de experiencia
-
-### Requirement: Contenedor del motor anterior
-Si el workspace tiene un contenedor con sus etiquetas que no pertenece a su proyecto de compose, creado por una versión anterior de yoby, en marcha o detenido, `yoby open` sin `--recreate` MUST fallar con código 1 y `workspace.legacy_container`, sin modificar nada y sugiriendo `--recreate`. Con `--recreate`, SHALL eliminar ese contenedor y la referencia `vsc-…` de su imagen derivada; si otro contenedor usa esa imagen, SHALL conservarla y avisarlo en el resultado.
-
-#### Scenario: Contenedor anterior sin --recreate
-- **WHEN** `api-fix` tiene un contenedor creado por una versión anterior de yoby y el usuario ejecuta `yoby open api-fix`
-- **THEN** el comando falla con código 1, `error.code` vale `workspace.legacy_container` y el mensaje sugiere `yoby open api-fix --recreate`
-- **AND** el contenedor anterior sigue existiendo, sin cambios
-
-#### Scenario: Contenedor anterior detenido
-- **WHEN** `api-fix` tiene un contenedor detenido creado por una versión anterior de yoby y el usuario ejecuta `yoby open api-fix`
-- **THEN** el comando falla con código 1, `error.code` vale `workspace.legacy_container`, y ese contenedor sigue detenido y sin cambios
-
-#### Scenario: Reemplazar el contenedor anterior
-- **WHEN** `api-fix` tiene un contenedor creado por una versión anterior de yoby, que usa una imagen derivada con la referencia `vsc-…-uid` que ningún otro contenedor usa, y el usuario ejecuta `yoby open api-fix --recreate`
-- **THEN** el contenedor anterior y la referencia `vsc-…-uid` ya no existen
-- **AND** el contenedor de `api-fix` pertenece al proyecto `yoby-<UID>-api-fix` y el contenido de `repositories/`, `inbox/`, `sandbox/` y `state/` no cambió
 
 ## MODIFIED Requirements
 

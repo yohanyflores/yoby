@@ -115,9 +115,6 @@ type StepError struct {
 	Index int
 	Step  plan.Step
 	Err   error
-	// Warnings son los avisos de los pasos anteriores, que terminaron bien (por
-	// ejemplo, una imagen que se conservó antes de que fallara compose up).
-	Warnings []string
 }
 
 func (e *StepError) Error() string {
@@ -165,8 +162,6 @@ func (e *RollbackError) Unwrap() error {
 // (incluido el commit), pero uno o más pasos Always de limpieza fallaron al final.
 type CleanupError struct {
 	Failures []RollbackFailure
-	// Warnings son los avisos de los pasos principales, que terminaron bien.
-	Warnings []string
 }
 
 func (e *CleanupError) Error() string {
@@ -181,17 +176,6 @@ func (e *CleanupError) Error() string {
 	return fmt.Sprintf("la limpieza posterior falló en: %s", strings.Join(parts, "; "))
 }
 
-// WarningsError indica que todos los pasos del plan terminaron bien, pero uno o
-// más dejaron un aviso (por ejemplo, una imagen que se conservó porque otro
-// contenedor la usa). Quien aplica el plan los muestra en su resultado.
-type WarningsError struct {
-	Warnings []string
-}
-
-func (e *WarningsError) Error() string {
-	return strings.Join(e.Warnings, "; ")
-}
-
 type undoAction struct {
 	path string
 	fn   func() error
@@ -201,7 +185,6 @@ type runState struct {
 	hasTTY        bool
 	startedAgents map[string]int
 	undo          []undoAction
-	warnings      []string
 }
 
 // Executor aplica los pasos de un plan directamente en la máquina local.
@@ -222,14 +205,10 @@ func NewExecutor() *Executor {
 //     pasos de esta ejecución: quitar lo que crearon y reponer lo que
 //     reemplazaron (por ejemplo, WriteFileStep repone el archivo que existía).
 //  3. Devuelve *StepError, o *RollbackError (con el *StepError como causa) si
-//     falla algún AlwaysStep o alguna acción de deshacer. El *StepError lleva los
-//     avisos de los pasos anteriores.
+//     falla algún AlwaysStep o alguna acción de deshacer.
 //
 // Si todos los pasos tienen éxito, corre los AlwaysSteps al final y devuelve
-// *CleanupError si alguno falla (con los avisos), o *WarningsError si algún paso
-// dejó un aviso. *WarningsError no significa que el plan falló: quien aplique
-// pasos que pueden avisar (hoy, solo ImageRemoveStep) debe tratarlo como éxito y
-// mostrar los avisos.
+// *CleanupError si alguno falla.
 func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 	hasTTYFn := e.hasTerminal
 	if hasTTYFn == nil {
@@ -247,10 +226,9 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		}
 		if err != nil {
 			stepErr := &StepError{
-				Index:    i,
-				Step:     step,
-				Err:      err,
-				Warnings: state.warnings,
+				Index: i,
+				Step:  step,
+				Err:   err,
 			}
 
 			var failures []RollbackFailure
@@ -296,10 +274,7 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		}
 	}
 	if len(cleanupFailures) > 0 {
-		return &CleanupError{Failures: cleanupFailures, Warnings: state.warnings}
-	}
-	if len(state.warnings) > 0 {
-		return &WarningsError{Warnings: state.warnings}
+		return &CleanupError{Failures: cleanupFailures}
 	}
 	return nil
 }
@@ -496,16 +471,6 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.ComposeUpStep:
 		return runComposeUpStep(ctx, s)
-
-	case plan.ContainerRemoveStep:
-		return runContainerRemoveStep(ctx, s)
-
-	case plan.ImageRemoveStep:
-		warning, err := runImageRemoveStep(ctx, s)
-		if warning != "" {
-			state.warnings = append(state.warnings, warning)
-		}
-		return err
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)

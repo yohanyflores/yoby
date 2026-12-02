@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -220,7 +219,6 @@ func TestPlanOpenOrder(t *testing.T) {
 
 	// Desde el checkpoint de estructura: agente, clonado con sus checkpoints,
 	// parada del agente, configuración de compose y compose up.
-	kinds := stepKinds(res.Plan)
 	start := -1
 	for i, s := range res.Plan.Steps {
 		if cp, ok := s.(plan.CheckpointStep); ok && cp.Label == "estructura" {
@@ -237,7 +235,7 @@ func TestPlanOpenOrder(t *testing.T) {
 	for _, s := range res.Plan.Steps[start+1:] {
 		switch st := s.(type) {
 		case plan.AgentStartStep, plan.GitCloneStep, plan.GitSwitchBranchStep, plan.CheckpointStep,
-			plan.AgentStopStep, plan.ContainerRemoveStep, plan.ImageRemoveStep, plan.ComposeUpStep:
+			plan.AgentStopStep, plan.ComposeUpStep:
 			tail = append(tail, s.Kind())
 		case plan.WriteFileStep:
 			if strings.HasPrefix(st.Path, yobyDir) {
@@ -256,13 +254,6 @@ func TestPlanOpenOrder(t *testing.T) {
 	if !reflect.DeepEqual(tail, want) {
 		t.Fatalf("orden de pasos tras la estructura:\n got  %v\n want %v", tail, want)
 	}
-	for _, k := range kinds {
-		switch k {
-		case plan.KindContainerRemove, plan.KindImageRemove:
-			t.Errorf("el plan no debe incluir %s", k)
-		}
-	}
-
 	n := len(res.Plan.Steps)
 	cfg := res.Plan.Steps[n-3].(plan.WriteFileStep)
 	env := res.Plan.Steps[n-2].(plan.WriteFileStep)
@@ -348,9 +339,9 @@ func TestPlanOpenOnlySecondRepoMissing(t *testing.T) {
 	}
 }
 
-func TestPlanOpenLegacyContainer(t *testing.T) {
+func TestPlanOpenRecreate(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
-	base := OpenPlanInput{
+	res, err := PlanOpen(OpenPlanInput{
 		Workspace:   ws,
 		Project:     proj,
 		Target:      resolved,
@@ -358,105 +349,14 @@ func TestPlanOpenLegacyContainer(t *testing.T) {
 		OwnerUID:    1000,
 		OwnerGID:    1000,
 		HomeDir:     "/home/ana",
+		Recreate:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	derived := Container{ID: "legacy1", ImageID: testImageID1, ImageRef: "vsc-yoby-abc-uid", Labels: map[string]string{LabelWorkspace: "api-fix"}}
-	plain := Container{ID: "legacy2", ImageID: testImageID2, ImageRef: experience.DefaultImageRef, Labels: map[string]string{LabelWorkspace: "api-fix"}}
-
-	t.Run("sin --recreate es un error", func(t *testing.T) {
-		in := base
-		in.Legacy = []Container{derived}
-		if _, err := PlanOpen(in); !errors.Is(err, ErrLegacyContainer) {
-			t.Fatalf("esperaba ErrLegacyContainer, obtuvo %v", err)
-		}
-	})
-
-	tail := func(t *testing.T, in OpenPlanInput, n int) []plan.Step {
-		t.Helper()
-		res, err := PlanOpen(in)
-		if err != nil {
-			t.Fatalf("PlanOpen: %v", err)
-		}
-		steps := res.Plan.Steps
-		if len(steps) < n {
-			t.Fatalf("plan demasiado corto: %v", stepKinds(res.Plan))
-		}
-		return steps[len(steps)-n:]
+	if up := res.Plan.Steps[len(res.Plan.Steps)-1].(plan.ComposeUpStep); !up.Recreate {
+		t.Errorf("ComposeUpStep.Recreate = false con --recreate")
 	}
-
-	t.Run("referencia vsc-: quita el contenedor y la referencia antes de compose up", func(t *testing.T) {
-		in := base
-		in.Recreate = true
-		in.Legacy = []Container{derived}
-		got := tail(t, in, 4)
-		if w, ok := got[0].(plan.WriteFileStep); !ok || !strings.HasSuffix(w.Path, "compose.env") {
-			t.Fatalf("antes de quitar el contenedor deben escribirse compose.json y compose.env; obtuvo %#v", got[0])
-		}
-		if got[1] != (plan.ContainerRemoveStep{Container: "legacy1"}) {
-			t.Errorf("paso = %#v, esperaba ContainerRemoveStep(legacy1)", got[1])
-		}
-		if !reflect.DeepEqual(got[2], plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{testImageID1}}) {
-			t.Errorf("paso = %#v, esperaba ImageRemoveStep con la referencia y el ID observados", got[2])
-		}
-		if up, ok := got[3].(plan.ComposeUpStep); !ok || !up.Recreate {
-			t.Errorf("último paso = %#v, esperaba ComposeUpStep con Recreate", got[3])
-		}
-	})
-
-	t.Run("otra referencia: quita el contenedor pero no la imagen", func(t *testing.T) {
-		in := base
-		in.Recreate = true
-		in.Legacy = []Container{plain}
-		got := tail(t, in, 2)
-		if got[0] != (plan.ContainerRemoveStep{Container: "legacy2"}) {
-			t.Errorf("paso = %#v, esperaba ContainerRemoveStep(legacy2)", got[0])
-		}
-		res, _ := PlanOpen(in)
-		for _, k := range stepKinds(res.Plan) {
-			if k == plan.KindImageRemove {
-				t.Errorf("no debe quitar una imagen que no es vsc-…")
-			}
-		}
-	})
-
-	t.Run("varios contenedores con la misma referencia: primero todos los contenedores, después un solo paso con cada ID", func(t *testing.T) {
-		// legacy3 se creó con la misma referencia después de reasignarla
-		// (otro ID); legacy4 la comparte con legacy1 (mismo ID).
-		reassigned := Container{ID: "legacy3", ImageID: testImageID2, ImageRef: "vsc-yoby-abc-uid", Labels: map[string]string{LabelWorkspace: "api-fix"}}
-		sameID := Container{ID: "legacy4", ImageID: testImageID1, ImageRef: "vsc-yoby-abc-uid", Labels: map[string]string{LabelWorkspace: "api-fix"}}
-		in := base
-		in.Recreate = true
-		in.Legacy = []Container{derived, reassigned, sameID}
-		got := tail(t, in, 5)
-		want := []plan.Step{
-			plan.ContainerRemoveStep{Container: "legacy1"},
-			plan.ContainerRemoveStep{Container: "legacy3"},
-			plan.ContainerRemoveStep{Container: "legacy4"},
-			plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{testImageID1, testImageID2}},
-		}
-		if !reflect.DeepEqual(got[:4], want) {
-			t.Fatalf("pasos = %#v, esperaba %#v", got[:4], want)
-		}
-		if got[4].Kind() != plan.KindComposeUp {
-			t.Errorf("último paso = %#v, esperaba ComposeUpStep", got[4])
-		}
-	})
-
-	t.Run("--recreate sin contenedor anterior", func(t *testing.T) {
-		in := base
-		in.Recreate = true
-		res, err := PlanOpen(in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, k := range stepKinds(res.Plan) {
-			if k == plan.KindContainerRemove || k == plan.KindImageRemove {
-				t.Errorf("sin contenedor anterior no debe incluir %s", k)
-			}
-		}
-		if up := res.Plan.Steps[len(res.Plan.Steps)-1].(plan.ComposeUpStep); !up.Recreate {
-			t.Errorf("ComposeUpStep.Recreate = false con --recreate")
-		}
-	})
 }
 
 func TestPlanAttach(t *testing.T) {
@@ -475,31 +375,30 @@ func TestPlanAttach(t *testing.T) {
 	}
 }
 
-func TestClassifyAndReadyContainers(t *testing.T) {
+func TestProjectContainerLabels(t *testing.T) {
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	got := ProjectContainerLabels(wsID, projID, 1000)
+	want := map[string]string{
+		LabelWorkspace:      "api-fix",
+		LabelProject:        "api",
+		LabelOwner:          "1000",
+		LabelComposeProject: "yoby-1000-api-fix",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ProjectContainerLabels = %v, esperaba %v", got, want)
+	}
+}
+
+func TestReadyContainer(t *testing.T) {
 	const project = "yoby-1000-api-fix"
 	labels := func(proj string) map[string]string {
-		l := map[string]string{LabelWorkspace: "api-fix", LabelProject: "api", LabelOwner: "1000"}
-		if proj != "" {
-			l[LabelComposeProject] = proj
-		}
-		return l
+		return map[string]string{LabelWorkspace: "api-fix", LabelProject: "api", LabelOwner: "1000", LabelComposeProject: proj}
 	}
 	ready := Container{ID: "ready", Labels: labels(project), Running: true, Health: HealthHealthy}
 	starting := Container{ID: "starting", Labels: labels(project), Running: true, Health: "starting"}
 	stopped := Container{ID: "stopped", Labels: labels(project), Running: false, Health: HealthHealthy}
-	legacyNoProject := Container{ID: "legacy-dc", Labels: labels(""), Running: true}
-	legacyOtherProject := Container{ID: "legacy-other", Labels: labels("yoby-1000-otro"), Running: true, Health: HealthHealthy}
-
-	current, legacy := ClassifyContainers([]Container{ready, legacyNoProject, legacyOtherProject}, project)
-	if len(current) != 1 || current[0].ID != "ready" {
-		t.Errorf("del proyecto = %v", current)
-	}
-	if len(legacy) != 2 || legacy[0].ID != "legacy-dc" || legacy[1].ID != "legacy-other" {
-		t.Errorf("del motor anterior = %v", legacy)
-	}
-	if c, l := ClassifyContainers(nil, project); c != nil || l != nil {
-		t.Errorf("sin contenedores: %v %v", c, l)
-	}
+	otherProject := Container{ID: "other", Labels: labels("yoby-1000-otro"), Running: true, Health: HealthHealthy}
 
 	for _, tc := range []struct {
 		name string
@@ -509,8 +408,8 @@ func TestClassifyAndReadyContainers(t *testing.T) {
 		{"listo", []Container{ready}, "ready"},
 		{"en marcha pero arrancando", []Container{starting}, ""},
 		{"detenido", []Container{stopped}, ""},
-		{"del motor anterior, aunque esté sano", []Container{legacyOtherProject}, ""},
-		{"elige el listo entre varios", []Container{starting, legacyNoProject, ready}, "ready"},
+		{"de otro proyecto, aunque esté sano", []Container{otherProject}, ""},
+		{"elige el listo entre varios", []Container{starting, otherProject, ready}, "ready"},
 		{"ninguno", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

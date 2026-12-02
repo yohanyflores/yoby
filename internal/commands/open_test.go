@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -105,11 +106,10 @@ const testProject = "yoby-1000-api-fix"
 // projectContainer es un contenedor del proyecto de compose de api-fix.
 func projectContainer(id string, running bool, health string) local.ContainerInfo {
 	return local.ContainerInfo{
-		ID:       id,
-		ImageID:  "sha256:baseimage111",
-		ImageRef: experience.DefaultImageRef,
-		Running:  running,
-		Health:   health,
+		ID:      id,
+		ImageID: "sha256:baseimage111",
+		Running: running,
+		Health:  health,
 		Labels: map[string]string{
 			workspace.LabelWorkspace:      "api-fix",
 			workspace.LabelProject:        "api",
@@ -119,25 +119,22 @@ func projectContainer(id string, running bool, health string) local.ContainerInf
 	}
 }
 
-// legacyContainer es un contenedor de api-fix creado por el motor anterior.
-func legacyContainer(id string, running bool, imageRef string) local.ContainerInfo {
-	return local.ContainerInfo{
-		ID:       id,
-		ImageID:  "sha256:derived999",
-		ImageRef: imageRef,
-		Running:  running,
-		Labels: map[string]string{
-			workspace.LabelWorkspace: "api-fix",
-			workspace.LabelProject:   "api",
-			workspace.LabelOwner:     "1000",
-		},
-	}
-}
-
-// findSequence devuelve una observación por llamada (la última se repite).
+// findSequence devuelve una observación por llamada (la última se repite). Falla
+// si la búsqueda no lleva las etiquetas del proyecto de compose de api-fix:
+// yoby solo mira los contenedores de ese proyecto.
 func findSequence(lists ...[]local.ContainerInfo) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 	calls := 0
 	return func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+		owner := labels[workspace.LabelOwner]
+		want := map[string]string{
+			workspace.LabelWorkspace:      "api-fix",
+			workspace.LabelProject:        "api",
+			workspace.LabelOwner:          owner,
+			workspace.LabelComposeProject: "yoby-" + owner + "-api-fix",
+		}
+		if !maps.Equal(labels, want) {
+			return nil, fmt.Errorf("búsqueda de contenedores con %v, se esperaba %v", labels, want)
+		}
 		i := calls
 		if i >= len(lists) {
 			i = len(lists) - 1
@@ -669,10 +666,10 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 	}
 
 	for name, labels := range map[string]map[string]string{
-		"imagen de una versión anterior (sin contrato)": {},
-		"imagen con otra versión del contrato":          {experience.ContractLabel: "99"},
+		"imagen sin la versión del contrato":   {},
+		"imagen con otra versión del contrato": {experience.ContractLabel: "99"},
 	} {
-		t.Run(name+": experience.image_incompatible sin tocar el contenedor anterior", func(t *testing.T) {
+		t.Run(name+": experience.image_incompatible sin tocar contenedores", func(t *testing.T) {
 			fx := readyFixture(t)
 			applier := &openRecordingApplier{}
 			deps := makeTestDeps(fx, applier, applier)
@@ -693,52 +690,6 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 			}
 		})
 	}
-
-	for name, running := range map[string]bool{"en marcha": true, "detenido": false} {
-		t.Run("contenedor anterior "+name+" sin --recreate: workspace.legacy_container", func(t *testing.T) {
-			fx := readyFixture(t)
-			applier := &openRecordingApplier{}
-			deps := makeTestDeps(fx, applier, applier)
-			deps.dockerFindContainers = findSequence([]local.ContainerInfo{legacyContainer("cid-legacy", running, "vsc-yoby-abc-uid")})
-
-			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
-			cmdErr, ok := AsError(err)
-			if !ok || cmdErr.Code != "workspace.legacy_container" || !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
-				t.Fatalf("esperaba workspace.legacy_container sugiriendo --recreate, obtuvo %#v", err)
-			}
-			if len(applier.plans) != 0 {
-				t.Errorf("no debía aplicar ningún plan")
-			}
-		})
-	}
-
-	t.Run("reemplazar el contenedor anterior con --recreate", func(t *testing.T) {
-		fx := readyFixture(t)
-		targetApp := &openRecordingApplier{}
-		hostApp := &openRecordingApplier{}
-		deps := makeTestDeps(fx, targetApp, hostApp)
-		deps.dockerFindContainers = findSequence(
-			[]local.ContainerInfo{legacyContainer("cid-legacy", true, "vsc-yoby-abc-uid")},
-			[]local.ContainerInfo{projectContainer("cid-new", true, "healthy")},
-		)
-
-		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
-		if err != nil {
-			t.Fatalf("openAt --recreate falló: %v", err)
-		}
-		steps := targetApp.plans[0].Steps
-		tail := steps[len(steps)-3:]
-		want := []plan.Step{
-			plan.ContainerRemoveStep{Container: "cid-legacy"},
-			plan.ImageRemoveStep{ImageRef: "vsc-yoby-abc-uid", ImageIDs: []string{"sha256:derived999"}},
-		}
-		if !reflect.DeepEqual(tail[:2], want) || tail[2].Kind() != plan.KindComposeUp {
-			t.Fatalf("final del plan del target = %#v", tail)
-		}
-		if res.Container.ID != "cid-new" || res.Container.State != "created" {
-			t.Errorf("Container = %+v, esperaba cid-new created", res.Container)
-		}
-	})
 
 	t.Run("recrear y conectarse: --here --recreate usa el contenedor nuevo", func(t *testing.T) {
 		fx := readyFixture(t)
@@ -807,30 +758,14 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		})
 	}
 
-	t.Run("avisos del ejecutor pasan al resultado", func(t *testing.T) {
-		fx := readyFixture(t)
-		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-			return &local.WarningsError{Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"}}
-		}}
-		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
-		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
-		if err != nil {
-			t.Fatalf("un aviso no debe hacer fallar open: %v", err)
-		}
-		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "otro contenedor la usa") {
-			t.Errorf("Warnings = %v", res.Warnings)
-		}
-	})
-
-	t.Run("Docker deja de responder durante el plan: docker.unavailable con los avisos y la limpieza", func(t *testing.T) {
+	t.Run("Docker deja de responder durante el plan: docker.unavailable con la limpieza", func(t *testing.T) {
 		fx := readyFixture(t)
 		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
 			return &local.RollbackError{
 				Cause: &local.StepError{
-					Index:    len(p.Steps) - 1,
-					Step:     p.Steps[len(p.Steps)-1],
-					Err:      fmt.Errorf("%w: failed to connect to the docker API at unix:///var/run/docker.sock", local.ErrDockerUnavailable),
-					Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
+					Index: len(p.Steps) - 1,
+					Step:  p.Steps[len(p.Steps)-1],
+					Err:   fmt.Errorf("%w: failed to connect to the docker API at unix:///var/run/docker.sock", local.ErrDockerUnavailable),
 				},
 				Failures: []local.RollbackFailure{{Path: "/w/.yoby/agent.sock", Err: errors.New("device or resource busy")}},
 			}
@@ -841,7 +776,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if !ok || cmdErr.Code != "docker.unavailable" {
 			t.Fatalf("esperaba docker.unavailable, obtuvo %#v", err)
 		}
-		for _, want := range []string{"failed to connect to the docker API", "otro contenedor la usa", "device or resource busy"} {
+		for _, want := range []string{"failed to connect to the docker API", "device or resource busy"} {
 			if !strings.Contains(cmdErr.Message, want) {
 				t.Errorf("el mensaje debe llevar %q; obtuvo %q", want, cmdErr.Message)
 			}
@@ -869,36 +804,14 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		}
 	})
 
-	t.Run("si falla un paso posterior, el error conserva los avisos anteriores", func(t *testing.T) {
-		fx := readyFixture(t)
-		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-			return &local.StepError{
-				Index:    len(p.Steps) - 1,
-				Step:     p.Steps[len(p.Steps)-1],
-				Err:      errors.New("dependency failed to start: container is unhealthy"),
-				Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
-			}
-		}}
-		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
-		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
-		cmdErr, ok := AsError(err)
-		if !ok || cmdErr.Code != "workspace.open_failed" {
-			t.Fatalf("esperaba workspace.open_failed, obtuvo %#v", err)
-		}
-		if !strings.Contains(cmdErr.Message, "container is unhealthy") || !strings.Contains(cmdErr.Message, "otro contenedor la usa") {
-			t.Errorf("el mensaje debe llevar la causa y el aviso; obtuvo %q", cmdErr.Message)
-		}
-	})
-
-	t.Run("si además falla la limpieza, el error lleva la causa, el aviso y el fallo de limpieza", func(t *testing.T) {
+	t.Run("si además falla la limpieza, el error lleva la causa y el fallo de limpieza", func(t *testing.T) {
 		fx := readyFixture(t)
 		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
 			return &local.RollbackError{
 				Cause: &local.StepError{
-					Index:    len(p.Steps) - 1,
-					Step:     p.Steps[len(p.Steps)-1],
-					Err:      errors.New("dependency failed to start: container is unhealthy"),
-					Warnings: []string{"se conservó la imagen vsc-yoby-abc-uid porque otro contenedor la usa"},
+					Index: len(p.Steps) - 1,
+					Step:  p.Steps[len(p.Steps)-1],
+					Err:   errors.New("dependency failed to start: container is unhealthy"),
 				},
 				Failures: []local.RollbackFailure{{Path: "/w/.yoby/agent.sock", Err: errors.New("device or resource busy")}},
 			}
@@ -909,7 +822,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if !ok || cmdErr.Code != "workspace.open_failed" {
 			t.Fatalf("esperaba workspace.open_failed, obtuvo %#v", err)
 		}
-		for _, want := range []string{"container is unhealthy", "otro contenedor la usa", "/w/.yoby/agent.sock", "device or resource busy"} {
+		for _, want := range []string{"container is unhealthy", "/w/.yoby/agent.sock", "device or resource busy"} {
 			if !strings.Contains(cmdErr.Message, want) {
 				t.Errorf("el mensaje debe llevar %q; obtuvo %q", want, cmdErr.Message)
 			}
@@ -982,10 +895,9 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 		}
 	})
 
-	t.Run("contenedor arrancando o solo del motor anterior da workspace.not_running sin ejecutar nada", func(t *testing.T) {
+	t.Run("contenedor arrancando, sin healthcheck o detenido da workspace.not_running sin ejecutar nada", func(t *testing.T) {
 		for name, containers := range map[string][]local.ContainerInfo{
 			"arrancando":        {projectContainer("cid-start", true, "starting")},
-			"motor anterior":    {legacyContainer("cid-legacy", true, "vsc-yoby-abc-uid")},
 			"sin healthcheck":   {projectContainer("cid-nohc", true, "")},
 			"detenido y sano":   {projectContainer("cid-stop", false, "healthy")},
 			"ningún contenedor": nil,
@@ -1013,7 +925,6 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
 		deps.dockerFindContainers = findSequence([]local.ContainerInfo{
-			legacyContainer("cid-legacy", true, "vsc-yoby-abc-uid"),
 			projectContainer("cid-start", true, "starting"),
 			projectContainer("cid-ready", true, "healthy"),
 		})

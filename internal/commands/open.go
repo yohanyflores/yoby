@@ -326,20 +326,14 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 	defer releaseLock()
 
-	// 12. Contenedores del workspace: el de su proyecto de compose y los del motor anterior.
+	// 12. Contenedores del proyecto de compose del workspace.
 	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
-	idLabels := workspace.ContainerIDLabels(wsID, proj.ID(), deps.ownerUID)
-	beforeContainers, err := deps.dockerFindContainers(ctx, idLabels)
+	containerLabels := workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID)
+	beforeContainers, err := deps.dockerFindContainers(ctx, containerLabels)
 	if err != nil {
 		return OpenResult{}, mapContainerLookupError(err)
 	}
-	current, legacy := workspace.ClassifyContainers(toWorkspaceContainers(beforeContainers), project)
-	if len(legacy) > 0 && !opts.Recreate {
-		return OpenResult{}, NewError(CategoryGeneral, "workspace.legacy_container",
-			fmt.Sprintf("%s tiene un contenedor creado por una versión anterior de yoby (%s); ejecuta `yoby open %s --recreate` para reemplazarlo",
-				wsID, shortContainerID(legacy[0].ID), wsID))
-	}
-	existing := pickCurrentContainer(current)
+	existing := pickCurrentContainer(toWorkspaceContainers(beforeContainers))
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 
@@ -356,7 +350,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		SSHConfigDir: sshConfigDir,
 		HomeDir:      homeDir,
 		Recreate:     opts.Recreate,
-		Legacy:       legacy,
 	})
 	if err != nil {
 		switch {
@@ -364,8 +357,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
 		case errors.Is(err, identity.ErrSocketPathTooLong):
 			return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
-		case errors.Is(err, workspace.ErrLegacyContainer):
-			return OpenResult{}, WrapError(CategoryGeneral, "workspace.legacy_container", err.Error(), err)
 		default:
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
@@ -386,30 +377,21 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		if len(planRes.ClonedRepos) > 0 {
 			_, _ = fmt.Fprintln(opts.Progress, "Clonando repositorios faltantes...")
 		}
-		if len(legacy) > 0 {
-			_, _ = fmt.Fprintln(opts.Progress, "Reemplazando el contenedor de la versión anterior...")
-		}
 		_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
 	}
 
 	// Aplicar plan del target.
 	if err := deps.targetApplier.Apply(ctx, planRes.Plan); err != nil {
-		var warnErr *local.WarningsError
 		var cleanErr *local.CleanupError
-		switch {
-		case errors.As(err, &warnErr):
-			warnings = append(warnings, warnErr.Warnings...)
-		case errors.As(err, &cleanErr):
-			warnings = append(warnings, cleanErr.Warnings...)
-			warnings = append(warnings, cleanErr.Error())
-		default:
+		if !errors.As(err, &cleanErr) {
 			return OpenResult{}, mapTargetApplyError(err)
 		}
+		warnings = append(warnings, cleanErr.Error())
 	}
 
 	// Volver a observar y quedarse con el contenedor listo del proyecto: después
 	// de --recreate es el nuevo. Sin él, no se usa ningún otro ni un ID vacío.
-	afterContainers, err := deps.dockerFindContainers(ctx, idLabels)
+	afterContainers, err := deps.dockerFindContainers(ctx, containerLabels)
 	if err != nil {
 		code := "docker.error"
 		if errors.Is(err, local.ErrDockerUnavailable) {
@@ -534,8 +516,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	}
 
 	// 6. Contenedor del proyecto en marcha y listo (no uno que todavía ajusta su usuario).
-	idLabels := workspace.ContainerIDLabels(wsID, proj.ID(), deps.ownerUID)
-	containers, err := deps.dockerFindContainers(ctx, idLabels)
+	containers, err := deps.dockerFindContainers(ctx, workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID))
 	if err != nil {
 		if errors.Is(err, local.ErrDockerUnavailable) {
 			return AttachResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
@@ -559,9 +540,8 @@ func mapTargetApplyError(err error) error {
 	if errors.Is(err, local.ErrPassphraseRequired) {
 		return WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
 	}
-	// Docker dejó de responder durante el plan (al quitar el contenedor anterior,
-	// su imagen o en compose up): el mensaje conserva los avisos y los fallos de
-	// limpieza.
+	// Docker dejó de responder durante compose up: el mensaje conserva los
+	// fallos de limpieza.
 	if errors.Is(err, local.ErrDockerUnavailable) {
 		return WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)
 	}
@@ -591,12 +571,11 @@ func toWorkspaceContainers(infos []local.ContainerInfo) []workspace.Container {
 	out := make([]workspace.Container, 0, len(infos))
 	for _, c := range infos {
 		out = append(out, workspace.Container{
-			ID:       c.ID,
-			ImageID:  c.ImageID,
-			ImageRef: c.ImageRef,
-			Labels:   c.Labels,
-			Running:  c.Running,
-			Health:   c.Health,
+			ID:      c.ID,
+			ImageID: c.ImageID,
+			Labels:  c.Labels,
+			Running: c.Running,
+			Health:  c.Health,
 		})
 	}
 	return out
@@ -614,13 +593,6 @@ func pickCurrentContainer(containers []workspace.Container) *workspace.Container
 		return &containers[0]
 	}
 	return nil
-}
-
-func shortContainerID(id string) string {
-	if len(id) > 12 {
-		return id[:12]
-	}
-	return id
 }
 
 func workspaceLockPath(targetID, wsID string, uid int) (lockPath string, fallbackBaseDir string) {

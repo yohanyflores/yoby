@@ -10,7 +10,7 @@ El CLI de devcontainer obliga a instalar Node y el CLI en cada target y deja una
 - El ajuste de UID y GID lo hace el *entrypoint* de la imagen al arrancar, sin imágenes derivadas.
 - `yoby attach` se conecta con `docker exec`.
 - **BREAKING:** se elimina el runtime fijado (Node y el CLI de devcontainer) y sus errores `runtime.*`. Un target solo necesita SSH, Docker con el plugin de compose y git.
-- **BREAKING:** la imagen declara la versión de su contrato con yoby; la de H2b hay que reconstruirla con `experience/build.sh`. Un contenedor de H2b no se reutiliza: `yoby open --recreate` lo reemplaza y quita la referencia `vsc-…` de su imagen derivada.
+- **BREAKING:** la imagen declara la versión de su contrato con yoby; la de H2b hay que reconstruirla con `experience/build.sh`. yoby no detecta ni reemplaza los contenedores de H2b: H2b nunca se desplegó, y quien lo probó los borra a mano.
 
 ## Capabilities
 
@@ -19,14 +19,14 @@ Ninguna.
 
 ### Modified Capabilities
 - `targets`: se eliminan los requisitos del runtime fijado y se agrega qué necesita un target.
-- `workspaces`: proyecto de compose por workspace, comprobación del plugin de compose, contenedores del motor anterior y resultado sin runtime.
+- `workspaces`: proyecto de compose por workspace, comprobación del plugin de compose, contenedores solo del proyecto de compose y resultado sin runtime.
 - `experiencia`: el usuario del contenedor se ajusta al UID del target al arrancar, sin imágenes derivadas, y la imagen declara la versión de su contrato.
 
 ## Non-goals
 
 - Servicios del proyecto en el compose (H7) y targets remotos (H4).
 - Borrar workspaces (`workspace stop`/`delete`).
-- Borrar `user/runtime/` o imágenes `vsc-…-uid` sin contenedor: se documenta cómo hacerlo a mano.
+- Borrar `user/runtime/`, contenedores de H2b o imágenes `vsc-…-uid`: se documenta cómo hacerlo a mano.
 
 ## Impact
 
