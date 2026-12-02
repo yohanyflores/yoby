@@ -277,8 +277,13 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		if errors.Is(err, local.ErrDockerUnavailable) {
 			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
 		}
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable",
-			fmt.Sprintf("el plugin de compose de Docker no está disponible: %v", err), err)
+		// El error del adaptador ya empieza con "el plugin de compose de Docker
+		// no está disponible"; solo se antepone si viene sin esa causa.
+		msg := err.Error()
+		if !errors.Is(err, local.ErrDockerComposeUnavailable) {
+			msg = fmt.Sprintf("el plugin de compose de Docker no está disponible: %v", err)
+		}
+		return OpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable", msg, err)
 	}
 
 	// 10. Imagen de experiencia existe localmente (nunca hace pull).

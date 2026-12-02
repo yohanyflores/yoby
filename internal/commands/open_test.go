@@ -592,6 +592,9 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if !ok || cmdErr.Code != "docker.compose_unavailable" || cmdErr.Category != CategoryGeneral {
 			t.Fatalf("esperaba docker.compose_unavailable, obtuvo %#v", err)
 		}
+		if n := strings.Count(cmdErr.Message, "no está disponible"); n != 1 || !strings.Contains(cmdErr.Message, "'compose' is not a docker command") {
+			t.Errorf("el mensaje debe decir una sola vez que falta el plugin y llevar el detalle de Docker; obtuvo %q", cmdErr.Message)
+		}
 		if len(applier.plans) != 0 {
 			t.Errorf("no debía aplicar ningún plan")
 		}

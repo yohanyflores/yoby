@@ -22,8 +22,6 @@ var (
 		"ssh-agent",
 		"ssh-add",
 		"ssh-keygen",
-		"tar",
-		"gzip",
 		"chmod",
 		"sh",
 		"env",
@@ -220,6 +218,20 @@ func TestIsolatedPathGuard(t *testing.T) {
 		}
 		if err := assertIsolatedTerminalPath(isolated, isolated); err == nil {
 			t.Fatal("la guarda debía fallar cuando kitty es un enlace simbólico hacia fuera del directorio aislado")
+		}
+	})
+
+	// El motor de compose no instala un runtime en el target (ADR-0013): tar y
+	// gzip solo los usaba el instalador del motor anterior, y node nunca estuvo.
+	t.Run("no enlaza binarios del runtime del motor anterior", func(t *testing.T) {
+		isolated := t.TempDir()
+		if _, err := buildIsolatedPath(isolated, isolatedPathOpts{}); err != nil {
+			t.Fatalf("buildIsolatedPath: %v", err)
+		}
+		for _, name := range []string{"tar", "gzip", "node"} {
+			if _, err := os.Lstat(filepath.Join(isolated, name)); err == nil {
+				t.Errorf("el PATH aislado no debe incluir %s", name)
+			}
 		}
 	})
 

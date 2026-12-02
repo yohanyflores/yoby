@@ -29,6 +29,16 @@ exitcode 1 yoby open api-fix --json
 stdout '"code":"docker.unavailable"'
 ! exists $YOBY_TEST_ROOT/workspaces/api-fix
 
+# Escenario: Docker sin el plugin de compose. Falla después de consultar Docker
+# y antes de la imagen, sin crear nada.
+fakedocker sin-compose
+exitcode 1 yoby open api-fix --json
+stdout '"code":"docker.compose_unavailable"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+grep '^info' docker.log
+grep '^compose version' docker.log
+! grep '^image' docker.log
+
 -- ws-local.toml --
 id = "api-fix"
 project = "api"

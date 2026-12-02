@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,8 +83,9 @@ func TestE2E(t *testing.T) {
 			return nil
 		},
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
-			"exitcode": cmdExitCode,
-			"faketerm": cmdFakeTerm,
+			"exitcode":   cmdExitCode,
+			"faketerm":   cmdFakeTerm,
+			"fakedocker": cmdFakeDocker,
 		},
 	})
 }
@@ -113,6 +115,36 @@ func cmdFakeTerm(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	if err := assertIsolatedTerminalPath(ts.Getenv("PATH"), binDir); err != nil {
 		ts.Fatalf("guarda de PATH aislado: %v", err)
+	}
+}
+
+// cmdFakeDocker pone en el PATH aislado un `docker` falso cuyo daemon responde
+// (`docker info`) pero sin el plugin de compose, como un Docker instalado sin
+// `docker-compose-plugin`. Anota cada invocación en $WORK/docker.log.
+func cmdFakeDocker(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("fakedocker no admite negación (!)")
+	}
+	if len(args) != 1 || args[0] != "sin-compose" {
+		ts.Fatalf("uso: fakedocker sin-compose")
+	}
+	binDir := ts.Getenv("YOBY_ISOLATED_BIN")
+	if binDir == "" {
+		ts.Fatalf("YOBY_ISOLATED_BIN no está definido")
+	}
+	logFile := filepath.Join(ts.Getenv("WORK"), "docker.log")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+info) echo 29.10.0; exit 0 ;;
+compose) echo "docker: unknown command: docker compose" >&2; exit 1 ;;
+esac
+echo "fakedocker: comando inesperado: $*" >&2
+exit 1
+`, logFile)
+	dst := filepath.Join(binDir, "docker")
+	if err := os.WriteFile(dst, []byte(script), 0o755); err != nil {
+		ts.Fatalf("escribir %s: %v", dst, err)
 	}
 }
 

@@ -60,16 +60,16 @@
 ## 7. Quitar el motor anterior
 
 - [x] 7.1 Borrar `internal/sys/devcontainer`, `internal/sys/download`, `internal/target/runtime.go`, `internal/sys/local/runtime.go` y sus tests, `RuntimeInstallStep`, `DevcontainerUpStep`, el `AttachStep` de H2b, la generación de `devcontainer.json` y los códigos `runtime.*`; quitar los dos paquetes de la lista blanca del test de fronteras. Verificar que `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `go test ./...` pasan, y que `grep -rn "devcontainer\|runtime\." internal/ cmd/` solo encuentra la spec de "Configuración generada por yoby" y su test.
-- [ ] 7.2 Quitar del `PATH` aislado los binarios que el motor ya no necesita, según la tarea 1.2; verificar que los tests de `internal/cli` pasan con la lista nueva.
+- [x] 7.2 Quitar del `PATH` aislado los binarios que el motor ya no necesita, según la tarea 1.2; verificar que los tests de `internal/cli` pasan con la lista nueva.
 - [x] Tests: internal/archtest/archtest_test.go
-- [ ] Tests: internal/cli/isolatedpath_test.go
+- [x] Tests: internal/cli/isolatedpath_test.go
 
 ## 8. Integración
 
 - [ ] 8.1 Actualizar `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` al motor nuevo: quitar la caché de descargas y el seguimiento de imágenes `vsc-yoby-*`, y sumar los escenarios "Proyecto después de abrir", "Imágenes después de abrir", "Repositorio con su propio compose", "Contenedor anterior sin --recreate", "Contenedor anterior detenido" y "Reemplazar el contenedor anterior" (contenedor simulado con `docker create` y las etiquetas, e imagen `vsc-…-uid` etiquetada por el test), "Recrear y conectarse" (bajo un PTY, como "Sin terminal gráfica" en H2b), "Proceso inmediato" y "Primera apertura en la máquina" de `targets`. Verificar con `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/` que pasan y que no quedan contenedores ni imágenes del test.
-- [ ] 8.2 Revisar los escenarios de `internal/cli/testdata/script/` que dependían del runtime o de `devcontainer` y ajustarlos; verificar con `go test ./internal/cli/`.
+- [x] 8.2 Revisar los escenarios de `internal/cli/testdata/script/` que dependían del runtime o de `devcontainer` y ajustarlos; verificar con `go test ./internal/cli/`.
 - [ ] Tests: internal/cli/open_integration_test.go
-- [ ] Tests: internal/cli/e2e_test.go
+- [x] Tests: internal/cli/e2e_test.go
 
 ## 9. Documentación y verificación en vivo
 

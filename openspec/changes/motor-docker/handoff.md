@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** grupos 1 a 6 commiteados (`a594b6f`). **7.1 hecha, sin commitear en `main`** (la commitea el usuario). Siguiente: 7.2.
+- **Tarea:** hasta la 7.1 commiteado (`c553209`). **7.2 y 8.2 hechas, sin commitear en `main`** (las commitea el usuario). Siguiente: 8.1.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-02.
-- **Verificación (7.1):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan (fuera del sandbox). El `grep` de la tarea solo encuentra `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` (`open.txtar` y `open-devcontainer-ajeno.txtar`): la integración se pasa al motor nuevo en la 8.1. **`TestIntegrationOpen` sigue roto hasta la 8.1.**
+- **Verificación (7.2 y 8.2):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` pasan (fuera del sandbox). El `grep` de la 7.1 sigue encontrando solo la integración de `open` (`internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/`), que es la 8.1. **`TestIntegrationOpen` sigue roto hasta la 8.1.**
 - **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`). `.devcontainer/devcontainer-lock.json` y `mise.toml` quedan sin seguimiento; decide el usuario.
 
 ## Roles
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01).
 
 ## Próximo paso
-Tarea 7.2: quitar `tar` y `gzip` del `PATH` aislado de los tests de `internal/cli` (solo los usaba el instalador del runtime, ya borrado; ver Hallazgos de la 1.2) y verificar con `go test ./internal/cli/` y el test `internal/cli/isolatedpath_test.go`.
+Tarea 8.1: pasar `internal/cli/open_integration_test.go` y `internal/cli/testdata/integration-open/` al motor nuevo (quitar la caché de descargas, el seguimiento de `vsc-yoby-*` y el `devcontainer exec pwd`; sumar los escenarios de la tarea) y verificar con `YOBY_INTEGRATION=1 go test -count=1 ./internal/cli/` fuera del sandbox, sin que queden contenedores ni imágenes del test.
 
 ## Revisiones
 El detalle de cada ronda está en el historial de git de este archivo (hasta `a594b6f`).
@@ -52,6 +52,9 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - `probeDaemon` tiene un plazo de 5 s. Si se agota, se conserva el diagnóstico original. Codex lo verificó también con `DOCKER_HOST=ssh://…`.
 
 - **7.1:** el plan del motor de compose quedó como `PlanOpen`/`OpenPlanInput`/`OpenPlanResult` y `PlanAttach` en `internal/workspace/compose.go`, y el paso como `AttachStep` (kind `attach`). `local.AttachError` es alias de `docker.AttachError`, sin traducción. `OpenObservation` perdió `ConfigExists`. El caso "solo falta el segundo repositorio, no cambia la rama del principal" se portó al plan nuevo (`TestPlanOpenOnlySecondRepoMissing`). `TestAttachStepJSONLiteral` fija el kind `attach`. Los comentarios que nombraban el CLI de devcontainer hablan ahora del "motor anterior (H2b)".
+
+- **7.2:** `tar` y `gzip` salen del `PATH` aislado; un subtest de `TestIsolatedPathGuard` exige que no estén (ni `node`).
+- **8.2:** ningún script de `internal/cli/testdata/script/` dependía del runtime ni de devcontainer (no cambiaron desde H2b). Se sumó el escenario "Docker sin el plugin de compose" a `open-errores.txtar`, con el comando `fakedocker sin-compose` en `e2e_test.go` (Docker responde y `compose` no existe), porque el Docker real del host tiene el plugin. Ese escenario destapó que el mensaje de `docker.compose_unavailable` repetía "no está disponible"; arreglado en `internal/commands/open.go`, con aserción en `TestOpenComposeEngineChecks`.
 
 ## Descartado
 - Watcher de señales y tab de control: fuera del cambio.
