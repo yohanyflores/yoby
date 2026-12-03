@@ -1,10 +1,10 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** hasta la 9.5, commiteado (`a26ae40`). 9.4 confirmada por el usuario el 2026-12-02 (kitty y ghostty conectadas al contenedor de `mig`, también tras `--recreate`). 9.6 (`build.sh` sin atestación de procedencia) y el grupo 10 salvo el archivado, hechos y sin commitear en `main`.
+- **Tarea:** todas las tareas hechas y commiteadas (`bf66929`); la 9.4 la confirmó el usuario el 2026-12-02 (kitty y ghostty conectadas al contenedor de `mig`, también tras `--recreate`). Revisión de la 9.6 y del cierre aprobada por agy. Archivado el 2026-12-02.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-02.
 - **Verificación (10.1, 2026-12-02):** `gofmt -l` sobre los `.go` versionados vacío (lista dos archivos de `.home/`, excluida por `.git/info/exclude`), `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`, `YOBY_INTEGRATION=1 go test -count=1 ./...` (Docker 29.10, compose 5.8) y `openspec validate motor-docker --strict` pasan, sin restos del test. Después de la 9.6, `TestIntegrationOpen` pasa y muere la mutación que devuelve la atestación.
-- **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`). `.devcontainer/devcontainer-lock.json` y `mise.toml` quedan sin seguimiento; decide el usuario.
+- **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`).
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5 (high). **Revisor de la planificación:** Codex.
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01) para los grupos 3 a 6. **Revisión del código del cambio completo:** agy (asignado por el usuario el 2026-12-02).
 
 ## Próximo paso
-El usuario revisa y commitea la 9.6 y el grupo 10; si quiere, el revisor (agy) mira la 9.6, que llegó después de su aprobación, y se registra en "Revisión independiente". Después, archivar con `/openspec-archive-change motor-docker` (si la fecha no es 2026-12-02, corregir el link de H2c en `docs/ROADMAP.md`). Pendiente del usuario: borrar lo que dejó H2b (`design.md` §Migration Plan, pasos 2 a 4) y `:h2b`, y recrear `mig` una vez (su imagen es de antes de la 9.6).
+Archivado en `openspec/changes/archive/2026-12-02-motor-docker/`, con las specs sincronizadas (2026-12-02). El usuario commitea. El usuario ya recreó `mig` y borró lo que dejó H2b y `:h2b`.
 
 ## Revisiones
 El detalle de cada ronda está en el historial de git de este archivo (hasta `a594b6f`).
@@ -282,3 +282,61 @@ Las tres observaciones `[P3]`, corregidas:
 3. Handoff, Decisiones menores: la imagen `:h2b` ya no se usa en la 9.4; se borra al limpiar lo que dejó H2b.
 - **Verificación:** `openspec validate motor-docker --strict` pasa. Solo cambió documentación.
 
+## Revisión de la 9.6 y el cierre (agy)
+
+- **Fecha:** 2026-12-02
+- **Veredicto:** **aprobado** (sin hallazgos `[P1]` ni `[P2]`; tres observaciones menores `[P3]` no bloqueantes).
+
+### Qué se comprobó
+
+1. **Tarea 9.6 (`experience/build.sh:7-10`, `internal/cli/open_integration_test.go:65-77,1019-1027`):**
+   - Dos builds consecutivos de `experience/build.sh` separados por 2 s devolvieron el mismo ID (`sha256:0a22b670...`), idéntico también al build previo y a una copia limpia en `/tmp`.
+   - Modificar `experience/entrypoint.sh` o `experience/zellij/config.kdl` en una copia temporal en `/tmp` con `--provenance=false` produjo IDs distintos en cada caso (`sha256:4bf61554...` y `sha256:1caa4730...`).
+   - Mutación M23 (quitar `--provenance=false` de `experience/build.sh`, respaldado en `/tmp` y restaurado con `cmp`): **matada** por `TestIntegrationOpen` en `internal/cli/open_integration_test.go:76` (`reconstruir la imagen sin cambios cambió su ID: sha256:cb99e983... → sha256:97f03258...`).
+   - La suite completa `YOBY_INTEGRATION=1 go test -count=1 ./...` pasó con `experience/build.sh` intacto, dejando `localhost/yoby/experience:dev` en el ID estable `sha256:0a22b670...` y 0 contenedores, redes, proyectos de compose o imágenes residuales en Docker.
+2. **Estados de ADRs y versión mínima en ADR-0013:**
+   - `docs/adr/0003-arquitectura-base-y-motor-de-ejecucion.md:3` → `Aceptado · Reemplazado en parte por [ADR-0012] y [ADR-0013]` (única línea editada).
+   - `docs/adr/0004-persistencia-y-montaje.md:3` → `Aceptado · Reemplazado en parte por [ADR-0013]` (única línea editada).
+   - `docs/adr/0012-runtime-del-target.md:3` → `Reemplazado por [ADR-0013]` (única línea editada).
+   - `docs/adr/0013-motor-con-docker-compose.md:3` → `Aceptado`.
+   - `docs/adr/0013-motor-con-docker-compose.md:30`: Docker Engine 25 (API v1.44, `StartInterval`) y Docker Compose v2.24.0 (soporte efectivo de `start_interval`, que además cubre `--wait`, `pull_policy: never` y `create_host_path: false`) son técnicamente precisos.
+3. **`docs/ARCHITECTURE.md` §6, `AGENTS.md` §1 y `docs/ROADMAP.md`:**
+   - `docs/ARCHITECTURE.md:127,136-137` y `AGENTS.md:7` reflejan los reemplazos del ADR-0003 y ADR-0012 y quitan `(propuesto)` del ADR-0013 (`grep -i propuesto docs/ AGENTS.md` solo devuelve `docs/adr/0000-plantilla.md:3`).
+   - `docs/ROADMAP.md:13,36-37,50,62,68,94`: H2c renombrado a "Motor con Docker Compose" con descripción y proyecto `yoby-<UID>-<ws>` al día, H3 marcado `Siguiente`, nota de Docker rootless/Podman movida a H4 y pregunta del reemplazo parcial cerrada hacia `AGENTS.md` §2.
+4. **Handoff (`Hallazgos`, `Estado` y `Próximo paso`):**
+   - `openspec/changes/motor-docker/handoff.md:22-32`: todos los hallazgos durables tienen destino concreto y verificado (`AGENTS.md` §2 y §4, ADR-0013, golden files de `internal/workspace/testdata/`, `experience/build.sh` y tests de integración/adaptador).
+   - `openspec/changes/motor-docker/handoff.md:14-15`: `Próximo paso` es claro, concreto y respeta roles.
+
+### Hallazgos
+
+1. **`[P3]` `Estado` del handoff dice que 9.6 y grupo 10 siguen sin commitear**
+   - **Dónde:** `openspec/changes/motor-docker/handoff.md:4`.
+   - **Escenario:** Indica *"9.6 (`build.sh` sin atestación de procedencia) y el grupo 10 salvo el archivado, hechos y sin commitear en `main`"*, pero ya están commiteados en `bf66929` (`docs(adr): acepta el motor con docker compose`); solo la actualización posterior de `Próximo paso` en el handoff quedó sin commitear.
+   - **Propuesta:** Actualizar esa línea al marcar el cierre / antes de archivar.
+
+2. **`[P3]` `Estado` del handoff sigue listando `.devcontainer/devcontainer-lock.json` y `mise.toml` como archivos sin seguimiento**
+   - **Dónde:** `openspec/changes/motor-docker/handoff.md:7`.
+   - **Escenario:** Afirma *".devcontainer/devcontainer-lock.json y mise.toml quedan sin seguimiento; decide el usuario"*, pero ambos archivos ya están versionados en git desde `a594b6f` (`git ls-files` los incluye y `git status` no muestra archivos sin seguimiento).
+   - **Propuesta:** Quitar esa nota al cerrar el handoff.
+
+3. **`[P3]` Enlace de H2c en `docs/ROADMAP.md` apunta a la carpeta de archivo antes de archivar (y vigilar la fecha local vs. UTC)**
+   - **Dónde:** `docs/ROADMAP.md:36`.
+   - **Escenario:** `../openspec/changes/archive/2026-12-02-motor-docker/` ya está en `main` (`bf66929`) pero todavía no existe hasta correr `/openspec-archive-change motor-docker`. Además, en UTC ya es `2026-12-03` (`date -u`) aunque en hora local es `2026-12-02`: si el archivado crea `2026-12-03-motor-docker` (o corre al día siguiente), el enlace quedará roto si no se ajusta.
+   - **Propuesta:** Confirmar el nombre real de la carpeta al archivar y ajustar el enlace en `docs/ROADMAP.md:36` si difiere de `2026-12-02-motor-docker` (ya previsto en `handoff.md:15`).
+
+### Comandos corridos y resultados
+
+- `gofmt -l $(git ls-files '*.go')` → salida vacía (OK; `gofmt -l .` lista solo 2 archivos de `.home/`, excluida).
+- `go vet ./...` → OK.
+- `CGO_ENABLED=0 go build ./...` → OK.
+- `go test -count=1 ./...` → todos los paquetes PASS.
+- `bash -n experience/build.sh` → OK.
+- `mise exec -- openspec validate motor-docker --strict` → `Change 'motor-docker' is valid` (OK).
+- Prueba de estabilidad y sensibilidad de ID en Docker 29.10.0 / Compose 5.8.0: 2 builds sin cambios (con pausa de 2 s) → mismo ID `sha256:0a22b670...`; cambios en `entrypoint.sh` y `zellij/config.kdl` en copia temporal → IDs distintos (`sha256:4bf61554...`, `sha256:1caa4730...`).
+- Mutación M23 (`experience/build.sh` sin `--provenance=false`): `YOBY_INTEGRATION=1 go test -count=1 -v -run '^TestIntegrationOpen$' ./internal/cli/` → FAIL en `open_integration_test.go:76` (matada; archivo restaurado y verificado con `cmp`).
+- `YOBY_INTEGRATION=1 go test -count=1 ./...` → todos los paquetes PASS (`internal/cli` 63.09s, `internal/sys/docker` 4.64s); 0 contenedores, redes, proyectos de compose o imágenes residuales y `:dev` en `sha256:0a22b670...`.
+
+## Respuesta del implementador a la revisión de la 9.6 y el cierre
+- **`[P3]` Estado sin commitear:** corregido; el Estado apunta a `bf66929`.
+- **`[P3]` `devcontainer-lock.json` y `mise.toml`:** quitada la nota; ya están versionados.
+- **`[P3]` Link de H2c y fecha:** se archiva con la fecha local, `2026-12-02-motor-docker`, la misma del link; el `mv` lo hace el implementador con ese nombre, así que no depende de la fecha UTC.
