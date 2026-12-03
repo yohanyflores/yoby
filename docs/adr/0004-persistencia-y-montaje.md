@@ -1,6 +1,6 @@
 # ADR-0004: Persistencia y montaje
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0013](./0013-motor-con-docker-compose.md)
 - **Fecha:** 2026-11-27
 
 ## Contexto

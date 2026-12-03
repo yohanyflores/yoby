@@ -66,6 +66,15 @@ func TestIntegrationOpen(t *testing.T) {
 	if out, err := exec.Command(buildScript).CombinedOutput(); err != nil {
 		t.Fatalf("experience/build.sh falló: %v\n%s", err, out)
 	}
+	// Reconstruir sin cambios conserva el ID de la imagen: si cambiara, cada
+	// build.sh marcaría como desactualizados todos los contenedores.
+	firstID := imageID(t, integrationExperienceRef)
+	if out, err := exec.Command(buildScript).CombinedOutput(); err != nil {
+		t.Fatalf("experience/build.sh falló al reconstruir: %v\n%s", err, out)
+	}
+	if again := imageID(t, integrationExperienceRef); again != firstID {
+		t.Fatalf("reconstruir la imagen sin cambios cambió su ID: %s → %s", firstID, again)
+	}
 
 	binDir := t.TempDir()
 	binPath := filepath.Join(binDir, "yoby")
@@ -1005,4 +1014,14 @@ func TestIntegrationGuards(t *testing.T) {
 			t.Fatalf("no debía reportar conflictos, obtuvo %v", none)
 		}
 	})
+}
+
+// imageID devuelve el ID local de una imagen.
+func imageID(t *testing.T, ref string) string {
+	t.Helper()
+	out, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", ref).Output()
+	if err != nil {
+		t.Fatalf("docker image inspect %s: %v", ref, err)
+	}
+	return strings.TrimSpace(string(out))
 }

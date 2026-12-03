@@ -1,9 +1,9 @@
 # Handoff: motor-docker
 
 ## Estado
-- **Tarea:** hasta la 9.3 y las correcciones de agy, commiteado (`537ccb9`). 9.5 (quitar el soporte de H2b), hecha y sin commitear en `main`. Pendiente: 9.4, a cargo del usuario.
+- **Tarea:** hasta la 9.5, commiteado (`a26ae40`). 9.4 confirmada por el usuario el 2026-12-02 (kitty y ghostty conectadas al contenedor de `mig`, también tras `--recreate`). 9.6 (`build.sh` sin atestación de procedencia) y el grupo 10 salvo el archivado, hechos y sin commitear en `main`.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-02.
-- **Verificación (9.5):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...` y `openspec validate motor-docker --strict` pasan. Con Docker 29.10 y compose 5.8, `YOBY_INTEGRATION=1 go test -count=1 -v ./internal/cli/ ./internal/sys/docker/` pasa, y no quedan contenedores ni redes del test. Mutaciones que mueren: `open` y `attach` buscando sin la etiqueta del proyecto, y `ProjectContainerLabels` sin ella.
+- **Verificación (10.1, 2026-12-02):** `gofmt -l` sobre los `.go` versionados vacío (lista dos archivos de `.home/`, excluida por `.git/info/exclude`), `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`, `YOBY_INTEGRATION=1 go test -count=1 ./...` (Docker 29.10, compose 5.8) y `openspec validate motor-docker --strict` pasan, sin restos del test. Después de la 9.6, `TestIntegrationOpen` pasa y muere la mutación que devuelve la atestación.
 - **Fuera del cambio:** `.devcontainer/` (fast-track de tooling, en `544977b`). `.devcontainer/devcontainer-lock.json` y `mise.toml` quedan sin seguimiento; decide el usuario.
 
 ## Roles
@@ -12,7 +12,7 @@
 - **Revisor de la implementación:** Codex (reasignado por el usuario el 2026-12-01) para los grupos 3 a 6. **Revisión del código del cambio completo:** agy (asignado por el usuario el 2026-12-02).
 
 ## Próximo paso
-Revisión de la 9.5 aprobada por agy; sus tres observaciones `[P3]` ya están corregidas (ver la respuesta al final). El usuario commitea, hace la verificación en vivo (9.4) y después sigue el grupo 10. En la 10.2, además de lo que dice la tarea, marcar el ADR-0012 como reemplazado en `docs/ARCHITECTURE.md` §6 y quitar "(propuesto)" del ADR-0013 en `AGENTS.md` §1.
+El usuario revisa y commitea la 9.6 y el grupo 10; si quiere, el revisor (agy) mira la 9.6, que llegó después de su aprobación, y se registra en "Revisión independiente". Después, archivar con `/openspec-archive-change motor-docker` (si la fecha no es 2026-12-02, corregir el link de H2c en `docs/ROADMAP.md`). Pendiente del usuario: borrar lo que dejó H2b (`design.md` §Migration Plan, pasos 2 a 4) y `:h2b`, y recrear `mig` una vez (su imagen es de antes de la 9.6).
 
 ## Revisiones
 El detalle de cada ronda está en el historial de git de este archivo (hasta `a594b6f`).
@@ -20,16 +20,15 @@ El detalle de cada ronda está en el historial de git de este archivo (hasta `a5
 - **Implementación, grupos 3 a 6:** una revisión de claude-code y cinco rondas de Codex, la última con "correcciones aceptadas". Resultado: clasificación de errores de Docker por el diagnóstico principal; consulta acotada y cancelable a `docker info` (`probeDaemon`) tras fallar `compose up` o el `inspect` agrupado; `open` elige el contenedor listo después de aplicar. Cada caso tiene test y mutación que muere. (La limpieza de la imagen de H2b y los avisos del ejecutor que salieron de esas rondas se quitaron en la 9.5.)
 
 ## Hallazgos
-- **Tarea 1.2** (Docker 29.10, compose 5.8, almacén de containerd). La interpolación y el `.env`, `docker exec` en `starting` y `--no-recreate` ya están en AGENTS.md §4 (9.2); el resto sigue promovible al archivar:
-  - `--env-file` vacío evita cargar el `.env` del proyecto, y `$$` conserva las rutas literales.
-  - `docker exec` funciona con el *healthcheck* en `starting`: "listo" lo decide yoby.
-  - `--no-recreate` no recrea aunque cambie la imagen.
-  - `create_host_path: false` y `pull_policy: never` hacen fallar `up` sin crear nada.
-  - El `Image` de un contenedor es el ID, igual al `Id` de `image inspect` (lo usa el aviso de desactualizado).
-  - Versión mínima: compose v2.24.0 y Docker Engine 25, por `start_interval` → ADR-0013 y requisito "Dependencias del target".
+- **Tarea 1.2** (Docker 29.10, compose 5.8, almacén de containerd):
+  - La interpolación y el `.env`, `docker exec` en `starting` y `--no-recreate` → AGENTS.md §4 (9.2).
+  - `--env-file` vacío y `$$`; `create_host_path: false` y `pull_policy: never` → los fijan los golden de `internal/workspace/testdata/` y la integración.
+  - El `Image` de un contenedor es el `Id` de `image inspect` → lo comprueba `checkproject` en `internal/cli/open_integration_test.go`.
+  - Versión mínima (Docker Engine 25, compose v2.24.0, por `start_interval`) → ADR-0013, "Dependencias del target" (10.2).
 - **Trampa de `find`:** `,` tiene menos precedencia que `-o`; hay que agrupar las ramas UID y GID después de la poda → la cubre el test 2.2 y está en AGENTS.md §4.
 - **Mensajes del cliente Docker 29:** socket inexistente → `failed to connect to the docker API at …`; acceso denegado → `permission denied while trying to connect to the docker API …`; Compose v2 envuelve el diagnóstico con `unable to get image '…': `. Están cubiertos por tests de `internal/sys/docker` y en AGENTS.md §4.
 - **docker-in-docker del devcontainer:** necesita `iptables-nft` en este kernel; el arreglo vive solo en el contenedor → AGENTS.md §4. Si se repite, llevarlo a `.devcontainer/post-create.sh`.
+- **`build.sh` cambiaba el ID de la imagen en cada build**, aunque nada cambiara: buildx agrega por defecto una atestación de procedencia con la hora. Con eso, cada build (y cada corrida de la integración) marcaba como desactualizados todos los contenedores; apareció en la 9.4 → arreglado en la 9.6 (`--provenance=false`), con comentario en `experience/build.sh` y aserción en `TestIntegrationOpen`. La integración igual reetiqueta `:dev` mientras corre (aviso I1 al inicio del test): no correrla mientras se usa yoby en la misma máquina.
 - **`Reemplazado en parte por`:** ya se usa (ADR-0003 → ADR-0012); formalizado en AGENTS.md §2 (9.2).
 
 ## Decisiones menores

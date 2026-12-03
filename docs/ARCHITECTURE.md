@@ -124,7 +124,7 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | :--- | :--- |
 | [0001](adr/0001-proposito-y-alcance.md) | Propósito, principios y alcance de la v0.1 |
 | [0002](adr/0002-lenguaje-y-runtime-del-launcher.md) | Go + Bubble Tea, binario estático único |
-| [0003](adr/0003-arquitectura-base-y-motor-de-ejecucion.md) | SSH, CLI de devcontainer en el target, contenedor desechable con zellij |
+| [0003](adr/0003-arquitectura-base-y-motor-de-ejecucion.md) | SSH, contenedor desechable con zellij; el motor lo reemplaza el 0013 |
 | [0004](adr/0004-persistencia-y-montaje.md) | Carpetas del target por categoría, `~` generado |
 | [0005](adr/0005-mise-como-motor-de-capas.md) | mise como motor de capas y reglas de personalización |
 | [0006](adr/0006-interaccion-entre-host-y-workspace.md) | Portapapeles, archivos, forwarding, túneles y agente SSH |
@@ -133,5 +133,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |
 | [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual |
 | [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil |
-| [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby, instalado al primer uso |
-| [0013](adr/0013-motor-con-docker-compose.md) | Motor con Docker Compose: un proyecto por workspace, ajuste de UID en el *entrypoint* de la imagen (propuesto) |
+| [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby (reemplazado por el 0013) |
+| [0013](adr/0013-motor-con-docker-compose.md) | Motor con Docker Compose: un proyecto por workspace, ajuste de UID en el *entrypoint* de la imagen |

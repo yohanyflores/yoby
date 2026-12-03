@@ -10,7 +10,7 @@ Cada hito es una porción vertical que se puede usar, y se construye como un cam
 flowchart LR
     H1["H1 · Núcleo CLI y catálogo"] --> H2a["H2a · Creación de workspaces"]
     H2a --> H2b["H2b · Open local"]
-    H2b --> H2c["H2c · Motor con Docker directo"]
+    H2b --> H2c["H2c · Motor con Docker Compose"]
     H2c --> H3["H3 · Experiencia y capas"]
     H2c --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
@@ -33,8 +33,8 @@ flowchart LR
 | **H1 · Núcleo CLI y catálogo** | Capa de comandos con `--json`, `yoby init`, validación del catálogo, `local.toml`, commits locales y test de fronteras | 0002, 0007, 0009 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-28-nucleo-cli-y-catalogo/)) |
 | **H2a · Creación de workspaces** | Esquemas de targets/proyectos/`local.toml`, `target add`, `identity add`, `project create`, `workspace create` en la máquina actual, estructura de carpetas y clonado aislado por perfil | 0004, 0008, 0010, 0011 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-workspace-create/)) |
 | **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`), `yoby open` (`--here`, `--recreate`) y `yoby attach` con kitty o ghostty y zellij | 0003, 0004, 0012 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-open-local/)) |
-| **H2c · Motor con Docker directo** | Sale el CLI de devcontainer: cada workspace es un proyecto de `docker compose` (aunque su único servicio sea el contenedor de la experiencia), el ajuste de UID pasa al *entrypoint* de la imagen (sin imágenes derivadas `-uid`), se elimina el runtime de Node y se limpian las imágenes `vsc-…-uid` que dejó el CLI | 0013 (por escribir) | Siguiente |
-| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Pendiente |
+| **H2c · Motor con Docker Compose** | Sale el CLI de devcontainer: cada workspace es un proyecto de `docker compose` (aunque su único servicio sea el contenedor de la experiencia), el ajuste de UID pasa al *entrypoint* de la imagen (sin imágenes derivadas `-uid`), se elimina el runtime de Node y yoby avisa cuando un contenedor está desactualizado | 0003, 0004, 0013 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-02-motor-docker/)) |
+| **H3 · Experiencia y capas** | Imagen completa, capas de mise, validación del perfil, lockfiles, publicación en GHCR y `experience upgrade` con diff | 0005 | Siguiente |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
@@ -47,7 +47,7 @@ flowchart LR
 ### Notas para hitos concretos
 
 - **H3:** revisar si la sesión iniciada de los agentes dentro del contenedor (credenciales montadas desde `identities/<perfil>/`, ADR-0004) cae en H3 o en H5. Las lanes (L1) la necesitan para que un agente trabaje en una lane.
-- **H2c:** el ajuste de UID en el *entrypoint* tiene que probarse con un UID distinto de 1000 y dejar bien el dueño de `/workspace` y `/persistent` (el `usermod` del CLI de devcontainer no lo hacía). Revisar también la compatibilidad o detección de Docker rootless / Podman.
+- **H4:** revisar la compatibilidad con Docker rootless y Podman, o cómo detectarlos, que H2c no cubrió.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
 
@@ -59,13 +59,13 @@ flowchart LR
 
 Decidido en la exploración del 2026-11-30, y la base del ADR-0013. El ADR-0003 eligió el CLI de devcontainer en el target por el ajuste de UID, los hooks y el ciclo de vida. Con una imagen de experiencia propia, opinada y fija, que no tiene que adaptarse a todos los ambientes, ninguna de esas razones pesa ya, y el costo sí: Node y el CLI en cada target (ADR-0012), unos 50 MB en el primer `open` y una imagen derivada `-uid` por workspace que nadie borra.
 
-- **Cada workspace es un proyecto de `docker compose`** (`yoby-<ws>`), siempre, aunque su único servicio sea el contenedor de la experiencia: un solo ciclo de vida (`up`, `stop`, `down`), el estado de todo con `docker compose ps --format json`, una red común para los servicios de H7, y control de cada servicio por separado desde el tab de control.
+- **Cada workspace es un proyecto de `docker compose`** (`yoby-<UID>-<ws>`), siempre, aunque su único servicio sea el contenedor de la experiencia: un solo ciclo de vida (`up`, `stop`, `down`), el estado de todo con `docker compose ps --format json`, una red común para los servicios de H7, y control de cada servicio por separado desde el tab de control.
 - **El ajuste de UID va en el *entrypoint* de la imagen**, al arrancar, sin imágenes derivadas.
 - **Los hooks** los ejecuta yoby con `docker exec`.
 - **Un target solo necesita SSH, Docker con el plugin de compose y git.** Desaparece el runtime de Node, y con él el ADR-0012 entero.
 - **Las reglas de código no cambian:** yoby usa los binarios `docker` y `docker compose` con `os/exec`, nunca el SDK.
 
-Pregunta abierta: el ADR-0013 reemplaza solo la parte de motor del ADR-0003, y `AGENTS.md` hoy solo permite `Estado: Reemplazado por ADR-XXXX`. Hace falta una forma de marcar un reemplazo parcial (por ejemplo, `Estado: Aceptado, modificado por ADR-0013`), que sirve también para el ADR-0001 y las lanes.
+El reemplazo parcial de un ADR se marca con `Estado: Aceptado · Reemplazado en parte por ADR-XXXX` (`AGENTS.md` §2), como en los ADR-0003 y ADR-0004.
 
 ## Lanes: varios frentes de trabajo en un mismo workspace
 
@@ -91,7 +91,7 @@ Preguntas abiertas, para resolver al planificar L1 y L2:
 - Spike de zellij: si `zellij run --floating` funciona sobre una sesión detachada, y `start_suspended` en layouts generados.
 - Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks.
 - Dueño de los layouts: la experiencia, el perfil del usuario o ambos.
-- Cómo marca el ADR-0001 que el ADR-0014 amplía su alcance. Es la misma cuestión que el reemplazo parcial del ADR-0003 por el ADR-0013 (ver H2c).
+- Cómo marca el ADR-0001 que el ADR-0014 amplía su alcance. El reemplazo parcial ya tiene forma (`Reemplazado en parte por`, `AGENTS.md` §2); falta decidir si una ampliación usa la misma.
 
 ## La ventana del workspace: la terminal del host como superficie de yoby
 

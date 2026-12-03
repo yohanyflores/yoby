@@ -1,6 +1,6 @@
 # ADR-0012: Runtime del target
 
-- **Estado:** Aceptado
+- **Estado:** Reemplazado por [ADR-0013](./0013-motor-con-docker-compose.md)
 - **Fecha:** 2026-11-29
 
 ## Contexto

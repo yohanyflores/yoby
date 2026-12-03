@@ -1,6 +1,6 @@
 # ADR-0003: Arquitectura base y motor de ejecución
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0012](./0012-runtime-del-target.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0012](./0012-runtime-del-target.md) y [ADR-0013](./0013-motor-con-docker-compose.md)
 - **Fecha:** 2026-11-27
 
 ## Contexto

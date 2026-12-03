@@ -1,6 +1,6 @@
 # ADR-0013: Motor de ejecución con Docker Compose
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-11-30
 
 ## Contexto
@@ -27,7 +27,7 @@ Elegimos la **opción 4**. Reemplaza la parte de motor y las dependencias del ta
   - El contenedor arranca como root con el *entrypoint* de la imagen, que recibe el UID y el GID del usuario del target por las variables `YOBY_UID` y `YOBY_GID`. El entrypoint ajusta el usuario `yoby` a esos valores y le da la propiedad del home y de los padres de los puntos de montaje, sin tocar nunca un punto de montaje ni lo que hay dentro.
   - Al terminar el ajuste, el entrypoint crea `/run/yoby/ready`, y la configuración generada declara un *healthcheck* sobre esa marca. Un contenedor está listo cuando está en marcha y su *healthcheck* pasa. Yoby solo ejecuta procesos en un contenedor listo.
   - Los procesos del usuario los lanza yoby con `docker exec --user yoby`. Nunca se construye una imagen derivada.
-- **Dependencias del target:** SSH, Docker con el plugin de compose, y git. Yoby no instala ningún runtime en el target para levantar contenedores, y `user/runtime/` deja de usarse.
+- **Dependencias del target:** SSH, Docker con el plugin de compose, y git. El *healthcheck* usa `start_interval`, así que hacen falta Docker Engine 25 y compose v2.24.0 o posteriores. Yoby no instala ningún runtime en el target para levantar contenedores, y `user/runtime/` deja de usarse.
 - **Binarios del sistema:** yoby invoca `docker` y `docker compose` con `os/exec`, nunca el SDK (ADR-0002).
 
 ## Consecuencias
