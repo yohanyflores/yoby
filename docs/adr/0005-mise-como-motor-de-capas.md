@@ -1,6 +1,6 @@
 # ADR-0005: mise como motor de capas
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0014](./0014-aplicacion-de-las-capas-de-mise.md)
 - **Fecha:** 2026-11-27
 
 ## Contexto

@@ -591,3 +591,211 @@ func TestExecutorAttachStep(t *testing.T) {
 		t.Fatalf("esperaba *AttachError con código 3, obtuvo %T: %v", err, err)
 	}
 }
+
+// fakeDockerMise instala un `docker` falso para los pasos de mise: anota cada
+// invocación en <dir>/calls; `run` escribe .mise/mise.lock en la carpeta que
+// se monta en /lock, salvo con FAKE_RUN_FAIL=1; `exec` escribe FAKE_EXEC_OUT
+// en su salida de error y sale con FAKE_EXEC_EXIT.
+func fakeDockerMise(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_DIR/calls"
+if [ "$1" = exec ]; then
+  [ -n "$FAKE_EXEC_OUT" ] && printf '%s' "$FAKE_EXEC_OUT" >&2
+  exit "${FAKE_EXEC_EXIT:-0}"
+fi
+if [ "$1" = run ]; then
+  if [ "$FAKE_RUN_FAIL" = 1 ]; then echo "mise ERROR no se pudo resolver jq" >&2; exit 1; fi
+  while [ $# -gt 0 ]; do
+    if [ "$1" = -v ]; then src="${2%%:*}"; fi
+    shift
+  done
+  /bin/mkdir -p "$src/.mise" && printf '[[tools.jq]]\nversion = "1.7.1"\n' > "$src/.mise/mise.lock"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_DOCKER_DIR", dir)
+	return dir
+}
+
+func TestExecutorMiseLockStep(t *testing.T) {
+	dir := fakeDockerMise(t)
+	lockDir := filepath.Join(t.TempDir(), "yoby-lock-1")
+	var p plan.Plan
+	p.Add(
+		plan.MkdirStep{Path: filepath.Join(lockDir, ".mise"), Perm: 0o700},
+		plan.WriteFileStep{Path: filepath.Join(lockDir, ".mise", "config.toml"), Content: "[tools]\njq = \"1.7.1\"\n"},
+		plan.CheckpointStep{Label: "lock"},
+		plan.MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: lockDir, UID: 1000, GID: 1001},
+	)
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(lockDir, ".mise", "mise.lock"))
+	if err != nil || !strings.Contains(string(data), "[[tools.jq]]") {
+		t.Fatalf("se esperaba el mise.lock en la carpeta temporal: %q, %v", data, err)
+	}
+	want := "run --rm --pull never --entrypoint mise --user 1000:1001 -e HOME=/tmp -e MISE_TRUSTED_CONFIG_PATHS=/lock -v " +
+		lockDir + ":/lock -w /lock localhost/yoby/experience:dev lock"
+	if got := dockerCalls(t, dir); len(got) != 1 || got[0] != want {
+		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
+	}
+}
+
+func TestExecutorMiseLockFailureKeepsCheckpointedDir(t *testing.T) {
+	fakeDockerMise(t)
+	t.Setenv("FAKE_RUN_FAIL", "1")
+	lockDir := filepath.Join(t.TempDir(), "yoby-lock-1")
+	var p plan.Plan
+	p.Add(
+		plan.MkdirStep{Path: lockDir, Perm: 0o700},
+		plan.WriteFileStep{Path: filepath.Join(lockDir, "config.toml"), Content: "x"},
+		plan.CheckpointStep{Label: "lock"},
+		plan.MiseLockStep{Image: "img", Dir: lockDir, UID: 1, GID: 1},
+	)
+	err := NewExecutor().Apply(context.Background(), p)
+	var rbErr *RollbackError
+	if errors.As(err, &rbErr) {
+		t.Fatalf("con el punto de control no debe haber error de deshacer: %v", err)
+	}
+	var cmdErr *CommandError
+	if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Output, "no se pudo resolver jq") {
+		t.Fatalf("esperaba *CommandError con la salida, obtuvo %T: %v", err, err)
+	}
+}
+
+func TestExecutorExecStep(t *testing.T) {
+	dir := fakeDockerMise(t)
+	step := plan.ExecStep{Container: "c0ffee", User: "yoby", WorkDir: "/workspace", Args: []string{"mise", "dot", "apply", "--yes", "--force"}}
+	var p plan.Plan
+	p.Add(step)
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := dockerCalls(t, dir); len(got) != 1 || got[0] != "exec --user yoby -w /workspace c0ffee mise dot apply --yes --force" {
+		t.Fatalf("llamadas a docker: %q", got)
+	}
+
+	t.Setenv("FAKE_EXEC_EXIT", "1")
+	t.Setenv("FAKE_EXEC_OUT", "mise ERROR source not found: demo.toml\n")
+	err := NewExecutor().Apply(context.Background(), p)
+	var stepErr *StepError
+	var cmdErr *CommandError
+	if !errors.As(err, &stepErr) || !errors.As(err, &cmdErr) {
+		t.Fatalf("esperaba *StepError con *CommandError, obtuvo %T: %v", err, err)
+	}
+	if !strings.Contains(cmdErr.Output, "source not found") {
+		t.Errorf("la salida del comando debe viajar en el error: %+v", cmdErr)
+	}
+}
+
+func TestExecutorWriteBytesStep(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "hola")
+	data := []byte{0xff, 0xfe, 0x00, 'a', '\n'}
+
+	t.Run("archivo nuevo con su permiso", func(t *testing.T) {
+		var p plan.Plan
+		p.Add(plan.WriteBytesStep{Path: path, Data: data, Perm: 0o755})
+		if err := NewExecutor().Apply(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		assertFile(t, path, data, 0o755)
+	})
+
+	t.Run("sobrescribe y fija el permiso pedido", func(t *testing.T) {
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var p plan.Plan
+		p.Add(plan.WriteBytesStep{Path: path, Data: []byte("nuevo"), Perm: 0o644})
+		if err := NewExecutor().Apply(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		assertFile(t, path, []byte("nuevo"), 0o644)
+	})
+
+	t.Run("deshacer repone el contenido y el permiso", func(t *testing.T) {
+		var p plan.Plan
+		p.Add(
+			plan.WriteBytesStep{Path: path, Data: data, Perm: 0o755},
+			plan.WriteBytesStep{Path: filepath.Join(root, "otro"), Data: []byte("x"), Perm: 0o644},
+			plan.MkdirStep{Path: filepath.Join(path, "no-puede")},
+		)
+		if err := NewExecutor().Apply(context.Background(), p); err == nil {
+			t.Fatal("se esperaba un error")
+		}
+		assertFile(t, path, []byte("nuevo"), 0o644)
+		if _, err := os.Stat(filepath.Join(root, "otro")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("el archivo nuevo debía borrarse al deshacer: %v", err)
+		}
+	})
+
+	t.Run("no escribe sobre una carpeta", func(t *testing.T) {
+		sub := filepath.Join(root, "carpeta")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var p plan.Plan
+		p.Add(plan.WriteBytesStep{Path: sub, Data: data, Perm: 0o644})
+		if err := NewExecutor().Apply(context.Background(), p); err == nil {
+			t.Fatal("se esperaba un error al escribir sobre una carpeta")
+		}
+	})
+}
+
+// Un archivo borrado vuelve, con su contenido y su permiso, si el plan se
+// revierte (por ejemplo, si falla el commit que registra el borrado).
+func TestExecutorRemoveStepUndo(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "mise.lock")
+	blocker := filepath.Join(root, "archivo")
+	for _, f := range []string{path, blocker} {
+		if err := os.WriteFile(f, []byte("lock"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var p plan.Plan
+	p.Add(
+		plan.RemoveStep{Path: path},
+		plan.MkdirStep{Path: filepath.Join(blocker, "no-puede")},
+	)
+	if err := NewExecutor().Apply(context.Background(), p); err == nil {
+		t.Fatal("se esperaba un error")
+	}
+	assertFile(t, path, []byte("lock"), 0o640)
+
+	// Sin fallo, el archivo queda borrado.
+	var ok plan.Plan
+	ok.Add(plan.RemoveStep{Path: path})
+	if err := NewExecutor().Apply(context.Background(), ok); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("el archivo debía borrarse: %v", err)
+	}
+}
+
+func assertFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(data) {
+		t.Errorf("contenido de %s = %q, se esperaba %q", path, got, data)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != perm {
+		t.Errorf("permiso de %s = %o, se esperaba %o", path, info.Mode().Perm(), perm)
+	}
+}

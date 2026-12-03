@@ -11,7 +11,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/experience"
@@ -158,7 +160,10 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 			return "sha256:baseimage111", nil
 		},
 		dockerImageLabels: func(ctx context.Context, imageRef string) (map[string]string, error) {
-			return map[string]string{experience.ContractLabel: experience.ContractVersion}, nil
+			return map[string]string{
+				experience.ContractLabel: experience.ContractVersion,
+				experience.ToolsLabel:    "git,mise,zellij",
+			}, nil
 		},
 		// Sin contenedor antes de aplicar; uno nuevo y listo después.
 		dockerFindContainers: findSequence(nil, []local.ContainerInfo{projectContainer("cid-new", true, "healthy")}),
@@ -259,7 +264,9 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		if res.Container.ID != "cid-new-1234" || res.Container.State != "created" || res.Terminal != "kitty" {
 			t.Fatalf("OpenResult inesperado: %+v", res)
 		}
-		if len(targetApp.plans) != 1 || len(targetApp.plans[0].AlwaysSteps) != 0 {
+		// Tres planes del target: la copia del perfil, el de open y el de las
+		// capas de mise.
+		if len(targetApp.plans) != 3 || len(targetApp.plans[1].AlwaysSteps) != 0 {
 			t.Errorf("no debía iniciar ningún agente cuando todos los repos existen")
 		}
 	})
@@ -351,7 +358,7 @@ func TestOpenSecondCloneFailurePreservesFirstAndStructure(t *testing.T) {
 		t.Fatalf("reintento con aplicador de prueba falló: %v", err)
 	}
 	var clonedDirs []string
-	for _, s := range retryTarget.plans[0].Steps {
+	for _, s := range retryTarget.plans[1].Steps {
 		if gc, ok := s.(plan.GitCloneStep); ok {
 			clonedDirs = append(clonedDirs, filepath.Base(gc.Dir))
 		}
@@ -405,6 +412,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		_, cfgHash, err := workspace.RenderComposeJSON(workspace.ComposeConfigInput{
 			WorkspaceID:  wsID,
 			Project:      proj,
+			RootDir:      fx.rootDir,
 			WorkspaceDir: fx.wsDir,
 			AgentDir:     filepath.Join(fx.rootDir, "user", "identities", "cliente", "agent"),
 			ImageRef:     experience.DefaultImageRef,
@@ -443,8 +451,12 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt con imagen nueva falló: %v", err)
 		}
-		if len(res2.Warnings) != 1 || !strings.Contains(res2.Warnings[0], "--recreate") {
-			t.Errorf("esperaba aviso sugiriendo --recreate, obtuvo: %v", res2.Warnings)
+		// Avisa que está desactualizado y que las capas no se aplicaron
+		// (spec capas, "Contenedor con la imagen anterior").
+		if len(res2.Warnings) != 2 || !strings.Contains(res2.Warnings[0], "desactualizado") ||
+			!strings.Contains(res2.Warnings[1], "capas de mise no se aplicaron") ||
+			!strings.Contains(res2.Warnings[1], "yoby open api-fix --recreate") {
+			t.Errorf("esperaba los avisos de desactualizado y de las capas sugiriendo --recreate, obtuvo: %v", res2.Warnings)
 		}
 		if res2.Container.ID != "cid-existing" {
 			t.Errorf("debía usar el mismo contenedor, obtuvo %q", res2.Container.ID)
@@ -535,6 +547,9 @@ func TestOpenErrorMappings(t *testing.T) {
 				t.Fatal(err)
 			}
 			targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+				if !hasStep(p, plan.KindComposeUp) {
+					return nil // el plan de las capas
+				}
 				return &local.CleanupError{Failures: []local.RollbackFailure{{Path: "/tmp/ssh-cfg", Err: errors.New("EACCES")}}}
 			}}
 			hostApp := &openRecordingApplier{}
@@ -666,8 +681,13 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 	}
 
 	for name, labels := range map[string]map[string]string{
-		"imagen sin la versión del contrato":   {},
-		"imagen con otra versión del contrato": {experience.ContractLabel: "99"},
+		"imagen sin la versión del contrato":      {},
+		"imagen con otra versión del contrato":    {experience.ContractLabel: "99"},
+		"contrato 2 sin la lista de herramientas": {experience.ContractLabel: experience.ContractVersion},
+		"contrato 2 con la lista de herramientas incompleta": {
+			experience.ContractLabel: experience.ContractVersion,
+			experience.ToolsLabel:    "git,mise",
+		},
 	} {
 		t.Run(name+": experience.image_incompatible sin tocar contenedores", func(t *testing.T) {
 			fx := readyFixture(t)
@@ -705,7 +725,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt --here --recreate falló: %v", err)
 		}
-		up := targetApp.plans[0].Steps[len(targetApp.plans[0].Steps)-1].(plan.ComposeUpStep)
+		up := targetApp.plans[1].Steps[len(targetApp.plans[1].Steps)-1].(plan.ComposeUpStep)
 		if !up.Recreate || up.Project != testProject {
 			t.Errorf("ComposeUpStep = %+v, esperaba Recreate en %s", up, testProject)
 		}
@@ -1025,4 +1045,304 @@ func TestAcquireWorkspaceLockFallbackValidation(t *testing.T) {
 			t.Fatalf("directorio de respaldo inválido: err=%v info=%v", err, info)
 		}
 	})
+}
+
+func hasStep(p plan.Plan, kind plan.StepKind) bool {
+	for _, s := range p.Steps {
+		if s.Kind() == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// writeCatalog escribe archivos extra en el catálogo de la fixture.
+func writeCatalog(t *testing.T, fx openFixture, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(fx.catalogDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+const (
+	lockJQ = "[[tools.jq]]\nversion = \"1.7.1\"\n"
+	lockFD = "[[tools.fd]]\nversion = \"10.2.0\"\n"
+)
+
+// Comprobaciones de las capas de mise antes de modificar nada (spec capas,
+// "Perfil sin herramientas de la experiencia" y "Lockfile al día").
+func TestOpenMiseLayerChecks(t *testing.T) {
+	cases := []struct {
+		name     string
+		files    map[string]string
+		code     string
+		contains []string
+	}{
+		{
+			name: "perfil que redeclara zellij, sin su lockfile: profile.experience_tool",
+			files: map[string]string{
+				"profile/config.toml": "[tools]\n\"aqua:zellij-org/zellij\" = \"0.40.0\"\n",
+			},
+			code:     "profile.experience_tool",
+			contains: []string{"zellij", "profile/config.toml"},
+		},
+		{
+			name:     "proyecto sin lockfile",
+			files:    map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"},
+			code:     "mise.lock_missing",
+			contains: []string{"projects/api/mise.lock", "jq", "yoby project lock api"},
+		},
+		{
+			name: "herramienta agregada sin actualizar el lockfile",
+			files: map[string]string{
+				"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\nyq = \"4.44.3\"\n",
+				"projects/api/mise.lock": lockJQ,
+			},
+			code:     "mise.lock_missing",
+			contains: []string{"yq", "yoby project lock api"},
+		},
+		{
+			name:     "perfil sin lockfile",
+			files:    map[string]string{"profile/config.toml": "[tools]\nfd = \"10.2.0\"\n"},
+			code:     "mise.lock_missing",
+			contains: []string{"profile/mise.lock", "fd", "yoby profile lock"},
+		},
+		{
+			name: "proyecto y perfil sin lockfile: los dos en el mensaje",
+			files: map[string]string{
+				"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+				"profile/config.toml":    "[tools]\nfd = \"10.2.0\"\n",
+			},
+			code:     "mise.lock_missing",
+			contains: []string{"yoby project lock api", "yoby profile lock"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			writeCatalog(t, fx, c.files)
+			applier := &openRecordingApplier{}
+			deps := makeTestDeps(fx, applier, applier)
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr, ok := AsError(err)
+			if !ok || cmdErr.Code != c.code || cmdErr.Category != CategoryGeneral {
+				t.Fatalf("error = %#v, esperaba %s", err, c.code)
+			}
+			for _, want := range c.contains {
+				if !strings.Contains(cmdErr.Message, want) {
+					t.Errorf("el mensaje %q debe incluir %q", cmdErr.Message, want)
+				}
+			}
+			if len(applier.plans) != 0 {
+				t.Error("no debía aplicar ningún plan")
+			}
+			for _, dir := range []string{filepath.Join(fx.rootDir, "user"), filepath.Join(fx.wsDir, "mise")} {
+				if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("no debía crear %s", dir)
+				}
+			}
+		})
+	}
+}
+
+// Dos aperturas de workspaces distintos comparten user/profile/: mientras
+// otra tiene el candado del perfil (y puede tener a medias una escritura
+// atómica, con su temporal en la carpeta), open no observa ni modifica nada
+// ahí. Al soltarlo, observa lo que dejó la otra.
+func TestOpenProfileSyncWaitsForProfileLock(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{"profile/bashrc": "# perfil\n"})
+	deps0UID := makeTestDeps(fx, nil, nil).ownerUID
+	profileDir := filepath.Join(fx.rootDir, "user", "profile")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// La otra apertura: toma el candado y deja el temporal de su escritura.
+	lockPath, _ := workspaceLockPath("laptop", profileLockName, deps0UID)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(profileDir, ".yoby-atomic-123.tmp")
+	if err := os.WriteFile(tmp, []byte("# perfil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	applied := make(chan plan.Plan, 8)
+	targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		applied <- p
+		return nil
+	}}
+	deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		done <- err
+	}()
+
+	select {
+	case p := <-applied:
+		t.Fatalf("con el candado del perfil tomado por otra apertura no debía aplicar nada: %#v", p.Steps)
+	case err := <-done:
+		t.Fatalf("open terminó sin esperar el candado del perfil: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// La otra apertura termina su rename y suelta el candado.
+	if err := os.Rename(tmp, filepath.Join(profileDir, "bashrc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("openAt: %v", err)
+	}
+	profilePlan := <-applied
+	for _, st := range profilePlan.Steps {
+		switch st := st.(type) {
+		case plan.RemoveStep:
+			t.Errorf("no debía borrar nada de lo que dejó la otra apertura: %s", st.Path)
+		case plan.WriteBytesStep:
+			t.Errorf("bashrc ya estaba al día; no debía escribirse: %s", st.Path)
+		}
+	}
+}
+
+// Capas aplicadas con el contenedor listo, antes de conectar la terminal.
+func TestOpenAppliesMiseLayers(t *testing.T) {
+	t.Run("plan de las capas, aviso de perfil y proyecto y perfil sincronizado", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, map[string]string{
+			"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+			"projects/api/mise.lock": lockJQ,
+			"profile/config.toml":    "[tools]\njq = \"1.6\"\n",
+			"profile/mise.lock":      "[[tools.jq]]\nversion = \"1.6\"\n",
+			"profile/.gitkeep":       "",
+			"profile/nvim/init.lua":  "-- init\n",
+		})
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		var progress strings.Builder
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Progress: &progress}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if len(targetApp.plans) != 3 {
+			t.Fatalf("se esperaban la copia del perfil, el plan del target y el de las capas, hubo %d", len(targetApp.plans))
+		}
+		ready := workspace.Container{ID: "cid-new", ImageID: "sha256:baseimage111"}
+		wantLayers, _ := workspace.LayersPlan(ready, "sha256:baseimage111")
+		if !reflect.DeepEqual(targetApp.plans[2], wantLayers) {
+			t.Errorf("plan de las capas:\n got  %#v\n want %#v", targetApp.plans[2], wantLayers)
+		}
+		if len(hostApp.plans) != 1 {
+			t.Error("después de las capas se conecta la terminal")
+		}
+		if !strings.Contains(progress.String(), "Aplicando las capas de mise…") {
+			t.Errorf("progreso = %q", progress.String())
+		}
+		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "jq") || !strings.Contains(res.Warnings[0], "proyecto") {
+			t.Errorf("se esperaba el aviso de perfil y proyecto que nombra jq: %v", res.Warnings)
+		}
+
+		// El perfil del catálogo, sin .gitkeep, se copia a user/profile/ en
+		// un plan propio, antes del de open.
+		profileDir := filepath.Join(fx.rootDir, "user", "profile")
+		var written []string
+		for _, s := range targetApp.plans[0].Steps {
+			if w, ok := s.(plan.WriteBytesStep); ok && strings.HasPrefix(w.Path, profileDir+"/") {
+				written = append(written, strings.TrimPrefix(w.Path, profileDir+"/"))
+			}
+		}
+		if !reflect.DeepEqual(written, []string{"config.toml", "mise.lock", "nvim/init.lua"}) {
+			t.Errorf("archivos del perfil escritos: %v", written)
+		}
+	})
+
+	t.Run("contenedor con otra imagen: sin ejecutar mise, con el aviso", func(t *testing.T) {
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		old := projectContainer("cid-old", true, "healthy")
+		old.ImageID = "sha256:anterior"
+		deps.dockerFindContainers = findSequence([]local.ContainerInfo{old})
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		for _, p := range targetApp.plans {
+			if hasStep(p, plan.KindExec) {
+				t.Fatal("no debía ejecutar mise en un contenedor de otra imagen")
+			}
+		}
+		if len(hostApp.plans) != 1 {
+			t.Error("debía conectar la terminal igual")
+		}
+		found := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "capas de mise no se aplicaron") && strings.Contains(w, "yoby open api-fix --recreate") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("falta el aviso de las capas: %v", res.Warnings)
+		}
+	})
+
+	failures := []struct {
+		name, code string
+		index      int
+		contains   []string
+	}{
+		{"falla la instalación: mise.install_failed", "mise.install_failed", workspace.LayersInstallStep,
+			[]string{"jq@1.7.1 is not in the lockfile", "yoby project lock api", "yoby profile lock"}},
+		{"fallan los dotfiles: mise.apply_failed", "mise.apply_failed", workspace.LayersApplyStep,
+			[]string{"jq@1.7.1 is not in the lockfile"}},
+	}
+	for _, f := range failures {
+		t.Run(f.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+				if !hasStep(p, plan.KindExec) {
+					return nil
+				}
+				return &local.StepError{Index: f.index, Step: p.Steps[f.index], Err: &local.CommandError{
+					Op: "docker exec", ExitCode: 1,
+					Output: "mise ✗ jq@1.7.1\nmise ERROR jq@1.7.1 is not in the lockfile\n",
+				}}
+			}}
+			hostApp := &openRecordingApplier{}
+			deps := makeTestDeps(fx, targetApp, hostApp)
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr, ok := AsError(err)
+			if !ok || cmdErr.Code != f.code || cmdErr.Category != CategoryGeneral {
+				t.Fatalf("error = %#v, esperaba %s", err, f.code)
+			}
+			for _, want := range f.contains {
+				if !strings.Contains(cmdErr.Message, want) {
+					t.Errorf("el mensaje %q debe incluir %q", cmdErr.Message, want)
+				}
+			}
+			if len(hostApp.plans) != 0 {
+				t.Error("no debía conectar la terminal")
+			}
+		})
+	}
 }

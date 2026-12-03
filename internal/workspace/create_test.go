@@ -216,3 +216,29 @@ func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {
 		}
 	})
 }
+
+// user/mise/ y user/profile/ son parte de la estructura con 0700 (spec
+// workspaces, "Estructura del workspace").
+func TestPlanCreateUserDirs(t *testing.T) {
+	catDir, cat := loadTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	tgtID, _ := catalog.ParseID("laptop")
+	identID, _ := catalog.ParseID("cliente")
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
+	res, err := PlanCreate(CreatePlanInput{
+		CatalogDir:   catDir,
+		WorkspaceID:  wsID,
+		Project:      cat.Projects()[projID],
+		Target:       resolved,
+		IdentityID:   identID,
+		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+		SSHConfigDir: "/tmp/yoby-ssh-test",
+		HomeDir:      "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyUserDirs(t, res.Plan, resolved.RootDir)
+}

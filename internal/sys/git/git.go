@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -91,7 +93,7 @@ func CloneWithEnv(ctx context.Context, url, dir string, extraEnv map[string]stri
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("git clone: el directorio destino no puede estar vacío")
 	}
-	if _, err := runGitWithOpts(ctx, "", extraEnv, hasTerminal, "clone", "--", url, dir); err != nil {
+	if _, err := runGitWithOpts(ctx, "", extraEnv, hasTerminal, nil, "clone", "--", url, dir); err != nil {
 		msg := fmt.Sprintf("git clone %s: %v", RedactCredentials(url), err)
 		if extraEnv["GIT_SSH_COMMAND"] != "" && isSSHConnectionFailure(err.Error()) {
 			msg += " (nota: el clonado de yoby usa una configuración SSH aislada por perfil y no lee ~/.ssh/config)"
@@ -169,9 +171,15 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// CommitFiles agrega los archivos indicados y crea un commit local únicamente
-// con esos archivos (`git add -- ...` y `git commit --only -m ... -- ...`),
-// sin alterar otros cambios del usuario estén o no en el stage.
+// CommitFiles deja en el índice el estado de los archivos indicados (rutas
+// relativas a dir) y crea un commit local únicamente con ellos (`git commit
+// --only`), sin alterar otros cambios del usuario estén o no en el stage. Un
+// archivo que existe se agrega; uno que no existe se quita del índice, así su
+// borrado queda registrado si estaba en HEAD, y no falla si git no lo conocía.
+// Si después de eso los archivos no difieren de HEAD, no hay nada que
+// registrar y no se crea el commit. Si el commit falla (por ejemplo, un hook lo
+// rechaza), el índice de esos archivos vuelve a como estaba, incluida una
+// versión preparada distinta de la del árbol.
 // No ejecuta ni expone operaciones de push ni pull.
 func CommitFiles(ctx context.Context, dir string, files []string, message string) error {
 	if strings.TrimSpace(dir) == "" {
@@ -188,24 +196,77 @@ func CommitFiles(ctx context.Context, dir string, files []string, message string
 		return err
 	}
 
-	addArgs := append([]string{"add", "--"}, files...)
-	if _, err := runGit(ctx, dir, addArgs...); err != nil {
-		return fmt.Errorf("git add: %w", err)
+	// Las entradas previas del índice, con rutas desde la raíz del repositorio,
+	// que es como las lee `update-index --index-info`.
+	lsArgs := append([]string{"ls-files", "-s", "-z", "--full-name", "--"}, files...)
+	prevIndex, err := runGit(ctx, dir, lsArgs...)
+	if err != nil {
+		return fmt.Errorf("git ls-files: %w", err)
+	}
+
+	var present, missing []string
+	for _, f := range files {
+		if _, statErr := os.Lstat(filepath.Join(dir, f)); errors.Is(statErr, fs.ErrNotExist) {
+			missing = append(missing, f)
+		} else {
+			present = append(present, f)
+		}
+	}
+	// Sin cancelación desde aquí: cortar a mitad dejaría el índice cambiado.
+	stageCtx := context.WithoutCancel(ctx)
+	restore := func() error { return restoreIndex(stageCtx, dir, files, prevIndex) }
+	if len(present) > 0 {
+		if _, err := runGit(stageCtx, dir, append([]string{"add", "--"}, present...)...); err != nil {
+			_ = restore()
+			return fmt.Errorf("git add: %w", err)
+		}
+	}
+	if len(missing) > 0 {
+		rmArgs := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, missing...)
+		if _, err := runGit(stageCtx, dir, rmArgs...); err != nil {
+			_ = restore()
+			return fmt.Errorf("git rm --cached: %w", err)
+		}
+	}
+
+	// Sin HEAD, `diff --cached` compara con el árbol vacío.
+	diffArgs := append([]string{"diff", "--cached", "--name-only", "--"}, files...)
+	changed, err := runGit(stageCtx, dir, diffArgs...)
+	if err != nil {
+		_ = restore()
+		return fmt.Errorf("git diff --cached: %w", err)
+	}
+	if strings.TrimSpace(changed) == "" {
+		return nil
 	}
 
 	commitArgs := append([]string{"commit", "--only", "-m", message, "--"}, files...)
-	if _, err := runGit(ctx, dir, commitArgs...); err != nil {
-		// Revertir el stage de los archivos agregados sin cancelación para no dejar basura en el índice.
-		resetCtx := context.WithoutCancel(ctx)
-		resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, files...)
-		if _, resetErr := runGit(resetCtx, dir, resetArgs...); resetErr != nil {
-			rmArgs := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, files...)
-			_, _ = runGit(resetCtx, dir, rmArgs...)
-		}
+	if _, err := runGit(stageCtx, dir, commitArgs...); err != nil {
+		commitErr := fmt.Errorf("git commit: %w", err)
 		if isIdentityError(err) {
-			return ErrMissingIdentity
+			commitErr = ErrMissingIdentity
 		}
-		return fmt.Errorf("git commit: %w", err)
+		if restoreErr := restore(); restoreErr != nil {
+			return fmt.Errorf("%w (y no se pudo restaurar el índice: %v)", commitErr, restoreErr)
+		}
+		return commitErr
+	}
+	return nil
+}
+
+// restoreIndex devuelve el índice de files a las entradas que dio
+// `git ls-files -s -z --full-name` antes de prepararlos: primero los quita y
+// después vuelve a cargar las que había.
+func restoreIndex(ctx context.Context, dir string, files []string, prevIndex string) error {
+	rmArgs := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, files...)
+	if _, err := runGit(ctx, dir, rmArgs...); err != nil {
+		return fmt.Errorf("git rm --cached: %w", err)
+	}
+	if prevIndex == "" {
+		return nil
+	}
+	if _, err := runGitWithOpts(ctx, dir, nil, false, []byte(prevIndex), "update-index", "-z", "--index-info"); err != nil {
+		return fmt.Errorf("git update-index --index-info: %w", err)
 	}
 	return nil
 }
@@ -252,10 +313,12 @@ func isSSHConnectionFailure(msg string) bool {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGitWithOpts(ctx, dir, nil, false, args...)
+	return runGitWithOpts(ctx, dir, nil, false, nil, args...)
 }
 
-func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string, hasTerminal bool, args ...string) (string, error) {
+// runGitWithOpts ejecuta git. Sin terminal, stdin (si no es nil) es su entrada
+// estándar; con terminal, la entrada es la del proceso.
+func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string, hasTerminal bool, stdin []byte, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -268,6 +331,9 @@ func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string,
 		overrides["GIT_TERMINAL_PROMPT"] = "0"
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		cmd.Stdin = nil
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
 		cmd.Cancel = func() error {
 			if cmd.Process == nil {
 				return nil

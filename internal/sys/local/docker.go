@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/docker"
@@ -17,6 +18,14 @@ var (
 
 type ContainerInfo = docker.ContainerInfo
 type AttachError = docker.AttachError
+
+// CommandError es el error de un comando no interactivo de Docker (ExecStep o
+// MiseLockStep) que terminó con un código distinto de 0; lleva su salida.
+type CommandError = docker.CommandError
+
+// MiseLockMount es la carpeta del contenedor efímero de `mise lock` donde se
+// monta la carpeta temporal del host (ADR-0014).
+const MiseLockMount = "/lock"
 
 // DockerCheckAvailable verifica que docker esté en el PATH y que el daemon responda.
 func DockerCheckAvailable(ctx context.Context) error {
@@ -61,4 +70,36 @@ func runAttachStep(s plan.AttachStep) error {
 		WorkDir:   s.WorkDir,
 		Command:   []string{"zellij", "attach", "--create", s.SessionName},
 	})
+}
+
+// runExecStep ejecuta un comando no interactivo en el contenedor con `docker exec`.
+func runExecStep(ctx context.Context, s plan.ExecStep) error {
+	_, err := docker.Exec(ctx, docker.RunOptions{
+		Container: s.Container,
+		User:      s.User,
+		WorkDir:   s.WorkDir,
+		Env:       s.Env,
+		Args:      s.Args,
+	})
+	return err
+}
+
+// runMiseLockStep ejecuta `mise lock` en un contenedor efímero de la imagen de
+// experiencia, sin su entrypoint, con el UID y el GID del usuario y HOME=/tmp,
+// sobre la carpeta temporal montada en /lock (ADR-0014).
+func runMiseLockStep(ctx context.Context, s plan.MiseLockStep) error {
+	_, err := docker.RunEphemeral(ctx, docker.EphemeralOptions{
+		Image:      s.Image,
+		Entrypoint: "mise",
+		User:       fmt.Sprintf("%d:%d", s.UID, s.GID),
+		WorkDir:    MiseLockMount,
+		Env: map[string]string{
+			"HOME":                      "/tmp",
+			"MISE_TRUSTED_CONFIG_PATHS": MiseLockMount,
+		},
+		PassEnv: s.PassEnv,
+		Mounts:  []docker.Mount{{Source: s.Dir, Target: MiseLockMount}},
+		Args:    []string{"lock"},
+	})
+	return err
 }

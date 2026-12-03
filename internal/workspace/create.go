@@ -129,11 +129,10 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	var p plan.Plan
 
-	// 1. Raíz de yoby y carpeta del agente del perfil con permisos 700.
-	p.Add(
-		plan.MkdirStep{Path: rootDir, Perm: 0o700},
-		plan.MkdirStep{Path: agentDir, Perm: 0o700},
-	)
+	// 1. Raíz de yoby, carpeta del agente del perfil, user/mise/ y
+	// user/profile/, con permisos 700.
+	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
+	addUserDirs(&p, rootDir, agentDir)
 
 	// 2. Agente del perfil y configuración SSH aislada si hay repositorios que clonar.
 	repos := in.Project.Repositories()

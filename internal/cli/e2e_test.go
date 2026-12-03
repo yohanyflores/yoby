@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/rogpeppe/go-internal/testscript"
+
+	"github.com/yohanyflores/yoby/internal/experience"
 )
 
 func TestE2E(t *testing.T) {
@@ -118,30 +120,44 @@ func cmdFakeTerm(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
-// cmdFakeDocker pone en el PATH aislado un `docker` falso cuyo daemon responde
-// (`docker info`) pero sin el plugin de compose, como un Docker instalado sin
-// `docker-compose-plugin`. Anota cada invocación en $WORK/docker.log.
+// cmdFakeDocker pone en el PATH aislado un `docker` falso que anota cada
+// invocación en $WORK/docker.log. Modos:
+//   - sin-compose: el daemon responde (`docker info`) pero no hay plugin de
+//     compose, como un Docker instalado sin `docker-compose-plugin`.
+//   - imagen: el daemon y compose responden, y la imagen de experiencia existe
+//     con el contrato y las herramientas que espera yoby; `docker run` (el
+//     `mise lock` efímero) falla con un diagnóstico de mise.
 func cmdFakeDocker(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("fakedocker no admite negación (!)")
 	}
-	if len(args) != 1 || args[0] != "sin-compose" {
-		ts.Fatalf("uso: fakedocker sin-compose")
+	if len(args) != 1 || (args[0] != "sin-compose" && args[0] != "imagen") {
+		ts.Fatalf("uso: fakedocker <sin-compose|imagen>")
 	}
 	binDir := ts.Getenv("YOBY_ISOLATED_BIN")
 	if binDir == "" {
 		ts.Fatalf("YOBY_ISOLATED_BIN no está definido")
 	}
 	logFile := filepath.Join(ts.Getenv("WORK"), "docker.log")
+	cases := `compose) echo "docker: unknown command: docker compose" >&2; exit 1 ;;`
+	if args[0] == "imagen" {
+		labels := fmt.Sprintf(`[{"Config":{"Labels":{"%s":"%s","%s":"git,mise,zellij"}}}]`,
+			experience.ContractLabel, experience.ContractVersion, experience.ToolsLabel)
+		cases = fmt.Sprintf(`compose) echo "Docker Compose version v5.0.0"; exit 0 ;;
+image)
+  if [ "$3" = --format ]; then echo sha256:fakeimage; else echo '%s'; fi
+  exit 0 ;;
+run) echo "mise ERROR no se pudo resolver jq@9.9.9 en GitHub" >&2; exit 1 ;;`, labels)
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 case "$1" in
 info) echo 29.10.0; exit 0 ;;
-compose) echo "docker: unknown command: docker compose" >&2; exit 1 ;;
+%s
 esac
 echo "fakedocker: comando inesperado: $*" >&2
 exit 1
-`, logFile)
+`, logFile, cases)
 	dst := filepath.Join(binDir, "docker")
 	if err := os.WriteFile(dst, []byte(script), 0o755); err != nil {
 		ts.Fatalf("escribir %s: %v", dst, err)

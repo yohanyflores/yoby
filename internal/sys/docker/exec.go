@@ -1,0 +1,195 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// CommandError indica que un comando no interactivo de Docker (`docker exec` o
+// `docker run`) terminó con un código distinto de 0. Output tiene la salida
+// estándar y la de error intercaladas, para el diagnóstico.
+type CommandError struct {
+	Op       string
+	ExitCode int
+	Output   string
+	Err      error
+}
+
+func (e *CommandError) Error() string {
+	msg := fmt.Sprintf("%s terminó con código %d", e.Op, e.ExitCode)
+	if tail := e.Tail(1); tail != "" {
+		msg += ": " + tail
+	}
+	return msg
+}
+
+func (e *CommandError) Unwrap() error { return e.Err }
+
+// Tail devuelve las últimas n líneas no vacías de la salida, separadas por saltos de línea.
+func (e *CommandError) Tail(n int) string {
+	var lines []string
+	for _, l := range strings.Split(strings.ReplaceAll(e.Output, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, strings.TrimRight(l, " \t\r"))
+		}
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// RunOptions agrupa los parámetros de un comando no interactivo en un contenedor en marcha.
+type RunOptions struct {
+	Container string
+	User      string
+	WorkDir   string
+	Env       map[string]string
+	Args      []string
+}
+
+// ExecRunArgs construye los argumentos de
+// `docker exec --user <u> [-w <dir>] [-e K=V…] <contenedor> <args…>`, sin -i ni -t.
+func ExecRunArgs(opts RunOptions) []string {
+	args := []string{"exec", "--user", opts.User}
+	if opts.WorkDir != "" {
+		args = append(args, "-w", opts.WorkDir)
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts.Env)) {
+		args = append(args, "-e", k+"="+opts.Env[k])
+	}
+	args = append(args, opts.Container)
+	return append(args, opts.Args...)
+}
+
+// Exec ejecuta un comando no interactivo en un contenedor en marcha y captura
+// su salida. Si el comando termina con un código distinto de 0 devuelve
+// *CommandError con la salida; si Docker no responde, un error que envuelve
+// ErrUnavailable. Ante un fallo que no tiene la forma de un error del daemon,
+// le pregunta al daemon (probeDaemon): si no responde, el error envuelve
+// ErrUnavailable y también el *CommandError.
+func Exec(ctx context.Context, opts RunOptions) (string, error) {
+	return runCaptured(ctx, "docker exec", ExecRunArgs(opts))
+}
+
+// Mount es un bind mount de una carpeta del host en un contenedor efímero.
+type Mount struct {
+	Source string
+	Target string
+}
+
+// EphemeralOptions agrupa los parámetros de un contenedor efímero
+// (`docker run --rm`). PassEnv son nombres de variables que se pasan desde el
+// entorno del proceso por nombre (`-e NOMBRE`), sin escribir su valor en los
+// argumentos; las que no están definidas se omiten.
+type EphemeralOptions struct {
+	Image      string
+	Entrypoint string
+	User       string
+	WorkDir    string
+	Env        map[string]string
+	PassEnv    []string
+	Mounts     []Mount
+	Args       []string
+}
+
+// RunEphemeralArgs construye los argumentos de `docker run --rm --pull never …`
+// para lookupEnv como fuente de las variables de PassEnv.
+func RunEphemeralArgs(opts EphemeralOptions, lookupEnv func(string) (string, bool)) []string {
+	args := []string{"run", "--rm", "--pull", "never"}
+	if opts.Entrypoint != "" {
+		args = append(args, "--entrypoint", opts.Entrypoint)
+	}
+	if opts.User != "" {
+		args = append(args, "--user", opts.User)
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts.Env)) {
+		args = append(args, "-e", k+"="+opts.Env[k])
+	}
+	for _, name := range opts.PassEnv {
+		if _, ok := lookupEnv(name); ok {
+			args = append(args, "-e", name)
+		}
+	}
+	for _, m := range opts.Mounts {
+		args = append(args, "-v", m.Source+":"+m.Target)
+	}
+	if opts.WorkDir != "" {
+		args = append(args, "-w", opts.WorkDir)
+	}
+	args = append(args, opts.Image)
+	return append(args, opts.Args...)
+}
+
+// RunEphemeral ejecuta un contenedor efímero que se borra al terminar, nunca
+// descarga la imagen y captura su salida. Los errores son como los de Exec.
+func RunEphemeral(ctx context.Context, opts EphemeralOptions) (string, error) {
+	return runCaptured(ctx, "docker run", RunEphemeralArgs(opts, os.LookupEnv))
+}
+
+func runCaptured(ctx context.Context, op string, args []string) (string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
+	}
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	combined := &lockedBuffer{}
+	var stderr bytes.Buffer
+	cmd.Stdout = combined
+	cmd.Stderr = io.MultiWriter(combined, &stderr)
+	err := cmd.Run()
+	out := combined.String()
+	if err == nil {
+		return out, nil
+	}
+	if ctx.Err() != nil {
+		return out, fmt.Errorf("%s: %w", op, ctx.Err())
+	}
+	if looksLikeDaemonError(stderr.String()) {
+		return out, fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr.String()))
+	}
+	var failure error = fmt.Errorf("%s: %w", op, err)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		failure = &CommandError{Op: op, ExitCode: exitErr.ExitCode(), Output: out, Err: err}
+	}
+	// El código de salida no distingue un fallo del comando de un cliente
+	// que perdió la conexión a mitad (un EOF no tiene la forma de un error del
+	// daemon): se le pregunta al daemon, con un plazo propio, como en
+	// ComposeUp.
+	if probeErr := probeDaemon(ctx); probeErr != nil {
+		if errors.Is(probeErr, ErrUnavailable) {
+			return out, fmt.Errorf("%w\n%w", probeErr, failure)
+		}
+		return out, fmt.Errorf("%s: %w", op, probeErr)
+	}
+	return out, failure
+}
+
+// lockedBuffer junta la salida estándar y la de error, que os/exec copia desde
+// dos goroutines. Sin ReadFrom: io.Copy usaría el de bytes.Buffer, que trunca
+// lo que la otra goroutine escribe mientras tanto.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

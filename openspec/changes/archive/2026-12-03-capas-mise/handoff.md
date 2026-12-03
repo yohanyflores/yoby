@@ -1,19 +1,78 @@
 # Handoff: capas-mise
 
 ## Estado
-- **Tarea:** planificación lista. Tres rondas de revisión (la última de agy); los hallazgos de la ronda 3 están resueltos (ver "Respuesta del planificador a la ronda 3" al final), y `openspec validate capas-mise --strict` pasa. Sin commitear en `main`. No empezó la implementación.
-- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-03.
+- **Tarea:** cambio archivado el 2026-12-03 como `2026-12-03-capas-mise`, con las specs sincronizadas (`capas` nueva; `catalogo`, `experiencia` y `workspaces` actualizadas). ADR-0014 `Aceptado`; ADR-0005 y ADR-0007 `Aceptado · Reemplazado en parte por ADR-0014`; ROADMAP con H3a archivado y H3b siguiente. Revisión independiente de Codex aprobada. En `main`, sin commitear.
+- **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-03.
+- **Verificación del implementador (2026-12-03, después de corregir el índice):** `gofmt -l` vacío (rastreados y sin rastrear), `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...` y `YOBY_INTEGRATION=1 go test -count=1 ./...` en verde; `openspec validate capas-mise --strict` válido; sin restos en Docker.
+- **Tests:** `go test ./...` necesita correr **fuera del sandbox** de Claude Code (los sockets Unix de `ssh-agent` y Docker dan `Operation not permitted` dentro). Para `go test -overlay`, las rutas van bajo `/home/yohany/...` (la de `go env GOMOD`), no bajo `/mnt/SSD-Linux/...`: con la otra, el overlay se ignora sin aviso.
+- `localhost/yoby/experience:dev` ya está reconstruida con el contrato `2`.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5.
 - **Implementador:** claude-code/opus-5.5 (asignado por el usuario el 2026-12-02).
-- **Revisor:** Codex o agy, a elección del usuario en cada ronda (asignado el 2026-12-02). Revisa la planificación antes de implementar y el código al terminar.
+- **Revisor:** Codex, asignado por el usuario para esta revisión del código el 2026-12-03. Las revisiones de planificación se identifican en sus secciones.
 
 ## Próximo paso
-El usuario commitea la planificación (`openspec/changes/capas-mise/` y `docs/adr/0014-aplicacion-de-las-capas-de-mise.md`). Después, el implementador empieza por la tarea 1.1.
+Ninguno en este cambio: el usuario revisa y commitea en `main`. El siguiente hito es H3b.
+
+## Revisión del código
+
+- **Revisor y fecha:** Codex, 2026-12-03.
+- **Veredicto:** cambios requeridos (dos P2 y dos P3, sin P1).
+- **Verificación:** `gofmt -l $(git ls-files '*.go')` y el mismo control de los Go sin rastrear, sin salida. `go vet ./...` pasó con una caché temporal porque la habitual era de solo lectura dentro del sandbox. `go test ./...` pasó fuera del sandbox y ejecutó `internal/archtest`. Solo se ejecutó la suite predeterminada en esta ronda, sin kitty ni ghostty reales. En producción, los planes son datos, `internal/commands` aplica los planes y las importaciones de `os/exec` quedan en `internal/sys/*`.
+- **[P2] Dos aperturas pueden interferir al copiar el perfil compartido.** El candado de `open` distingue workspaces y se toma después de observar `user/profile/`. Si una apertura enumera el archivo temporal de otra, puede fallar al leerlo cuando ya se renombró, o planificar su borrado y quitarlo antes del `rename` de la primera. El `flock` de mise solo cubre la instalación posterior. Falta una prueba con el intercalado forzado durante la sincronización inicial. `internal/commands/open.go:222`, `internal/commands/open.go:315`, `internal/workspace/mise.go:209`, `internal/workspace/mise.go:261`, `internal/sys/local/executor.go:538`.
+- **[P2] El borrado de un lockfile queda a medias si falla el commit.** Si el commit falla, por ejemplo por un hook, se devuelve `catalog.write_failed` con el archivo ya borrado. Al reintentar, el comando ve que el archivo no existe y devuelve `unchanged`. Confirmado con `yoby profile lock --json` en un catálogo temporal con el lockfile agregado al índice y un fallo de Git al intentar registrar el borrado. Falta cubrir el caso de un archivo ya commiteado con un hook que rechaza el borrado y un reintento posterior. `internal/catalog/lock.go:94`, `internal/sys/local/executor.go:406`, `internal/sys/git/git.go:207`, `internal/commands/lock_test.go:335`.
+- **[P3] Un fallo ambiguo de Docker puede aparecer como fallo de mise.** `runCaptured` reconoce los mensajes directos de desconexión, pero clasifica un EOF o un cierre inesperado de la conexión como error del comando en el contenedor. `open` y `lock` lo traducen a `mise.*_failed` aunque el daemon haya caído después de la comprobación inicial. Falta la consulta acotada a `docker info` prevista en AGENTS.md §4 y una prueba del diagnóstico ambiguo. `internal/sys/docker/exec.go:154`, `internal/sys/docker/docker.go:68`, `internal/commands/open.go:606`, `internal/commands/lock.go:182`.
+- **[P3] La comprobación de compatibilidad admite una lista de herramientas ausente o incompleta.** Una imagen con contrato `2` y sin la etiqueta `dev.yoby.experience.tools` se considera compatible. La lista vacía permite que el perfil declare incluso `zellij`. El test de la imagen distribuida comprueba la etiqueta, pero falta cubrir el contrato incompleto en la comprobación de `open`. `internal/commands/open.go:660`, `internal/commands/open.go:564`, `internal/experience/experience.go:44`.
+
+## Respuesta del implementador a la revisión del código
+
+claude-code/opus-5.5:implementador, 2026-12-03. Los cuatro hallazgos eran reales; todos corregidos, cada uno con un test que falla sin la corrección:
+- **[P2] Perfil compartido:** la copia del perfil sale del plan de `open` a uno propio (`workspace.PlanProfileSync`). `commands.syncProfile` toma un candado del target que espera (`<locks>/<target>-_perfil.lock`, `flock` sin `LOCK_NB` y reintento ante `EINTR`), observa `user/profile/`, aplica y lo suelta; el `CheckpointStep` "perfil" ya no hace falta. `ObserveForOpen` ya no observa el perfil. Test `TestOpenProfileSyncWaitsForProfileLock` en `internal/commands/open_test.go` (sin el candado, planifica borrar el temporal de la otra apertura) y `TestPlanProfileSync` en `internal/workspace/mise_test.go`.
+- **[P2] Borrado del lockfile con el commit fallido:** `RemoveStep` de un archivo regular registra su deshacer (contenido y permiso), así el archivo vuelve si falla el commit. Además `git.IsTracked` mira `HEAD` (`ls-tree`), no el índice: un lockfile solo en el índice se borra sin commit, porque no hay borrado que registrar. Tests en `internal/commands/lock_test.go` (hook que rechaza el commit y reintento; lockfile solo en el índice), `TestExecutorRemoveStepUndo` en `internal/sys/local/executor_test.go` y `TestIsTracked` ampliado.
+- **[P3] Fallo ambiguo de Docker:** `runCaptured` (`Exec` y `RunEphemeral`) pregunta al daemon con `probeDaemon` ante un fallo que no tiene la forma de un error del daemon, como `ComposeUp`; si no responde, el error envuelve `ErrUnavailable` y el `*CommandError`. Test `TestCapturedAmbiguousFailureProbesDaemon` (con `unexpected EOF`: `error during connect … EOF` ya se reconocía).
+- **[P3] Contrato incompleto:** `checkExperienceImage` exige que la etiqueta de herramientas incluya `experience.RequiredTools`; si no, `experience.image_incompatible`. Casos nuevos en `TestOpenComposeEngineChecks`.
+- `design.md` y el diagrama de `open` en `docs/ARCHITECTURE.md` describen el candado del perfil.
+
+## Resultado de la segunda revisión del código
+
+- **Revisor y fecha:** Codex, 2026-12-03. **Veredicto:** cambios requeridos por un P2.
+- **Verificación:** `go test -count=1 ./...` pasó fuera del sandbox y las pruebas específicas pasaron cinco veces con el código actual. Desactivé cada corrección por separado con `go test -overlay` y comprobé que su prueba fallaba por el comportamiento esperado. Las variantes y las comprobaciones adicionales se ejecutaron desde `/tmp`. Esta ronda usó la suite predeterminada.
+- **[P2] Perfil compartido, resuelto.** `TestOpenProfileSyncWaitsForProfileLock` falla al omitir el candado porque el plan intenta borrar el temporal de la otra apertura. También falla si se toma el candado después de observar el destino, pues el plan usa la observación anterior al `rename`. `internal/commands/open_test.go:1158`.
+- **[P2] Borrado del lockfile, pendiente en el índice.** Con un lockfile commiteado y el índice limpio, el fallo del hook restaura el archivo y el reintento registra su borrado. Al desactivar el deshacer fallan el subcaso del hook de `TestLockWithoutTools` y `TestExecutorRemoveStepUndo` porque el archivo desaparece. Al volver a consultar el índice con `ls-files` fallan `TestIsTracked` y el subcaso del lockfile solo en el índice, que vuelve a intentar un commit imposible.
+  - En ese último caso, el código actual devuelve `removed` y deja `AD projects/api/mise.lock`. El reintento devuelve `unchanged` y `git diff --cached --name-status` sigue mostrando el alta. Un commit posterior de lo preparado puede incluir el lockfile que se dio por borrado. El test actual comprueba `HEAD` y el disco. La comprobación adicional del índice reproduce el fallo. `internal/catalog/lock.go:94`, `internal/commands/lock_test.go:386`.
+  - Si un lockfile commiteado ya tenía una versión distinta preparada y el hook rechaza su borrado, el archivo se restaura en disco y `git reset … HEAD` sustituye por la versión de `HEAD` la que estaba preparada. El fallo quedó reproducido con el subcaso del hook ampliado para comparar el contenido del índice antes y después. `internal/sys/git/git.go:214`, `internal/commands/lock_test.go:350`.
+- **[P3] Diagnóstico ambiguo de Docker, resuelto.** Sin `probeDaemon`, los dos casos de daemon caído de `TestCapturedAmbiguousFailureProbesDaemon` devuelven solo el error `unexpected EOF`. Con el sondeo, `exec` y `run` conservan el diagnóstico y permiten a los comandos reconocer `docker.unavailable`. `internal/sys/docker/docker_test.go:820`.
+- **[P3] Contrato incompleto, resuelto.** Sin comprobar `RequiredTools`, los dos subcasos nuevos de `TestOpenComposeEngineChecks` llegan a consultar los contenedores. Con la comprobación, ambas imágenes se rechazan con `experience.image_incompatible` antes de esa consulta. `internal/commands/open_test.go:686`.
+
+## Respuesta del implementador a la segunda revisión
+
+claude-code/opus-5.5:implementador, 2026-12-03. Los dos fallos del índice eran reales (el segundo venía de `git.CommitFiles`, anterior a este cambio). Corregido en `git.CommitFiles`, que usan todos los commits del catálogo:
+- Guarda las entradas del índice de los archivos (`ls-files -s -z --full-name`) antes de prepararlos. Si el commit falla, las restaura (`rm --cached` y `update-index -z --index-info`) en lugar de `reset HEAD`, así se conserva una versión preparada distinta de `HEAD`.
+- Prepara con `add` lo que existe y con `rm --cached --ignore-unmatch` lo que no existe. Si después no queda diferencia con `HEAD`, no hace commit. Un lockfile que solo estaba preparado sale del índice sin commit, y el reintento da `unchanged`.
+- Con eso sobran `git.IsTracked` y el parámetro `lockTracked` de `PlanMiseLockStore`: el borrado siempre es `RemoveStep` + `GitCommitStep`.
+- Tests:
+  - `TestCommitFilesIndex` en `internal/sys/git/git_test.go`, que reemplaza a `TestIsTracked`.
+  - En `TestLockWithoutTools`, el subcaso del hook ahora tiene una versión distinta preparada y compara `ls-files -s` y el estado antes y después. El subcaso del lockfile solo en el índice comprueba el estado limpio y que el reintento da `unchanged`.
+  - Con `-overlay`, volver a `reset HEAD` hace fallar los dos subcasos del hook. Quitar el «sin diferencias, sin commit» hace fallar el del índice y los de `TestCommitFilesIndex`.
+
+## Verificación del revisor tras la segunda revisión
+
+- **Veredicto:** aprobado. Repetí los dos casos con `yoby profile lock --json` en catálogos temporales, con el código actual y el anterior a la corrección.
+- **Solo preparado:** el lockfile sale del disco y del índice, `HEAD` sigue igual y el reintento devuelve `unchanged`. Con la versión anterior quedaba `AD profile/mise.lock` y el alta seguía preparada después del reintento.
+- **Hook con una versión distinta preparada:** el rechazo devuelve `catalog.write_failed`, restaura el archivo y conserva la entrada exacta del índice y `HEAD`. Al retirar el hook, el reintento registra el borrado en un commit. Con la versión anterior el índice perdía la versión preparada y volvía a la de `HEAD`.
+- **Pruebas de regresión:** `TestLockWithoutTools` y `TestCommitFilesIndex` pasaron cinco veces con el código actual. `go test -overlay` con el código anterior reprodujo ambos fallos en `TestLockWithoutTools`. Al reintroducir por separado `reset HEAD` u omitir la comprobación del diff preparado, también fallaron los subcasos correspondientes de `TestCommitFilesIndex`. Los overlays usaron la raíz `/home/yohany/...` de `go env GOMOD`.
+- **Suite predeterminada:** `go test -count=1 ./...` pasó fuera del sandbox, después de que el sandbox impidiera a `ssh-agent` crear sockets Unix. La revisión modificó únicamente este handoff.
+
+## Verificación en vivo (tarea 8.3, confirmada por el usuario el 2026-12-03)
+Con `<p>` un proyecto y `<ws>` un workspace suyo que ya tenga contenedor de antes de H3a:
+1. En el catálogo, `projects/<p>/mise.toml` con `[tools] jq = "1.7.1"`, una variable en `[env]` y una tarea en `[tasks]`; y `profile/config.toml` con `[tools] jq = "1.6"`, una variable en `[env]` y un dotfile (por ejemplo `[dotfiles."~/.config/demo/demo.toml"]` con `source = "demo/demo.toml"`, y ese archivo en `profile/demo/`).
+2. `yoby project lock <p>` y `yoby profile lock`: crean los `mise.lock` con un commit cada uno.
+3. **Antes de recrear:** `yoby open <ws>` sobre el contenedor viejo. Esperado: termina bien, con el aviso de desactualizado y el de "las capas de mise no se aplicaron…", que sugiere `yoby open <ws> --recreate`.
+4. `yoby open <ws> --recreate`. Esperado: el aviso de que el perfil y el proyecto declaran `jq`. En la ventana de kitty, en el repositorio: `jq --version` da `jq-1.7.1`, las dos variables están, el dotfile está en `~` y `mise run <tarea>` funciona.
 
 ## Hallazgos
-Spike del 2026-12-02 con mise 2026.12.1 sobre `localhost/yoby/experience:dev` (base de las decisiones del ADR-0014; se promueven a AGENTS.md §4 en la tarea 8.2):
+Spike del 2026-12-02 con mise 2026.12.1 sobre `localhost/yoby/experience:dev` (base de las decisiones del ADR-0014). Las cinco trampas transversales y la de `dot apply --yes --force` → **promovidas a AGENTS.md §4** (tarea 8.2):
 - `ignored_config_paths` en `/etc/mise/config.toml` no tiene efecto, con ningún formato. Como variable de entorno, `MISE_IGNORED_CONFIG_PATHS` sí funciona, como prefijo de carpeta y aunque el repositorio esté en `mise trust`. Varias rutas se separan con `:`; con `,` no funciona.
 - `mise run` marca como confiable la carpeta actual y `/workspace`, sin preguntar.
 - `mise exec` instala lo que falta y reescribe el lockfile (falla si está en solo lectura). Ajustes: `auto_install`, `exec_auto_install`, `not_found_auto_install` y `task.run_auto_install`.
@@ -22,16 +81,41 @@ Spike del 2026-12-02 con mise 2026.12.1 sobre `localhost/yoby/experience:dev` (b
 - Dotfiles en 2026.12: una edición por claves es `[dotfiles."<archivo>/<id>"]` con `source`, y `content` solo sirve para archivos completos. `merge = "missing"` (experiencia) y `merge = true` (perfil) combinan bien y son estables.
 - Con nada que instalar, `install --locked` más `dot apply` tardan unos 40 ms.
 - La imagen ya trae `flock` (`util-linux`).
-- **Para H3b** (segunda revisión): en mise 2026.12.1, `mode = "block"` en un `[dotfiles]` de archivo completo da `unknown mode 'block'` y se ignora. Los bloques son entradas de edición, no un modo. Revisar la regla de `block` del ADR-0005 al escribir los dotfiles de la experiencia → pendiente (H3b).
+
+- **Salida combinada en `internal/sys/docker`:** con `cmd.Stdout` y `cmd.Stderr` escribiendo al mismo `bytes.Buffer` desde dos goroutines, `io.Copy` usa `Buffer.ReadFrom` y trunca lo que escribe la otra; se perdía la salida de error. Se usa un buffer con mutex y sin `ReadFrom` → test `TestExecFailureReturnsOutput` en `internal/sys/docker/docker_test.go`.
+- **Go dentro del sandbox de Claude Code:** después de correr Go fuera del sandbox, la caché `~/.cache/go-build` queda en solo lectura dentro de él; correr `go build`/`go test` fuera del sandbox.
+
+Tarea 1.1 (2026-12-03, implementador), imagen `FROM localhost/yoby/experience:dev` con mise 2026.12.1 musl (sha256 amd64 `3822b45c…`, arm64 `b38b5710…`, de `SHASUMS256.txt`) y el entorno del ADR-0014; imagen y contenedores borrados al terminar. Todo se cumple:
+- `mise lock` efímero (`--user uid:gid`, `HOME=/tmp`) deja `.mise/mise.lock` en `600`, con `[[tools.jq]]` y `[tools.jq."platforms.linux-x64"]`, `linux-arm64`, sus `-musl`, macOS y Windows. Sin `[tools]`: `rc=0`, `! No tools configured to lock`, sin lockfile.
+- `flock … mise install --locked` y `mise dot apply --yes --force`: `rc=0`. El dotfile `copy` se actualiza con el contenedor en marcha; `~/.bashrc` pasa a symlink al del perfil (modo por defecto) y se carga; repetir es idempotente; un `source` inexistente da `rc=1`.
+- En `bash -i` en el repositorio: `jq-1.7.1` (gana el proyecto), `EDITOR`, `PUERTO`, `YOBY_*` y mise 2026.12.1.
+- `mise.toml` del repo y de `/workspace/lanes` con `mise trust`: ignorados. `mise-tasks/build` no se lista y `mise run build` falla; `mise run saludo` da la del proyecto (`hola`) y corre en `/workspace`.
+- `mise exec yq@… --` falla sin instalar. Escribir en `/workspace/.mise/config.toml` y `~/.config/mise/config.toml` falla.
+- Lockfile faltante o incompleto: `install --locked` da `rc=1` con `<tool>@<v> is not in the lockfile` y el *hint* `Run mise install without --locked…`. **Ojo:** si la única herramienta del perfil está tapada por el proyecto, `install --locked` desde `/workspace` no la pide y pasa sin el lockfile del perfil; por eso `mise.lock_missing` la comprueba yoby.
+- **Para H3b** (segunda revisión): en mise 2026.12.1, `mode = "block"` en un `[dotfiles]` de archivo completo da `unknown mode 'block'` y se ignora. Los bloques son entradas de edición, no un modo. Revisar la regla de `block` del ADR-0005 al escribir los dotfiles de la experiencia → promovido a `docs/ROADMAP.md` (notas de H3b).
+
+## Fuera del cambio
+- **Fast-track pendiente:** `gofmt -l .`, el lint de `AGENTS.md` §1, falla por los archivos de `.home/` (carpeta de yobydev excluida en `.git/info/exclude`). Cambiarlo a `gofmt -l $(git ls-files '*.go')`, como ya usa la tarea 9.1. Lo decide el usuario.
+- **Worktrees (decidido por el usuario el 2026-12-02):** siguen en `../<repo>.worktrees/`, sin el modelo `.home` de yobydev. Razón: un worktree dentro del repo hace que Claude Code y mise, que buscan configuración hacia arriba, lean también el `AGENTS.md`, el `CLAUDE.md` y el `mise.toml` de `main`. El devcontainer no ve los worktrees, porque `change.sh` los crea con rutas absolutas; si hace falta, usar `--relative-paths` y montar la carpeta.
 
 ## Decisiones menores
 - **H3 se parte en H3a, H3b y H3c** (decidido por el usuario el 2026-12-02). Este cambio es H3a.
 - **Sin importación desde los repositorios** (decidido por el usuario el 2026-12-02): copiar ítems del `mise.toml` de un repositorio (versiones y tareas) va en un cambio posterior. Antes de proponerlo hay que hacer un spike de `task_config.includes`, para ver si las tareas como scripts se pueden referenciar sin cargar el entorno del repositorio.
 - **El ADR de H3a toma el 0014, y las lanes pasan al 0015**, porque los números siguen el orden en que se escriben (tarea 1.2).
+- **ROADMAP (tarea 1.2):** la importación desde repositorios quedó como H3d, que depende de H3a; las lanes dependen de H3b (imagen completa). Discutido con el usuario el 2026-12-02:
+  - Sumar después de H3a el cambio de importar desde los repositorios: copiar versiones y tareas al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*`.
+  - En H3b, anotar que la base de la imagen va fijada por digest (reproducibilidad, principio 2 del ADR-0001, aviso de desactualizado estable). El `apt-get` sin versiones fijadas no es reproducible, y se acepta porque los targets bajan la imagen publicada por digest. Un bot (Renovate o Dependabot) avisa cuando sale una base nueva.
 - **El perfil solo se compara contra la experiencia**, como dice el ADR-0005. Un proyecto que redeclara una herramienta de la experiencia no se rechaza.
 - **La comprobación del lockfile faltante va en `open`, no en `catalog validate`**, porque si fuera un error del catálogo bloquearía `yoby project lock`, que es lo que lo arregla.
 - **El contrato de la imagen sube a `2`**, porque yoby ahora necesita mise, su entorno y la etiqueta de herramientas.
 - **`[env]` con variables `MISE_*` en el perfil o el proyecto:** no se rechazan, porque son capas del usuario. La importación desde repositorios no debe copiar esas claves (revisión, P2).
+- **Capa de la experiencia en un archivo:** `experience/mise/config.toml`, copiado a `/etc/mise/config.toml`, solo con comentarios hasta H3b. **Para H3b:** si esa capa declara herramientas, comprobar si `mise lock` en el contenedor efímero las suma al lockfile del proyecto o del perfil.
+- **`experience.MiseEnv` y `experience.RequiredTools`** fijan el contrato; el test exige el mismo entorno exacto en el `Dockerfile`, y que la etiqueta de herramientas incluya las requeridas (H3b puede sumar más).
+- **Sincronización del perfil:** compara el permiso exacto (0755 si el archivo del catálogo tiene algún bit de ejecución, 0644 si no), no solo el bit; una entrada de `user/profile/` que no es archivo ni carpeta (un enlace) siempre se borra.
+- **`user/mise/` y `user/profile/` se crean en `addUserDirs`**, compartido por `PlanCreate` y `PlanOpen`; las capas del proyecto se escriben con `WriteBytesStep` (permiso fijo), no con `WriteFileStep`.
+- **Borrado del lockfile y el índice:** lo resuelve `git.CommitFiles` (quita del índice lo que no existe, no commitea sin diferencias con `HEAD` y restaura el índice si falla el commit); `git.IsTracked` se quitó (segunda revisión del código). Test `TestCommitFilesIndex` en `internal/sys/git/git_test.go`.
+- **`checkExperienceImage`** en `internal/commands/open.go`: la comprobación de imagen y contrato, compartida por `open` y los comandos de lockfile.
+- **Resultado de los comandos de lockfile:** `{"project","path","status"}`; si falla el plan de limpieza de la carpeta temporal se ignora (está bajo la carpeta temporal del sistema).
 - **Perfil en el catálogo:** se copian también los archivos ocultos, menos `.gitkeep`; los enlaces simbólicos se rechazan en `catalog validate` (revisión, P3).
 
 ## Descartado

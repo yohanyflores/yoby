@@ -1,6 +1,6 @@
 # ADR-0007: Formato del catálogo
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0014](./0014-aplicacion-de-las-capas-de-mise.md)
 - **Fecha:** 2026-11-28
 
 ## Contexto

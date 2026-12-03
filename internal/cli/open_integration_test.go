@@ -53,7 +53,9 @@ func TestIntegrationOpen(t *testing.T) {
 	wsClon := runPrefix + "-clon"
 	wsRec := runPrefix + "-rec"
 	wsPTY := runPrefix + "-pty"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY}
+	wsCapas := runPrefix + "-capas"
+	wsCapas2 := runPrefix + "-capas2"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -169,6 +171,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_AJENO="+wsAjeno,
 					"IT_WS_CLON="+wsClon,
 					"IT_WS_REC="+wsRec,
+					"IT_WS_CAPAS="+wsCapas,
+					"IT_WS_CAPAS2="+wsCapas2,
 				)
 				env.Vars = filtered
 				return nil
@@ -187,6 +191,7 @@ func TestIntegrationOpen(t *testing.T) {
 				"savecid":             cmdSaveCID,
 				"stopws":              cmdStopWS,
 				"dexec":               cmdDockerExecWS,
+				"dexecw":              cmdDockerExecWSIn,
 				"livehistoryrecreate": cmdLiveHistoryRecreate,
 				"waitfile":            cmdWaitFile,
 				"saveimages":          cmdSaveImages,
@@ -378,11 +383,20 @@ func cmdRebuildChangedImage(ts *testscript.TestScript, neg bool, args []string) 
 	}
 }
 
+// cmdCheckMounts comprueba que el contenedor tenga exactamente los montajes
+// del workspace y de las capas de mise, cada uno con su origen y su modo
+// (escribible o de solo lectura). La identidad es `cliente` salvo que se indique.
 func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) != 1 {
-		ts.Fatalf("uso: checkmounts <ws>")
+	if neg || len(args) < 1 || len(args) > 2 {
+		ts.Fatalf("uso: checkmounts <ws> [identidad]")
 	}
 	ws := args[0]
+	identity := "cliente"
+	if len(args) == 2 {
+		identity = args[1]
+	}
+	root := ts.Getenv("YOBY_TEST_ROOT")
+	wsDir := filepath.Join(root, "workspaces", ws)
 	cid := findSingleWSContainer(ts, ws)
 	out, err := exec.Command("docker", "inspect", "--format", "{{json .Mounts}}", cid).CombinedOutput()
 	if err != nil {
@@ -392,16 +406,24 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		Type        string `json:"Type"`
 		Source      string `json:"Source"`
 		Destination string `json:"Destination"`
+		RW          bool   `json:"RW"`
 	}
 	if err := json.Unmarshal(out, &mounts); err != nil {
 		ts.Fatalf("parsear mounts: %v (%s)", err, string(out))
 	}
-	want := map[string]bool{
-		"/workspace/repositories": true,
-		"/workspace/inbox":        true,
-		"/workspace/sandbox":      true,
-		"/persistent/state":       true,
-		"/run/yoby/agent":         true,
+	type mount struct {
+		source string
+		rw     bool
+	}
+	want := map[string]mount{
+		"/workspace/repositories":      {filepath.Join(wsDir, "repositories"), true},
+		"/workspace/inbox":             {filepath.Join(wsDir, "inbox"), true},
+		"/workspace/sandbox":           {filepath.Join(wsDir, "sandbox"), true},
+		"/persistent/state":            {filepath.Join(wsDir, "state"), true},
+		"/run/yoby/agent":              {filepath.Join(root, "user", "identities", identity, "agent"), true},
+		"/home/yoby/.local/share/mise": {filepath.Join(root, "user", "mise"), true},
+		"/workspace/.mise":             {filepath.Join(wsDir, "mise"), false},
+		"/home/yoby/.config/mise":      {filepath.Join(root, "user", "profile"), false},
 	}
 	if len(mounts) != len(want) {
 		ts.Fatalf("esperaba exactamente %d montajes, obtuvo %d: %+v", len(want), len(mounts), mounts)
@@ -410,8 +432,12 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		if m.Type != "bind" {
 			ts.Fatalf("montaje %s tiene tipo %q, esperaba bind", m.Destination, m.Type)
 		}
-		if !want[m.Destination] {
+		w, ok := want[m.Destination]
+		if !ok {
 			ts.Fatalf("montaje inesperado: %+v", m)
+		}
+		if m.Source != w.source || m.RW != w.rw {
+			ts.Fatalf("montaje %s: origen %s (escribible %v), esperaba %s (escribible %v)", m.Destination, m.Source, m.RW, w.source, w.rw)
 		}
 		delete(want, m.Destination)
 	}
@@ -497,6 +523,26 @@ func cmdDockerExecWS(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	cid := findSingleWSContainer(ts, args[0])
 	dockerArgs := append([]string{"exec", "-u", "yoby", cid}, args[1:]...)
+	err := ts.Exec("docker", dockerArgs...)
+	if neg {
+		if err == nil {
+			ts.Fatalf("esperaba fallo de docker %v", dockerArgs)
+		}
+		return
+	}
+	if err != nil {
+		ts.Fatalf("docker %v falló: %v", dockerArgs, err)
+	}
+}
+
+// cmdDockerExecWSIn es como dexec, pero en la carpeta indicada (`docker exec
+// -w`): una shell interactiva activa mise según la carpeta en que arranca.
+func cmdDockerExecWSIn(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) < 3 {
+		ts.Fatalf("uso: dexecw <ws> <carpeta> <cmd> [args...]")
+	}
+	cid := findSingleWSContainer(ts, args[0])
+	dockerArgs := append([]string{"exec", "-u", "yoby", "-w", args[1], cid}, args[2:]...)
 	err := ts.Exec("docker", dockerArgs...)
 	if neg {
 		if err == nil {

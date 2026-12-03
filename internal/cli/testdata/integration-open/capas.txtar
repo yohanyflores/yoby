@@ -1,0 +1,181 @@
+# Integración de las capas de mise con Docker real (spec capas, ADR-0014).
+# Necesita red: `mise lock` consulta GitHub y la primera apertura descarga jq.
+trackws $IT_WS_CAPAS
+trackws $IT_WS_CAPAS2
+
+# Repositorio con su propio mise.toml y tareas de archivo, que deben ignorarse.
+exec mkdir -p $WORK/repos/api/mise-tasks
+cp repo-mise.toml $WORK/repos/api/mise.toml
+cp repo-build.sh $WORK/repos/api/mise-tasks/build
+cp repo-saludo.sh $WORK/repos/api/mise-tasks/saludo
+chmod 0755 $WORK/repos/api/mise-tasks/build
+chmod 0755 $WORK/repos/api/mise-tasks/saludo
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add -A
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp proj-mise.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+cp profile-config.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exec mkdir -p $XDG_CONFIG_HOME/yoby/catalog/profile/demo
+cp demo-1.toml $XDG_CONFIG_HOME/yoby/catalog/profile/demo/demo.toml
+cp profile-bashrc $XDG_CONFIG_HOME/yoby/catalog/profile/bashrc
+
+# Escenario: Lista de herramientas (la imagen construida con experience/build.sh).
+exec docker image inspect --format '{{index .Config.Labels "dev.yoby.experience.contract"}} {{index .Config.Labels "dev.yoby.experience.tools"}}' localhost/yoby/experience:dev
+stdout '^2 git,mise,zellij$'
+
+# Escenarios: Lockfile nuevo (jq para Linux en amd64 y arm64) y Lockfile del perfil.
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"created"'
+grep 'platforms.linux-x64' $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+grep 'platforms.linux-arm64' $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --name-only --format= HEAD
+stdout '^projects/.*/mise.lock$'
+exec yoby profile lock --json
+stdout '"status":"created"'
+exists $XDG_CONFIG_HOME/yoby/catalog/profile/mise.lock
+
+# Escenario: Sin cambios.
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"unchanged"'
+
+faketerm kitty $WORK/kitty.log
+exec yoby workspace create $IT_WS_CAPAS --project $IT_PROJ
+exec yoby workspace create $IT_WS_CAPAS2 --project $IT_PROJ
+
+# Escenario: Dos aperturas a la vez, con user/mise/ vacío.
+! exists $YOBY_TEST_ROOT/user/mise/installs
+exec yoby open $IT_WS_CAPAS --json &
+exec yoby open $IT_WS_CAPAS2 --json &
+wait
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'jq --version'
+stdout '^jq-1\.7\.1$'
+dexecw $IT_WS_CAPAS2 /workspace/repositories/api bash -ic 'jq --version'
+stdout '^jq-1\.7\.1$'
+
+# Escenario: Misma herramienta en las dos capas (aviso que nombra jq).
+exec yoby open $IT_WS_CAPAS --json
+stdout '"state":"running"'
+stdout 'el perfil y el proyecto .* declaran jq'
+savecid $IT_WS_CAPAS cid.txt
+
+# Escenario: Montajes exactos, con las capas de mise.
+checkmounts $IT_WS_CAPAS
+
+# Escenarios: Herramientas disponibles, Herramienta del proyecto, Entorno
+# combinado y Variables del workspace, en una shell interactiva en el repositorio.
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'mise --version'
+stdout '^2026\.12\.1 '
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'echo "E=$EDITOR P=$PUERTO W=$YOBY_WORKSPACE PR=$YOBY_PROJECT"'
+stdout 'E=nvim P=8080 W='$IT_WS_CAPAS' PR='$IT_PROJ
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise env
+stdout 'EDITOR=nvim'
+stdout 'PUERTO=8080'
+
+# Escenarios: Dotfile del perfil y Dotfile que reemplaza un archivo de la imagen.
+dexec $IT_WS_CAPAS cat /home/yoby/.config/demo/demo.toml
+stdout '^v = 1$'
+dexec $IT_WS_CAPAS grep -q 'bashrc del perfil' /home/yoby/.bashrc
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'echo "D=$DEL_PERFIL"'
+stdout '^D=1$'
+
+# Escenarios: Tarea desde el repositorio y Tarea del repositorio con el nombre
+# de una del proyecto.
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise run saludo
+stdout '^hola$'
+! stdout '^repo$'
+
+# Escenarios: Repositorio con su propio mise.toml y Tarea de archivo del
+# repositorio, aunque se los marque como confiables.
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise trust
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise env
+! stdout DEL_REPO
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise tasks ls
+stdout saludo
+! stdout deploy
+! stdout build
+! dexecw $IT_WS_CAPAS /workspace/repositories/api mise run build
+! stdout repo-build
+
+# La configuración bajo /workspace/lanes también se ignora.
+dexec $IT_WS_CAPAS sh -c 'mkdir -p /workspace/lanes/l1 && printf "[env]\nDE_LANE = \"1\"\n" > /workspace/lanes/l1/mise.toml'
+dexecw $IT_WS_CAPAS /workspace/lanes/l1 mise trust
+dexecw $IT_WS_CAPAS /workspace/lanes/l1 mise env
+! stdout DE_LANE
+
+# Escenario: Herramienta declarada pero no instalada (mise exec no instala).
+! dexecw $IT_WS_CAPAS /workspace/repositories/api mise exec yq@4.44.3 -- yq --version
+dexec $IT_WS_CAPAS sh -c 'test ! -e /home/yoby/.local/share/mise/installs/yq'
+
+# Escenario: Capas en solo lectura.
+! dexec $IT_WS_CAPAS sh -c 'echo x >> /workspace/.mise/config.toml'
+! dexec $IT_WS_CAPAS sh -c 'echo x >> /home/yoby/.config/mise/config.toml'
+
+# Escenarios: Proyecto cambiado y Dotfile del perfil cambiado con el contenedor
+# en marcha: el siguiente open los aplica sin recrear.
+cp proj-mise-2.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+cp demo-2.toml $XDG_CONFIG_HOME/yoby/catalog/profile/demo/demo.toml
+exec yoby open $IT_WS_CAPAS --json
+stdout '"state":"running"'
+checkcid $IT_WS_CAPAS cid.txt
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'echo "N=$NUEVA"'
+stdout '^N=1$'
+dexec $IT_WS_CAPAS cat /home/yoby/.config/demo/demo.toml
+stdout '^v = 2$'
+
+-- repo-mise.toml --
+[env]
+DEL_REPO = "1"
+
+[tasks.deploy]
+run = "echo deploy"
+-- repo-build.sh --
+#!/bin/sh
+echo repo-build
+-- repo-saludo.sh --
+#!/bin/sh
+echo repo
+-- proj-mise.toml --
+[tools]
+jq = "1.7.1"
+
+[env]
+PUERTO = "8080"
+
+[tasks.saludo]
+run = "echo hola"
+-- proj-mise-2.toml --
+[tools]
+jq = "1.7.1"
+
+[env]
+PUERTO = "8080"
+NUEVA = "1"
+
+[tasks.saludo]
+run = "echo hola"
+-- profile-config.toml --
+[tools]
+jq = "1.6"
+
+[env]
+EDITOR = "nvim"
+
+[dotfiles."~/.config/demo/demo.toml"]
+source = "demo/demo.toml"
+mode = "copy"
+
+[dotfiles."~/.bashrc"]
+source = "bashrc"
+-- demo-1.toml --
+v = 1
+-- demo-2.toml --
+v = 2
+-- profile-bashrc --
+# bashrc del perfil
+export DEL_PERFIL=1

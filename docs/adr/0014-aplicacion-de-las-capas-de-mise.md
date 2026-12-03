@@ -1,6 +1,6 @@
 # ADR-0014: Aplicación de las capas de mise
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-02
 
 ## Contexto

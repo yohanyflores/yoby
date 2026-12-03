@@ -3,7 +3,9 @@ package experience
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"testing"
 )
 
@@ -65,6 +67,74 @@ func TestDockerfileUsesEntrypoint(t *testing.T) {
 	users := regexp.MustCompile(`(?m)^USER (\S+)$`).FindAllSubmatch(data, -1)
 	if len(users) == 0 || string(users[len(users)-1][1]) != "root" {
 		t.Errorf("el último USER de experience/Dockerfile debe ser root")
+	}
+}
+
+func readDockerfile(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(findModuleRoot(t), "experience", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestDockerfileDeclaresTools(t *testing.T) {
+	data := readDockerfile(t)
+	re := regexp.MustCompile(`(?m)^LABEL ` + regexp.QuoteMeta(ToolsLabel) + `="([^"]*)"$`)
+	m := re.FindAllSubmatch(data, -1)
+	if len(m) != 1 {
+		t.Fatalf("experience/Dockerfile debe declarar exactamente una vez LABEL %s=\"...\" (encontradas: %d)", ToolsLabel, len(m))
+	}
+	got := Tools(map[string]string{ToolsLabel: string(m[0][1])})
+	for _, want := range RequiredTools {
+		if !slices.Contains(got, want) {
+			t.Errorf("la etiqueta %s del Dockerfile (%q) no incluye %q", ToolsLabel, m[0][1], want)
+		}
+	}
+}
+
+func TestDockerfileDeclaresMiseEnv(t *testing.T) {
+	data := readDockerfile(t)
+	got := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)^ENV (MISE_[A-Z_]+)=(\S*)$`).FindAllSubmatch(data, -1) {
+		if _, dup := got[string(m[1])]; dup {
+			t.Errorf("experience/Dockerfile declara dos veces %s", m[1])
+		}
+		got[string(m[1])] = string(m[2])
+	}
+	if !reflect.DeepEqual(got, MiseEnv) {
+		t.Fatalf("el entorno de mise de experience/Dockerfile es %v, y internal/experience espera %v", got, MiseEnv)
+	}
+}
+
+func TestDockerfileActivatesMiseInBash(t *testing.T) {
+	data := readDockerfile(t)
+	if !regexp.MustCompile(`eval "\$\(mise activate bash\)"\\n' >> /etc/bash\.bashrc`).Match(data) {
+		t.Error("experience/Dockerfile no agrega `eval \"$(mise activate bash)\"` a /etc/bash.bashrc")
+	}
+	if !regexp.MustCompile(`(?m)^COPY --chmod=0644 mise/config\.toml /etc/mise/config\.toml$`).Match(data) {
+		t.Error("experience/Dockerfile no copia la capa de la experiencia a /etc/mise/config.toml")
+	}
+}
+
+func TestTools(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   []string
+	}{
+		{"sin etiqueta", nil, nil},
+		{"vacía", map[string]string{ToolsLabel: ""}, nil},
+		{"lista", map[string]string{ToolsLabel: "git,mise,zellij"}, []string{"git", "mise", "zellij"}},
+		{"espacios, mayúsculas y vacíos", map[string]string{ToolsLabel: " Git , ,ZELLIJ,"}, []string{"git", "zellij"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Tools(c.labels); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("Tools() = %v, se esperaba %v", got, c.want)
+			}
+		})
 	}
 }
 

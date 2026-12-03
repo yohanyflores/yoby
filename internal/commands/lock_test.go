@@ -1,0 +1,426 @@
+package commands
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+)
+
+const resolvedLockJQ = "# @generated\nlockfile_version = 5\n\n[[tools.jq]]\nversion = \"1.7.1\"\n"
+
+// lockFixture es un catálogo con git (proyecto api, sin archivos de mise) y
+// sus dependencias falsas: Docker responde, la imagen cumple el contrato y
+// `mise lock` deja mise.lock con el contenido de lockOutput, salvo que
+// lockErr no sea nil. Los demás pasos se aplican de verdad.
+type lockFixture struct {
+	catalogDir string
+	tmpBase    string
+	deps       lockDeps
+	lockOutput string
+	lockErr    error
+	lockSteps  []plan.MiseLockStep
+	docker     int
+}
+
+func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
+	t.Helper()
+	xdg := setupIsolatedEnv(t)
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	base := map[string]string{
+		"yoby.toml":                 "format = 1\n",
+		"identities/cliente.toml":   "",
+		"projects/api/project.toml": "identities = [\"cliente\"]\n",
+	}
+	for k, v := range files {
+		base[k] = v
+	}
+	for rel, content := range base {
+		full := filepath.Join(catDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, catDir, "init", "-q")
+	runGit(t, catDir, "add", "-A")
+	runGit(t, catDir, "commit", "-q", "-m", "inicial")
+
+	fx := &lockFixture{catalogDir: catDir, tmpBase: t.TempDir(), lockOutput: resolvedLockJQ}
+	realExec := local.NewExecutor()
+	fx.deps = lockDeps{
+		applier: &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			var rest plan.Plan
+			var lockStep *plan.MiseLockStep
+			for _, s := range p.Steps {
+				if ls, ok := s.(plan.MiseLockStep); ok {
+					lockStep = &ls
+					continue
+				}
+				rest.Add(s)
+			}
+			rest.AlwaysSteps = p.AlwaysSteps
+			if err := realExec.Apply(ctx, rest); err != nil {
+				return err
+			}
+			if lockStep == nil {
+				return nil
+			}
+			fx.lockSteps = append(fx.lockSteps, *lockStep)
+			if fx.lockErr != nil {
+				return &local.StepError{Index: len(p.Steps) - 1, Step: *lockStep, Err: fx.lockErr}
+			}
+			return os.WriteFile(catalog.MiseLockResultPath(lockStep.Dir), []byte(fx.lockOutput), 0o600)
+		}},
+		dockerCheck: func(ctx context.Context) error { fx.docker++; return nil },
+		dockerInspectImage: func(ctx context.Context, imageRef string) (string, error) {
+			return "sha256:img", nil
+		},
+		dockerImageLabels: func(ctx context.Context, imageRef string) (map[string]string, error) {
+			return map[string]string{experience.ContractLabel: experience.ContractVersion, experience.ToolsLabel: "git,mise,zellij"}, nil
+		},
+		tempDir:  func() string { return fx.tmpBase },
+		ownerUID: 1000,
+		ownerGID: 1000,
+		imageRef: experience.DefaultImageRef,
+	}
+	return fx
+}
+
+func (fx *lockFixture) head(t *testing.T) string {
+	t.Helper()
+	return runGit(t, fx.catalogDir, "rev-parse", "HEAD")
+}
+
+func (fx *lockFixture) assertTmpClean(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(fx.tmpBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("la carpeta temporal debía borrarse: %v", entries)
+	}
+}
+
+func requireCode(t *testing.T, err error, code string, category ErrorCategory) *Error {
+	t.Helper()
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Code != code || cmdErr.Category != category {
+		t.Fatalf("error = %#v, esperaba %s", err, code)
+	}
+	return cmdErr
+}
+
+// "Fijar las herramientas de un proyecto" y "Resultado de fijar herramientas".
+func TestProjectLock(t *testing.T) {
+	t.Run("lockfile nuevo: commit solo con ese archivo, en 0644, y resultado", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil {
+			t.Fatalf("lockAt: %v", err)
+		}
+		if res.Project != "api" || res.Path != "projects/api/mise.lock" || res.Status != catalog.LockCreated {
+			t.Errorf("resultado = %+v", res)
+		}
+		data, err := json.Marshal(res)
+		if err != nil || string(data) != `{"project":"api","path":"projects/api/mise.lock","status":"created"}` {
+			t.Errorf("JSON = %s, %v", data, err)
+		}
+		if got := runGit(t, fx.catalogDir, "show", "--name-status", "--format=", "HEAD"); got != "A\tprojects/api/mise.lock" {
+			t.Errorf("el commit incluye %q", got)
+		}
+		lockPath := filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")
+		content, _ := os.ReadFile(lockPath)
+		info, _ := os.Stat(lockPath)
+		if string(content) != resolvedLockJQ || info.Mode().Perm() != 0o644 {
+			t.Errorf("lockfile %q con %o", content, info.Mode().Perm())
+		}
+		// mise lock recibió la configuración, el UID y los tokens por nombre.
+		if len(fx.lockSteps) != 1 {
+			t.Fatalf("se esperaba un mise lock, hubo %d", len(fx.lockSteps))
+		}
+		ls := fx.lockSteps[0]
+		if ls.UID != 1000 || ls.GID != 1000 || ls.Image != experience.DefaultImageRef ||
+			!strings.HasPrefix(ls.Dir, fx.tmpBase+"/yoby-lock-") || strings.Join(ls.PassEnv, ",") != "GITHUB_TOKEN,MISE_GITHUB_TOKEN" {
+			t.Errorf("MiseLockStep = %+v", ls)
+		}
+		fx.assertTmpClean(t)
+		if res.Text() != "Lockfile projects/api/mise.lock creado" {
+			t.Errorf("Text() = %q", res.Text())
+		}
+	})
+
+	t.Run("sin cambios: código 0 y ningún commit nuevo", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+			"projects/api/mise.lock": resolvedLockJQ,
+		})
+		before := fx.head(t)
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockUnchanged {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		if fx.head(t) != before {
+			t.Error("no debía haber commit nuevo")
+		}
+		fx.assertTmpClean(t)
+	})
+
+	t.Run("lockfile actualizado", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+			"projects/api/mise.lock": "[[tools.jq]]\nversion = \"1.6\"\n",
+		})
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockUpdated {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		if got := runGit(t, fx.catalogDir, "show", "--name-status", "--format=", "HEAD"); got != "M\tprojects/api/mise.lock" {
+			t.Errorf("el commit incluye %q", got)
+		}
+	})
+
+	t.Run("mise no puede resolver: mise.lock_failed con el diagnóstico, catálogo sin cambios y carpeta temporal borrada", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"9.9.9\"\n"})
+		fx.lockErr = &local.CommandError{Op: "docker run", ExitCode: 1, Output: "mise ERROR no se encontró jq@9.9.9\n"}
+		before := fx.head(t)
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		cmdErr := requireCode(t, err, "mise.lock_failed", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "no se encontró jq@9.9.9") || !strings.Contains(cmdErr.Message, "GITHUB_TOKEN") {
+			t.Errorf("mensaje = %q", cmdErr.Message)
+		}
+		if fx.head(t) != before || runGit(t, fx.catalogDir, "status", "--porcelain") != "" {
+			t.Error("el catálogo no debía cambiar")
+		}
+		fx.assertTmpClean(t)
+	})
+}
+
+// "Fijar las herramientas del perfil".
+func TestProfileLock(t *testing.T) {
+	t.Run("lockfile del perfil", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"profile/config.toml": "[tools]\nfd = \"10.2.0\"\n"})
+		fx.lockOutput = "[[tools.fd]]\nversion = \"10.2.0\"\n"
+		res, err := lockAt(context.Background(), fx.catalogDir, "", false, fx.deps)
+		if err != nil {
+			t.Fatalf("lockAt: %v", err)
+		}
+		if res.Project != "" || res.Path != "profile/mise.lock" || res.Status != catalog.LockCreated {
+			t.Errorf("resultado = %+v", res)
+		}
+		data, _ := json.Marshal(res)
+		if string(data) != `{"path":"profile/mise.lock","status":"created"}` {
+			t.Errorf("JSON = %s", data)
+		}
+		if got := runGit(t, fx.catalogDir, "show", "--name-status", "--format=", "HEAD"); got != "A\tprofile/mise.lock" {
+			t.Errorf("el commit incluye %q", got)
+		}
+	})
+
+	t.Run("sin profile/config.toml: mise.no_config sin ejecutar Docker", func(t *testing.T) {
+		fx := newLockFixture(t, nil)
+		_, err := lockAt(context.Background(), fx.catalogDir, "", false, fx.deps)
+		cmdErr := requireCode(t, err, "mise.no_config", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "profile/config.toml") || fx.docker != 0 {
+			t.Errorf("mensaje = %q, Docker consultado %d veces", cmdErr.Message, fx.docker)
+		}
+	})
+}
+
+// "Comprobaciones antes de fijar herramientas", en su orden.
+func TestLockPreflight(t *testing.T) {
+	t.Run("catálogo inválido: código 3 sin cambios", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"profile/config.toml":     "[tools]\nfd = \"10.2.0\"\n",
+			"workspaces/api-fix.toml": "project = \"api\"\ntarget = \"no-existe\"\nidentity = \"cliente\"\n",
+		})
+		_, err := lockAt(context.Background(), fx.catalogDir, "", false, fx.deps)
+		requireCode(t, err, "catalog.invalid", CategoryCatalogInvalid)
+		if fx.docker != 0 {
+			t.Error("no debía consultar Docker")
+		}
+	})
+
+	t.Run("proyecto inexistente: project.not_found sin Docker", func(t *testing.T) {
+		fx := newLockFixture(t, nil)
+		_, err := lockAt(context.Background(), fx.catalogDir, "apu", true, fx.deps)
+		requireCode(t, err, "project.not_found", CategoryGeneral)
+		if fx.docker != 0 {
+			t.Error("no debía consultar Docker")
+		}
+	})
+
+	t.Run("proyecto sin mise.toml: mise.no_config sin cambios", func(t *testing.T) {
+		fx := newLockFixture(t, nil)
+		before := fx.head(t)
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		cmdErr := requireCode(t, err, "mise.no_config", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "projects/api/mise.toml") || fx.docker != 0 || fx.head(t) != before {
+			t.Errorf("mensaje = %q, Docker %d", cmdErr.Message, fx.docker)
+		}
+	})
+
+	t.Run("sin identidad de git: git.identity_missing, sin lockfile ni commit, antes de Docker", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+		before := fx.head(t)
+		emptyGitCfg := filepath.Join(t.TempDir(), "empty-gitconfig")
+		if err := os.WriteFile(emptyGitCfg, []byte("[init]\n\tdefaultBranch = main\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyGitCfg)
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		requireCode(t, err, "git.identity_missing", CategoryGeneral)
+		if _, statErr := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Error("no debía crearse el lockfile")
+		}
+		if fx.head(t) != before || fx.docker != 0 {
+			t.Errorf("commit nuevo o Docker consultado (%d)", fx.docker)
+		}
+	})
+
+	t.Run("Docker no disponible: docker.unavailable", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+		fx.deps.dockerCheck = func(ctx context.Context) error { return local.ErrDockerUnavailable }
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+	})
+
+	t.Run("imagen con otro contrato: experience.image_incompatible", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+		fx.deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
+			return map[string]string{experience.ContractLabel: "1"}, nil
+		}
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
+		if len(fx.lockSteps) != 0 {
+			t.Error("no debía ejecutar mise lock")
+		}
+	})
+}
+
+// "Configuración sin herramientas".
+func TestLockWithoutTools(t *testing.T) {
+	noDocker := func(ctx context.Context) error {
+		return errors.New("no debía consultar Docker")
+	}
+
+	t.Run("sin herramientas ni lockfile, y sin Docker: código 0 sin commit", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tasks.saludo]\nrun = \"echo hola\"\n"})
+		fx.deps.dockerCheck = noDocker
+		before := fx.head(t)
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockUnchanged {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		if fx.head(t) != before {
+			t.Error("no debía haber commit nuevo")
+		}
+		if _, statErr := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Error("no debía crearse el lockfile")
+		}
+	})
+
+	t.Run("se quitaron todas las herramientas: borra el lockfile con su commit", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/mise.toml": "[tasks.saludo]\nrun = \"echo hola\"\n",
+			"projects/api/mise.lock": resolvedLockJQ,
+		})
+		fx.deps.dockerCheck = noDocker
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockRemoved {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		if got := runGit(t, fx.catalogDir, "show", "--name-status", "--format=", "HEAD"); got != "D\tprojects/api/mise.lock" {
+			t.Errorf("el commit incluye %q", got)
+		}
+	})
+
+	t.Run("un hook rechaza el commit del borrado: el lockfile y el índice vuelven, y el reintento lo borra", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/mise.toml": "[tasks.saludo]\nrun = \"echo hola\"\n",
+			"projects/api/mise.lock": resolvedLockJQ,
+		})
+		fx.deps.dockerCheck = noDocker
+		// Una versión distinta de la de HEAD, preparada en el índice.
+		lockPath := filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")
+		staged := resolvedLockJQ + "# preparada\n"
+		if err := os.WriteFile(lockPath, []byte(staged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, fx.catalogDir, "add", "--", "projects/api/mise.lock")
+		hook := filepath.Join(fx.catalogDir, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		before := fx.head(t)
+		indexBefore := runGit(t, fx.catalogDir, "ls-files", "-s", "--", "projects/api/mise.lock")
+		statusBefore := runGit(t, fx.catalogDir, "status", "--porcelain")
+		_, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		requireCode(t, err, "catalog.write_failed", CategoryGeneral)
+		if data, readErr := os.ReadFile(lockPath); readErr != nil || string(data) != staged {
+			t.Fatalf("el lockfile debía volver al fallar el commit: %q, %v", data, readErr)
+		}
+		if fx.head(t) != before {
+			t.Error("no debía haber commit nuevo")
+		}
+		if got := runGit(t, fx.catalogDir, "ls-files", "-s", "--", "projects/api/mise.lock"); got != indexBefore {
+			t.Errorf("el índice debía conservar la versión preparada:\nantes:   %q\ndespués: %q", indexBefore, got)
+		}
+		if got := runGit(t, fx.catalogDir, "status", "--porcelain"); got != statusBefore {
+			t.Errorf("el estado cambió: antes %q, después %q", statusBefore, got)
+		}
+
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockRemoved {
+			t.Fatalf("reintento = %+v, %v", res, err)
+		}
+		if got := runGit(t, fx.catalogDir, "show", "--name-status", "--format=", "HEAD"); got != "D\tprojects/api/mise.lock" {
+			t.Errorf("el commit del reintento incluye %q", got)
+		}
+		if got := runGit(t, fx.catalogDir, "status", "--porcelain"); got != "" {
+			t.Errorf("el catálogo debía quedar limpio: %q", got)
+		}
+	})
+
+	t.Run("lockfile solo en el índice: se borra del disco y del índice, sin commit", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tasks.saludo]\nrun = \"echo hola\"\n"})
+		fx.deps.dockerCheck = noDocker
+		lockPath := filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")
+		if err := os.WriteFile(lockPath, []byte(resolvedLockJQ), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, fx.catalogDir, "add", "--", "projects/api/mise.lock")
+		before := fx.head(t)
+		res, err := lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockRemoved {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		if fx.head(t) != before {
+			t.Error("no debía haber commit nuevo")
+		}
+		if _, statErr := os.Stat(lockPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Error("el lockfile debía borrarse")
+		}
+		if got := runGit(t, fx.catalogDir, "status", "--porcelain"); got != "" {
+			t.Errorf("no debía quedar el alta preparada: %q", got)
+		}
+		res, err = lockAt(context.Background(), fx.catalogDir, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockUnchanged {
+			t.Fatalf("reintento = %+v, %v", res, err)
+		}
+	})
+}

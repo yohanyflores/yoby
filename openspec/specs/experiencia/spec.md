@@ -45,15 +45,15 @@ La imagen de experiencia SHALL traer creados todos los directorios padres de los
 - **THEN** `/workspace`, `/persistent` y `~/.local/share` pertenecen, dentro del contenedor, al UID `1234` y al GID `1234`
 
 ### Requirement: Herramientas mínimas
-La imagen de experiencia SHALL incluir `bash`, `git`, el cliente de OpenSSH y zellij, en versiones fijadas por la experiencia. La shell del usuario del contenedor, y la que abre zellij, SHALL ser bash.
+La imagen de experiencia SHALL incluir `bash`, `git`, el cliente de OpenSSH, zellij y mise, en versiones fijadas por la experiencia. La shell del usuario del contenedor, y la que abre zellij, SHALL ser bash, y SHALL tener mise activado.
 
 #### Scenario: Herramientas disponibles
-- **WHEN** el workspace está en marcha y el usuario ejecuta `git --version`, `ssh -V` y `zellij --version` dentro del contenedor
-- **THEN** los tres comandos terminan con código 0
+- **WHEN** el workspace está en marcha y el usuario ejecuta `git --version`, `ssh -V`, `zellij --version` y `mise --version` dentro del contenedor
+- **THEN** los cuatro comandos terminan con código 0
 
 #### Scenario: Shell del usuario
 - **WHEN** el usuario abre un panel nuevo en la sesión del workspace
-- **THEN** el panel corre bash
+- **THEN** el panel corre bash, y las herramientas de las capas de mise están en su `PATH`
 
 ### Requirement: Configuración completa de zellij
 La imagen SHALL traer una configuración de zellij completa y válida, con copiar al seleccionar activado. Una sesión nueva MUST abrirse directamente en la shell, sin asistente de configuración, pantalla de bienvenida ni notas de versión.
@@ -80,3 +80,10 @@ Después de comprobar que existe la imagen de experiencia, y antes de modificar 
 - **WHEN** la imagen de experiencia no declara la versión del contrato, el contenedor de `api-fix` existe, y el usuario ejecuta `yoby open api-fix --recreate`
 - **THEN** el comando falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere `experience/build.sh`
 - **AND** el contenedor sigue existiendo y no se modificó ninguna carpeta
+
+### Requirement: Herramientas declaradas por la experiencia
+La imagen de experiencia SHALL declarar qué herramientas fija, de forma que yoby lo lea sin arrancar un contenedor. La lista MUST incluir `git`, `zellij` y `mise`.
+
+#### Scenario: Lista de herramientas
+- **WHEN** yoby lee la imagen de experiencia construida con `experience/build.sh`
+- **THEN** la lista de herramientas de la experiencia incluye `git`, `zellij` y `mise`

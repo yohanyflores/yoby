@@ -52,10 +52,36 @@
           "bind": {
             "create_host_path": false
           }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/user/mise",
+          "target": "/home/yoby/.local/share/mise",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/mise",
+          "target": "/workspace/.mise",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/user/profile",
+          "target": "/home/yoby/.config/mise",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
         }
       ],
       "labels": {
-        "yoby.config": "14edf1a155f72efedaa7964a835a7048dfbc2be03f283b8d443579212b0a622d",
+        "yoby.config": "abde366e95c16319e8f843fb3b7cef395b9633ac9383e8138ccd77937189fe66",
         "yoby.owner": "1000",
         "yoby.project": "vacio",
         "yoby.workspace": "vacio-dev"

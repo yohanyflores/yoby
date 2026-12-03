@@ -1,0 +1,7 @@
+# Capa de mise de la experiencia (ADR-0005 y ADR-0014).
+#
+# La configuración de los repositorios y de las lanes se ignora, y mise nunca
+# instala por su cuenta: eso lo fija el entorno de la imagen (experience/Dockerfile),
+# porque mise no lee esos ajustes desde este archivo antes de buscar las
+# configuraciones. Las herramientas y los dotfiles por defecto de la experiencia
+# llegan con la imagen completa (H3b).

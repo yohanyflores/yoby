@@ -93,6 +93,36 @@ func (a *App) newProjectCmd() *cobra.Command {
 	createCmd.Flags().StringArrayVar(&identities, "identity", nil, "Identidad permitida por el proyecto (repetible)")
 	createCmd.Flags().StringArrayVar(&repos, "repo", nil, "URL de repositorio del proyecto (repetible; el primero es el principal)")
 
-	projectCmd.AddCommand(createCmd)
+	lockCmd := &cobra.Command{
+		Use:   "lock <id>",
+		Short: "Fija las herramientas del proyecto en projects/<id>/mise.lock",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.ProjectLock(cmd.Context(), commands.ProjectLockOptions{Project: args[0]})
+			})
+		},
+	}
+
+	projectCmd.AddCommand(createCmd, lockCmd)
 	return projectCmd
+}
+
+func (a *App) newProfileCmd() *cobra.Command {
+	profileCmd := &cobra.Command{
+		Use:   "profile",
+		Short: "Gestiona el perfil del usuario en el catálogo",
+	}
+	lockCmd := &cobra.Command{
+		Use:   "lock",
+		Short: "Fija las herramientas del perfil en profile/mise.lock",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.ProfileLock(cmd.Context())
+			})
+		},
+	}
+	profileCmd.AddCommand(lockCmd)
+	return profileCmd
 }

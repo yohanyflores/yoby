@@ -62,6 +62,7 @@ func ContainerWorkDir(project catalog.Project) string {
 type ComposeConfigInput struct {
 	WorkspaceID  catalog.ID
 	Project      catalog.Project
+	RootDir      string
 	WorkspaceDir string
 	AgentDir     string
 	ImageRef     string
@@ -86,10 +87,11 @@ type composeService struct {
 }
 
 type composeVolume struct {
-	Type   string      `json:"type"`
-	Source string      `json:"source"`
-	Target string      `json:"target"`
-	Bind   composeBind `json:"bind"`
+	Type     string      `json:"type"`
+	Source   string      `json:"source"`
+	Target   string      `json:"target"`
+	ReadOnly bool        `json:"read_only,omitempty"`
+	Bind     composeBind `json:"bind"`
 }
 
 type composeBind struct {
@@ -126,6 +128,11 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 			Bind:   composeBind{CreateHostPath: false},
 		}
 	}
+	readOnly := func(source, target string) composeVolume {
+		v := bind(source, target)
+		v.ReadOnly = true
+		return v
+	}
 	labels := map[string]string{}
 	for k, v := range ContainerIDLabels(in.WorkspaceID, in.Project.ID(), in.OwnerUID) {
 		labels[k] = composeLiteral(v)
@@ -148,6 +155,11 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 			bind(filepath.Join(in.WorkspaceDir, "sandbox"), "/workspace/sandbox"),
 			bind(filepath.Join(in.WorkspaceDir, "state"), "/persistent/state"),
 			bind(in.AgentDir, "/run/yoby/agent"),
+			// Capas de mise (ADR-0014): las instalaciones, compartidas y
+			// escribibles; el proyecto y el workspace, y el perfil, en solo lectura.
+			bind(MiseDataDir(in.RootDir), ContainerMiseDataDir),
+			readOnly(ProjectMiseDir(in.WorkspaceDir), ContainerProjectMiseDir),
+			readOnly(ProfileDir(in.RootDir), ContainerProfileMiseDir),
 		},
 		Labels: labels,
 		Healthcheck: composeHealthcheck{
@@ -243,8 +255,11 @@ type OpenPlanResult struct {
 // PlanOpen arma el plan puro del target para `yoby open`:
 //  1. Estructura de carpetas (raíz con 0700 primero) + CheckpointStep.
 //  2. Agente temporal y clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
-//  3. Escritura atómica de `.yoby/compose.json` y `.yoby/compose.env`.
-//  4. `docker compose up`.
+//  3. Capas del proyecto y del workspace en mise/, con escritura atómica.
+//  4. Escritura atómica de `.yoby/compose.json` y `.yoby/compose.env`.
+//  5. `docker compose up`.
+//
+// La copia del perfil en user/profile/ va en un plan aparte (PlanProfileSync).
 func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	if in.Target.Kind != target.KindThisMachine {
 		return OpenPlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
@@ -264,6 +279,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	cfgContent, cfgHash, err := RenderComposeJSON(ComposeConfigInput{
 		WorkspaceID:  wsID,
 		Project:      in.Project,
+		RootDir:      rootDir,
 		WorkspaceDir: wsDir,
 		AgentDir:     agentDir,
 		ImageRef:     in.ImageRef,
@@ -290,6 +306,8 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	if err != nil {
 		return OpenPlanResult{}, err
 	}
+
+	addProjectLayers(&p, wsDir, wsID, in.Project)
 
 	composePath := ComposeFilePath(wsDir)
 	envPath := ComposeEnvPath(wsDir)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -613,4 +614,220 @@ func TestValidateLocalRefs(t *testing.T) {
 			t.Errorf("error %q debe indicar local.toml y fantasma", err.Error())
 		}
 	})
+}
+
+const miseLockJQ = `# @generated
+lockfile_version = 5
+
+[[tools.jq]]
+version = "1.7.1"
+backend = "aqua:jqlang/jq"
+
+[tools.jq."platforms.linux-x64"]
+checksum = "sha256:abc"
+`
+
+func miseBaseCatalog() map[string]string {
+	return map[string]string{
+		"yoby.toml":           "format = 1\n",
+		"identities/dev.toml": "",
+		"projects/api/project.toml": `identities = ["dev"]
+repositories = [{ url = "git@example.com:org/api.git" }]
+`,
+	}
+}
+
+func TestValidateMiseFiles(t *testing.T) {
+	t.Run("proyecto con mise.toml y mise.lock válidos", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/mise.toml"] = "[tools]\njq = \"1.7.1\"\n\n[env]\nPUERTO = \"8080\"\n\n[tasks.saludo]\nrun = \"echo hola\"\n"
+		files["projects/api/mise.lock"] = miseLockJQ
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		layer := cat.Projects()[mustID(t, "api")].Mise()
+		if layer.ConfigPath() != "projects/api/mise.toml" || layer.LockPath() != "projects/api/mise.lock" {
+			t.Errorf("rutas = %q, %q", layer.ConfigPath(), layer.LockPath())
+		}
+		if !layer.Config().Exists() || !layer.Lock().Exists() || !layer.DeclaresTools() {
+			t.Fatalf("se esperaban configuración y lockfile con herramientas: %+v", layer)
+		}
+		if got := layer.Config().Tools(); !slices.Equal(got, []string{"jq"}) {
+			t.Errorf("Tools() = %v", got)
+		}
+		if got := layer.Lock().Tools(); !slices.Equal(got, []string{"jq"}) {
+			t.Errorf("Lock().Tools() = %v", got)
+		}
+		if string(layer.Config().Content()) != files["projects/api/mise.toml"] {
+			t.Error("Content() no conserva el contenido exacto")
+		}
+	})
+
+	t.Run("proyecto sin archivos de mise", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, miseBaseCatalog())
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		layer := cat.Projects()[mustID(t, "api")].Mise()
+		if layer.Config().Exists() || layer.Lock().Exists() || layer.DeclaresTools() {
+			t.Errorf("se esperaba una capa vacía: %+v", layer)
+		}
+	})
+
+	t.Run("herramientas con valores de distinta forma", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/mise.toml"] = "[tools]\njq = \"1.7.1\"\nnode = [\"22\", \"24\"]\nyq = { version = \"4.44.3\" }\n\"aqua:zellij-org/zellij\" = \"0.40.0\"\n"
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		got := cat.Projects()[mustID(t, "api")].Mise().Config().Tools()
+		want := []string{"aqua:zellij-org/zellij", "jq", "node", "yq"}
+		if !slices.Equal(got, want) {
+			t.Errorf("Tools() = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("campo propio de mise", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/mise.toml"] = "[settings]\nexperimental = true\n"
+		files["profile/config.toml"] = "[settings]\nexperimental = true\n[dotfiles.\"~/.bashrc\"]\nsource = \".bashrc\"\n"
+		writeCatalogFiles(t, root, files)
+		if _, err := Load(root); err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+	})
+
+	invalid := []struct {
+		name, file, content string
+		wantLine            bool
+	}{
+		{"mise.toml inválido", "projects/api/mise.toml", "[tools\njq = 1\n", true},
+		{"lockfile con conflicto de merge", "projects/api/mise.lock", "lockfile_version = 5\n<<<<<<< HEAD\n[[tools.jq]]\n=======\n>>>>>>> otra\n", true},
+		{"config.toml del perfil inválido", "profile/config.toml", "[env\n", true},
+		{"lockfile del perfil inválido", "profile/mise.lock", "x = = 1\n", true},
+		{"[tools] que no es una tabla", "projects/api/mise.toml", "tools = \"jq\"\n", false},
+	}
+	for _, c := range invalid {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := miseBaseCatalog()
+			files[c.file] = c.content
+			writeCatalogFiles(t, root, files)
+			_, err := Load(root)
+			ve := requireValidationError(t, err)
+			if len(ve.Problems) != 1 || ve.Problems[0].File != c.file {
+				t.Fatalf("problemas = %+v, se esperaba uno en %s", ve.Problems, c.file)
+			}
+			if c.wantLine && ve.Problems[0].Line == 0 {
+				t.Errorf("el problema debe indicar la línea: %+v", ve.Problems[0])
+			}
+		})
+	}
+	t.Run("la línea del conflicto de merge", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/mise.lock"] = "lockfile_version = 5\n<<<<<<< HEAD\n"
+		writeCatalogFiles(t, root, files)
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if ve.Problems[0].Line != 2 || !strings.Contains(ve.Error(), "projects/api/mise.lock:2") {
+			t.Errorf("se esperaba projects/api/mise.lock:2, obtuvo %q", ve.Error())
+		}
+	})
+}
+
+func TestValidateProfile(t *testing.T) {
+	t.Run("perfil con dotfiles, archivos ocultos y subcarpetas", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/config.toml"] = "[tools]\nfd = \"10.2.0\"\n[env]\nEDITOR = \"nvim\"\n"
+		files["profile/mise.lock"] = "[[tools.fd]]\nversion = \"10.2.0\"\n"
+		files["profile/nvim/init.lua"] = "-- init\n"
+		files["profile/.bashrc"] = "# bashrc\n"
+		files["profile/.gitkeep"] = ""
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		layer := cat.Profile().Mise()
+		if layer.ConfigPath() != "profile/config.toml" || layer.LockPath() != "profile/mise.lock" {
+			t.Errorf("rutas = %q, %q", layer.ConfigPath(), layer.LockPath())
+		}
+		if got := layer.Config().Tools(); !slices.Equal(got, []string{"fd"}) {
+			t.Errorf("Tools() = %v", got)
+		}
+		if !layer.Lock().Exists() {
+			t.Error("se esperaba el lockfile del perfil")
+		}
+	})
+
+	t.Run("sin perfil", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		if cat.Profile().Mise().Config().Exists() {
+			t.Error("no se esperaba configuración del perfil")
+		}
+	})
+
+	t.Run("enlace simbólico en el perfil", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/otros/init.lua"] = "-- init\n"
+		files["profile/sub/a.txt"] = "a"
+		writeCatalogFiles(t, root, files)
+		if err := os.Symlink("otros", filepath.Join(root, "profile", "nvim")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("a.txt", filepath.Join(root, "profile", "sub", "b.txt")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		var got []string
+		for _, p := range ve.Problems {
+			got = append(got, p.File)
+		}
+		if !slices.Equal(got, []string{"profile/nvim", "profile/sub/b.txt"}) {
+			t.Errorf("problemas en %v, se esperaban profile/nvim y profile/sub/b.txt", got)
+		}
+	})
+
+	t.Run("perfil que es un enlace simbólico", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["otro/config.toml"] = ""
+		writeCatalogFiles(t, root, files)
+		if err := os.Symlink("otro", filepath.Join(root, "profile")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(root)
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 || ve.Problems[0].File != "profile" {
+			t.Errorf("problemas = %+v", ve.Problems)
+		}
+	})
+}
+
+func mustID(t *testing.T, raw string) ID {
+	t.Helper()
+	id, err := ParseID(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

@@ -28,6 +28,11 @@ const (
 	// Motor con Docker Compose (ADR-0013).
 	KindComposeUp StepKind = "compose_up"
 	KindAttach    StepKind = "attach"
+
+	// Capas de mise (ADR-0014).
+	KindExec       StepKind = "exec"
+	KindMiseLock   StepKind = "mise_lock"
+	KindWriteBytes StepKind = "write_bytes"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -236,6 +241,56 @@ func (s AttachStep) Describe() string {
 }
 func (s AttachStep) isStep() {}
 
+// ExecStep ejecuta un comando no interactivo en un contenedor en marcha con
+// `docker exec`, como User, en WorkDir y con Env. Es solo datos: si el comando
+// falla, la salida capturada viaja en el error que devuelve el ejecutor. No
+// tiene deshacer.
+type ExecStep struct {
+	Container string            `json:"container"`
+	User      string            `json:"user"`
+	WorkDir   string            `json:"work_dir,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Args      []string          `json:"args"`
+}
+
+func (s ExecStep) Kind() StepKind { return KindExec }
+func (s ExecStep) Describe() string {
+	return fmt.Sprintf("exec %s (%s)", strings.Join(s.Args, " "), s.Container)
+}
+func (s ExecStep) isStep() {}
+
+// MiseLockStep ejecuta `mise lock` en un contenedor efímero de Image, sin su
+// entrypoint, con el UID y el GID indicados, HOME=/tmp y Dir montada en /lock
+// como carpeta de trabajo y única configuración confiable (ADR-0014). mise deja
+// el resultado en Dir/.mise/mise.lock. PassEnv son nombres de variables que se
+// pasan desde el entorno del host por nombre, sin escribir su valor en los
+// argumentos; las que no existen en el host se omiten. No tiene deshacer.
+type MiseLockStep struct {
+	Image   string   `json:"image"`
+	Dir     string   `json:"dir"`
+	UID     int      `json:"uid"`
+	GID     int      `json:"gid"`
+	PassEnv []string `json:"pass_env,omitempty"`
+}
+
+func (s MiseLockStep) Kind() StepKind   { return KindMiseLock }
+func (s MiseLockStep) Describe() string { return fmt.Sprintf("mise_lock %s", s.Dir) }
+func (s MiseLockStep) isStep()          {}
+
+// WriteBytesStep escribe Data en Path de forma atómica (archivo temporal y
+// rename en la misma carpeta) y siempre con Perm, aunque el archivo existiera
+// con otro permiso. En JSON, Data viaja en base64, así que cualquier contenido
+// binario vuelve idéntico. Al deshacer, repone el archivo anterior o lo borra.
+type WriteBytesStep struct {
+	Path string      `json:"path"`
+	Data []byte      `json:"data"`
+	Perm fs.FileMode `json:"perm"`
+}
+
+func (s WriteBytesStep) Kind() StepKind   { return KindWriteBytes }
+func (s WriteBytesStep) Describe() string { return fmt.Sprintf("write_bytes %s", s.Path) }
+func (s WriteBytesStep) isStep()          {}
+
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
 	Path            string            `json:"path,omitempty"`
@@ -267,6 +322,11 @@ type stepEnvelope struct {
 	Container       string            `json:"container,omitempty"`
 	User            string            `json:"user,omitempty"`
 	WorkDir         string            `json:"work_dir,omitempty"`
+	Image           string            `json:"image,omitempty"`
+	UID             *int              `json:"uid,omitempty"`
+	GID             *int              `json:"gid,omitempty"`
+	PassEnv         []string          `json:"pass_env,omitempty"`
+	Data            []byte            `json:"data,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -408,6 +468,27 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			WorkDir:     s.WorkDir,
 			SessionName: s.SessionName,
 		}, nil
+	case ExecStep:
+		return stepEnvelope{
+			Kind:      KindExec,
+			Container: s.Container,
+			User:      s.User,
+			WorkDir:   s.WorkDir,
+			Env:       s.Env,
+			Args:      s.Args,
+		}, nil
+	case MiseLockStep:
+		uid, gid := s.UID, s.GID
+		return stepEnvelope{
+			Kind:    KindMiseLock,
+			Image:   s.Image,
+			Dir:     s.Dir,
+			UID:     &uid,
+			GID:     &gid,
+			PassEnv: s.PassEnv,
+		}, nil
+	case WriteBytesStep:
+		return stepEnvelope{Kind: KindWriteBytes, Path: s.Path, Data: s.Data, Perm: s.Perm}, nil
 	default:
 		return stepEnvelope{}, fmt.Errorf("tipo de paso no soportado: %T", step)
 	}
@@ -460,6 +541,31 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			WorkDir:     env.WorkDir,
 			SessionName: env.SessionName,
 		}, nil
+	case KindExec:
+		return ExecStep{
+			Container: env.Container,
+			User:      env.User,
+			WorkDir:   env.WorkDir,
+			Env:       env.Env,
+			Args:      env.Args,
+		}, nil
+	case KindMiseLock:
+		if env.UID == nil || env.GID == nil {
+			return nil, fmt.Errorf("el paso %s necesita uid y gid", KindMiseLock)
+		}
+		return MiseLockStep{
+			Image:   env.Image,
+			Dir:     env.Dir,
+			UID:     *env.UID,
+			GID:     *env.GID,
+			PassEnv: env.PassEnv,
+		}, nil
+	case KindWriteBytes:
+		data := env.Data
+		if data == nil {
+			data = []byte{}
+		}
+		return WriteBytesStep{Path: env.Path, Data: data, Perm: env.Perm}, nil
 	default:
 		return nil, fmt.Errorf("tipo de paso desconocido: %q", env.Kind)
 	}

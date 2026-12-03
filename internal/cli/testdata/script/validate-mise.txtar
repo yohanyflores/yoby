@@ -1,0 +1,98 @@
+# Archivos de mise del proyecto y del perfil (spec catalogo: "Herramientas del
+# proyecto", "Perfil del usuario" y "Campos desconocidos").
+exec yoby init
+cp empty.toml $XDG_CONFIG_HOME/yoby/catalog/identities/siriux.toml
+mkdir $XDG_CONFIG_HOME/yoby/catalog/projects/api
+cp project-api.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
+cp mise-api.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+cp mise-api.lock $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+cp profile-config.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+cp profile-mise.lock $XDG_CONFIG_HOME/yoby/catalog/profile/mise.lock
+mkdir $XDG_CONFIG_HOME/yoby/catalog/profile/nvim
+cp init.lua $XDG_CONFIG_HOME/yoby/catalog/profile/nvim/init.lua
+cp bashrc $XDG_CONFIG_HOME/yoby/catalog/profile/.bashrc
+
+# Proyecto con herramientas de distinta forma, [settings] propio de mise y un
+# perfil con dotfiles ocultos y en subcarpetas: válido.
+exec yoby catalog validate
+stdout 'Catálogo válido'
+! stderr .
+
+# mise.toml inválido: código 3 con la ruta y la línea.
+cp broken.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+exitcode 3 yoby catalog validate
+stderr 'projects/api/mise.toml:1'
+cp mise-api.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+
+# Lockfile con un conflicto de merge: la ruta y la línea.
+cp conflict.lock $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+stdout '"file":"projects/api/mise.lock","line":4'
+cp mise-api.lock $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+
+# config.toml del perfil inválido.
+cp broken.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exitcode 3 yoby catalog validate
+stderr 'profile/config.toml:1'
+cp profile-config.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+
+# Enlace simbólico en el perfil.
+symlink $XDG_CONFIG_HOME/yoby/catalog/profile/vim -> nvim
+exitcode 3 yoby catalog validate
+stderr 'profile/vim: los enlaces simbólicos no están permitidos en el perfil'
+
+-- empty.toml --
+-- project-api.toml --
+identities = ["siriux"]
+-- mise-api.toml --
+[settings]
+experimental = true
+
+[tools]
+jq = "1.7.1"
+node = ["22", "24"]
+yq = { version = "4.44.3" }
+
+[env]
+PUERTO = "8080"
+
+[tasks.saludo]
+run = "echo hola"
+-- mise-api.lock --
+lockfile_version = 5
+
+[[tools.jq]]
+version = "1.7.1"
+backend = "aqua:jqlang/jq"
+
+[tools.jq."platforms.linux-x64"]
+checksum = "sha256:abc"
+-- profile-config.toml --
+[tools]
+fd = "10.2.0"
+
+[env]
+EDITOR = "nvim"
+
+[dotfiles."~/.bashrc"]
+source = ".bashrc"
+-- profile-mise.lock --
+[[tools.fd]]
+version = "10.2.0"
+-- init.lua --
+-- init
+-- bashrc --
+# bashrc del perfil
+-- broken.toml --
+[tools
+jq = "1.7.1"
+-- conflict.lock --
+lockfile_version = 5
+
+[[tools.jq]]
+<<<<<<< HEAD
+version = "1.7.1"
+=======
+version = "1.8.0"
+>>>>>>> otra

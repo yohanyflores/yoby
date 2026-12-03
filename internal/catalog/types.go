@@ -118,7 +118,11 @@ type Project struct {
 	id           ID
 	identities   []ID
 	repositories []Repository
+	mise         MiseLayer
 }
+
+// Mise devuelve la capa de mise del proyecto (projects/<id>/mise.toml y su mise.lock).
+func (p Project) Mise() MiseLayer { return p.mise }
 
 // ID devuelve el identificador del proyecto.
 func (p Project) ID() ID { return p.id }
@@ -170,6 +174,7 @@ func (w Workspace) Branch() string { return w.branch }
 // Catalog es una representación inmutable y válida por construcción del catálogo completo.
 type Catalog struct {
 	format     int
+	profile    Profile
 	identities map[ID]Identity
 	targets    map[ID]Target
 	projects   map[ID]Project
@@ -178,6 +183,9 @@ type Catalog struct {
 
 // Format devuelve la versión de formato del catálogo.
 func (c Catalog) Format() int { return c.format }
+
+// Profile devuelve el perfil del usuario.
+func (c Catalog) Profile() Profile { return c.profile }
 
 // Identities devuelve una copia del mapa de identidades válidas.
 func (c Catalog) Identities() map[ID]Identity { return maps.Clone(c.identities) }

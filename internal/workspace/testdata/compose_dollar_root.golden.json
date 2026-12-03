@@ -52,10 +52,36 @@
           "bind": {
             "create_host_path": false
           }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/y$$HOME$${X}b/user/mise",
+          "target": "/home/yoby/.local/share/mise",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/y$$HOME$${X}b/workspaces/api-fix/mise",
+          "target": "/workspace/.mise",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/y$$HOME$${X}b/user/profile",
+          "target": "/home/yoby/.config/mise",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
         }
       ],
       "labels": {
-        "yoby.config": "58c0176ae79b166bc1219dc0bf0ddeddab9e9e2d4d2501300ca9c29b49ac03f8",
+        "yoby.config": "3c520aa927813f8d4e7b26e4d3cfe4a4f41a7d96a1c3aba68c0508a28f3a6397",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

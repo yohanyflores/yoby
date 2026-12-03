@@ -78,6 +78,7 @@ dexec $IT_WS_OPEN sh -c 'test -d "$HOME/.local/share" && test "$(stat -c %U "$HO
 dexec $IT_WS_OPEN git --version
 dexec $IT_WS_OPEN ssh -V
 dexec $IT_WS_OPEN zellij --version
+dexec $IT_WS_OPEN mise --version
 dexec $IT_WS_OPEN sh -c 'getent passwd yoby | grep -q ":/bin/bash$"'
 dexec $IT_WS_OPEN sh -c 'grep -q "^default_shell \"bash\"" /etc/yoby/zellij/config.kdl'
 checkhistsize $IT_WS_OPEN 100000 100000

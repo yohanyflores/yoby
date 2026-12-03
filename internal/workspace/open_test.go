@@ -100,6 +100,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			in := ComposeConfigInput{
 				WorkspaceID:  wsID,
 				Project:      cat.Projects()[projID],
+				RootDir:      tc.root,
 				WorkspaceDir: tc.root + "/workspaces/" + tc.wsID,
 				AgentDir:     tc.root + "/user/identities/cliente/agent",
 				ImageRef:     experience.DefaultImageRef,
@@ -115,8 +116,10 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			var doc struct {
 				Services map[string]struct {
 					Volumes []struct {
-						Source string `json:"source"`
-						Bind   struct {
+						Source   string `json:"source"`
+						Target   string `json:"target"`
+						ReadOnly bool   `json:"read_only"`
+						Bind     struct {
 							CreateHostPath *bool `json:"create_host_path"`
 						} `json:"bind"`
 					} `json:"volumes"`
@@ -130,8 +133,34 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 5 {
-				t.Errorf("esperaba los cinco montajes, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 8 {
+				t.Errorf("esperaba los cinco montajes y los tres de las capas de mise, obtuvo %d", len(svc.Volumes))
+			}
+			// Montajes de las capas de mise: instalaciones escribibles, el
+			// proyecto y el perfil en solo lectura.
+			wantMise := map[string]struct {
+				source   string
+				readOnly bool
+			}{
+				"/home/yoby/.local/share/mise": {composeLiteral(tc.root + "/user/mise"), false},
+				"/workspace/.mise":             {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/mise"), true},
+				"/home/yoby/.config/mise":      {composeLiteral(tc.root + "/user/profile"), true},
+			}
+			for _, v := range svc.Volumes {
+				w, ok := wantMise[v.Target]
+				if !ok {
+					if v.ReadOnly {
+						t.Errorf("el montaje %s no debe ser de solo lectura", v.Target)
+					}
+					continue
+				}
+				delete(wantMise, v.Target)
+				if v.Source != w.source || v.ReadOnly != w.readOnly {
+					t.Errorf("montaje %s: origen %q (solo lectura %v), esperaba %q (%v)", v.Target, v.Source, v.ReadOnly, w.source, w.readOnly)
+				}
+			}
+			if len(wantMise) != 0 {
+				t.Errorf("faltan montajes de las capas de mise: %v", wantMise)
 			}
 			for _, v := range svc.Volumes {
 				if v.Bind.CreateHostPath == nil || *v.Bind.CreateHostPath {
@@ -450,5 +479,79 @@ func TestIsStale(t *testing.T) {
 	}
 	if !IsStale(Container{ImageID: testImageID1}, testImageID1, hash) {
 		t.Errorf("sin la etiqueta yoby.config está desactualizado")
+	}
+}
+
+// `open` también crea user/mise/ y user/profile/ con 0700 si faltan.
+func TestPlanOpenUserDirs(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
+	res, err := PlanOpen(OpenPlanInput{
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		HomeDir:     "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyUserDirs(t, res.Plan, resolved.RootDir)
+}
+
+// Entre el clonado y compose: las capas del proyecto y del workspace en
+// mise/. La copia del perfil no va en este plan (PlanProfileSync).
+func TestPlanOpenMiseLayers(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	wsDir := resolved.WorkspaceDir(ws.ID())
+	profile := ProfileDir(resolved.RootDir)
+	res, err := PlanOpen(OpenPlanInput{
+		Workspace: ws,
+		Project:   proj,
+		Target:    resolved,
+		Observation: OpenObservation{
+			ExistingRepos: map[string]bool{"api": true, "shared": true},
+		},
+		OwnerUID: 1000,
+		OwnerGID: 1000,
+		HomeDir:  "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range res.Plan.Steps {
+		var path string
+		switch st := s.(type) {
+		case plan.RemoveStep:
+			path = st.Path
+		case plan.WriteBytesStep:
+			path = st.Path
+		}
+		if strings.HasPrefix(path, profile+"/") {
+			t.Errorf("el plan de open no debe tocar el contenido de user/profile/: %#v", s)
+		}
+		switch st := s.(type) {
+		case plan.RemoveStep:
+			got = append(got, "remove "+st.Path)
+		case plan.WriteBytesStep:
+			got = append(got, "write "+st.Path)
+		case plan.CheckpointStep:
+			got = append(got, "checkpoint "+st.Label)
+		case plan.ComposeUpStep:
+			got = append(got, "compose_up")
+		}
+	}
+	want := []string{
+		"checkpoint estructura",
+		"write " + wsDir + "/mise/config.toml",
+		"remove " + wsDir + "/mise/mise.lock",
+		"write " + wsDir + "/mise/config.local.toml",
+		"compose_up",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("pasos de las capas:\n got  %q\n want %q", got, want)
 	}
 }

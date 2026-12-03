@@ -39,6 +39,47 @@ grep '^info' docker.log
 grep '^compose version' docker.log
 ! grep '^image' docker.log
 
+# Capas de mise (spec capas), con la imagen compatible: fallan después de leer
+# la imagen y antes de modificar nada.
+fakedocker imagen
+
+# Escenario: Perfil que redeclara zellij (sin su lockfile).
+cp profile-zellij.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exitcode 1 yoby open api-fix --json
+stdout '"code":"profile.experience_tool"'
+stdout 'zellij'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+! exists $YOBY_TEST_ROOT/user
+rm $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+
+# Escenario: Proyecto sin lockfile.
+cp mise-jq.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+exitcode 1 yoby open api-fix --json
+stdout '"code":"mise.lock_missing"'
+stdout 'yoby project lock api'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Herramienta agregada sin actualizar el lockfile.
+cp mise-jq.lock $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+cp mise-jq-yq.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+exitcode 1 yoby open api-fix
+stderr 'yq'
+stderr 'yoby project lock api'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+-- profile-zellij.toml --
+[tools]
+"aqua:zellij-org/zellij" = "0.40.0"
+-- mise-jq.toml --
+[tools]
+jq = "1.7.1"
+-- mise-jq-yq.toml --
+[tools]
+jq = "1.7.1"
+yq = "4.44.3"
+-- mise-jq.lock --
+[[tools.jq]]
+version = "1.7.1"
 -- ws-local.toml --
 id = "api-fix"
 project = "api"

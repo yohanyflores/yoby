@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -291,24 +292,24 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if imageRef == "" {
 		imageRef = experience.DefaultImageRef
 	}
-	imageID, err := deps.dockerInspectImage(ctx, imageRef)
+	// 11. La imagen cumple el contrato que espera esta versión de yoby.
+	imageID, imageLabels, err := checkExperienceImage(ctx, deps.dockerInspectImage, deps.dockerImageLabels, imageRef)
 	if err != nil {
-		return OpenResult{}, mapImageError(err, imageRef)
+		return OpenResult{}, err
 	}
 
-	// 11. La imagen cumple el contrato que espera esta versión de yoby.
-	imageLabels, err := deps.dockerImageLabels(ctx, imageRef)
+	// 12. Capas de mise (ADR-0014), antes de modificar nada: el perfil no
+	// redeclara herramientas de la experiencia, los lockfiles están al día y,
+	// si el perfil y el proyecto comparten herramientas, se avisa.
+	warnings := []string{}
+	layerWarnings, err := checkMiseLayers(cat, proj, imageLabels)
 	if err != nil {
-		return OpenResult{}, mapImageError(err, imageRef)
+		return OpenResult{}, err
 	}
-	if got := imageLabels[experience.ContractLabel]; got != experience.ContractVersion {
-		declared := "no declara la versión del contrato"
-		if got != "" {
-			declared = fmt.Sprintf("declara la versión %q del contrato", got)
-		}
-		return OpenResult{}, NewError(CategoryGeneral, "experience.image_incompatible",
-			fmt.Sprintf("la imagen de experiencia %s %s y esta versión de yoby espera la %q; reconstrúyela con `experience/build.sh`",
-				imageRef, declared, experience.ContractVersion))
+	warnings = append(warnings, layerWarnings...)
+	profileCatalog, err := workspace.ObserveTree(filepath.Join(catalogDir, catalog.ProfileDir), workspace.SkipGitkeep)
+	if err != nil {
+		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 
 	// Tomar el lock exclusivo no bloqueante del workspace en el host antes de modificar nada.
@@ -326,7 +327,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 	defer releaseLock()
 
-	// 12. Contenedores del proyecto de compose del workspace.
+	// 13. Contenedores del proyecto de compose del workspace.
 	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
 	containerLabels := workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID)
 	beforeContainers, err := deps.dockerFindContainers(ctx, containerLabels)
@@ -336,6 +337,12 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	existing := pickCurrentContainer(toWorkspaceContainers(beforeContainers))
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
+
+	// Copia del perfil en user/profile/, que comparten todos los workspaces
+	// del target: se observa y se aplica con el candado del perfil tomado.
+	if err := syncProfile(ctx, deps, ws.Target().String(), resolvedTarget.RootDir, profileCatalog); err != nil {
+		return OpenResult{}, err
+	}
 
 	planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
 		Workspace:    ws,
@@ -362,7 +369,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 	}
 
-	warnings := []string{}
 	// Aviso de contenedor desactualizado: otra imagen de experiencia u otra
 	// configuración generada (ADR-0013).
 	if !opts.Recreate && existing != nil && workspace.IsStale(*existing, imageID, planRes.ConfigHash) {
@@ -414,6 +420,22 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		} else {
 			containerState = "started"
 		}
+	}
+
+	// Capas de mise con el contenedor listo y antes de conectar la terminal.
+	// Con otra imagen (que puede no traer mise) no se aplican, y se avisa.
+	if layersPlan, ok := workspace.LayersPlan(ready, imageID); ok {
+		if opts.Progress != nil {
+			_, _ = fmt.Fprintln(opts.Progress, "Aplicando las capas de mise…")
+		}
+		if err := deps.targetApplier.Apply(ctx, layersPlan); err != nil {
+			return OpenResult{}, mapLayersError(err, wsID, proj)
+		}
+	} else {
+		warnings = append(warnings, fmt.Sprintf(
+			"las capas de mise no se aplicaron porque el contenedor de %s usa otra imagen de experiencia; ejecuta `yoby open %s --recreate` para recrearlo",
+			wsID, wsID,
+		))
 	}
 
 	clonedNames := make([]string, 0, len(planRes.ClonedRepos))
@@ -536,6 +558,78 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	return AttachResult{}, nil
 }
 
+// checkMiseLayers hace las comprobaciones de las capas de mise de `yoby open`,
+// en orden: profile.experience_tool, con la lista de herramientas de la
+// etiqueta de la imagen, y mise.lock_missing, del proyecto y del perfil.
+// Devuelve el aviso de las herramientas que comparten el perfil y el proyecto.
+func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[string]string) ([]string, error) {
+	profile := cat.Profile().Mise()
+	projectMise := proj.Mise()
+
+	if conflicts := workspace.ProfileExperienceConflicts(profile.Config().Tools(), experience.Tools(imageLabels)); len(conflicts) > 0 {
+		return nil, NewError(CategoryGeneral, "profile.experience_tool", fmt.Sprintf(
+			"%s declara %s, que ya fija la experiencia; quítalas del perfil",
+			profile.ConfigPath(), strings.Join(conflicts, ", ")))
+	}
+
+	var missing []string
+	describe := func(layer catalog.MiseLayer, tools []string, fix string) string {
+		if !layer.Lock().Exists() {
+			return fmt.Sprintf("%s declara %s y no existe %s; ejecuta `%s`",
+				layer.ConfigPath(), strings.Join(tools, ", "), layer.LockPath(), fix)
+		}
+		return fmt.Sprintf("%s no tiene %s, que declara %s; ejecuta `%s`",
+			layer.LockPath(), strings.Join(tools, ", "), layer.ConfigPath(), fix)
+	}
+	if tools := workspace.MissingFromLock(projectMise); len(tools) > 0 {
+		missing = append(missing, describe(projectMise, tools, "yoby project lock "+proj.ID().String()))
+	}
+	if tools := workspace.MissingFromLock(profile); len(tools) > 0 {
+		missing = append(missing, describe(profile, tools, "yoby profile lock"))
+	}
+	if len(missing) > 0 {
+		return nil, NewError(CategoryGeneral, "mise.lock_missing",
+			"faltan herramientas en los lockfiles: "+strings.Join(missing, "; "))
+	}
+
+	var warnings []string
+	if shared := workspace.SharedTools(profile.Config().Tools(), projectMise.Config().Tools()); len(shared) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"el perfil y el proyecto %s declaran %s; bajo /workspace se usa la versión del proyecto",
+			proj.ID(), strings.Join(shared, ", ")))
+	}
+	return warnings, nil
+}
+
+// layersDiagnosticLines es cuántas líneas de la salida de mise lleva el
+// mensaje de un fallo al aplicar las capas.
+const layersDiagnosticLines = 10
+
+// mapLayersError traduce el fallo del plan de las capas: el paso de la
+// instalación da mise.install_failed y el de los dotfiles mise.apply_failed,
+// con las últimas líneas de la salida de mise.
+func mapLayersError(err error, wsID catalog.ID, proj catalog.Project) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)
+	}
+	diagnostic := formatWorkspaceApplyError(err)
+	var cmdErr *local.CommandError
+	if errors.As(err, &cmdErr) {
+		if tail := cmdErr.Tail(layersDiagnosticLines); tail != "" {
+			diagnostic = tail
+		}
+	}
+	var stepErr *local.StepError
+	if errors.As(err, &stepErr) && stepErr.Index == workspace.LayersApplyStep {
+		return WrapError(CategoryGeneral, "mise.apply_failed", fmt.Sprintf(
+			"no se pudieron aplicar los dotfiles del perfil en %s:\n%s", wsID, diagnostic), err)
+	}
+	return WrapError(CategoryGeneral, "mise.install_failed", fmt.Sprintf(
+		"no se pudieron instalar las herramientas de las capas de mise en %s:\n%s\n"+
+			"Si a un lockfile le falta una herramienta, ejecuta `yoby project lock %s` o `yoby profile lock`.",
+		wsID, diagnostic, proj.ID()), err)
+}
+
 func mapTargetApplyError(err error) error {
 	if errors.Is(err, local.ErrPassphraseRequired) {
 		return WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
@@ -546,6 +640,49 @@ func mapTargetApplyError(err error) error {
 		return WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)
 	}
 	return WrapError(CategoryGeneral, "workspace.open_failed", formatWorkspaceApplyError(err), err)
+}
+
+// checkExperienceImage comprueba que la imagen de experiencia exista
+// localmente (nunca hace pull) y que cumpla el contrato que espera esta versión
+// de yoby. Devuelve su ID y sus etiquetas.
+func checkExperienceImage(
+	ctx context.Context,
+	inspect func(ctx context.Context, imageRef string) (string, error),
+	labelsOf func(ctx context.Context, imageRef string) (map[string]string, error),
+	imageRef string,
+) (string, map[string]string, error) {
+	imageID, err := inspect(ctx, imageRef)
+	if err != nil {
+		return "", nil, mapImageError(err, imageRef)
+	}
+	labels, err := labelsOf(ctx, imageRef)
+	if err != nil {
+		return "", nil, mapImageError(err, imageRef)
+	}
+	if got := labels[experience.ContractLabel]; got != experience.ContractVersion {
+		declared := "no declara la versión del contrato"
+		if got != "" {
+			declared = fmt.Sprintf("declara la versión %q del contrato", got)
+		}
+		return "", nil, NewError(CategoryGeneral, "experience.image_incompatible",
+			fmt.Sprintf("la imagen de experiencia %s %s y esta versión de yoby espera la %q; reconstrúyela con `experience/build.sh`",
+				imageRef, declared, experience.ContractVersion))
+	}
+	// La lista de herramientas es parte del contrato (ADR-0014): sin ella, la
+	// comprobación profile.experience_tool no tendría con qué comparar.
+	tools := experience.Tools(labels)
+	var missing []string
+	for _, t := range experience.RequiredTools {
+		if !slices.Contains(tools, t) {
+			missing = append(missing, t)
+		}
+	}
+	if len(missing) > 0 {
+		return "", nil, NewError(CategoryGeneral, "experience.image_incompatible",
+			fmt.Sprintf("la imagen de experiencia %s declara la versión %q del contrato, pero su etiqueta %s no incluye %s; reconstrúyela con `experience/build.sh`",
+				imageRef, experience.ContractVersion, experience.ToolsLabel, strings.Join(missing, ", ")))
+	}
+	return imageID, labels, nil
 }
 
 func mapImageError(err error, imageRef string) error {
@@ -650,8 +787,43 @@ func ensureOwnedPrivateDir(dir string, uid int) error {
 	return nil
 }
 
+// profileLockName es el nombre del candado del perfil del target en la carpeta
+// de locks (<target>-_perfil.lock). El guion bajo no es válido en un ID, así
+// que no choca con el lock de ningún workspace.
+const profileLockName = "_perfil"
+
+// syncProfile deja user/profile/ igual que el perfil del catálogo. Toma el
+// candado del perfil del target (esperando a que lo suelte otra apertura),
+// observa user/profile/ y aplica el plan, todo antes de soltarlo: sin él, una
+// apertura de otro workspace podría ver el temporal de una escritura atómica y
+// fallar al leerlo o borrarlo antes de su rename.
+func syncProfile(ctx context.Context, deps openDeps, targetID, rootDir string, want workspace.Tree) error {
+	lockFile, err := acquireLockFile(targetID, profileLockName, deps.ownerUID, true)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+	have, err := workspace.ObserveTree(workspace.ProfileDir(rootDir), nil)
+	if err != nil {
+		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if err := deps.targetApplier.Apply(ctx, workspace.PlanProfileSync(rootDir, want, have)); err != nil {
+		return mapTargetApplyError(err)
+	}
+	return nil
+}
+
 func acquireWorkspaceLock(targetID, wsID string, uid int) (*os.File, error) {
-	lockPath, fallbackBaseDir := workspaceLockPath(targetID, wsID, uid)
+	return acquireLockFile(targetID, wsID, uid, false)
+}
+
+// acquireLockFile toma el lock exclusivo <target>-<name>.lock. Sin wait falla
+// con workspace.busy si otro proceso lo tiene; con wait, espera a que lo suelte.
+func acquireLockFile(targetID, name string, uid int, wait bool) (*os.File, error) {
+	lockPath, fallbackBaseDir := workspaceLockPath(targetID, name, uid)
 	locksDir := filepath.Dir(lockPath)
 	if fallbackBaseDir != "" {
 		if err := ensureOwnedPrivateDir(fallbackBaseDir, uid); err != nil {
@@ -671,14 +843,23 @@ func acquireWorkspaceLock(targetID, wsID string, uid int) (*os.File, error) {
 		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
 			fmt.Sprintf("no se pudo abrir el lock %s: %v", lockPath, err), err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	how := syscall.LOCK_EX | syscall.LOCK_NB
+	if wait {
+		how = syscall.LOCK_EX
+	}
+	err = syscall.Flock(int(f.Fd()), how)
+	// La espera puede cortarla una señal del runtime de Go.
+	for wait && errors.Is(err, syscall.EINTR) {
+		err = syscall.Flock(int(f.Fd()), how)
+	}
+	if err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, NewError(CategoryGeneral, "workspace.busy",
-				fmt.Sprintf("el workspace %q ya se está abriendo en otra ejecución", wsID))
+				fmt.Sprintf("el workspace %q ya se está abriendo en otra ejecución", name))
 		}
 		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("no se pudo tomar el lock de %s: %v", wsID, err), err)
+			fmt.Sprintf("no se pudo tomar el lock %s: %v", lockPath, err), err)
 	}
 	return f, nil
 }

@@ -107,12 +107,22 @@ func ContainerIDLabels(wsID, projID catalog.ID, ownerUID int) map[string]string 
 	}
 }
 
+// addUserDirs agrega las carpetas de user/ que comparten los workspaces del
+// target: la del agente del perfil, user/mise/ y user/profile/, con 0700.
+func addUserDirs(p *plan.Plan, rootDir, agentDir string) {
+	p.Add(
+		plan.MkdirStep{Path: agentDir, Perm: 0o700},
+		plan.MkdirStep{Path: MiseDataDir(rootDir), Perm: 0o700},
+		plan.MkdirStep{Path: ProfileDir(rootDir), Perm: 0o700},
+	)
+}
+
 // addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
 // raíz con 0700 primero, seguida de un punto de control.
 func addWorkspaceStructure(p *plan.Plan, rootDir, agentDir, wsDir string) {
+	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
+	addUserDirs(p, rootDir, agentDir)
 	p.Add(
-		plan.MkdirStep{Path: rootDir, Perm: 0o700},
-		plan.MkdirStep{Path: agentDir, Perm: 0o700},
 		plan.MkdirStep{Path: wsDir, Perm: 0o755},
 	)
 	for _, sub := range WorkspaceSubdirs {

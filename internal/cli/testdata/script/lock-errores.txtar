@@ -1,0 +1,59 @@
+# Errores de `yoby project lock` y `yoby profile lock` (spec capas,
+# "Comprobaciones antes de fijar herramientas"), con un docker falso.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+
+# Escenario: Proyecto inexistente, sin ejecutar Docker.
+exitcode 1 yoby project lock apu --json
+stdout '"code":"project.not_found"'
+! exists docker.log
+
+# Escenario: Proyecto sin mise.toml.
+exitcode 1 yoby project lock api --json
+stdout '"code":"mise.no_config"'
+stdout 'projects/api/mise.toml'
+
+# El perfil sin config.toml.
+exitcode 1 yoby profile lock --json
+stdout '"code":"mise.no_config"'
+stdout 'profile/config.toml'
+
+# Escenario: Sin herramientas ni lockfile, sin Docker: termina bien sin tocar nada.
+cp tareas.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+exec yoby project lock api --json
+stdout '"project":"api"'
+stdout '"path":"projects/api/mise.lock"'
+stdout '"status":"unchanged"'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+! exists docker.log
+
+# Con herramientas y sin Docker.
+cp jq.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
+exitcode 1 yoby project lock api --json
+stdout '"code":"docker.unavailable"'
+
+# mise no puede resolver: mise.lock_failed con su diagnóstico, sin lockfile.
+fakedocker imagen
+exitcode 1 yoby project lock api
+stderr 'no se pudo resolver jq@9.9.9'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+grep '^run --rm --pull never --entrypoint mise' docker.log
+exitcode 1 yoby project lock api --json
+stdout '"code":"mise.lock_failed"'
+
+# Escenario: Catálogo inválido: código 3.
+cp ws-roto.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/roto.toml
+exitcode 3 yoby profile lock --json
+stdout '"code":"catalog.invalid"'
+
+-- tareas.toml --
+[tasks.saludo]
+run = "echo hola"
+-- jq.toml --
+[tools]
+jq = "9.9.9"
+-- ws-roto.toml --
+project = "api"
+target = "no-existe"
+identity = "cliente"

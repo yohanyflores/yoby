@@ -749,3 +749,176 @@ func TestIntegrationDockerAdapter(t *testing.T) {
 		t.Errorf("esperaba contenedor corriendo tras start, obtuvo: %+v", found)
 	}
 }
+
+// Comandos no interactivos de las capas de mise (ADR-0014).
+
+func TestExecArgsUserDirAndEnv(t *testing.T) {
+	dir := fakeDocker(t)
+	t.Setenv("FAKE_DOCKER_STDOUT", "mise all tools are installed\n")
+	out, err := Exec(context.Background(), RunOptions{
+		Container: "c0ffee",
+		User:      "yoby",
+		WorkDir:   "/workspace",
+		Env:       map[string]string{"B": "2", "A": "1"},
+		Args:      []string{"mise", "install", "--locked"},
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	want := []string{"exec", "--user", "yoby", "-w", "/workspace", "-e", "A=1", "-e", "B=2", "c0ffee", "mise", "install", "--locked"}
+	if got := fakeArgs(t, dir); !slices.Equal(got, want) {
+		t.Errorf("argumentos:\n got  %q\n want %q", got, want)
+	}
+	if out != "mise all tools are installed\n" {
+		t.Errorf("salida = %q", out)
+	}
+}
+
+func TestExecFailureReturnsOutput(t *testing.T) {
+	fakeDocker(t)
+	t.Setenv("FAKE_DOCKER_EXIT", "1")
+	t.Setenv("FAKE_INFO_EXIT", "0")
+	// El orden entre las dos salidas no es determinista: Tail se comprueba
+	// con líneas que van todas a la salida de error, y la salida estándar se
+	// comprueba aparte.
+	t.Setenv("FAKE_DOCKER_STDOUT", "mise by @jdx – installing 1 tool\n")
+	t.Setenv("FAKE_DOCKER_STDERR", "mise ✗ jq@1.6\nmise ERROR Failed to install aqua:jqlang/jq@1.6: jq@1.6 is not in the lockfile\nmise ERROR Run with --verbose\n")
+	_, err := Exec(context.Background(), RunOptions{Container: "c", User: "yoby", Args: []string{"mise", "install", "--locked"}})
+	var cmdErr *CommandError
+	if !errors.As(err, &cmdErr) {
+		t.Fatalf("esperaba *CommandError, obtuvo %T: %v", err, err)
+	}
+	if cmdErr.ExitCode != 1 || !strings.Contains(cmdErr.Output, "installing 1 tool") || !strings.Contains(cmdErr.Output, "is not in the lockfile") {
+		t.Errorf("CommandError = %+v", cmdErr)
+	}
+	t.Setenv("FAKE_DOCKER_STDOUT", "")
+	_, err = Exec(context.Background(), RunOptions{Container: "c", User: "yoby", Args: []string{"mise", "install", "--locked"}})
+	if !errors.As(err, &cmdErr) {
+		t.Fatalf("esperaba *CommandError, obtuvo %T: %v", err, err)
+	}
+	if got := cmdErr.Tail(2); got != "mise ERROR Failed to install aqua:jqlang/jq@1.6: jq@1.6 is not in the lockfile\nmise ERROR Run with --verbose" {
+		t.Errorf("Tail(2) = %q", got)
+	}
+	if errors.Is(err, ErrUnavailable) {
+		t.Error("un comando que falla no es Docker no disponible")
+	}
+}
+
+func TestExecDaemonUnavailable(t *testing.T) {
+	fakeDocker(t)
+	t.Setenv("FAKE_DOCKER_EXIT", "1")
+	t.Setenv("FAKE_DOCKER_STDERR", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n")
+	_, err := Exec(context.Background(), RunOptions{Container: "c", User: "yoby", Args: []string{"true"}})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("esperaba ErrUnavailable, obtuvo %v", err)
+	}
+}
+
+// Un cliente que pierde la conexión a mitad (EOF) sale con 1, como un comando
+// que falla, y su mensaje no tiene la forma de un error del daemon: Exec y
+// RunEphemeral le preguntan al daemon.
+func TestCapturedAmbiguousFailureProbesDaemon(t *testing.T) {
+	// El stream del exec se corta y el cliente solo informa el EOF.
+	eof := "unexpected EOF\n"
+	runs := map[string]func() error{
+		"exec": func() error {
+			_, err := Exec(context.Background(), RunOptions{Container: "c", User: "yoby", Args: []string{"mise", "install"}})
+			return err
+		},
+		"run": func() error {
+			_, err := RunEphemeral(context.Background(), EphemeralOptions{Image: "img", Args: []string{"lock"}})
+			return err
+		},
+	}
+	for name, run := range runs {
+		t.Run(name+": daemon caído", func(t *testing.T) {
+			dir := fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", eof)
+			t.Setenv("FAKE_INFO_EXIT", "1")
+			err := run()
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("esperaba ErrUnavailable, obtuvo %v", err)
+			}
+			var cmdErr *CommandError
+			if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Output, "EOF") {
+				t.Errorf("el error debe conservar el *CommandError con la salida: %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "probes")); statErr != nil {
+				t.Error("no se consultó al daemon")
+			}
+		})
+		t.Run(name+": daemon en marcha", func(t *testing.T) {
+			fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", eof)
+			t.Setenv("FAKE_INFO_EXIT", "0")
+			err := run()
+			var cmdErr *CommandError
+			if errors.Is(err, ErrUnavailable) || !errors.As(err, &cmdErr) {
+				t.Fatalf("esperaba solo *CommandError, obtuvo %v", err)
+			}
+		})
+		t.Run(name+": la consulta agota su plazo", func(t *testing.T) {
+			fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", eof)
+			t.Setenv("FAKE_INFO_EXIT", "1")
+			t.Setenv("FAKE_INFO_HANG", "1")
+			setProbeTimeout(t, 200*time.Millisecond)
+			err := run()
+			var cmdErr *CommandError
+			if errors.Is(err, ErrUnavailable) || !errors.As(err, &cmdErr) {
+				t.Fatalf("esperaba el *CommandError original, obtuvo %v", err)
+			}
+		})
+	}
+}
+
+func TestRunEphemeralArgsAndTokenByName(t *testing.T) {
+	dir := fakeDocker(t)
+	t.Setenv("GITHUB_TOKEN", "ghp_secreto")
+	os.Unsetenv("MISE_GITHUB_TOKEN")
+	opts := EphemeralOptions{
+		Image:      "localhost/yoby/experience:dev",
+		Entrypoint: "mise",
+		User:       "1000:1000",
+		WorkDir:    "/lock",
+		Env:        map[string]string{"HOME": "/tmp", "MISE_TRUSTED_CONFIG_PATHS": "/lock"},
+		PassEnv:    []string{"GITHUB_TOKEN", "MISE_GITHUB_TOKEN"},
+		Mounts:     []Mount{{Source: "/tmp/yoby-lock-1", Target: "/lock"}},
+		Args:       []string{"lock"},
+	}
+	if _, err := RunEphemeral(context.Background(), opts); err != nil {
+		t.Fatalf("RunEphemeral: %v", err)
+	}
+	want := []string{"run", "--rm", "--pull", "never", "--entrypoint", "mise", "--user", "1000:1000",
+		"-e", "HOME=/tmp", "-e", "MISE_TRUSTED_CONFIG_PATHS=/lock", "-e", "GITHUB_TOKEN",
+		"-v", "/tmp/yoby-lock-1:/lock", "-w", "/lock", "localhost/yoby/experience:dev", "lock"}
+	got := fakeArgs(t, dir)
+	if !slices.Equal(got, want) {
+		t.Errorf("argumentos:\n got  %q\n want %q", got, want)
+	}
+	if strings.Contains(strings.Join(got, " "), "ghp_secreto") {
+		t.Error("el valor del token no debe ir en los argumentos")
+	}
+	env, err := os.ReadFile(filepath.Join(dir, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(env), "ghp_secreto") {
+		t.Error("docker debe recibir el token por su entorno para pasarlo por nombre")
+	}
+}
+
+func TestRunEphemeralFailureReturnsOutput(t *testing.T) {
+	fakeDocker(t)
+	t.Setenv("FAKE_DOCKER_EXIT", "1")
+	t.Setenv("FAKE_INFO_EXIT", "0")
+	t.Setenv("FAKE_DOCKER_STDERR", "mise ERROR GitHub API rate limit exceeded\n")
+	_, err := RunEphemeral(context.Background(), EphemeralOptions{Image: "img", Args: []string{"lock"}})
+	var cmdErr *CommandError
+	if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Output, "rate limit") || cmdErr.Op != "docker run" {
+		t.Fatalf("esperaba *CommandError con la salida, obtuvo %T: %v", err, err)
+	}
+}

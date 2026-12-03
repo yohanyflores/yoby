@@ -44,15 +44,18 @@ Hasta "imagen compatible" no cambia nada. Después, antes de modificar nada:
 2. **Lockfiles:** si el proyecto o el perfil declaran herramientas y falta su `mise.lock`, o falta alguna de sus herramientas en él (comparando nombres normalizados), falla con `mise.lock_missing`, nombrando el archivo y las herramientas.
 3. **Perfil contra proyecto:** solo un aviso para el resultado.
 
-Después siguen el candado, la observación de los contenedores y el plan del target, que ahora incluye:
+Después siguen el candado del workspace y la observación de los contenedores.
 
-- `user/mise/` y `user/profile/` en la estructura.
-- **La sincronización del perfil.** El núcleo compara dos observaciones: el árbol de `profile/` del catálogo (sin `.gitkeep`, con el contenido y el bit de ejecución de cada archivo) y el de `user/profile/`. Con eso arma:
+**La sincronización del perfil** va en un plan propio, antes del plan del target. `user/profile/` la comparten todos los workspaces del target, así que `commands` toma un candado del perfil (en la carpeta de locks, `<target>-_perfil.lock`, esperando si lo tiene otra apertura), observa `user/profile/`, aplica el plan y lo suelta. Sin ese candado, una apertura de otro workspace podría ver el temporal de una escritura atómica y fallar al leerlo, o borrarlo antes de su `rename` (revisión del código, P2). El núcleo compara dos observaciones: el árbol de `profile/` del catálogo (sin `.gitkeep`, con el contenido y el bit de ejecución de cada archivo) y el de `user/profile/`. Con eso arma:
   - un `MkdirStep` por carpeta nueva;
   - un `WriteBytesStep` por archivo nuevo o cambiado, con `0755` si en el catálogo es ejecutable y `0644` si no;
   - un `RemoveStep` por archivo o carpeta que ya no está (si un archivo pasó a ser carpeta, o al revés, primero se borra).
 
-  Los enlaces simbólicos no llegan hasta aquí, porque `catalog validate` los rechaza. Después va un `CheckpointStep`: dos `open` de workspaces distintos sincronizan la misma carpeta, y un fallo posterior en uno no debe deshacer lo que escribió el otro. Como los dos parten del mismo catálogo, el resultado es el mismo.
+Los enlaces simbólicos no llegan hasta aquí, porque `catalog validate` los rechaza.
+
+El plan del target ahora incluye:
+
+- `user/mise/` y `user/profile/` en la estructura.
 - `mise/config.toml`, `mise/mise.lock` y `mise/config.local.toml` del workspace, con escritura atómica. Si el proyecto no tiene `mise.lock`, se borra el que haya quedado.
 - `compose.json` con los tres montajes nuevos, y `compose up`.
 
@@ -75,7 +78,7 @@ El `flock` es lo que protege las instalaciones simultáneas. El test de la 4.4 f
 
 `yoby project lock <id>` y `yoby profile lock` comprueban, en este orden: catálogo válido, que el proyecto existe (solo en `project lock`), que existe su configuración e identidad de git. Docker, la imagen y su contrato se comprueban solo si la configuración declara herramientas.
 
-**Si la configuración no declara herramientas**, no se ejecuta Docker: mise 2026.12.1 termina con código 0 sin crear el lockfile. Si había un `mise.lock` rastreado por git, un plan de `internal/catalog` lo borra y hace el commit local. Si no estaba rastreado, solo lo borra, porque `git add` de un archivo borrado que git no conocía falla. El `RemoveStep` no se deshace si el commit falla, pero la identidad de git ya se comprobó antes.
+**Si la configuración no declara herramientas**, no se ejecuta Docker: mise 2026.12.1 termina con código 0 sin crear el lockfile. Si había un `mise.lock`, un plan de `internal/catalog` lo borra (`RemoveStep`) y lo pasa a `GitCommitStep`. `git.CommitFiles` quita del índice un archivo que ya no existe (`git rm --cached --ignore-unmatch`, que no falla si git no lo conocía) y solo hace el commit si queda una diferencia con `HEAD`: hay commit si el lockfile estaba en `HEAD`, y no lo hay si solo estaba preparado en el índice o git no lo conocía. Si el commit falla (por ejemplo, un hook lo rechaza), `CommitFiles` devuelve el índice de esos archivos a como estaba, incluida una versión preparada distinta, y el `RemoveStep` deshace el borrado en disco (revisión del código, P2).
 
 **Si declara herramientas**, hay dos fases, porque el contenido del lockfile no se conoce al armar el plan:
 

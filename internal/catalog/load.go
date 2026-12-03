@@ -59,6 +59,7 @@ type parsedProject struct {
 	id            ID
 	identities    []string
 	repositories  []rawRepository
+	mise          MiseLayer
 	syntaxInvalid bool
 }
 
@@ -101,10 +102,9 @@ func Load(dir string) (Catalog, error) {
 	formatVersion, metaProblems := loadMeta(dir)
 	problems = append(problems, metaProblems...)
 
-	// 2. Verificar directorio opcional profile/.
-	if p := checkOptionalDir(dir, "profile"); p != nil {
-		problems = append(problems, *p)
-	}
+	// 2. Validar el directorio opcional profile/ y su capa de mise.
+	profile, profileProblems := loadProfile(dir)
+	problems = append(problems, profileProblems...)
 
 	// 3. Cargar identities/, targets/, projects/ y workspaces/.
 	identities, idProblems := loadFlatEntities(dir, "identities", func(relFile string, data []byte, expectedID string) (ID, []Problem) {
@@ -192,7 +192,7 @@ func Load(dir string) (Catalog, error) {
 		}
 
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, mise: rp.mise}
 		}
 	}
 
@@ -301,6 +301,7 @@ func Load(dir string) (Catalog, error) {
 
 	return Catalog{
 		format:     formatVersion,
+		profile:    profile,
 		identities: identityMap,
 		targets:    targetMap,
 		projects:   projectMap,
@@ -351,21 +352,6 @@ func loadMeta(dir string) (int, []Problem) {
 	}
 
 	return *meta.Format, nil
-}
-
-func checkOptionalDir(root, name string) *Problem {
-	full := filepath.Join(root, name)
-	info, err := os.Stat(full)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return &Problem{File: name, Message: err.Error()}
-	}
-	if !info.IsDir() {
-		return &Problem{File: name, Message: "se esperaba un directorio"}
-	}
-	return nil
 }
 
 func loadFlatEntities(
@@ -542,12 +528,17 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 		probs = append(probs, idProbs...)
 		problems = append(problems, probs...)
 
+		// Archivos de mise del proyecto (opcionales, formato libre de mise).
+		miseLayer, miseProbs := loadMiseLayer(root, emptyProjectMise(relDir))
+		problems = append(problems, miseProbs...)
+
 		if len(probs) == 0 || id.String() != "" {
 			projects = append(projects, parsedProject{
 				file:          relFile,
 				id:            id,
 				identities:    raw.Identities,
 				repositories:  raw.Repositories,
+				mise:          miseLayer,
 				syntaxInvalid: hasTOMLSyntaxError(probs),
 			})
 		}

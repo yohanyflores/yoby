@@ -86,6 +86,16 @@ func TestStepRoundTripJSON(t *testing.T) {
 			Args:   []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/usr/local/bin/yoby", "attach", "api-fix"},
 			Env:    map[string]string{"YOBY_WORKSPACE": "api-fix"},
 		},
+		ExecStep{
+			Container: "c0ffee",
+			User:      "yoby",
+			WorkDir:   "/workspace",
+			Env:       map[string]string{"A": "1"},
+			Args:      []string{"mise", "dot", "apply", "--yes", "--force"},
+		},
+		MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: "/tmp/yoby-lock-1", UID: 0, GID: 0, PassEnv: []string{"GITHUB_TOKEN"}},
+		WriteBytesStep{Path: "/r/user/profile/bin/hola", Data: []byte{0xff, 0xfe, 0x00, 'a'}, Perm: 0o755},
+		WriteBytesStep{Path: "/r/user/profile/vacio", Data: []byte{}, Perm: 0o644},
 	}
 
 	for _, want := range steps {
@@ -147,5 +157,60 @@ func TestUnmarshalUnknownStepKindFails(t *testing.T) {
 	_, err := UnmarshalStep([]byte(`{"kind":"rm_rf","path":"/"}`))
 	if err == nil {
 		t.Fatal("esperaba error para tipo de paso desconocido")
+	}
+}
+
+// Literales JSON de los pasos de las capas de mise (ADR-0014): son parte del
+// formato del plan que H4 lleva por SSH.
+func TestMiseStepsJSONLiterals(t *testing.T) {
+	cases := []struct {
+		name    string
+		step    Step
+		literal string
+	}{
+		{
+			"exec",
+			ExecStep{Container: "c0ffee", User: "yoby", WorkDir: "/workspace", Args: []string{"mise", "install", "--locked"}},
+			`{"kind":"exec","args":["mise","install","--locked"],"container":"c0ffee","user":"yoby","work_dir":"/workspace"}`,
+		},
+		{
+			"mise_lock",
+			MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: "/tmp/yoby-lock-1", UID: 1000, GID: 1000, PassEnv: []string{"GITHUB_TOKEN", "MISE_GITHUB_TOKEN"}},
+			`{"kind":"mise_lock","dir":"/tmp/yoby-lock-1","image":"localhost/yoby/experience:dev","uid":1000,"gid":1000,"pass_env":["GITHUB_TOKEN","MISE_GITHUB_TOKEN"]}`,
+		},
+		{
+			"mise_lock con root",
+			MiseLockStep{Image: "img", Dir: "/tmp/l", UID: 0, GID: 0},
+			`{"kind":"mise_lock","dir":"/tmp/l","image":"img","uid":0,"gid":0}`,
+		},
+		{
+			"write_bytes con bytes que no son UTF-8",
+			WriteBytesStep{Path: "/r/user/profile/bin/hola", Data: []byte{0xff, 0xfe, 0x00, 'a'}, Perm: 0o755},
+			`{"kind":"write_bytes","path":"/r/user/profile/bin/hola","perm":493,"data":"//4AYQ=="}`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			raw, err := MarshalStep(c.step)
+			if err != nil {
+				t.Fatalf("MarshalStep falló: %v", err)
+			}
+			if string(raw) != c.literal {
+				t.Errorf("JSON:\n got  %s\n want %s", raw, c.literal)
+			}
+			got, err := UnmarshalStep([]byte(c.literal))
+			if err != nil {
+				t.Fatalf("UnmarshalStep falló: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.step) {
+				t.Fatalf("paso difiere:\nobtuvo:   %#v\nesperaba: %#v", got, c.step)
+			}
+		})
+	}
+}
+
+func TestMiseLockStepRequiresUIDAndGID(t *testing.T) {
+	if _, err := UnmarshalStep([]byte(`{"kind":"mise_lock","dir":"/tmp/l","image":"img"}`)); err == nil {
+		t.Fatal("se esperaba error sin uid ni gid")
 	}
 }

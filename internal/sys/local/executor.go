@@ -402,11 +402,33 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		if s.Recursive {
 			return os.RemoveAll(s.Path)
 		}
+		// Un archivo regular borrado se restaura si el plan se revierte: por
+		// ejemplo, si después falla el commit que registra el borrado.
+		var prevData []byte
+		var prevPerm fs.FileMode
+		regular := false
+		if info, err := os.Lstat(s.Path); err == nil && info.Mode().IsRegular() && recordUndo {
+			if prevData, err = os.ReadFile(s.Path); err != nil {
+				return err
+			}
+			regular = true
+			prevPerm = info.Mode().Perm()
+		}
 		err := os.Remove(s.Path)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if regular {
+			p := s.Path
+			state.undo = append(state.undo, undoAction{
+				path: p,
+				fn:   func() error { return writeFileAtomic(p, prevData, prevPerm) },
+			})
+		}
+		return nil
 
 	case plan.AgentStartStep:
 		pid, err := sshagent.Start(ctx, s.SocketPath, s.LifetimeSeconds)
@@ -471,6 +493,57 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.ComposeUpStep:
 		return runComposeUpStep(ctx, s)
+
+	case plan.ExecStep:
+		return runExecStep(ctx, s)
+
+	case plan.MiseLockStep:
+		return runMiseLockStep(ctx, s)
+
+	case plan.WriteBytesStep:
+		perm := s.Perm
+		if perm == 0 {
+			perm = defaultFilePerm
+		}
+		var prevData []byte
+		var prevPerm fs.FileMode
+		existed := false
+		if info, err := os.Lstat(s.Path); err == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%s existe y no es un archivo regular", s.Path)
+			}
+			existed = true
+			prevPerm = info.Mode().Perm()
+			if prevData, err = os.ReadFile(s.Path); err != nil {
+				return err
+			}
+		}
+		if err := writeFileAtomic(s.Path, s.Data, perm); err != nil {
+			return err
+		}
+		if recordUndo {
+			p := s.Path
+			if !existed {
+				state.undo = append(state.undo, undoAction{
+					path: p,
+					fn: func() error {
+						err := os.Remove(p)
+						if errors.Is(err, os.ErrNotExist) {
+							return nil
+						}
+						return err
+					},
+				})
+			} else {
+				dataCopy := slices.Clone(prevData)
+				modeCopy := prevPerm
+				state.undo = append(state.undo, undoAction{
+					path: p,
+					fn:   func() error { return writeFileAtomic(p, dataCopy, modeCopy) },
+				})
+			}
+		}
+		return nil
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
@@ -566,6 +639,10 @@ func stepPath(step plan.Step) string {
 		return s.Path
 	case plan.WriteFileStep:
 		return s.Path
+	case plan.WriteBytesStep:
+		return s.Path
+	case plan.MiseLockStep:
+		return s.Dir
 	case plan.SymlinkStep:
 		return s.Link
 	case plan.RemoveStep:

@@ -283,3 +283,159 @@ func TestCloneErrorDoesNotLeakQueryToken(t *testing.T) {
 		t.Errorf("el error filtra el token de la consulta: %v", err)
 	}
 }
+
+// CommitFiles y el índice: borrados, archivos que git no conocía, nada que
+// registrar y el índice intacto si un hook rechaza el commit.
+func TestCommitFilesIndex(t *testing.T) {
+	isolateGitConfig(t, true)
+	ctx := context.Background()
+	newRepo := func(t *testing.T) string {
+		t.Helper()
+		repo := filepath.Join(t.TempDir(), "catalog")
+		if err := Init(ctx, repo); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "base.lock"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitFiles(ctx, repo, []string{"base.lock"}, "chore: base"); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
+	git := func(t *testing.T, repo string, args ...string) string {
+		t.Helper()
+		out, err := runGit(ctx, repo, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	t.Run("borrado de un archivo de HEAD: commit con el borrado", func(t *testing.T) {
+		repo := newRepo(t)
+		if err := os.Remove(filepath.Join(repo, "base.lock")); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitFiles(ctx, repo, []string{"base.lock"}, "chore: borrar"); err != nil {
+			t.Fatal(err)
+		}
+		if got := git(t, repo, "show", "--name-status", "--format=", "HEAD"); got != "D\tbase.lock" {
+			t.Errorf("commit = %q", got)
+		}
+	})
+
+	t.Run("borrado de un archivo solo preparado: lo quita del índice sin commit", func(t *testing.T) {
+		repo := newRepo(t)
+		head := git(t, repo, "rev-parse", "HEAD")
+		if err := os.WriteFile(filepath.Join(repo, "nuevo.lock"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "--", "nuevo.lock")
+		if err := os.Remove(filepath.Join(repo, "nuevo.lock")); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitFiles(ctx, repo, []string{"nuevo.lock"}, "chore: borrar"); err != nil {
+			t.Fatal(err)
+		}
+		if git(t, repo, "rev-parse", "HEAD") != head {
+			t.Error("no debía haber commit nuevo")
+		}
+		if got := git(t, repo, "status", "--porcelain"); got != "" {
+			t.Errorf("no debía quedar el alta preparada: %q", got)
+		}
+	})
+
+	t.Run("archivo que git no conocía y no existe: sin error ni commit", func(t *testing.T) {
+		repo := newRepo(t)
+		head := git(t, repo, "rev-parse", "HEAD")
+		if err := CommitFiles(ctx, repo, []string{"nada.lock"}, "chore: borrar"); err != nil {
+			t.Fatal(err)
+		}
+		if git(t, repo, "rev-parse", "HEAD") != head {
+			t.Error("no debía haber commit nuevo")
+		}
+	})
+
+	t.Run("sin diferencias con HEAD: sin commit", func(t *testing.T) {
+		repo := newRepo(t)
+		head := git(t, repo, "rev-parse", "HEAD")
+		if err := CommitFiles(ctx, repo, []string{"base.lock"}, "chore: igual"); err != nil {
+			t.Fatal(err)
+		}
+		if git(t, repo, "rev-parse", "HEAD") != head {
+			t.Error("no debía haber commit nuevo")
+		}
+	})
+
+	t.Run("un hook rechaza el commit: el índice conserva la versión preparada", func(t *testing.T) {
+		repo := newRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.lock"), []byte("v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "--", "base.lock")
+		if err := os.Remove(filepath.Join(repo, "base.lock")); err != nil {
+			t.Fatal(err)
+		}
+		hook := filepath.Join(repo, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		indexBefore := git(t, repo, "ls-files", "-s", "--", "base.lock")
+		if err := CommitFiles(ctx, repo, []string{"base.lock"}, "chore: borrar"); err == nil {
+			t.Fatal("el hook debía rechazar el commit")
+		}
+		if got := git(t, repo, "ls-files", "-s", "--", "base.lock"); got != indexBefore {
+			t.Errorf("índice: antes %q, después %q", indexBefore, got)
+		}
+	})
+
+	t.Run("un hook rechaza el alta de un archivo nuevo: no queda preparado", func(t *testing.T) {
+		repo := newRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "nuevo.lock"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hook := filepath.Join(repo, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitFiles(ctx, repo, []string{"nuevo.lock"}, "chore: agregar"); err == nil {
+			t.Fatal("el hook debía rechazar el commit")
+		}
+		if got := git(t, repo, "status", "--porcelain"); got != "?? nuevo.lock" {
+			t.Errorf("estado = %q", got)
+		}
+	})
+
+	t.Run("archivo en una subcarpeta: el índice vuelve con su ruta completa", func(t *testing.T) {
+		repo := newRepo(t)
+		sub := filepath.Join(repo, "projects", "api")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "mise.lock"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := CommitFiles(ctx, repo, []string{"projects/api/mise.lock"}, "chore: agregar"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "mise.lock"), []byte("v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "--", "projects/api/mise.lock")
+		if err := os.WriteFile(filepath.Join(sub, "mise.lock"), []byte("v3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hook := filepath.Join(repo, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		indexBefore := git(t, repo, "ls-files", "-s")
+		if err := CommitFiles(ctx, repo, []string{"projects/api/mise.lock"}, "chore: actualizar"); err == nil {
+			t.Fatal("el hook debía rechazar el commit")
+		}
+		if got := git(t, repo, "ls-files", "-s"); got != indexBefore {
+			t.Errorf("índice:\nantes   %q\ndespués %q", indexBefore, got)
+		}
+	})
+}
