@@ -14,7 +14,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 - **Comandos del proyecto** *(Go)*:
   - Build: `CGO_ENABLED=0 go build ./...`
   - Test: `go test ./...`
-  - Lint / Typecheck: `gofmt -l .` (no debe listar archivos) y `go vet ./...`
+  - Lint / Typecheck: `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (no debe listar archivos; revisa los archivos rastreados y los nuevos, no los ignorados) y `go vet ./...`
 
 ## 2. Mapa de Fuentes de Verdad
 
