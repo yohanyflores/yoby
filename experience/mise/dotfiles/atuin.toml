@@ -1,0 +1,8 @@
+# Historial local, sin sincronizar ni buscar versiones nuevas. La base vive en
+# /persistent/state/atuin/, que sobrevive a recrear el contenedor, como el
+# historial de bash.
+auto_sync = false
+update_check = false
+db_path = "/persistent/state/atuin/history.db"
+key_path = "/persistent/state/atuin/key"
+record_store_path = "/persistent/state/atuin/records.db"

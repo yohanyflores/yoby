@@ -1,15 +1,19 @@
 package experience
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
-func TestBuildScriptUsesDefaultImageRef(t *testing.T) {
+func TestBuildScriptUsesLocalImageRef(t *testing.T) {
 	root := findModuleRoot(t)
 	buildScript := filepath.Join(root, "experience", "build.sh")
 
@@ -24,8 +28,8 @@ func TestBuildScriptUsesDefaultImageRef(t *testing.T) {
 		t.Fatalf("%s no declara IMAGE_REF=\"...\"", buildScript)
 	}
 	got := string(m[1])
-	if got != DefaultImageRef {
-		t.Fatalf("experience/build.sh declara IMAGE_REF=%q, pero internal/experience espera %q", got, DefaultImageRef)
+	if got != LocalImageRef {
+		t.Fatalf("experience/build.sh declara IMAGE_REF=%q, pero internal/experience espera %q", got, LocalImageRef)
 	}
 }
 
@@ -184,6 +188,269 @@ func TestDockerfileCopyChmodTargetsExistingDirs(t *testing.T) {
 		}
 		if !created {
 			t.Errorf("COPY --chmod a %s: el Dockerfile no crea antes %s con mkdir; COPY la crearía con el permiso del archivo", dst, dir)
+		}
+	}
+}
+
+// experienceConfig es lo que los tests leen de experience/mise/config.toml, la
+// capa de la experiencia que el Dockerfile copia a /etc/mise/config.toml.
+type experienceConfig struct {
+	Tools     map[string]any            `toml:"tools"`
+	ToolAlias map[string]string         `toml:"tool_alias"`
+	Dotfiles  map[string]map[string]any `toml:"dotfiles"`
+}
+
+func readExperienceConfig(t *testing.T) experienceConfig {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(findModuleRoot(t), "experience", "mise", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg experienceConfig
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("experience/mise/config.toml no es TOML válido: %v", err)
+	}
+	return cfg
+}
+
+// pythonApps devuelve las aplicaciones de Python de la experiencia: una por
+// cada experience/python/<app>.txt.
+func pythonApps(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(findModuleRoot(t), "experience", "python", "*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var apps []string
+	for _, f := range files {
+		apps = append(apps, strings.TrimSuffix(filepath.Base(f), ".txt"))
+	}
+	return apps
+}
+
+func dockerfileLabel(t *testing.T, name string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?m)^LABEL ` + regexp.QuoteMeta(name) + `="([^"]*)"$`)
+	m := re.FindAllSubmatch(readDockerfile(t), -1)
+	if len(m) != 1 {
+		t.Fatalf("experience/Dockerfile debe declarar exactamente una vez LABEL %s=\"...\" (encontradas: %d)", name, len(m))
+	}
+	return string(m[0][1])
+}
+
+// La etiqueta de herramientas es exactamente [tools] más git, mise, zellij y
+// las aplicaciones de Python (spec experiencia, "Herramientas declaradas por
+// la experiencia"), con el nombre con que el perfil las declararía.
+func TestDockerfileToolsLabelMatchesConfig(t *testing.T) {
+	cfg := readExperienceConfig(t)
+	want := []string{"git", "mise", "zellij"}
+	for k := range cfg.Tools {
+		if k != strings.ToLower(k) || strings.ContainsAny(k, ":/[") {
+			t.Errorf("la clave %q de [tools] no es un nombre simple; usar [tool_alias] para el backend", k)
+		}
+		want = append(want, k)
+	}
+	apps := pythonApps(t)
+	if len(apps) == 0 {
+		t.Fatal("no hay aplicaciones de Python en experience/python/")
+	}
+	want = append(want, apps...)
+	slices.Sort(want)
+
+	got := Tools(map[string]string{ToolsLabel: dockerfileLabel(t, ToolsLabel)})
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("la etiqueta %s del Dockerfile es %v, y config.toml más las fijas dan %v", ToolsLabel, got, want)
+	}
+	for alias := range cfg.ToolAlias {
+		if _, ok := cfg.Tools[alias]; !ok {
+			t.Errorf("[tool_alias] declara %q, que no está en [tools]", alias)
+		}
+	}
+}
+
+// Cada aplicación de Python se instala en el Dockerfile y tiene su fuente.
+func TestDockerfileInstallsPythonApps(t *testing.T) {
+	data := readDockerfile(t)
+	m := regexp.MustCompile(`(?m)^\s+for app in ([a-z0-9 -]+); do \\$`).FindSubmatch(data)
+	if m == nil {
+		t.Fatal("experience/Dockerfile no tiene el bucle que instala las aplicaciones de Python")
+	}
+	got := strings.Fields(string(m[1]))
+	slices.Sort(got)
+	if want := pythonApps(t); !slices.Equal(got, want) {
+		t.Fatalf("el Dockerfile instala %v, y experience/python/ tiene %v", got, want)
+	}
+	for _, app := range got {
+		if _, err := os.Stat(filepath.Join(findModuleRoot(t), "experience", "python", app+".in")); err != nil {
+			t.Errorf("falta experience/python/%s.in, la fuente de %s.txt", app, app)
+		}
+	}
+}
+
+// El lockfile fija cada herramienta de [tools], en su versión, con URL y
+// checksum para las dos arquitecturas (ADR-0016).
+func TestExperienceLockCoversTools(t *testing.T) {
+	cfg := readExperienceConfig(t)
+	data, err := os.ReadFile(filepath.Join(findModuleRoot(t), "experience", "mise", "mise.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lock struct {
+		Tools map[string][]map[string]any `toml:"tools"`
+	}
+	if err := toml.Unmarshal(data, &lock); err != nil {
+		t.Fatalf("experience/mise/mise.lock no es TOML válido: %v", err)
+	}
+	for name, version := range cfg.Tools {
+		entries := lock.Tools[name]
+		if len(entries) != 1 {
+			t.Errorf("mise.lock tiene %d entradas para %s; regenerarlo con experience/lock.sh", len(entries), name)
+			continue
+		}
+		e := entries[0]
+		if e["version"] != version {
+			t.Errorf("mise.lock fija %s en %v, y config.toml pide %v", name, e["version"], version)
+		}
+		for _, platform := range []string{"linux-x64", "linux-arm64"} {
+			p, _ := e["platforms."+platform].(map[string]any)
+			if p["url"] == nil || !strings.HasPrefix(fmt.Sprint(p["checksum"]), "sha256:") {
+				t.Errorf("mise.lock no tiene URL y checksum de %s para %s", name, platform)
+			}
+		}
+	}
+	for name := range lock.Tools {
+		if _, ok := cfg.Tools[name]; !ok {
+			t.Errorf("mise.lock fija %s, que no está en config.toml", name)
+		}
+	}
+}
+
+// La etiqueta de dotfiles es exactamente la lista de destinos del [dotfiles]
+// de la capa de la experiencia, y cada entrada es un default con merge =
+// "missing" y su fuente en experience/mise/dotfiles/ (ADR-0016).
+func TestDockerfileDotfilesLabelMatchesConfig(t *testing.T) {
+	cfg := readExperienceConfig(t)
+	const id = "/yoby-experience"
+	var want []string
+	for key, entry := range cfg.Dotfiles {
+		target, ok := strings.CutSuffix(key, id)
+		if !ok {
+			t.Errorf("la entrada %q de [dotfiles] no usa el identificador %s", key, id)
+			continue
+		}
+		if entry["merge"] != "missing" {
+			t.Errorf("la entrada %q de [dotfiles] debe usar merge = \"missing\"", key)
+		}
+		src, _ := entry["source"].(string)
+		if !strings.HasPrefix(src, "dotfiles/") {
+			t.Errorf("la entrada %q de [dotfiles] debe tomar su fuente de dotfiles/", key)
+		} else if _, err := os.Stat(filepath.Join(findModuleRoot(t), "experience", "mise", src)); err != nil {
+			t.Errorf("falta la fuente de %q: %v", key, err)
+		}
+		want = append(want, target)
+	}
+	slices.Sort(want)
+
+	got, ok := Dotfiles(map[string]string{DotfilesLabel: dockerfileLabel(t, DotfilesLabel)})
+	if !ok {
+		t.Fatal("Dotfiles no encontró la etiqueta")
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("la etiqueta %s del Dockerfile es %v, y [dotfiles] de config.toml da %v", DotfilesLabel, got, want)
+	}
+	if !slices.Contains(got, "~/.config/lazygit/config.yml") {
+		t.Error("la experiencia debe aplicar defaults a la configuración de lazygit (spec experiencia)")
+	}
+}
+
+func TestDotfiles(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   []string
+		ok     bool
+	}{
+		{"sin etiqueta", nil, nil, false},
+		{"vacía", map[string]string{DotfilesLabel: ""}, nil, true},
+		{"lista", map[string]string{DotfilesLabel: " ~/.config/Lazygit/config.yml, ,~/.config/starship.toml,"}, []string{"~/.config/Lazygit/config.yml", "~/.config/starship.toml"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := Dotfiles(c.labels)
+			if !reflect.DeepEqual(got, c.want) || ok != c.ok {
+				t.Fatalf("Dotfiles() = %v, %v; se esperaba %v, %v", got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
+// Los padres de ~/.local/share/yoby/agents quedan atravesables por cualquier
+// UID, y los envoltorios de los agentes están en el PATH (contrato 3).
+func TestDockerfileAgentsContract(t *testing.T) {
+	data := readDockerfile(t)
+	if !regexp.MustCompile(`(?m)^ENV PATH=/home/yoby/\.local/share/yoby/agents/bin:`).Match(data) {
+		t.Error("experience/Dockerfile no antepone ~/.local/share/yoby/agents/bin al PATH")
+	}
+	m := regexp.MustCompile(`(?s)chmod 0755 \\\n((?:\s+/\S+(?: \\)?\n)+)`).FindSubmatch(data)
+	if m == nil {
+		t.Fatal("experience/Dockerfile no deja en 0755 los padres de los montajes de los agentes")
+	}
+	got := strings.Fields(strings.ReplaceAll(string(m[1]), `\`, ""))
+	for _, want := range []string{"/home/yoby", "/home/yoby/.local", "/home/yoby/.local/share", "/home/yoby/.local/share/yoby"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("experience/Dockerfile no deja %s en 0755", want)
+		}
+	}
+}
+
+// PublishedImage, si no está vacía, es una referencia de GHCR fijada por
+// digest: nunca una etiqueta que pueda moverse (spec experiencia, "Imagen de
+// experiencia de cada versión").
+func TestPublishedImageIsPinnedByDigest(t *testing.T) {
+	re := regexp.MustCompile(`^ghcr\.io/yohanyflores/yoby-experience(:experience-v[0-9]+)?@sha256:[0-9a-f]{64}$`)
+	digest := "@sha256:" + strings.Repeat("ab", 32)
+	for ref, ok := range map[string]bool{
+		"ghcr.io/yohanyflores/yoby-experience:experience-v3" + digest: true,
+		"ghcr.io/yohanyflores/yoby-experience" + digest:               true,
+		"ghcr.io/yohanyflores/yoby-experience:main":                   false,
+		"ghcr.io/yohanyflores/yoby-experience:experience-v3":          false,
+		"ghcr.io/otro/yoby-experience" + digest:                       false,
+	} {
+		if re.MatchString(ref) != ok {
+			t.Errorf("%q: se esperaba %v", ref, ok)
+		}
+	}
+	if PublishedImage != "" && !re.MatchString(PublishedImage) {
+		t.Fatalf("PublishedImage = %q no es una referencia de GHCR fijada por digest", PublishedImage)
+	}
+}
+
+// El workflow de la experiencia fija una versión reescribiendo con sed la
+// línea `const PublishedImage = "…"` de published.go: tiene que existir una
+// sola vez y con esa forma exacta.
+func TestPublishedImageLineMatchesWorkflow(t *testing.T) {
+	root := findModuleRoot(t)
+	data, err := os.ReadFile(filepath.Join(root, "internal", "experience", "published.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(regexp.MustCompile(`(?m)^const PublishedImage = ".*"$`).FindAll(data, -1)); n != 1 {
+		t.Fatalf("published.go debe tener una sola línea `const PublishedImage = \"…\"`, tiene %d", n)
+	}
+	wf, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "experience.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`s|^const PublishedImage = \".*\"$|const PublishedImage = \"$ref\"|`,
+		"file=internal/experience/published.go",
+		`ref="$IMAGE:$TAG@$DIGEST"`,
+		"IMAGE: " + strings.SplitN(MainImageRef, ":", 2)[0],
+	} {
+		if !strings.Contains(string(wf), want) {
+			t.Errorf("el workflow no contiene %q", want)
 		}
 	}
 }

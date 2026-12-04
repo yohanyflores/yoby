@@ -49,7 +49,7 @@ type lockDeps struct {
 	tempDir            func() string
 	ownerUID           int
 	ownerGID           int
-	imageRef           string
+	publishedImage     string
 }
 
 func defaultLockDeps() lockDeps {
@@ -61,7 +61,7 @@ func defaultLockDeps() lockDeps {
 		tempDir:            os.TempDir,
 		ownerUID:           os.Getuid(),
 		ownerGID:           os.Getgid(),
-		imageRef:           experience.DefaultImageRef,
+		publishedImage:     experience.PublishedImage,
 	}
 }
 
@@ -71,7 +71,7 @@ func ProjectLock(ctx context.Context, opts ProjectLockOptions) (LockResult, erro
 	if err != nil {
 		return LockResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return lockAt(ctx, paths.CatalogDir, opts.Project, true, defaultLockDeps())
+	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Project, true, defaultLockDeps())
 }
 
 // ProfileLock fija las herramientas del perfil en profile/mise.lock.
@@ -80,17 +80,24 @@ func ProfileLock(ctx context.Context) (LockResult, error) {
 	if err != nil {
 		return LockResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return lockAt(ctx, paths.CatalogDir, "", false, defaultLockDeps())
+	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, "", false, defaultLockDeps())
 }
 
 // lockAt implementa los dos comandos (spec capas, "Comprobaciones antes de
-// fijar herramientas"): catálogo válido, proyecto existente (solo con
-// isProject), configuración existente e identidad de git; y Docker, la imagen y
-// su contrato solo si la configuración declara herramientas.
-func lockAt(ctx context.Context, catalogDir, projectArg string, isProject bool, deps lockDeps) (LockResult, error) {
+// fijar herramientas"): catálogo y local.toml válidos, proyecto existente (solo
+// con isProject), configuración existente e identidad de git; y Docker, la
+// imagen y su contrato solo si la configuración declara herramientas.
+func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isProject bool, deps lockDeps) (LockResult, error) {
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
 		return LockResult{}, err
+	}
+	localCfg, err := config.LoadLocal(localFile)
+	if err != nil {
+		return LockResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+		return LockResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 
 	var layer catalog.MiseLayer
@@ -122,7 +129,7 @@ func lockAt(ctx context.Context, catalogDir, projectArg string, isProject bool, 
 	// Sin herramientas no hay nada que resolver: no se ejecuta Docker.
 	var newLock []byte
 	if layer.DeclaresTools() {
-		newLock, err = resolveLock(ctx, layer, deps)
+		newLock, err = resolveLock(ctx, layer, localCfg.Experience, deps)
 		if err != nil {
 			return LockResult{}, err
 		}
@@ -144,20 +151,23 @@ func lockAt(ctx context.Context, catalogDir, projectArg string, isProject bool, 
 // resolveLock comprueba Docker y la imagen, y ejecuta `mise lock` en un
 // contenedor efímero sobre una carpeta temporal (primera fase, ADR-0014).
 // Devuelve el lockfile que generó mise.
-func resolveLock(ctx context.Context, layer catalog.MiseLayer, deps lockDeps) ([]byte, error) {
+func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.ExperienceChannel, deps lockDeps) ([]byte, error) {
 	if err := deps.dockerCheck(ctx); err != nil {
 		if errors.Is(err, local.ErrDockerUnavailable) {
 			return nil, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
 		}
 		return nil, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
-	imageRef := deps.imageRef
-	if imageRef == "" {
-		imageRef = experience.DefaultImageRef
-	}
-	if _, _, err := checkExperienceImage(ctx, deps.dockerInspectImage, deps.dockerImageLabels, imageRef); err != nil {
+	image, err := ensureExperienceImage(ctx, imageDeps{
+		applier:   deps.applier,
+		inspect:   deps.dockerInspectImage,
+		labels:    deps.dockerImageLabels,
+		published: deps.publishedImage,
+	}, channel)
+	if err != nil {
 		return nil, err
 	}
+	imageRef := image.Ref
 
 	// commands elige solo el nombre; el plan crea la carpeta, y el plan de
 	// limpieza la borra siempre, después de leer el lockfile.

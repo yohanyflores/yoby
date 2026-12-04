@@ -75,6 +75,15 @@ type parsedWorkspace struct {
 // Load lee el catálogo desde dir y devuelve un Catalog válido por construcción,
 // o un *ValidationError con todos los problemas encontrados.
 func Load(dir string) (Catalog, error) {
+	return LoadReservingAgents(dir, nil)
+}
+
+// LoadReservingAgents es Load, y además rechaza un agente del catálogo cuyo
+// identificador es una clave de reserved: los agentes que trae yoby y las
+// carpetas que comparten nombre con los agentes, que el catálogo no conoce
+// (ADR-0015). El valor es el motivo. Sus problemas se informan junto con los
+// demás.
+func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error) {
 	var problems []Problem
 
 	info, err := os.Stat(dir)
@@ -124,6 +133,9 @@ func Load(dir string) (Catalog, error) {
 
 	rawWorkspaces, wsProblems := loadWorkspaces(dir)
 	problems = append(problems, wsProblems...)
+
+	agents, agentProblems := loadAgents(dir, reserved)
+	problems = append(problems, agentProblems...)
 
 	// 4. Construir mapas de identidades y targets.
 	identityMap := make(map[ID]Identity, len(identities))
@@ -306,6 +318,7 @@ func Load(dir string) (Catalog, error) {
 		targets:    targetMap,
 		projects:   projectMap,
 		workspaces: workspaceMap,
+		agents:     agents,
 	}, nil
 }
 

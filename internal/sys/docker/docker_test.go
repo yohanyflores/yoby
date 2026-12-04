@@ -922,3 +922,63 @@ func TestRunEphemeralFailureReturnsOutput(t *testing.T) {
 		t.Fatalf("esperaba *CommandError con la salida, obtuvo %T: %v", err, err)
 	}
 }
+
+func TestPull(t *testing.T) {
+	const ref = "ghcr.io/yohanyflores/yoby-experience:main"
+	t.Run("descarga", func(t *testing.T) {
+		dir := fakeDocker(t)
+		if err := Pull(context.Background(), ref); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		if got, want := fakeArgs(t, dir), []string{"pull", "--quiet", ref}; !slices.Equal(got, want) {
+			t.Errorf("argumentos = %q, se esperaba %q", got, want)
+		}
+	})
+	t.Run("sin red con el daemon en marcha", func(t *testing.T) {
+		fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_INFO_EXIT", "0")
+		t.Setenv("FAKE_DOCKER_STDERR", "Error response from daemon: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: no such host\n")
+		err := Pull(context.Background(), ref)
+		if !errors.Is(err, ErrPullFailed) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba ErrPullFailed, obtuvo %v", err)
+		}
+		var cmdErr *CommandError
+		if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Output, "no such host") {
+			t.Errorf("el error debe conservar la salida de docker pull: %v", err)
+		}
+		if !strings.Contains(err.Error(), ref) {
+			t.Errorf("el error debe indicar la imagen: %v", err)
+		}
+	})
+	t.Run("daemon caído", func(t *testing.T) {
+		fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n")
+		err := Pull(context.Background(), ref)
+		if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPullFailed) {
+			t.Fatalf("esperaba ErrUnavailable, obtuvo %v", err)
+		}
+	})
+	t.Run("fallo ambiguo con el daemon caído", func(t *testing.T) {
+		fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", "unexpected EOF\n")
+		t.Setenv("FAKE_INFO_EXIT", "1")
+		err := Pull(context.Background(), ref)
+		if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPullFailed) {
+			t.Fatalf("esperaba ErrUnavailable, obtuvo %v", err)
+		}
+	})
+}
+
+func TestRunEphemeralArgsReadOnlyMount(t *testing.T) {
+	args := RunEphemeralArgs(EphemeralOptions{
+		Image:  "img",
+		Mounts: []Mount{{Source: "/a", Target: "/b"}, {Source: "/n", Target: "/m", ReadOnly: true}},
+	}, func(string) (string, bool) { return "", false })
+	want := []string{"run", "--rm", "--pull", "never", "-v", "/a:/b", "-v", "/n:/m:ro", "img"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("argumentos = %q, se esperaba %q", args, want)
+	}
+}

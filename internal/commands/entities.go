@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/sys/local"
@@ -88,7 +89,7 @@ func (r ProjectCreateResult) Text() string {
 // loadValidCatalog carga el catálogo y traduce los errores al contrato de salida:
 // código 3 (catalog.invalid) si el catálogo es inválido, código 1 si no existe o falla lectura.
 func loadValidCatalog(catalogDir string) (catalog.Catalog, error) {
-	cat, err := catalog.Load(catalogDir)
+	cat, err := loadCatalog(catalogDir)
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			return catalog.Catalog{}, WrapError(CategoryGeneral, "catalog.not_found", err.Error(), err)
@@ -416,4 +417,12 @@ func applyEntityAndLocal(
 		return WrapError(CategoryGeneral, "catalog.write_failed", formatWorkspaceApplyError(err), err)
 	}
 	return nil
+}
+
+// loadCatalog es el validador común del catálogo (catalog validate, init al
+// clonar y loadValidCatalog): catalog.Load más los identificadores de agente
+// que reserva yoby (los incorporados y las carpetas con las que chocarían), que
+// el catálogo no conoce (ADR-0015). Los problemas de los dos se informan juntos.
+func loadCatalog(catalogDir string) (catalog.Catalog, error) {
+	return catalog.LoadReservingAgents(catalogDir, agent.ReservedIDs())
 }

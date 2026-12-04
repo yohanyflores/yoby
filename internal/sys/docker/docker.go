@@ -19,6 +19,10 @@ var (
 
 	// ErrImageMissing indica que la imagen solicitada no existe en el Docker local.
 	ErrImageMissing = errors.New("la imagen no existe en Docker")
+
+	// ErrPullFailed indica que `docker pull` falló con el daemon en marcha: sin
+	// red, sin acceso al registro o con una referencia que no existe.
+	ErrPullFailed = errors.New("no se pudo descargar la imagen")
 )
 
 // ContainerInfo resume los metadatos relevantes de un contenedor observado en Docker.

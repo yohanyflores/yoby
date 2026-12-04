@@ -83,8 +83,9 @@ func Exec(ctx context.Context, opts RunOptions) (string, error) {
 
 // Mount es un bind mount de una carpeta del host en un contenedor efímero.
 type Mount struct {
-	Source string
-	Target string
+	Source   string
+	Target   string
+	ReadOnly bool
 }
 
 // EphemeralOptions agrupa los parámetros de un contenedor efímero
@@ -121,7 +122,11 @@ func RunEphemeralArgs(opts EphemeralOptions, lookupEnv func(string) (string, boo
 		}
 	}
 	for _, m := range opts.Mounts {
-		args = append(args, "-v", m.Source+":"+m.Target)
+		spec := m.Source + ":" + m.Target
+		if m.ReadOnly {
+			spec += ":ro"
+		}
+		args = append(args, "-v", spec)
 	}
 	if opts.WorkDir != "" {
 		args = append(args, "-w", opts.WorkDir)
@@ -134,6 +139,18 @@ func RunEphemeralArgs(opts EphemeralOptions, lookupEnv func(string) (string, boo
 // descarga la imagen y captura su salida. Los errores son como los de Exec.
 func RunEphemeral(ctx context.Context, opts EphemeralOptions) (string, error) {
 	return runCaptured(ctx, "docker run", RunEphemeralArgs(opts, os.LookupEnv))
+}
+
+// Pull descarga imageRef con `docker pull --quiet`. Si el daemon no responde,
+// el error envuelve ErrUnavailable; si falla con el daemon en marcha (sin red,
+// por ejemplo), envuelve ErrPullFailed y el *CommandError con la salida. Como
+// en Exec, ante un fallo ambiguo le pregunta al daemon.
+func Pull(ctx context.Context, imageRef string) error {
+	_, err := runCaptured(ctx, "docker pull", []string{"pull", "--quiet", imageRef})
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrUnavailable) {
+		return err
+	}
+	return fmt.Errorf("%w %s: %w", ErrPullFailed, imageRef, err)
 }
 
 func runCaptured(ctx context.Context, op string, args []string) (string, error) {

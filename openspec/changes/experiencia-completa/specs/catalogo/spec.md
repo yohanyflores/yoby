@@ -1,19 +1,26 @@
 ## ADDED Requirements
 
 ### Requirement: Definiciones de agentes
-`agents/<id>.toml` SHALL definir un agente propio con `install`, el comando de su instalación oficial, y `bin`, la ruta relativa de su ejecutable dentro de la carpeta de instalación (ADR-0015). `yoby catalog validate` MUST rechazar, con código 3, una definición sin esos campos o con `install` vacío, un `bin` vacío, `.`, absoluto o con `..`, y un identificador igual al de un agente incorporado.
+`agents/<id>.toml` SHALL definir un agente propio con `install`, el comando de su instalación oficial, y `bin`, la ruta relativa de su ejecutable dentro de la carpeta de instalación (ADR-0015). `yoby catalog validate` MUST rechazar, con código 3, una definición sin esos campos o con `install` vacío, un `bin` vacío, `.`, absoluto o con `..`. `bin` y cada elemento de `links` SHALL quedar normalizados, sin `/` final ni `./`.
 
 #### Scenario: Agente propio válido
 - **WHEN** existe `agents/mi-agente.toml` con `install = "curl -fsSL https://ejemplo.dev/install.sh | bash"` y `bin = ".local/bin/mi-agente"`
 - **THEN** `yoby catalog validate` lo considera válido
 
+#### Scenario: Ejecutable fuera de la carpeta
+- **WHEN** `agents/mi-agente.toml` declara `bin = "../bin/mi-agente"`
+- **THEN** la validación falla con código 3 e indica `agents/mi-agente.toml` y el campo `bin`
+
+### Requirement: Identificadores reservados de los agentes
+`yoby catalog validate` MUST rechazar, con código 3, un agente propio cuyo identificador sea el de un agente incorporado o el de una carpeta que yoby usa junto a las de los agentes: `bin` y `runtimes` (en `user/agents/`) y `agent` (en `user/identities/<perfil>/`).
+
 #### Scenario: Identificador de un agente incorporado
 - **WHEN** existe `agents/claude.toml`
 - **THEN** la validación falla con código 3 e indica `agents/claude.toml` y que `claude` es un agente incorporado
 
-#### Scenario: Ejecutable fuera de la carpeta
-- **WHEN** `agents/mi-agente.toml` declara `bin = "../bin/mi-agente"`
-- **THEN** la validación falla con código 3 e indica `agents/mi-agente.toml` y el campo `bin`
+#### Scenario: Identificador de una carpeta de yoby
+- **WHEN** existe `agents/bin.toml`
+- **THEN** la validación falla con código 3 e indica `agents/bin.toml` y que `bin` es una carpeta de yoby
 
 ### Requirement: Campos opcionales de los agentes
 `agents/<id>.toml` SHALL aceptar además `id` (igual al nombre del archivo), `name`, `env`, `links`, `args` y `node` (ADR-0015). `yoby catalog validate` MUST rechazar, con código 3 e indicando el archivo y el campo: un nombre de variable de `env` que no sea `[A-Za-z_][A-Za-z0-9_]*`, un elemento de `links` vacío, `.`, absoluto o con `..`, y un `node` que no tenga la forma `>=X.Y` o `>=X.Y.Z`.

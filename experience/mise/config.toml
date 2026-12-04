@@ -1,7 +1,83 @@
-# Capa de mise de la experiencia (ADR-0005 y ADR-0014).
+# Capa de mise de la experiencia (ADR-0005, ADR-0014 y ADR-0016).
 #
 # La configuración de los repositorios y de las lanes se ignora, y mise nunca
 # instala por su cuenta: eso lo fija el entorno de la imagen (experience/Dockerfile),
 # porque mise no lee esos ajustes desde este archivo antes de buscar las
-# configuraciones. Las herramientas y los dotfiles por defecto de la experiencia
-# llegan con la imagen completa (H3b).
+# configuraciones.
+#
+# Las herramientas se instalan al construir la imagen con
+# `mise install --system --locked`, desde mise.lock, que fija la URL y el
+# checksum de cada una para linux-x64 y linux-arm64. Para cambiar una versión,
+# editar la tabla de herramientas y regenerar el lockfile con experience/lock.sh.
+#
+# Cada clave de la tabla de herramientas es el nombre con que un perfil
+# declararía la herramienta: la etiqueta dev.yoby.experience.tools del
+# Dockerfile las lista, y un test exige que coincidan. Si el backend no es el
+# del registro de mise, la clave se mapea en la tabla de alias.
+
+[tools]
+ast-grep = "0.51.3"
+atac = "0.24.0"
+atuin = "18.26.0"
+bat = "0.27.0"
+btop = "1.4.8"
+csvlens = "0.15.1"
+delta = "0.23.0"
+difftastic = "0.72.0"
+direnv = "2.38.2"
+dua = "3.1.0"
+eza = "0.23.5"
+fd = "10.5.2"
+fish = "4.9.3"
+fx = "40.0.2"
+fzf = "0.75.0"
+gh = "2.106.0"
+gh-dash = "4.27.0"
+gitleaks = "8.30.1"
+glab = "1.135.0"
+glow = "3.1.0"
+gomplate = "5.3.1"
+gum = "2.0.2"
+hurl = "8.1.0"
+hyperfine = "2.0.0"
+jnv = "0.7.1"
+jq = "1.8.2"
+just = "1.59.0"
+lazygit = "0.67.0"
+lazysql = "0.7.0"
+lnav = "0.14.1"
+micro = "2.0.15"
+neovim = "0.12.7"
+resvg = "0.50.0"
+ripgrep = "16.0.0"
+shellcheck = "0.12.0"
+shfmt = "3.15.0"
+slumber = "5.4.4"
+starship = "1.27.0"
+watchexec = "2.8.0"
+xh = "0.26.3"
+yazi = "26.9.1"
+yq = "4.54.3"
+zoxide = "0.11.0"
+
+[tool_alias]
+atac = "github:Julien-cpsn/ATAC"
+csvlens = "github:YS-L/csvlens"
+fish = "github:fish-shell/fish-shell"
+gh-dash = "github:dlvhdr/gh-dash"
+glab = "gitlab:gitlab-org/cli"
+lazysql = "github:jorgerojas26/lazysql"
+neovim = "aqua:neovim/neovim"
+resvg = "github:linebender/resvg"
+slumber = "github:LucasPickering/slumber"
+
+# Defaults de la experiencia (ADR-0016): `merge = "missing"` solo completa las
+# claves que faltan, así que una clave que fijó el usuario o el perfil no
+# cambia. mise exige un origen para ese modo: los archivos van en dotfiles/,
+# relativos a esta carpeta. El identificador /yoby-experience no choca con las
+# ediciones del perfil. La etiqueta dev.yoby.experience.dotfiles del Dockerfile
+# lista estos destinos, y un test exige que coincidan.
+[dotfiles]
+"~/.config/atuin/config.toml/yoby-experience" = { source = "dotfiles/atuin.toml", merge = "missing" }
+"~/.config/lazygit/config.yml/yoby-experience" = { source = "dotfiles/lazygit.yml", merge = "missing" }
+"~/.config/starship.toml/yoby-experience" = { source = "dotfiles/starship.toml", merge = "missing" }

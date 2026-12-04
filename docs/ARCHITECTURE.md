@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, imagen mínima de experiencia, `yoby open` y `yoby attach` en local con el motor de compose, y capas de mise con sus lockfiles, implementados (ADR-0001 a ADR-0011, ADR-0013 y ADR-0014); targets remotos, interacción y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, `yoby open` y `yoby attach` en local con el motor de compose, capas de mise con sus lockfiles, imagen completa de la experiencia publicada en GHCR con canales y agentes de código (`yoby agent`), implementados (ADR-0001 a ADR-0011 y ADR-0013 a ADR-0016); targets remotos, interacción y TUI pendientes.
 
 ## 1. Visión del Sistema
 
@@ -18,6 +18,7 @@ flowchart LR
     subgraph TG["Target (local o remoto)"]
         DC["Docker + plugin de compose"]
         F["Carpetas de yoby (user/, projects/, workspaces/)"]
+        AG["user/agents/ (agentes de código)"]
         subgraph PJ["Proyecto de compose yoby-UID-ws"]
             subgraph WS["Workspace (contenedor desechable)"]
                 Z["zellij + herramientas + agentes"]
@@ -25,12 +26,13 @@ flowchart LR
             SV["Servicios auxiliares"]
         end
     end
-    REG["Registro OCI (experiencia)"]
+    REG["GHCR (experiencia: versiones y canal main)"]
     L --> CAT
     L -- "directo (local) / ssh (remoto)" --> DC
     DC --> PJ
     F -- "bind mounts" --> WS
-    REG -- "docker pull" --> WS
+    REG -- "docker pull (yoby, antes de compose)" --> DC
+    AG -- "solo lectura" --> WS
     T -- "docker exec (vía ssh en remoto)" --> Z
 ```
 
@@ -47,7 +49,8 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | Adaptadores del host | Host personal | Abrir la terminal con la identidad del workspace, portapapeles, atajos e integración de escritorio | SO y escritorio |
 | Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, publicado una vez por (target, perfil) en la carpeta `agent/`: con `ssh-agent -a` dentro de ella (local) o con `ssh -R` (remoto) | `ssh-agent` |
 | Motor (Docker Compose) | Target | Un proyecto por workspace con la configuración de `.yoby/compose.json`: crear, arrancar y recrear | Docker con el plugin de compose |
-| Experiencia | Registro OCI → target | Imagen versionada con herramientas, mise fijado con su entorno, defaults, `config.kdl` de zellij y el *entrypoint* que ajusta el UID; declara la versión de su contrato con yoby y las herramientas que fija | — |
+| Experiencia | GHCR → target | Imagen versionada (amd64 y arm64) con herramientas fijadas por un lockfile de mise, shell en `/etc`, defaults con `merge = "missing"`, `config.kdl` de zellij y el *entrypoint* que ajusta el UID; declara su contrato, sus herramientas y sus dotfiles. Un workflow la publica: canal `main` y versiones `experience-vN`, que yoby fija por digest | — |
+| Agentes de código | Target (`user/agents/`) | Instalaciones oficiales por versión, envoltorios en el `PATH` del workspace y el Node de los agentes; montados en solo lectura | Experiencia (contenedor efímero) |
 | Contenedor del workspace | Target | Entorno aislado y desechable; listo cuando su *healthcheck* pasa; mantiene la sesión de zellij | Experiencia, carpetas del target |
 | Servicios auxiliares | Target (mismo proyecto de compose) | Bases de datos y almacenamiento; datos en `services/` | Motor |
 | Supervisor de túneles | Dentro del contenedor (binario de yoby desde `user/bin/`, montado en `/opt/yoby/bin`) | Mantener los túneles de salida del proyecto, reconectarlos y recordar cuáles estaban activos | `ssh`, perfil de identidad |
@@ -59,17 +62,18 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `cmd/yoby` | Entrada | Arma y ejecuta el CLI | `internal/cli` |
 | `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
-| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
-| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil), refs de `local.toml` y planes del catálogo, incluidos los del lockfile | `internal/config`, `internal/plan` |
-| `internal/experience` | Slice | Núcleo puro: referencia local de la imagen de experiencia, versión del contrato, herramientas que declara y entorno de mise que fija | — |
+| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes; resuelve, descarga y comprueba la imagen de experiencia | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
+| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil, sus dotfiles y los agentes propios), refs de `local.toml` y planes del catálogo, incluidos los del lockfile | `internal/config`, `internal/plan` |
+| `internal/experience` | Slice | Núcleo puro: canal → imagen y política de descarga, imagen publicada fijada por digest, versión del contrato, herramientas y dotfiles que declara y entorno de mise que fija | — |
+| `internal/agent` | Slice | Borde de solo lectura (versiones instaladas) y núcleo puro de los agentes: definiciones incorporadas y del catálogo, planes de instalación, activación y Node, y el envoltorio | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/target` | Slice | Núcleo puro: resuelve targets y sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/terminal` | Slice | Núcleo puro: elección de terminal (`kitty`/`ghostty`), identidad de ventana y plan de lanzamiento | `internal/catalog`, `internal/config`, `internal/plan` |
-| `internal/workspace` | Slice | Borde (`os.Stat`, lectura de árboles) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, capas de mise, sincronización del perfil y plan) y `attach` (elección del contenedor listo) | `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
-| `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, identidades) y edición atómica de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, attach, terminal, `exec` en el contenedor, `mise lock` efímero y escritura de bytes) y `AlwaysSteps` | — |
+| `internal/workspace` | Slice | Borde (`os.Stat`, lectura de árboles) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, capas de mise, montajes de los agentes, sincronización del perfil y plan) y `attach` (elección del contenedor listo) | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, `experience`, identidades) y edición atómica de `local.toml` | — |
+| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, attach, terminal, `exec` en el contenedor, `mise lock` efímero, `docker pull`, instalación y versión de agentes en contenedores efímeros, enlaces atómicos y escritura de bytes) y `AlwaysSteps` | — |
 | `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
-| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`, búsqueda por etiqueta, `exec` interactivo con manejo de señales, `exec` no interactivo y `run --rm` con la salida capturada); clasifica sus errores | — |
+| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`, `pull`, búsqueda por etiqueta, `exec` interactivo con manejo de señales, `exec` no interactivo y `run --rm` con la salida capturada); clasifica sus errores | — |
 | `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `ls-files`, `commit --only`) por `os/exec` | — |
 | `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |
@@ -83,6 +87,8 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 - **Fuente de verdad:** el catálogo guarda lo deseado; lo observado se consulta en los targets y nunca se guarda.
 - **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Ejecución:** compose corre donde está Docker, con un proyecto por workspace, y yoby nunca lee la configuración de compose, de devcontainer ni de mise de los repositorios. Los procesos del usuario solo corren en un contenedor listo, con `docker exec --user yoby`, y nunca se construye una imagen por workspace ([ADR-0013](adr/0013-motor-con-docker-compose.md)).
+- **Agentes de código:** se instalan solo con su instalador oficial, en un contenedor efímero con el UID del usuario y escritura únicamente en la carpeta de la versión nueva; en el workspace, `user/agents/` va en solo lectura y su versión solo cambia con `yoby agent upgrade`, que conserva la anterior inmediata ([ADR-0015](adr/0015-agentes-de-codigo-en-el-target.md)).
+- **Imagen de experiencia:** yoby usa la que trae fijada por digest, salvo que `local.toml` elija el canal `main` o `local`; la descarga yoby antes de compose, que nunca descarga ([ADR-0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md)).
 - **Capas de mise:** dentro del contenedor, mise ignora la configuración y las tareas de los repositorios y de las lanes, y nunca instala por su cuenta; las capas del perfil, del proyecto y del workspace se montan en solo lectura. Las versiones solo cambian con `yoby project lock` o `yoby profile lock` ([ADR-0014](adr/0014-aplicacion-de-las-capas-de-mise.md)).
 - **Contenedor desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
 - **Secretos:** nunca en el catálogo ni en la imagen; cada workspace accede solo a las identidades que su proyecto permite; nunca se montan el home del host, `~/.ssh` ni el socket de Docker.
@@ -102,8 +108,9 @@ sequenceDiagram
     participant W as Workspace
     U->>L: yoby open sgaweb-issue-142
     L->>L: lee catálogo y local.toml
-    L->>T: comprueba Docker, compose y el contrato de la imagen
-    L->>L: perfil sin herramientas de la experiencia y lockfiles al día
+    L->>T: comprueba Docker y compose; resuelve la imagen del canal y la descarga si hace falta
+    L->>T: comprueba el contrato de la imagen
+    L->>L: perfil sin herramientas ni reemplazos de dotfiles de la experiencia, y lockfiles al día
     L->>T: con el candado del perfil del target, sincroniza profile/ del catálogo a user/profile/
     L->>T: publica el agente del perfil (local: monta / remoto: ssh -R)
     opt primera vez o faltan repos
@@ -123,6 +130,10 @@ sequenceDiagram
 ### Fijar herramientas (`yoby project lock` / `yoby profile lock`)
 
 Con el catálogo válido, la configuración y la identidad de git comprobadas, yoby copia la configuración a una carpeta temporal y ejecuta `mise lock` en un contenedor efímero de la imagen de experiencia (`docker run --rm`, con el UID del usuario). Después lee el `mise.lock` resultante y, si cambió, lo escribe en el catálogo con un commit local que solo lo incluye a él. Sin herramientas declaradas no se ejecuta Docker, y un lockfile que sobra se borra.
+
+### Instalar o actualizar agentes (`yoby agent install` / `yoby agent upgrade`)
+
+Con el catálogo y `local.toml` válidos, los agentes definidos y la raíz segura, yoby solo usa Docker si queda algo por instalar o actualizar. Con el candado de los agentes del target, instala primero Node si algún agente lo pide y después cada agente en una carpeta nueva, `user/agents/<agente>/releases/<n>/`: ejecuta su instalador oficial y `--version` en contenedores efímeros de la imagen de experiencia. Si la versión cambió, registra la versión, cambia `current` de forma atómica, escribe el envoltorio en `user/agents/bin/` y borra lo anterior a la versión previa; si no, borra la carpeta nueva. Un agente que falla no detiene a los demás. Los workspaces en marcha ven el cambio sin recrearse.
 
 ## 6. Decisiones Fundacionales (ADRs Vigentes)
 
@@ -144,3 +155,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby (reemplazado por el 0013) |
 | [0013](adr/0013-motor-con-docker-compose.md) | Motor con Docker Compose: un proyecto por workspace, ajuste de UID en el *entrypoint* de la imagen |
 | [0014](adr/0014-aplicacion-de-las-capas-de-mise.md) | Aplicación de las capas de mise en cada `open`, configuración de los repositorios ignorada y lockfiles generados en un contenedor efímero |
+| [0015](adr/0015-agentes-de-codigo-en-el-target.md) | Agentes de código con su instalador oficial en `user/agents/`, montados en solo lectura, sin autoactualización y con sesión por perfil (propuesto) |
+| [0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) | Publicación de la experiencia en GHCR con canales, herramientas con lockfile y dotfiles sin choques (propuesto) |

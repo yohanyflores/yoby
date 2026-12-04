@@ -1,6 +1,12 @@
-# Imagen mínima de experiencia de yoby (H2b; entrypoint y contrato desde H2c,
-# ADR-0013; mise y sus capas desde H3a, ADR-0014).
+# Imagen de experiencia de yoby: entrypoint y contrato desde H2c (ADR-0013),
+# mise y sus capas desde H3a (ADR-0014), herramientas, shell y defaults desde
+# H3b (ADR-0016).
 # Base fijada por digest y herramientas fijadas por versión y checksum.
+
+# uv solo existe durante la construcción: instala las aplicaciones de Python y
+# no queda en la imagen.
+FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ARG TARGETARCH
@@ -11,14 +17,32 @@ ARG MISE_VERSION=2026.12.1
 ARG MISE_SHA256_AMD64=3822b45c6ac4dae866fcda0f1f3ab605261a76f9d36e9b5905c411d429a59fee
 ARG MISE_SHA256_ARM64=b38b571090efbb9058e5048c77e41c092e79daf777afa43c2041e052eeb6924e
 
+# Lo básico del sistema (ADR-0016). curl se queda: lo usan los instaladores
+# oficiales de los agentes (ADR-0015). libatomic1 la necesitan los binarios de
+# Node desde la 26, el de los agentes y el que fije un proyecto con mise.
+# xterm-ghostty no está en Debian: se
+# compila desde la entrada ghostty de ncurses-term (la primera línea de
+# infocmp es un comentario).
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
         curl \
+        file \
         git \
-        openssh-client; \
+        kitty-terminfo \
+        less \
+        libatomic1 \
+        ncurses-term \
+        openssh-client \
+        procps \
+        python3 \
+        sqlite3 \
+        unzip \
+        xz-utils \
+        zstd; \
+    infocmp -x ghostty | sed 's/^ghostty|/xterm-ghostty|/' | tic -x -; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
         amd64) zj_arch="x86_64"; zj_sha="$ZELLIJ_SHA256_AMD64"; mise_arch="x64"; mise_sha="$MISE_SHA256_AMD64" ;; \
@@ -35,16 +59,21 @@ RUN set -eux; \
         "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${mise_arch}-musl"; \
     echo "${mise_sha}  /usr/local/bin/mise" | sha256sum -c -; \
     chmod 0755 /usr/local/bin/mise; \
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove curl; \
     rm -rf /var/lib/apt/lists/*
 
+ENV LANG=C.UTF-8
+
 # Usuario no root con bash como shell y guardado inmediato del historial en HISTFILE.
+# El home y los padres de ~/.local/share/yoby/agents quedan en 0755: los
+# contenedores efímeros de yoby corren con el UID del usuario del target, sin
+# ajustar el de la imagen, y tienen que atravesarlos (ADR-0016).
 RUN set -eux; \
     groupadd -g 1000 yoby; \
     useradd -u 1000 -g 1000 -m -s /bin/bash yoby; \
     printf '\n# yoby: guardar cada comando en HISTFILE al ejecutarse\nHISTSIZE=100000\nHISTFILESIZE=100000\nshopt -s histappend\nPROMPT_COMMAND="${PROMPT_COMMAND:+${PROMPT_COMMAND}; }history -a"\n' >> /etc/bash.bashrc; \
     sed -i '/^HISTSIZE=/d; /^HISTFILESIZE=/d' /home/yoby/.bashrc; \
     printf '\n# yoby: capas de mise (ADR-0014)\neval "$(mise activate bash)"\n' >> /etc/bash.bashrc; \
+    printf '\n# yoby: shell de la experiencia (ADR-0016)\n. /etc/yoby/shell/init.bash\n' >> /etc/bash.bashrc; \
     mkdir -p \
         /workspace/repositories \
         /workspace/inbox \
@@ -55,7 +84,10 @@ RUN set -eux; \
         /run/yoby/agent \
         /opt/yoby/bin \
         /etc/yoby/zellij \
+        /etc/yoby/shell \
+        /etc/fish/conf.d \
         /etc/mise \
+        /etc/mise/dotfiles \
         /home/yoby/.config/mise \
         /home/yoby/.local/share/mise \
         /home/yoby/.local/share/yoby/agents; \
@@ -65,15 +97,54 @@ RUN set -eux; \
         /run/yoby \
         /opt/yoby \
         /home/yoby/.config \
-        /home/yoby/.local
+        /home/yoby/.local; \
+    chmod 0755 \
+        /home/yoby \
+        /home/yoby/.local \
+        /home/yoby/.local/share \
+        /home/yoby/.local/share/yoby
+
+# Herramientas de la experiencia (ADR-0016): versión y checksum de cada una
+# para las dos arquitecturas en mise.lock (experience/lock.sh). Se instalan en
+# /usr/local/share/mise/installs, fuera del ~/.local/share/mise que tapa el
+# montaje de user/mise/.
+COPY --chmod=0644 mise/mise.lock /etc/mise/mise.lock
+COPY --chmod=0644 mise/config.toml /etc/mise/config.toml
+RUN set -eux; \
+    cd /; \
+    mise install --system --locked; \
+    rm -rf /root/.cache /root/.local/state /tmp/*
+
+# Aplicaciones de Python (ADR-0016): un entorno propio por aplicación sobre el
+# python3 de Debian, con los hashes de todas sus dependencias y solo wheels
+# (no hay compilador). experience/python/<app>.txt sale de
+# `uv pip compile --universal --generate-hashes` (experience/lock.sh).
+RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,source=python,target=/tmp/python \
+    set -eux; \
+    for app in posting harlequin; do \
+        uv venv --python /usr/bin/python3 "/opt/yoby/python/$app"; \
+        UV_CACHE_DIR=/tmp/uv-cache uv pip install \
+            --python "/opt/yoby/python/$app/bin/python" \
+            --require-hashes --only-binary :all: --compile-bytecode \
+            -r "/tmp/python/$app.txt"; \
+        ln -s "/opt/yoby/python/$app/bin/$app" "/usr/local/bin/$app"; \
+    done; \
+    rm -rf /tmp/uv-cache
 
 COPY --chmod=0644 zellij/config.kdl /etc/yoby/zellij/config.kdl
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/yoby-entrypoint
-# Capa de la experiencia. Las herramientas y los dotfiles por defecto llegan con
-# la imagen completa (H3b).
-COPY --chmod=0644 mise/config.toml /etc/mise/config.toml
+COPY --chmod=0644 shell/init.bash /etc/yoby/shell/init.bash
+COPY --chmod=0644 shell/yoby.fish /etc/fish/conf.d/yoby.fish
+# Fuentes de los defaults de la experiencia: /etc/mise/config.toml los aplica
+# con merge = "missing", así que solo completan las claves que faltan.
+COPY --chmod=0644 mise/dotfiles/ /etc/mise/dotfiles/
 
 ENV ZELLIJ_CONFIG_FILE=/etc/yoby/zellij/config.kdl
+
+# Envoltorios de los agentes (ADR-0015), parte del contrato: user/agents/ se
+# monta en ~/.local/share/yoby/agents.
+ENV PATH=/home/yoby/.local/share/yoby/agents/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Entorno de mise (ADR-0014), parte del contrato. Debe coincidir con
 # experience.MiseEnv. Las rutas se separan con `:`; mise no lee
@@ -86,12 +157,16 @@ ENV MISE_EXEC_AUTO_INSTALL=false
 ENV MISE_NOT_FOUND_AUTO_INSTALL=false
 ENV MISE_TASK_RUN_AUTO_INSTALL=false
 
-# Versión del contrato entre yoby y esta imagen (ADR-0013 y ADR-0014). Debe
-# coincidir con experience.ContractVersion; cambiar el contrato exige subirla.
-LABEL dev.yoby.experience.contract="2"
-# Herramientas que fija la experiencia, separadas por comas (ADR-0014). El
-# perfil no puede redeclararlas.
-LABEL dev.yoby.experience.tools="git,mise,zellij"
+# Versión del contrato entre yoby y esta imagen (ADR-0013, ADR-0014 y ADR-0016).
+# Debe coincidir con experience.ContractVersion; cambiar el contrato exige subirla.
+LABEL dev.yoby.experience.contract="3"
+# Herramientas que fija la experiencia, separadas por comas (ADR-0014 y
+# ADR-0016): las claves de [tools] de mise/config.toml, más git, mise, zellij y
+# las aplicaciones de Python. El perfil no puede redeclararlas.
+LABEL dev.yoby.experience.tools="ast-grep,atac,atuin,bat,btop,csvlens,delta,difftastic,direnv,dua,eza,fd,fish,fx,fzf,gh,gh-dash,git,gitleaks,glab,glow,gomplate,gum,harlequin,hurl,hyperfine,jnv,jq,just,lazygit,lazysql,lnav,micro,mise,neovim,posting,resvg,ripgrep,shellcheck,shfmt,slumber,starship,watchexec,xh,yazi,yq,zellij,zoxide"
+# Archivos del home a los que la experiencia aplica defaults, separados por
+# comas (ADR-0016). El perfil no puede reemplazarlos por completo.
+LABEL dev.yoby.experience.dotfiles="~/.config/atuin/config.toml,~/.config/lazygit/config.yml,~/.config/starship.toml"
 
 # El entrypoint arranca como root para ajustar el UID y el GID de `yoby`;
 # yoby lanza los procesos del usuario con `docker exec --user yoby`.

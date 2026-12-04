@@ -58,9 +58,18 @@ checkcid $IT_WS_OPEN cid1.txt
 exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
 ! stdout .
 
-# Escenario: Montajes exactos y SSH_AUTH_SOCK.
+# Escenario: Montajes exactos y SSH_AUTH_SOCK, con los diez montajes: los
+# cinco del workspace, los tres de las capas de mise y los dos de los agentes.
 checkmounts $IT_WS_OPEN
 dexec $IT_WS_OPEN sh -c 'test "$SSH_AUTH_SOCK" = "/run/yoby/agent/agent.sock"'
+
+# Escenario: Agentes y sesión montados. La carpeta de los agentes es de solo
+# lectura, la del perfil escribible, y YOBY_IDENTITY nombra el perfil.
+exists $YOBY_TEST_ROOT/user/agents
+dexec $IT_WS_OPEN sh -c 'test "$YOBY_IDENTITY" = cliente'
+! dexec $IT_WS_OPEN sh -c 'touch /home/yoby/.local/share/yoby/agents/x'
+dexec $IT_WS_OPEN sh -c 'touch /persistent/identities/cliente/x && rm /persistent/identities/cliente/x'
+dexec $IT_WS_OPEN sh -c 'case ":$PATH:" in *:/home/yoby/.local/share/yoby/agents/bin:*) ;; *) exit 1 ;; esac'
 
 # Escenario: Política de reinicio.
 checkrestart $IT_WS_OPEN

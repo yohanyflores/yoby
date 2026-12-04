@@ -2,9 +2,11 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +22,11 @@ import (
 	"unsafe"
 
 	"github.com/rogpeppe/go-internal/testscript"
+
+	"github.com/yohanyflores/yoby/internal/agent"
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
 )
 
 const integrationExperienceRef = "localhost/yoby/experience:dev"
@@ -55,7 +62,9 @@ func TestIntegrationOpen(t *testing.T) {
 	wsPTY := runPrefix + "-pty"
 	wsCapas := runPrefix + "-capas"
 	wsCapas2 := runPrefix + "-capas2"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2}
+	wsExp := runPrefix + "-exp"
+	wsAgentes := runPrefix + "-agentes"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsAgentes}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -107,6 +116,9 @@ func TestIntegrationOpen(t *testing.T) {
 						return err
 					}
 				}
+				if err := writeLocalExperienceChannel(xdgDir); err != nil {
+					return err
+				}
 
 				// Directorio corto en /tmp para respetar el límite de 107 bytes de los sockets Unix.
 				shortBase, err := os.MkdirTemp("", "yb-io-*")
@@ -125,7 +137,7 @@ func TestIntegrationOpen(t *testing.T) {
 				isolatedBinDir := filepath.Join(env.WorkDir, "bin")
 				pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{
 					yobyBin:       binPath,
-					extraBinaries: []string{"docker", "bash", "stat", "id", "wc"},
+					extraBinaries: []string{"docker", "bash", "stat", "id", "wc", "readlink"},
 				})
 				if err != nil {
 					return err
@@ -173,6 +185,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_REC="+wsRec,
 					"IT_WS_CAPAS="+wsCapas,
 					"IT_WS_CAPAS2="+wsCapas2,
+					"IT_WS_EXP="+wsExp,
+					"IT_WS_AGENTES="+wsAgentes,
 				)
 				env.Vars = filtered
 				return nil
@@ -198,6 +212,7 @@ func TestIntegrationOpen(t *testing.T) {
 				"checkimages":         cmdCheckImages,
 				"checkproject":        cmdCheckProject,
 				"checkservices":       cmdCheckServices,
+				"installas":           cmdInstallAs,
 			},
 		})
 	})
@@ -384,7 +399,7 @@ func cmdRebuildChangedImage(ts *testscript.TestScript, neg bool, args []string) 
 }
 
 // cmdCheckMounts comprueba que el contenedor tenga exactamente los montajes
-// del workspace y de las capas de mise, cada uno con su origen y su modo
+// del workspace, de las capas de mise y de los agentes, cada uno con su origen y su modo
 // (escribible o de solo lectura). La identidad es `cliente` salvo que se indique.
 func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) < 1 || len(args) > 2 {
@@ -424,6 +439,10 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		"/home/yoby/.local/share/mise": {filepath.Join(root, "user", "mise"), true},
 		"/workspace/.mise":             {filepath.Join(wsDir, "mise"), false},
 		"/home/yoby/.config/mise":      {filepath.Join(root, "user", "profile"), false},
+		// Agentes de código (ADR-0015): las instalaciones en solo lectura y la
+		// sesión del perfil del workspace, escribible.
+		"/home/yoby/.local/share/yoby/agents": {filepath.Join(root, "user", "agents"), false},
+		"/persistent/identities/" + identity:  {filepath.Join(root, "user", "identities", identity), true},
 	}
 	if len(mounts) != len(want) {
 		ts.Fatalf("esperaba exactamente %d montajes, obtuvo %d: %+v", len(want), len(mounts), mounts)
@@ -1005,7 +1024,9 @@ func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 		mu.Lock()
 		snap := captured.String()
 		mu.Unlock()
-		if strings.Contains(snap, "Zellij (") && strings.Contains(snap, "yoby@") {
+		// El prompt depende de la shell de la experiencia (starship desde el
+		// contrato 3): la carpeta del panel aparece con cualquiera.
+		if strings.Contains(snap, "Zellij (") && strings.Contains(snap, "/workspace/repositories") {
 			started = true
 			break
 		}
@@ -1070,4 +1091,73 @@ func imageID(t *testing.T, ref string) string {
 		t.Fatalf("docker image inspect %s: %v", ref, err)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// cmdInstallAs instala agentes incorporados con un UID distinto del usuario
+// (spec agentes, "Instalación aislada del host": "con el UID del usuario del
+// target, cualquiera sea"), con los mismos planes que `yoby agent install`, en
+// una raíz temporal. Las carpetas se crean con 0777 para que ese UID escriba, y
+// al terminar se borran desde un contenedor como root. Escribe "<agente>
+// <versión>" por cada uno.
+func cmdInstallAs(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 2 {
+		ts.Fatalf("uso: installas <uid> <agente>...")
+	}
+	uid, err := strconv.Atoi(args[0])
+	if err != nil {
+		ts.Fatalf("uid inválido %q", args[0])
+	}
+	base := filepath.Join(ts.Getenv("WORK"), "uid-"+args[0])
+	ts.Defer(func() {
+		_ = exec.Command("docker", "run", "--rm", "--pull", "never", "--user", "0:0", "--entrypoint", "rm",
+			"-v", base+":/d", integrationExperienceRef, "-rf", "/d/user").Run()
+		_ = os.RemoveAll(base)
+	})
+	l := agent.NewLayout(base)
+	open := func(dir string) {
+		if err := os.MkdirAll(dir, 0o777); err != nil {
+			ts.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.Chmod(dir, 0o777); err != nil {
+			ts.Fatalf("chmod %s: %v", dir, err)
+		}
+	}
+	runner := agent.Runner{Image: integrationExperienceRef, UID: uid, GID: uid}
+	apply := func(p plan.Plan) {
+		if err := local.NewExecutor().Apply(context.Background(), p); err != nil {
+			var cmdErr *local.CommandError
+			if errors.As(err, &cmdErr) {
+				ts.Fatalf("%v\n%s", err, cmdErr.Output)
+			}
+			ts.Fatalf("%v", err)
+		}
+	}
+	defs := agent.Definitions(catalog.Catalog{})
+	var selected []agent.Definition
+	for _, id := range args[1:] {
+		d, ok := agent.Find(defs, id)
+		if !ok {
+			ts.Fatalf("agente desconocido %q", id)
+		}
+		selected = append(selected, d)
+	}
+	if agent.NodeRequirement(selected) != "" {
+		open(l.NodeRelease(1))
+		apply(agent.PlanNodeRelease(l, 1, runner))
+		v, err := agent.ReadNodeVersion(l, 1)
+		if err != nil {
+			ts.Fatalf("%v", err)
+		}
+		p, _ := agent.PlanNodeActivate(l, 1, v, agent.Installation{})
+		apply(p)
+	}
+	for _, d := range selected {
+		open(l.ReleaseDir(d.ID, 1))
+		apply(agent.PlanRelease(l, d, 1, runner, d.Node != ""))
+		v, err := agent.ReadVersionOutput(l, d.ID, 1)
+		if err != nil || v == agent.UnknownVersion {
+			ts.Fatalf("%s con el UID %d: versión %q, %v", d.ID, uid, v, err)
+		}
+		fmt.Fprintf(ts.Stdout(), "%s %s\n", d.ID, v)
+	}
 }

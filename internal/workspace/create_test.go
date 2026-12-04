@@ -217,8 +217,8 @@ func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {
 	})
 }
 
-// user/mise/ y user/profile/ son parte de la estructura con 0700 (spec
-// workspaces, "Estructura del workspace").
+// user/mise/, user/profile/ y user/agents/ son parte de la estructura con 0700
+// (spec workspaces, "Estructura del workspace").
 func TestPlanCreateUserDirs(t *testing.T) {
 	catDir, cat := loadTestCatalog(t)
 	wsID, _ := catalog.ParseID("api-fix")

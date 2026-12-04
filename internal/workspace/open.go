@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
@@ -114,6 +115,7 @@ func addUserDirs(p *plan.Plan, rootDir, agentDir string) {
 		plan.MkdirStep{Path: agentDir, Perm: 0o700},
 		plan.MkdirStep{Path: MiseDataDir(rootDir), Perm: 0o700},
 		plan.MkdirStep{Path: ProfileDir(rootDir), Perm: 0o700},
+		plan.MkdirStep{Path: agent.NewLayout(rootDir).Dir, Perm: 0o700},
 	)
 }
 

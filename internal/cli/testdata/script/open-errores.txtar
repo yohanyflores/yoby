@@ -39,6 +39,27 @@ grep '^info' docker.log
 grep '^compose version' docker.log
 ! grep '^image' docker.log
 
+# Escenario: Imagen local ausente. Con el canal local (que fija el arnés en
+# local.toml), yoby no descarga nada y sugiere experience/build.sh.
+fakedocker sin-imagen
+grep '^experience = "local"$' $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby open api-fix --json
+stdout '"code":"experience.image_missing"'
+stdout 'experience/build.sh'
+! grep '^pull' docker.log
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario: Canal desconocido en local.toml, antes de Docker.
+cp $XDG_CONFIG_HOME/yoby/local.toml local-ok.toml
+cp local-beta.toml $XDG_CONFIG_HOME/yoby/local.toml
+rm docker.log
+exitcode 1 yoby open api-fix --json
+stdout '"code":"config.local_invalid"'
+stdout 'experience'
+stdout 'main'
+! exists docker.log
+cp local-ok.toml $XDG_CONFIG_HOME/yoby/local.toml
+
 # Capas de mise (spec capas), con la imagen compatible: fallan después de leer
 # la imagen y antes de modificar nada.
 fakedocker imagen
@@ -80,6 +101,9 @@ yq = "4.44.3"
 -- mise-jq.lock --
 [[tools.jq]]
 version = "1.7.1"
+-- local-beta.toml --
+this_target = "laptop"
+experience = "beta"
 -- ws-local.toml --
 id = "api-fix"
 project = "api"

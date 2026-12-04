@@ -179,6 +179,7 @@ type Catalog struct {
 	targets    map[ID]Target
 	projects   map[ID]Project
 	workspaces map[ID]Workspace
+	agents     map[ID]Agent
 }
 
 // Format devuelve la versión de formato del catálogo.
@@ -198,3 +199,6 @@ func (c Catalog) Projects() map[ID]Project { return maps.Clone(c.projects) }
 
 // Workspaces devuelve una copia del mapa de workspaces válidos.
 func (c Catalog) Workspaces() map[ID]Workspace { return maps.Clone(c.workspaces) }
+
+// Agents devuelve una copia del mapa de agentes propios del catálogo (ADR-0015).
+func (c Catalog) Agents() map[ID]Agent { return maps.Clone(c.agents) }

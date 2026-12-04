@@ -9,9 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 func setupIsolatedEnv(t *testing.T) (xdgDir string) {
@@ -788,4 +790,117 @@ func TestInitCatalogCloneFailureDoesNotLeakCredentials(t *testing.T) {
 			t.Errorf("el mensaje filtra %q: %q", secret, cmdErr.Message)
 		}
 	}
+}
+
+// Spec catalogo, "Identificador de un agente incorporado": la regla la aplica
+// el validador común de commands, y sus problemas se informan junto con los de
+// catalog.Load.
+func TestCatalogReservedAgentIDs(t *testing.T) {
+	newCatalog := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "catalogo")
+		if _, err := InitCatalogAt(context.Background(), dir, ""); err != nil {
+			t.Fatalf("InitCatalogAt: %v", err)
+		}
+		for rel, content := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	requireReserved := func(t *testing.T, err error, alsoFile string) {
+		t.Helper()
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Category != CategoryCatalogInvalid || cmdErr.Code != "catalog.invalid" {
+			t.Fatalf("error = %#v, esperaba catalog.invalid", err)
+		}
+		if !strings.Contains(cmdErr.Message, "agents/claude.toml") || !strings.Contains(cmdErr.Message, "incorporado") {
+			t.Errorf("el mensaje %q debe indicar agents/claude.toml y que claude es incorporado", cmdErr.Message)
+		}
+		if alsoFile != "" && !strings.Contains(cmdErr.Message, alsoFile) {
+			t.Errorf("el mensaje %q debe informar también %s", cmdErr.Message, alsoFile)
+		}
+	}
+	claude := "install = \"curl -fsSL https://ejemplo.dev/i.sh | bash\"\nbin = \"bin/claude\"\n"
+
+	t.Run("catalog validate, junto con otro problema", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		dir := newCatalog(t, map[string]string{
+			"agents/claude.toml":   claude,
+			"workspaces/roto.toml": "project = \"nada\"\ntarget = \"nada\"\nidentity = \"nada\"\n",
+		})
+		_, err := ValidateCatalogAt(dir, filepath.Join(t.TempDir(), "local.toml"))
+		requireReserved(t, err, "workspaces/roto.toml")
+	})
+
+	t.Run("loadValidCatalog", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		dir := newCatalog(t, map[string]string{"agents/claude.toml": claude})
+		_, err := loadValidCatalog(dir)
+		requireReserved(t, err, "")
+	})
+
+	t.Run("init al clonar rechaza el clon y lo limpia", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		src := newCatalog(t, map[string]string{"agents/claude.toml": claude})
+		runGit(t, src, "add", ".")
+		runGit(t, src, "commit", "-m", "feat: agente")
+		dst := filepath.Join(t.TempDir(), "clon")
+		_, err := InitCatalogAt(context.Background(), dst, src)
+		requireReserved(t, err, "")
+		if _, statErr := os.Stat(dst); !errors.Is(statErr, os.ErrNotExist) {
+			t.Error("el clon inválido debía borrarse")
+		}
+	})
+
+	t.Run("un agente propio con otro identificador es válido", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		dir := newCatalog(t, map[string]string{"agents/mi-claude.toml": claude})
+		if _, err := ValidateCatalogAt(dir, filepath.Join(t.TempDir(), "local.toml")); err != nil {
+			t.Fatalf("ValidateCatalogAt: %v", err)
+		}
+	})
+
+	// Un agente se guarda en user/agents/<id>/ y su sesión en
+	// user/identities/<perfil>/<id>/: no puede llamarse como las carpetas que
+	// yoby ya usa ahí.
+	t.Run("carpetas de yoby", func(t *testing.T) {
+		for _, id := range []string{"bin", "runtimes", "agent"} {
+			t.Run(id, func(t *testing.T) {
+				setupIsolatedEnv(t)
+				dir := newCatalog(t, map[string]string{"agents/" + id + ".toml": claude})
+				_, err := ValidateCatalogAt(dir, filepath.Join(t.TempDir(), "local.toml"))
+				cmdErr, ok := AsError(err)
+				if !ok || cmdErr.Code != "catalog.invalid" {
+					t.Fatalf("error = %#v, esperaba catalog.invalid", err)
+				}
+				if !strings.Contains(cmdErr.Message, "agents/"+id+".toml") || !strings.Contains(cmdErr.Message, "carpeta") {
+					t.Errorf("el mensaje %q debe indicar agents/%s.toml y que es una carpeta de yoby", cmdErr.Message, id)
+				}
+			})
+		}
+	})
+
+	t.Run("los nombres reservados son las carpetas reales", func(t *testing.T) {
+		l := agent.NewLayout("/raiz")
+		reserved := agent.ReservedIDs()
+		for _, dir := range []string{filepath.Dir(l.Wrapper("x")), filepath.Dir(l.NodeDir())} {
+			if rel, _ := filepath.Rel(l.Dir, dir); reserved[rel] == "" {
+				t.Errorf("user/agents/%s no está reservado", rel)
+			}
+		}
+		perfil, err := catalog.ParseID("cliente")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshAgent := filepath.Base(target.Resolved{RootDir: "/raiz"}.IdentityAgentDir(perfil))
+		if sshAgent != agent.IdentitySSHAgentDir || reserved[sshAgent] == "" {
+			t.Errorf("la carpeta del agente SSH %q no está reservada", sshAgent)
+		}
+	})
 }

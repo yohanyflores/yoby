@@ -38,6 +38,9 @@ func TestE2E(t *testing.T) {
 			if err := os.MkdirAll(homeDir, 0o755); err != nil {
 				return err
 			}
+			if err := writeLocalExperienceChannel(xdgDir); err != nil {
+				return err
+			}
 			// Directorio corto en /tmp para targets en testscripts, evitando superar
 			// el límite de 107 bytes de los sockets Unix por el nombre largo de WorkDir.
 			shortBase, err := os.MkdirTemp("", "yb-*")
@@ -127,12 +130,14 @@ func cmdFakeTerm(ts *testscript.TestScript, neg bool, args []string) {
 //   - imagen: el daemon y compose responden, y la imagen de experiencia existe
 //     con el contrato y las herramientas que espera yoby; `docker run` (el
 //     `mise lock` efímero) falla con un diagnóstico de mise.
+//   - sin-imagen: el daemon y compose responden, y la imagen de experiencia no
+//     existe; `docker pull` también falla.
 func cmdFakeDocker(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("fakedocker no admite negación (!)")
 	}
-	if len(args) != 1 || (args[0] != "sin-compose" && args[0] != "imagen") {
-		ts.Fatalf("uso: fakedocker <sin-compose|imagen>")
+	if len(args) != 1 || (args[0] != "sin-compose" && args[0] != "imagen" && args[0] != "sin-imagen") {
+		ts.Fatalf("uso: fakedocker <sin-compose|imagen|sin-imagen>")
 	}
 	binDir := ts.Getenv("YOBY_ISOLATED_BIN")
 	if binDir == "" {
@@ -141,13 +146,18 @@ func cmdFakeDocker(ts *testscript.TestScript, neg bool, args []string) {
 	logFile := filepath.Join(ts.Getenv("WORK"), "docker.log")
 	cases := `compose) echo "docker: unknown command: docker compose" >&2; exit 1 ;;`
 	if args[0] == "imagen" {
-		labels := fmt.Sprintf(`[{"Config":{"Labels":{"%s":"%s","%s":"git,mise,zellij"}}}]`,
-			experience.ContractLabel, experience.ContractVersion, experience.ToolsLabel)
+		labels := fmt.Sprintf(`[{"Config":{"Labels":{"%s":"%s","%s":"git,mise,zellij","%s":"~/.config/lazygit/config.yml"}}}]`,
+			experience.ContractLabel, experience.ContractVersion, experience.ToolsLabel, experience.DotfilesLabel)
 		cases = fmt.Sprintf(`compose) echo "Docker Compose version v5.0.0"; exit 0 ;;
 image)
   if [ "$3" = --format ]; then echo sha256:fakeimage; else echo '%s'; fi
   exit 0 ;;
 run) echo "mise ERROR no se pudo resolver jq@9.9.9 en GitHub" >&2; exit 1 ;;`, labels)
+	}
+	if args[0] == "sin-imagen" {
+		cases = `compose) echo "Docker Compose version v5.0.0"; exit 0 ;;
+image) echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
+pull) echo "Error response from daemon: dial tcp: lookup ghcr.io: no such host" >&2; exit 1 ;;`
 	}
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
@@ -206,4 +216,16 @@ func findModuleRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
+}
+
+// writeLocalExperienceChannel deja en xdgDir/yoby/local.toml el canal `local`
+// de la experiencia, para que los tests usen la imagen de experience/build.sh
+// y no dependan de experience.PublishedImage (ADR-0016). `yoby target add` e
+// `identity add` conservan el resto del archivo.
+func writeLocalExperienceChannel(xdgDir string) error {
+	dir := filepath.Join(xdgDir, "yoby")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "local.toml"), []byte("experience = \"local\"\n"), 0o600)
 }

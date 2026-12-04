@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -605,6 +606,11 @@ if [ "$1" = exec ]; then
   [ -n "$FAKE_EXEC_OUT" ] && printf '%s' "$FAKE_EXEC_OUT" >&2
   exit "${FAKE_EXEC_EXIT:-0}"
 fi
+if [ "$1" = pull ]; then
+  if [ "$FAKE_PULL_FAIL" = 1 ]; then echo "Error response from daemon: dial tcp: lookup ghcr.io: no such host" >&2; exit 1; fi
+  exit 0
+fi
+if [ "$1" = info ]; then exit 0; fi
 if [ "$1" = run ]; then
   if [ "$FAKE_RUN_FAIL" = 1 ]; then echo "mise ERROR no se pudo resolver jq" >&2; exit 1; fi
   while [ $# -gt 0 ]; do
@@ -797,5 +803,191 @@ func assertFile(t *testing.T, path string, data []byte, perm os.FileMode) {
 	}
 	if info.Mode().Perm() != perm {
 		t.Errorf("permiso de %s = %o, se esperaba %o", path, info.Mode().Perm(), perm)
+	}
+}
+
+func TestExecutorImagePullStep(t *testing.T) {
+	const ref = "ghcr.io/yohanyflores/yoby-experience:main"
+	t.Run("descarga", func(t *testing.T) {
+		dir := fakeDockerMise(t)
+		var p plan.Plan
+		p.Add(plan.ImagePullStep{Image: ref})
+		if err := NewExecutor().Apply(context.Background(), p); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if got := dockerCalls(t, dir); len(got) != 1 || got[0] != "pull --quiet "+ref {
+			t.Fatalf("llamadas a docker: %q", got)
+		}
+	})
+	t.Run("sin red", func(t *testing.T) {
+		fakeDockerMise(t)
+		t.Setenv("FAKE_PULL_FAIL", "1")
+		var p plan.Plan
+		p.Add(plan.ImagePullStep{Image: ref})
+		err := NewExecutor().Apply(context.Background(), p)
+		if !errors.Is(err, ErrDockerPullFailed) || errors.Is(err, ErrDockerUnavailable) {
+			t.Fatalf("esperaba ErrDockerPullFailed, obtuvo %v", err)
+		}
+	})
+}
+
+// fakeDockerArgs instala un `docker` falso que guarda los argumentos de cada
+// invocación (uno por línea, y "--" entre invocaciones) en <dir>/args; `run`
+// escribe FAKE_RUN_OUT y sale con FAKE_RUN_EXIT.
+func fakeDockerArgs(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_DOCKER_DIR/args"; done
+echo -- >> "$FAKE_DOCKER_DIR/args"
+if [ "$1" = info ]; then exit 0; fi
+[ -n "$FAKE_RUN_OUT" ] && printf '%s' "$FAKE_RUN_OUT"
+exit "${FAKE_RUN_EXIT:-0}"
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_DOCKER_DIR", dir)
+	return dir
+}
+
+func fakeInvocations(t *testing.T, dir string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]string
+	var cur []string
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "--" {
+			out = append(out, cur)
+			cur = nil
+			continue
+		}
+		cur = append(cur, line)
+	}
+	return out
+}
+
+// Spec agentes, "Instalación aislada del host": un contenedor efímero, con el
+// UID del usuario, el entorno exacto y solo la carpeta de la versión nueva con
+// escritura; el Node de los agentes en solo lectura.
+func TestExecutorAgentInstallStep(t *testing.T) {
+	dir := fakeDockerArgs(t)
+	step := plan.AgentInstallStep{
+		Image: "img", UID: 1234, GID: 4321,
+		Dir: "/r/user/agents/pi/releases/2", MountAt: "/home/yoby/.local/share/yoby/agents/pi/releases/2",
+		ReadOnly: []plan.Mount{{Source: "/r/user/agents/runtimes/node/current", Target: "/home/yoby/.local/share/yoby/agents/runtimes/node/current", ReadOnly: true}},
+		Env:      map[string]string{"PATH": "/usr/bin:/bin", "HOME": "/h"},
+		Script:   "curl -fsSL https://pi.dev/install.sh | sh",
+	}
+	var p plan.Plan
+	p.Add(step)
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	got := fakeInvocations(t, dir)
+	want := []string{"run", "--rm", "--pull", "never", "--entrypoint", "/bin/bash", "--user", "1234:4321",
+		"-e", "HOME=/h", "-e", "PATH=/usr/bin:/bin",
+		"-v", "/r/user/agents/pi/releases/2:/home/yoby/.local/share/yoby/agents/pi/releases/2",
+		"-v", "/r/user/agents/runtimes/node/current:/home/yoby/.local/share/yoby/agents/runtimes/node/current:ro",
+		"-w", "/home/yoby/.local/share/yoby/agents/pi/releases/2", "img", "-c", "set -o pipefail",
+		"curl -fsSL https://pi.dev/install.sh | sh"}
+	if len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Fatalf("argumentos:\n got  %q\n want %q", got, want)
+	}
+
+	t.Run("el instalador falla: CommandError con su diagnóstico", func(t *testing.T) {
+		fakeDockerArgs(t)
+		t.Setenv("FAKE_RUN_OUT", "curl: (6) Could not resolve host: pi.dev\n")
+		t.Setenv("FAKE_RUN_EXIT", "6")
+		err := NewExecutor().Apply(context.Background(), p)
+		var cmdErr *CommandError
+		if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Output, "Could not resolve host") {
+			t.Fatalf("esperaba *CommandError, obtuvo %v", err)
+		}
+	})
+}
+
+func TestExecutorAgentVersionStep(t *testing.T) {
+	dir := fakeDockerArgs(t)
+	t.Setenv("FAKE_RUN_OUT", "2.1.336 (Claude Code)\n")
+	release := t.TempDir()
+	out := filepath.Join(release, ".yoby-version-output")
+	step := plan.AgentVersionStep{
+		Image: "img", UID: 1, GID: 2, Dir: release, MountAt: "/c/releases/1",
+		Env:    map[string]string{"HOME": "/tmp"},
+		Args:   []string{"/c/releases/1/.local/bin/claude", "--version"},
+		Output: out,
+	}
+	var p plan.Plan
+	p.Add(step)
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if data, err := os.ReadFile(out); err != nil || string(data) != "2.1.336 (Claude Code)\n" {
+		t.Fatalf("salida = %q, %v", data, err)
+	}
+	want := []string{"run", "--rm", "--pull", "never", "--entrypoint", "/c/releases/1/.local/bin/claude", "--user", "1:2",
+		"-e", "HOME=/tmp", "-v", release + ":/c/releases/1:ro", "-w", "/tmp", "img", "--version"}
+	if got := fakeInvocations(t, dir); len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Fatalf("argumentos:\n got  %q\n want %q", got, want)
+	}
+
+	t.Run("si el plan falla después, se borra la salida", func(t *testing.T) {
+		fakeDockerArgs(t)
+		_ = os.Remove(out)
+		var p plan.Plan
+		p.Add(step, plan.WriteFileStep{Path: filepath.Join(release, "no", "existe"), Content: "x"})
+		if err := NewExecutor().Apply(context.Background(), p); err == nil {
+			t.Fatal("esperaba que el plan fallara")
+		}
+		if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+			t.Error("el deshacer debía borrar la salida")
+		}
+	})
+}
+
+// current cambia de forma atómica, y al deshacer vuelve a la versión anterior.
+func TestExecutorSymlinkReplace(t *testing.T) {
+	base := t.TempDir()
+	link := filepath.Join(base, "current")
+	apply := func(steps ...plan.Step) error {
+		var p plan.Plan
+		p.Add(steps...)
+		return NewExecutor().Apply(context.Background(), p)
+	}
+	if err := apply(plan.SymlinkStep{Target: "releases/1", Link: link, Replace: true}); err != nil {
+		t.Fatalf("crear: %v", err)
+	}
+	if err := apply(plan.SymlinkStep{Target: "releases/2", Link: link, Replace: true}); err != nil {
+		t.Fatalf("reemplazar: %v", err)
+	}
+	if got, _ := os.Readlink(link); got != "releases/2" {
+		t.Fatalf("current → %q", got)
+	}
+	err := apply(
+		plan.SymlinkStep{Target: "releases/3", Link: link, Replace: true},
+		plan.WriteFileStep{Path: filepath.Join(base, "no", "existe"), Content: "x"},
+	)
+	if err == nil {
+		t.Fatal("esperaba que el plan fallara")
+	}
+	if got, _ := os.Readlink(link); got != "releases/2" {
+		t.Fatalf("al deshacer, current debía volver a releases/2: %q", got)
+	}
+	if entries, _ := os.ReadDir(base); len(entries) != 1 {
+		t.Errorf("no deben quedar enlaces temporales: %v", entries)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(link, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(plan.SymlinkStep{Target: "releases/1", Link: link, Replace: true}); err == nil {
+		t.Error("un archivo regular en el lugar del enlace no se reemplaza")
 	}
 }

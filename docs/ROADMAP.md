@@ -38,24 +38,22 @@ flowchart LR
 | **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`), `yoby open` (`--here`, `--recreate`) y `yoby attach` con kitty o ghostty y zellij | 0003, 0004, 0012 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-open-local/)) |
 | **H2c · Motor con Docker Compose** | Sale el CLI de devcontainer: cada workspace es un proyecto de `docker compose` (aunque su único servicio sea el contenedor de la experiencia), el ajuste de UID pasa al *entrypoint* de la imagen (sin imágenes derivadas `-uid`), se elimina el runtime de Node y yoby avisa cuando un contenedor está desactualizado | 0003, 0004, 0013 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-02-motor-docker/)) |
 | **H3a · Capas de mise** | mise en la imagen, capas del perfil, del proyecto y del workspace aplicadas en cada `open`, validación del perfil y lockfiles (`project lock`, `profile lock`) | 0005, 0014 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-03-capas-mise/)) |
-| **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005 | Siguiente |
+| **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005, 0015, 0016 | En curso ([cambio](../openspec/changes/experiencia-completa/)) |
 | **H3c · `experience upgrade`** | Actualizar la experiencia con un diff de lo que cambia | 0005 | Pendiente |
 | **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014 | Pendiente |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
-| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0015 (por escribir) | Pendiente |
-| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0015 (por escribir) | Pendiente |
-| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0015 (por escribir) | Pendiente |
+| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0017 (por escribir) | Pendiente |
+| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0017 (por escribir) | Pendiente |
+| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0017 (por escribir) | Pendiente |
 | **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
 
 ### Notas para hitos concretos
 
-- **H3b:** la base de la imagen va fijada por digest (reproducibilidad, principio 2 del ADR-0001, y un aviso de desactualizado estable). El `apt-get` sin versiones fijadas no es reproducible; se acepta porque los targets bajan la imagen publicada por digest. Un bot (Renovate o Dependabot) avisa cuando sale una base nueva.
-- **H3b:** revisar la regla de `block` del ADR-0005 al escribir los dotfiles de la experiencia: en mise 2026.12.1, `mode = "block"` no existe (los bloques son entradas de edición).
+- **H3b:** la base de la imagen va fijada por digest (reproducibilidad, principio 2 del ADR-0001, y un aviso de desactualizado estable). Un bot (Renovate o Dependabot) avisa cuando sale una base nueva.
 - **H3d:** antes de proponerlo, un spike de `task_config.includes`, para ver si las tareas como scripts se pueden referenciar sin cargar el entorno del repositorio.
-- **H3b:** revisar si la sesión iniciada de los agentes dentro del contenedor (credenciales montadas desde `identities/<perfil>/`, ADR-0004) cae en H3b o en H5. Las lanes (L1) la necesitan para que un agente trabaje en una lane.
 - **H4:** revisar la compatibilidad con Docker rootless y Podman, o cómo detectarlos, que H2c no cubrió.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
@@ -78,7 +76,7 @@ El reemplazo parcial de un ADR se marca con `Estado: Aceptado · Reemplazado en 
 
 ## Lanes: varios frentes de trabajo en un mismo workspace
 
-Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3b, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0015 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
+Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3b, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0017 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
 
 - **Una lane es un frente de trabajo paralelo dentro de un workspace**, con o sin agentes. No es un workspace por agente: el workspace es el ambiente de una rama, con la app, los servicios y los túneles, y levantarlo por cada agente es demasiado costoso.
 - **La lane principal es `repositories/`.** Las demás viven en `workspaces/<id>/lanes/<nombre>/` y replican su forma: un worktree de cada repo del workspace, como hermanos, para que las rutas relativas entre repos (`../shared`) funcionen igual en todas.
@@ -100,7 +98,7 @@ Preguntas abiertas, para resolver al planificar L1 y L2:
 - Spike de zellij: si `zellij run --floating` funciona sobre una sesión detachada, y `start_suspended` en layouts generados.
 - Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks.
 - Dueño de los layouts: la experiencia, el perfil del usuario o ambos.
-- Cómo marca el ADR-0001 que el ADR-0015 amplía su alcance. El reemplazo parcial ya tiene forma (`Reemplazado en parte por`, `AGENTS.md` §2); falta decidir si una ampliación usa la misma.
+- Cómo marca el ADR-0001 que el ADR-0017 amplía su alcance. El reemplazo parcial ya tiene forma (`Reemplazado en parte por`, `AGENTS.md` §2); falta decidir si una ampliación usa la misma.
 
 ## La ventana del workspace: la terminal del host como superficie de yoby
 

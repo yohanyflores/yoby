@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/identity"
@@ -118,7 +120,7 @@ func composeLiteral(s string) string {
 func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string, err error) {
 	imageRef := in.ImageRef
 	if imageRef == "" {
-		imageRef = experience.DefaultImageRef
+		imageRef = experience.LocalImageRef
 	}
 	bind := func(source, target string) composeVolume {
 		return composeVolume{
@@ -133,6 +135,10 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 		v.ReadOnly = true
 		return v
 	}
+	// La carpeta del perfil de identidad (user/identities/<perfil>/) es la
+	// madre de la del agente SSH: ahí guardan su sesión los agentes de código.
+	identityDir := filepath.Dir(in.AgentDir)
+	profile := filepath.Base(identityDir)
 	labels := map[string]string{}
 	for k, v := range ContainerIDLabels(in.WorkspaceID, in.Project.ID(), in.OwnerUID) {
 		labels[k] = composeLiteral(v)
@@ -148,6 +154,8 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 			"YOBY_GID":      strconv.Itoa(in.OwnerGID),
 			"SSH_AUTH_SOCK": "/run/yoby/agent/agent.sock",
 			"HISTFILE":      "/persistent/state/bash_history",
+			// El envoltorio de cada agente arma con él la carpeta de su sesión (ADR-0015).
+			agent.IdentityEnv: composeLiteral(profile),
 		},
 		Volumes: []composeVolume{
 			bind(filepath.Join(in.WorkspaceDir, "repositories"), "/workspace/repositories"),
@@ -160,6 +168,10 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 			bind(MiseDataDir(in.RootDir), ContainerMiseDataDir),
 			readOnly(ProjectMiseDir(in.WorkspaceDir), ContainerProjectMiseDir),
 			readOnly(ProfileDir(in.RootDir), ContainerProfileMiseDir),
+			// Agentes de código (ADR-0015): las instalaciones, en solo lectura y en
+			// la misma ruta en la que se instalan; la sesión, por perfil.
+			readOnly(agent.NewLayout(in.RootDir).Dir, agent.ContainerAgentsDir),
+			bind(identityDir, path.Join(agent.ContainerIdentitiesDir, profile)),
 		},
 		Labels: labels,
 		Healthcheck: composeHealthcheck{

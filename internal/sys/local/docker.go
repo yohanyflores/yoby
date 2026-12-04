@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/docker"
@@ -14,6 +15,7 @@ var (
 	ErrDockerUnavailable        = docker.ErrUnavailable
 	ErrDockerImageMissing       = docker.ErrImageMissing
 	ErrDockerComposeUnavailable = docker.ErrComposeUnavailable
+	ErrDockerPullFailed         = docker.ErrPullFailed
 )
 
 type ContainerInfo = docker.ContainerInfo
@@ -102,4 +104,58 @@ func runMiseLockStep(ctx context.Context, s plan.MiseLockStep) error {
 		Args:    []string{"lock"},
 	})
 	return err
+}
+
+// runImagePullStep descarga la imagen de experiencia con `docker pull` (ADR-0016).
+func runImagePullStep(ctx context.Context, s plan.ImagePullStep) error {
+	return docker.Pull(ctx, s.Image)
+}
+
+// agentMounts arma los montajes de un contenedor efímero de agentes: la
+// carpeta de la versión (escribible o no) y los de solo lectura.
+func agentMounts(dir, at string, writable bool, ro []plan.Mount) []docker.Mount {
+	mounts := []docker.Mount{{Source: dir, Target: at, ReadOnly: !writable}}
+	for _, m := range ro {
+		mounts = append(mounts, docker.Mount{Source: m.Source, Target: m.Target, ReadOnly: true})
+	}
+	return mounts
+}
+
+// runAgentInstallStep ejecuta el instalador oficial de un agente en un
+// contenedor efímero de la imagen de experiencia, sin su entrypoint, con el
+// UID del usuario y exactamente el entorno del paso (ADR-0015). Solo la
+// carpeta de la versión nueva tiene escritura. pipefail hace que un `curl`
+// fallido en `curl … | bash` haga fallar la instalación.
+func runAgentInstallStep(ctx context.Context, s plan.AgentInstallStep) error {
+	_, err := docker.RunEphemeral(ctx, docker.EphemeralOptions{
+		Image:      s.Image,
+		Entrypoint: "/bin/bash",
+		User:       fmt.Sprintf("%d:%d", s.UID, s.GID),
+		WorkDir:    s.MountAt,
+		Env:        s.Env,
+		Mounts:     agentMounts(s.Dir, s.MountAt, true, s.ReadOnly),
+		Args:       []string{"-c", "set -o pipefail\n" + s.Script},
+	})
+	return err
+}
+
+// runAgentVersionStep ejecuta `<agente> --version` con la carpeta de la
+// versión en solo lectura y guarda su salida en s.Output (0600).
+func runAgentVersionStep(ctx context.Context, s plan.AgentVersionStep) error {
+	if len(s.Args) == 0 {
+		return fmt.Errorf("el paso %s no tiene comando", plan.KindAgentVersion)
+	}
+	out, err := docker.RunEphemeral(ctx, docker.EphemeralOptions{
+		Image:      s.Image,
+		Entrypoint: s.Args[0],
+		User:       fmt.Sprintf("%d:%d", s.UID, s.GID),
+		WorkDir:    "/tmp",
+		Env:        s.Env,
+		Mounts:     agentMounts(s.Dir, s.MountAt, false, s.ReadOnly),
+		Args:       s.Args[1:],
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.Output, []byte(out), 0o600)
 }

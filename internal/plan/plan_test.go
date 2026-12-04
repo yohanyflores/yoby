@@ -96,6 +96,25 @@ func TestStepRoundTripJSON(t *testing.T) {
 		MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: "/tmp/yoby-lock-1", UID: 0, GID: 0, PassEnv: []string{"GITHUB_TOKEN"}},
 		WriteBytesStep{Path: "/r/user/profile/bin/hola", Data: []byte{0xff, 0xfe, 0x00, 'a'}, Perm: 0o755},
 		WriteBytesStep{Path: "/r/user/profile/vacio", Data: []byte{}, Perm: 0o644},
+		ImagePullStep{Image: "ghcr.io/yohanyflores/yoby-experience:main"},
+		SymlinkStep{Target: "releases/3", Link: "/r/user/agents/claude/current", Replace: true},
+		AgentInstallStep{
+			Image: "localhost/yoby/experience:dev", UID: 1234, GID: 1234,
+			Dir:     "/r/user/agents/pi/releases/2",
+			MountAt: "/home/yoby/.local/share/yoby/agents/pi/releases/2",
+			ReadOnly: []Mount{{Source: "/r/user/agents/runtimes/node/current",
+				Target: "/home/yoby/.local/share/yoby/agents/runtimes/node/current", ReadOnly: true}},
+			Env:    map[string]string{"PATH": "/usr/bin:/bin", "HOME": "/x"},
+			Script: "curl -fsSL https://pi.dev/install.sh | sh",
+		},
+		AgentVersionStep{
+			Image: "localhost/yoby/experience:dev", UID: 0, GID: 0,
+			Dir:     "/r/user/agents/pi/releases/2",
+			MountAt: "/home/yoby/.local/share/yoby/agents/pi/releases/2",
+			Env:     map[string]string{"HOME": "/tmp"},
+			Args:    []string{"/home/yoby/.local/share/yoby/agents/pi/releases/2/bin/pi", "--version"},
+			Output:  "/r/user/agents/pi/releases/2/.yoby-version-output",
+		},
 	}
 
 	for _, want := range steps {

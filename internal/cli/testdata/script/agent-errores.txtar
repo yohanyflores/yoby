@@ -1,0 +1,68 @@
+# `yoby agent install|upgrade|list` sin Docker real (spec agentes).
+exec yoby init
+
+# Sin la máquina actual declarada.
+exitcode 1 yoby agent list --json
+stdout '"code":"target.not_declared"'
+
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+
+# Escenario: Lista inicial, sin Docker.
+exec yoby agent list --json
+stdout '"id":"claude","name":"Claude Code","origin":"yoby","installed":false'
+stdout '"id":"codex"'
+stdout '"id":"agy"'
+stdout '"id":"opencode"'
+stdout '"id":"pi"'
+exec yoby agent list
+stdout '^claude +yoby +no instalado$'
+
+# Escenario: Agente desconocido: no se ejecuta Docker ni se instala nada.
+fakedocker imagen
+exitcode 1 yoby agent install nada --json
+stdout '"code":"agent.not_found"'
+! exists docker.log
+! exists $YOBY_TEST_ROOT
+
+# Escenario: Nada instalado: upgrade termina bien sin Docker.
+exec yoby agent upgrade
+stdout 'No hay agentes instalados que actualizar'
+exec yoby agent upgrade --json
+stdout '"agents":\[\]'
+! exists docker.log
+
+# Actualizar un agente que no está instalado.
+exitcode 1 yoby agent upgrade codex --json
+stdout '"code":"agent.not_installed"'
+stdout 'yoby agent install codex'
+! exists docker.log
+
+# El instalador falla (el docker falso hace fallar `docker run`):
+# agent.install_failed con el diagnóstico, sin dejar la versión a medias.
+exitcode 1 yoby agent install claude --json
+stdout '"code":"agent.install_failed"'
+stdout '"status":"failed"'
+grep '^run --rm --pull never --entrypoint /bin/bash --user' docker.log
+! exists $YOBY_TEST_ROOT/user/agents/claude/releases/1
+! exists $YOBY_TEST_ROOT/user/agents/claude/current
+
+# Escenario: Todo ya instalado, sin Docker en el PATH: termina bien y sugiere
+# upgrade. La instalación se simula a mano.
+rm docker.log
+rm $YOBY_ISOLATED_BIN/docker
+mkdir $YOBY_TEST_ROOT/user/agents/claude/releases/1
+cp version.txt $YOBY_TEST_ROOT/user/agents/claude/releases/1/.yoby-version
+symlink $YOBY_TEST_ROOT/user/agents/claude/current -> releases/1
+exec yoby agent install claude
+stdout 'claude: ya estaba instalado \(2\.1\.336\)'
+stdout 'yoby agent upgrade claude'
+exec yoby agent list --json
+stdout '"id":"claude","name":"Claude Code","origin":"yoby","installed":true,"version":"2.1.336"'
+
+# Escenario: Sin Docker, con un agente por instalar: docker.unavailable.
+exitcode 1 yoby agent install codex --json
+stdout '"code":"docker.unavailable"'
+! exists $YOBY_TEST_ROOT/user/agents/codex
+
+-- version.txt --
+2.1.336

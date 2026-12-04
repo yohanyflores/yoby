@@ -33,6 +33,24 @@ cp jq.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.toml
 exitcode 1 yoby project lock api --json
 stdout '"code":"docker.unavailable"'
 
+# Escenario: Canal inválido en local.toml: config.local_invalid sin Docker.
+cp $XDG_CONFIG_HOME/yoby/local.toml local-ok.toml
+cp local-beta.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby project lock api --json
+stdout '"code":"config.local_invalid"'
+stdout 'experience'
+! exists docker.log
+cp local-ok.toml $XDG_CONFIG_HOME/yoby/local.toml
+
+# Imagen local ausente: experience.image_missing sin descargar nada.
+fakedocker sin-imagen
+exitcode 1 yoby project lock api --json
+stdout '"code":"experience.image_missing"'
+stdout 'experience/build.sh'
+! grep '^pull' docker.log
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise.lock
+rm docker.log
+
 # mise no puede resolver: mise.lock_failed con su diagnóstico, sin lockfile.
 fakedocker imagen
 exitcode 1 yoby project lock api
@@ -47,6 +65,8 @@ cp ws-roto.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/roto.toml
 exitcode 3 yoby profile lock --json
 stdout '"code":"catalog.invalid"'
 
+-- local-beta.toml --
+experience = "beta"
 -- tareas.toml --
 [tasks.saludo]
 run = "echo hola"

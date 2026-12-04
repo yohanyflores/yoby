@@ -65,11 +65,16 @@ func (l MiseLayer) DeclaresTools() bool { return len(l.config.tools) > 0 }
 
 // Profile es el perfil del usuario en el catálogo (profile/).
 type Profile struct {
-	mise MiseLayer
+	mise     MiseLayer
+	dotfiles []Dotfile
 }
 
 // Mise devuelve la capa de mise del perfil (profile/config.toml y profile/mise.lock).
 func (p Profile) Mise() MiseLayer { return p.mise }
+
+// Dotfiles devuelve las entradas de [dotfiles] de profile/config.toml que
+// editan o reemplazan un archivo del home, ordenadas por clave (ADR-0016).
+func (p Profile) Dotfiles() []Dotfile { return slices.Clone(p.dotfiles) }
 
 func emptyProjectMise(projectDir string) MiseLayer {
 	return MiseLayer{
@@ -186,5 +191,33 @@ func loadProfile(root string) (Profile, []Problem) {
 
 	layer, probs := loadMiseLayer(root, layer)
 	problems = append(problems, probs...)
-	return Profile{mise: layer}, problems
+	dotfiles, probs := loadProfileDotfiles(layer)
+	problems = append(problems, probs...)
+	return Profile{mise: layer, dotfiles: dotfiles}, problems
+}
+
+// loadProfileDotfiles interpreta el [dotfiles] de profile/config.toml y
+// rechaza un archivo que el perfil edita y reemplaza a la vez (spec capas,
+// "Dotfiles del perfil sin choques entre sí").
+func loadProfileDotfiles(layer MiseLayer) ([]Dotfile, []Problem) {
+	if !layer.config.exists {
+		return nil, nil
+	}
+	var doc map[string]any
+	if err := toml.Unmarshal(layer.config.content, &doc); err != nil {
+		// loadMiseFile ya lo informó.
+		return nil, nil
+	}
+	raw, ok := doc["dotfiles"]
+	if !ok {
+		return nil, nil
+	}
+	dotfiles, problems := parseDotfiles(layer.configPath, raw)
+	if len(problems) > 0 {
+		return nil, problems
+	}
+	if problems := dotfileConflicts(layer.configPath, dotfiles); len(problems) > 0 {
+		return nil, problems
+	}
+	return dotfiles, nil
 }

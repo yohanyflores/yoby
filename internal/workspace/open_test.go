@@ -103,7 +103,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				RootDir:      tc.root,
 				WorkspaceDir: tc.root + "/workspaces/" + tc.wsID,
 				AgentDir:     tc.root + "/user/identities/cliente/agent",
-				ImageRef:     experience.DefaultImageRef,
+				ImageRef:     experience.LocalImageRef,
 				OwnerUID:     1000,
 				OwnerGID:     1000,
 			}
@@ -133,18 +133,21 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 8 {
-				t.Errorf("esperaba los cinco montajes y los tres de las capas de mise, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 10 {
+				t.Errorf("esperaba los cinco montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
 			}
 			// Montajes de las capas de mise: instalaciones escribibles, el
-			// proyecto y el perfil en solo lectura.
+			// proyecto y el perfil en solo lectura. Los de los agentes: las
+			// instalaciones en solo lectura y la sesión del perfil escribible.
 			wantMise := map[string]struct {
 				source   string
 				readOnly bool
 			}{
-				"/home/yoby/.local/share/mise": {composeLiteral(tc.root + "/user/mise"), false},
-				"/workspace/.mise":             {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/mise"), true},
-				"/home/yoby/.config/mise":      {composeLiteral(tc.root + "/user/profile"), true},
+				"/home/yoby/.local/share/mise":        {composeLiteral(tc.root + "/user/mise"), false},
+				"/workspace/.mise":                    {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/mise"), true},
+				"/home/yoby/.config/mise":             {composeLiteral(tc.root + "/user/profile"), true},
+				"/home/yoby/.local/share/yoby/agents": {composeLiteral(tc.root + "/user/agents"), true},
+				"/persistent/identities/cliente":      {composeLiteral(tc.root + "/user/identities/cliente"), false},
 			}
 			for _, v := range svc.Volumes {
 				w, ok := wantMise[v.Target]
@@ -160,7 +163,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				}
 			}
 			if len(wantMise) != 0 {
-				t.Errorf("faltan montajes de las capas de mise: %v", wantMise)
+				t.Errorf("faltan montajes de las capas de mise o de los agentes: %v", wantMise)
 			}
 			for _, v := range svc.Volumes {
 				if v.Bind.CreateHostPath == nil || *v.Bind.CreateHostPath {
@@ -232,7 +235,7 @@ func TestPlanOpenOrder(t *testing.T) {
 		Observation:  OpenObservation{ExistingRepos: map[string]bool{}},
 		OwnerUID:     1000,
 		OwnerGID:     1000,
-		ImageRef:     experience.DefaultImageRef,
+		ImageRef:     experience.LocalImageRef,
 		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
 		SSHConfigDir: "/tmp/yoby-ssh-test",
 		HomeDir:      "/home/ana",
@@ -350,7 +353,7 @@ func TestPlanOpenOnlySecondRepoMissing(t *testing.T) {
 		Observation:  OpenObservation{ExistingRepos: map[string]bool{"api": true}},
 		OwnerUID:     1000,
 		OwnerGID:     1000,
-		ImageRef:     experience.DefaultImageRef,
+		ImageRef:     experience.LocalImageRef,
 		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
 		SSHConfigDir: "/tmp/yoby-ssh-test",
 		HomeDir:      "/home/ana",

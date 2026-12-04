@@ -1,8 +1,11 @@
 # Handoff: experiencia-completa
 
 ## Estado
-- **Tarea:** planificación aprobada tras la ronda 3 de revisión (0 P1, 0 P2, 0 P3). `openspec validate --strict` válido. En `main`, sin commitear.
+- **Tarea:** 8.2 — «Revisión del código — Ronda 2» **aprobada** (0 P1, 0 P2, 0 P3). Falta 8.3 (verificación en vivo del usuario) y el bloque 9 (cierre). En `main`, sin commitear.
 - **Agente y fecha:** agy:revisor, 2026-12-04.
+- **Verificación de Ronda 2 (2026-12-04):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` en verde; `mise exec -- openspec validate experiencia-completa --strict` válido. Sin integración (para no interferir con la verificación en vivo del usuario sobre `localhost/yoby/experience:dev`).
+- **Verificación de las correcciones por el implementador (2026-12-04):** integración solo de `experiencia.txtar` (`TMPDIR=/var/tmp YOBY_INTEGRATION=1 … -run 'TestIntegrationOpen/scripts/experiencia$'`) en verde; `agentes.txtar` no se volvió a correr (las correcciones no cambian a los incorporados).
+- **Verificación 8.1 (2026-12-04):** `gofmt`, `vet`, build y `go test` en verde; la integración completa con `TMPDIR=/var/tmp`, en verde salvo un fallo de red transitorio (`pi.dev`) que pasó al repetir `agentes`; `openspec validate --strict` válido.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5.
@@ -10,13 +13,33 @@
 - **Revisor:** agy, asignado por el usuario el 2026-12-04. **Cada revisión, de la planificación o del código, va en una sesión nueva.**
 
 ## Próximo paso
-El usuario revisa y commitea la planificación en `main`, y el implementador empieza por la tarea 1.1 en una sesión nueva.
+1. **Usuario (8.3), verificación en vivo** (no correr la integración mientras tanto, porque reconstruye `localhost/yoby/experience:dev`):
+   - con `experience = "local"` en `local.toml`: `experience/build.sh`, `yoby open <ws> --recreate` y las herramientas en la ventana de kitty;
+   - `yoby agent install claude codex agy opencode pi`, e iniciar sesión en cada uno dentro del workspace (agy con la cuenta Gemini Pro, por navegador);
+   - la sesión sigue después de `--recreate`;
+   - Codex: confirmar si hace falta `sandbox_mode = "danger-full-access"` (ver Hallazgos);
+   - en GitHub: habilitar "Allow GitHub Actions to create and approve pull requests";
+   - después del push a `main`, pasar a público el paquete de GHCR y probar `experience = "main"`;
+   - crear la etiqueta `experience-v1`, comprobar las dos arquitecturas con `gh attestation verify` y revisar el PR que fija el digest.
+2. **Cierre (bloque 9), tras confirmación del usuario:** promover hallazgos durables, actualizar estados de ADRs (9.1), revisar `ARCHITECTURE.md` / `ROADMAP.md` y archivar el cambio.
 
 ## Hallazgos
+- **Herramientas de la experiencia (tarea 2.1, 2026-12-04):** las 43 de `experience/mise/config.toml` tienen URL y checksum para `linux-x64` y `linux-arm64` en `mise.lock`. Criterio de confianza: en las 42 alojadas en GitHub, el checksum del lock coincide con el `digest` de la API de releases (comprobado con `gh api` sobre cada `url_api`); glab (GitLab) coincide con el `checksums.txt` de su release v1.135.0. `neovim` va con alias a `aqua:neovim/neovim`, porque el registro lo resuelve primero con vfox. → pendiente (nada que promover).
+- **Imagen completa (tarea 2.4, 2026-12-04):** `experience/build.sh` tardó unos 2 min con la base ya descargada; la imagen ocupa 2,64 GB en disco y 660 MB comprimida (`docker image ls`). Lo más pesado son las herramientas de mise; medir de nuevo con `docker image ls localhost/yoby/experience:dev`.
+- **lazygit 0.67** ya no usa `git.paging.pager`: el visor va en la lista `git.diffRenderers` (`type: stdinFilter`, `command`). Con el esquema viejo, lazygit migra y reescribe el archivo, y el `merge = "missing"` no se estabilizaría.
+- **`mise lock` de un proyecto** con la imagen nueva no mete las herramientas de `/etc/mise/config.toml` en su lockfile (comprobado con `tokei`).
+- **Sandbox de Codex en el contenedor (5.7, 2026-12-04):** `codex sandbox linux -- echo` falla con `bwrap: No permissions to create a new namespace`: el seccomp por defecto de Docker no permite user namespaces sin privilegios. El contenedor ya aísla; el ajuste va en el perfil (`sandbox_mode = "danger-full-access"` en la configuración de Codex). Confirmarlo en la verificación en vivo (8.3). → pendiente (documentar al archivar).
+- **La integración de agentes ocupa unos 4 GB en `TMPDIR`** (cinco agentes, Node, el Node 18 del proyecto, una actualización y la instalación con UID 1234). Con `/tmp` en tmpfs de 7,7 GB se llenó (`No space left on device`); se corre con `TMPDIR=/var/tmp`, que es una ruta corta en disco (los sockets necesitan ≤ 108 bytes). → pendiente (¿trampa de entorno para AGENTS.md §4?).
+- **Node 26 necesita `libatomic1`** (5.7, 2026-12-04): `mise install node@lts` instaló 26.14.0 y su `node` no arrancó (`libatomic.so.1: cannot open shared object file`). Se agregó `libatomic1` a los paquetes de apt de la imagen y a `design.md`. Afecta también al Node que fije un proyecto. → test `agentes.txtar` (pendiente de promover).
+- **`useradd -m` deja el home en 0700** (verificado por agy en la planificación) → promovido a AGENTS.md §4 (tarea 7.2).
+- **Workflow (6.1):** acciones fijadas por SHA (resueltas con `gh api` el 2026-12-04); validado con `rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667` (`-no-color`, sin errores). No se puede probar del todo en local: la primera publicación es parte de la 8.3.
+- **ARCHITECTURE.md** pasó de unas 1900 a unas 2300 palabras (`wc -w`); el revisor decide si sigue en 2 páginas.
+- **Test de PTY y starship:** `pty_here_and_attach_detach` esperaba `yoby@` (el prompt de bash por defecto); con starship el prompt cambia. Ahora espera la carpeta del panel (`/workspace/repositories`). → test `internal/cli/open_integration_test.go`.
+- **La imagen de uv es distroless:** no corre `uv pip compile` sola; `lock.sh` la monta (`--mount type=image`) sobre la base de Debian.
 Spikes del 2026-12-03, con mise 2026.12.1 sobre `localhost/yoby/experience:dev`:
 - **Herramientas de la experiencia:** `mise lock` en un contenedor efímero fija URL y checksum para amd64 y arm64; para aqua y github el checksum viene de `mise-versions`. `mise install --system --locked` instala al construir en `/usr/local/share/mise/installs`. Con `user/mise/` vacío montado, las herramientas se activan, `install --locked` no las reinstala y un proyecto puede fijar otra versión, que se instala en `user/mise/`. El usuario no puede escribir en la carpeta del sistema. → ADR-0016.
 - **Bug de H3a corregido aparte** (fast-track `e844fc2`): `COPY --chmod=0644` creaba `/etc/mise` sin el bit de ejecución, y mise ignoraba la capa de la experiencia. → test `TestDockerfileCopyChmodTargetsExistingDirs` y `capas.txtar`.
-- **Dotfiles:** `block` no es un modo de mise sino una entrada de edición (`"<archivo>/<id>" = { block = … }`), idempotente. Una edición y un reemplazo completo (symlink) del mismo archivo dan `target is a symlink; edit the real file instead`, y el segundo `apply` falla. → ADR-0016 y AGENTS.md §4 (tarea 7.2).
+- **Dotfiles:** `block` no es un modo de mise sino una entrada de edición (`"<archivo>/<id>" = { block = … }`), idempotente. Una edición y un reemplazo completo (symlink) del mismo archivo dan `target is a symlink; edit the real file instead`, y el segundo `apply` falla. → ADR-0016 y promovido a AGENTS.md §4 (tarea 7.2).
 - **Agentes:** los instaladores oficiales de claude 2.1.336, codex 0.174.0, agy 1.5.23, opencode v2.4.4, pi 1.8.0 (con Node 24) y kimi 2.9.0 funcionan en un contenedor efímero con un home desechable, y sus binarios corren desde un montaje de solo lectura. Ocupan unos 1,95 GB en total.
   - Claude y Codex dejan enlaces absolutos, así que el montaje va en la misma ruta.
   - Kimi extrae módulos nativos en `~/.cache/kimi-code`, que es efímero.
@@ -28,7 +51,7 @@ Spikes del 2026-12-03, con mise 2026.12.1 sobre `localhost/yoby/experience:dev`:
   - Pi no permite fijar versión con su instalador y su `pi update` poda versiones.
   - agy no permite fijar versión.
   - Los updaters oficiales podan versiones sin ver los procesos de otros contenedores. Por eso yoby reinstala al lado y conserva la anterior. → ADR-0015.
-- **Trampa de zsh:** en `"$S/A:$A:ro"`, zsh aplica el modificador `:r` y el montaje terminó en `…/agentso` y con escritura. Hay que usar `${A}`. → AGENTS.md §4 (tarea 7.2).
+- **Trampa de zsh:** en `"$S/A:$A:ro"`, zsh aplica el modificador `:r` y el montaje terminó en `…/agentso` y con escritura. Hay que usar `${A}`. → promovido a AGENTS.md §4 (tarea 7.2).
 - **Evaluación de agentes** (investigación del 2026-12-03, fuentes primarias, sin instalar):
   - Ningún candidato nuevo tiene evidencia independiente de igualar a Claude Code con menos tokens. La fuente es Artificial Analysis Coding Agent Index v2.1, con Terminal-Bench 4.1, HarnessTax y arXiv 2610.04433.
   - Kimi Code con K3.1 Pro gasta unas 4,7 veces más tokens que Claude Code con Fable 5.2 Medium, por el mismo costo.
@@ -37,6 +60,20 @@ Spikes del 2026-12-03, con mise 2026.12.1 sobre `localhost/yoby/experience:dev`:
   - Cursor pasó a llamarse Grok Build el 2026-11-30.
 
 ## Decisiones menores
+- **ROADMAP (tarea 1.1, implementador):** las notas de H3b resueltas por este cambio (regla de `block`, sesión de los agentes y `apt` sin versiones) se quitaron de "Notas", porque la fila de H3b ya enlaza el cambio y los ADRs que las deciden.
+- **uv en la construcción (implementador):** se monta con `RUN --mount=type=bind,from=uv` desde una etapa `FROM …uv… AS uv`; nunca queda en la imagen. Las versiones de primer nivel de Python se fijan en `experience/python/<app>.in`, y `lock.sh` también regenera los `.txt`.
+- **Canal en los tests (tarea 3.1):** los arneses de `e2e_test.go` y de integración escriben `local.toml` con `experience = "local"` antes de cada script; `target add` e `identity add` conservan el resto. `identity-add.txtar` pasó de `! exists local.toml` a `! grep identities`.
+- **`DefaultImageRef` → `LocalImageRef`** (tarea 3.2): ya no es la imagen por defecto. `experience.Resolve(canal, publicada)` recibe la imagen publicada para que los tests la cambien; `commands` la toma de `experience.PublishedImage`.
+- **Imagen común a los comandos (tarea 3.4):** `internal/commands/image.go` (`ensureExperienceImage`) resuelve, descarga como plan con `ImagePullStep` y comprueba contrato, herramientas y etiqueta de dotfiles; lo usan `open` y `lock`, y lo usará `agent`. `lock` ahora carga y valida `local.toml`.
+- **Dotfiles del perfil (bloque 4):** `internal/catalog/dotfiles.go` clasifica cada entrada; `~` se expande a `/home/yoby` (`catalog.DotfilesHome`) para comparar. Una edición sin `/<id>` en la clave es un problema de validación. `merge = false` no cuenta como edición.
+- **Diseño de los agentes (5.1–5.2, implementador):**
+  - `catalog.LoadReservingAgents(dir, reservados)`: el catálogo rechaza los identificadores incorporados sin conocerlos; `commands.loadCatalog` es el validador común (validate, init al clonar, `loadValidCatalog`).
+  - `internal/agent` tiene borde de solo lectura (`observe.go`) y núcleo puro. Pasos nuevos: `AgentInstallStep` (también instala Node con `mise install node@lts` y `MISE_DATA_DIR`) y `AgentVersionStep`, que guarda la salida de `--version` en `<versión>/.yoby-version-output`; `commands` la interpreta con `agent.ParseVersion` y el plan de activación la borra. `SymlinkStep.Replace` cambia `current` de forma atómica.
+  - El `--version` corre con `HOME=/tmp` (la carpeta de la versión va en solo lectura), para que un agente que escribe en su home al arrancar no falle por eso.
+  - El envoltorio exige `YOBY_IDENTITY` y falla con un mensaje claro si falta.
+  - Bajo el candado de los agentes se vuelve a observar cada agente, también en `upgrade`: si otro proceso actualizó mientras tanto, la versión nueva se numera después de la suya (`TestAgentUpgradeReobservesUnderLock`).
+  - `agent install` de un agente ya instalado informa `unchanged` y sugiere `yoby agent upgrade`; Node aparece en el resultado (`node`) solo si se instaló o actualizó.
+- **Versiones de `[tools]` fijadas** en `config.toml` (no `latest`), para que `lock.sh` sea idempotente y un cambio de versión se vea en el diff.
 Todas las tomó el usuario en la conversación del 2026-12-03, salvo que diga otra cosa:
 - **Un solo cambio** para H3b, aunque se le propuso partirlo.
 - **Herramientas:** todas las de yobydev, más ast-grep, gitleaks, difftastic, watchexec, btop, hyperfine, gh, glab, curl y sqlite3.
@@ -93,3 +130,51 @@ claude-code/opus-5.5:planificador, 2026-12-04. Los cinco eran reales; se corrigi
   - `bin` y `links` rechazan la cadena vacía y `.`;
   - la redacción de la tarea 2.4 y la del ADR-0016.
   - → `design.md`, spec `catalogo`, ADR-0015 y ADR-0016.
+
+## Revisión del código — Ronda 1
+- **Revisor y fecha:** agy:revisor, 2026-12-04.
+- **Veredicto:** **cambios requeridos** (0 P1, 4 P2, 3 P3).
+- **Verificación ejecutada:**
+  - `gofmt -l $(git ls-files -co --exclude-standard '*.go')`: vacío.
+  - `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`: todo en verde (incluye `archtest`).
+  - `mise exec -- openspec validate experiencia-completa --strict`: válido.
+  - `TMPDIR=/var/tmp YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/(experiencia|open|capas)$' ./internal/cli` y `TestIntegrationOpen/pty_here_and_attach_detach`: todo en verde (no se re-corrió `agentes.txtar` de ~4 GB; se verificaron también en vivo `harlequin` con adaptadores `postgres`/`mysql`, `posting`, `mise dot apply` y `docker buildx imagetools inspect`).
+- **P1:** ninguno.
+- **P2:**
+  1. `internal/commands/agent.go:381-395`, `internal/commands/agent.go:443-449`: si falla la actualización de Node en `yoby agent upgrade` pero el Node previo aún satisface el mínimo y los agentes terminan bien, `failed` solo revisa `result.Agents` y el comando sale con código 0 (`ok: true` en `--json`) aunque `result.Node.Status == "failed"` e imprime `node: falló: …`.
+  2. `internal/agent/wrapper.go:41-51`, `internal/catalog/agents.go:71-83`, `internal/catalog/agents.go:142-151`: `ValidateAgentPath` acepta `links` con `/` final (p. ej. `links = [".mi-agente/"]`), pero `RenderWrapper` no limpia `l`: `path.Dir(".mi-agente/")` da `".mi-agente"`, crea el directorio real con `mkdir -p` y acto seguido falla en `[ -d … ] && [ ! -L … ]` (y en POSIX `test -L ruta/` con `/` final siempre devuelve falso). Limpiar con `path.Clean` al parsear (y/o en `RenderWrapper`) o rechazar `/` final.
+  3. `internal/agent/layout.go:51,65,71`, `internal/agent/builtin.go:5`, `internal/commands/entities.go:426-428`: `agents/bin.toml` y `agents/runtimes.toml` pasan la validación (`LoadReservingAgents` solo reserva `BuiltinIDs`), pero sus carpetas `user/agents/<id>` colisionan con `user/agents/bin/` (en el `PATH`) y `user/agents/runtimes/` (Node). Reservar también `bin` y `runtimes` (o aislar los agentes en su propia subcarpeta).
+  4. `internal/catalog/dotfiles.go:83-90`: `parseDotfiles` solo rechaza una edición sin `/<id>` cuando `i <= 0`; `"~/.bashrc" = { block = … }` tiene `i == 1` (deja `target = "~"` → `/home/yoby`) y `"~/.bashrc/" = { block = … }` tiene identificador vacío (`i == len(key)-1`). Además, el `return` temprano en la línea 86 corta la acumulación de problemas.
+- **P3:**
+  1. `internal/commands/image.go:45-66`: `ensureExperienceImage` descarta el `id` de la línea 46 y vuelve a llamar `deps.inspect` en la línea 63 aunque no haya habido `pull` (y con `PullAlways` inspecciona antes del `pull` sin necesitarlo).
+  2. `internal/commands/open.go:580-582`: el mensaje de `profile.dotfile_conflict` sugiere `merge = true` sin mencionar el sufijo `/<id>`; verificado con mise 2026.12.1 que `merge = true` sin `/<id>` se ignora con aviso.
+  3. `internal/cli/testdata/integration-open/experiencia.txtar:31-44`: comprueba `command -v harlequin` sin verificar sus adaptadores `postgres`/`mysql` ni `less` (verificados en vivo: ambos presentes).
+- **`docs/ARCHITECTURE.md` (consulta de `handoff.md:38`):** 2295 palabras (159 líneas), sigue siendo un mapa estructural sin deriva a tutorial y encaja en el límite de 2 páginas densas; solo evitar engordar más las celdas de las tablas en cambios futuros.
+
+## Respuesta del implementador a la Ronda 1
+claude-code/opus-5.5:implementador, 2026-12-04. Los siete eran reales; cada corrección tiene su test:
+- **P2.1 (Node que falla en `upgrade`):** un Node con estado `failed` entra en la lista de fallos, así que el comando sale con `agent.install_failed` aunque los agentes se actualicen con el Node anterior. → `internal/commands/agent.go`; test «Node que falla al actualizar» en `TestAgentUpgrade`.
+- **P2.2 (`links` con `/` final):** el catálogo guarda `bin` y `links` limpios (`path.Clean`), y el envoltorio limpia cada enlace como defensa. Se comprobó que el test nuevo del envoltorio falla sin la corrección. → `internal/catalog/agents.go`, `internal/agent/wrapper.go`; tests en `validate_test.go` y en `TestRenderWrapper`. La spec `catalogo` dice que quedan normalizados.
+- **P2.3 (identificadores `bin` y `runtimes`):** se reservan, y también **`agent`**, que agy no nombró: `user/identities/<perfil>/agent/` es la carpeta del agente SSH (`target.IdentityAgentDir`), y un agente con ese nombre guardaría su sesión ahí. `agent.ReservedIDs()` devuelve cada identificador con su motivo, y `catalog.LoadReservingAgents` recibe ese mapa. → `internal/agent/builtin.go` y `layout.go`; test en `TestCatalogReservedAgentIDs`, que también comprueba que los nombres coinciden con las rutas reales. **Spec `catalogo`:** requisito nuevo, «Identificadores reservados de los agentes», con el escenario `agents/bin.toml`.
+- **P2.4 (clave de una edición):** se rechaza una edición sin identificador (`/` final) o cuyo archivo sea el home o la raíz (`"~/.bashrc"`, `"./x"`, `"/home/yoby/m"`), y se acumulan todos los problemas. → `internal/catalog/dotfiles.go`; test en `TestValidateProfileDotfiles`.
+- **P3.1:** `ensureExperienceImage` inspecciona una vez si la imagen está presente, una vez después de descargarla, y nunca antes de descargar en el canal `main`. → `internal/commands/image.go`; test «inspecciones de la imagen» en `TestOpenExperienceChannels`.
+- **P3.2:** el mensaje de `profile.dotfile_conflict` muestra la forma `"<archivo>/<id>" = { source = …, merge = true }`. → `internal/commands/open.go`.
+- **P3.3:** `experiencia.txtar` comprueba `less` y los adaptadores `postgres` y `mysql` de Harlequin, a partir de los entry points de su entorno.
+
+## Revisión del código — Ronda 2
+- **Revisor y fecha:** agy:revisor, 2026-12-04.
+- **Veredicto:** **aprobado** (0 P1, 0 P2, 0 P3).
+- **Verificación ejecutada:**
+  - `gofmt -l $(git ls-files -co --exclude-standard '*.go')`: vacío.
+  - `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`: todo en verde (sin correr integración, para no pisar la imagen local del usuario).
+  - `mise exec -- openspec validate experiencia-completa --strict`: válido.
+- **Correcciones verificadas (todas resueltas con sus tests):**
+  - **P2.1 (`internal/commands/agent.go:381-399`):** un `result.Node` con `agent.StatusFailed` entra en `failed` y hace salir al comando con `agent.install_failed` y `result` en `details`, aunque los agentes se actualicen con el Node previo (`TestAgentUpgrade/Node_que_falla_al_actualizar`).
+  - **P2.2 (`internal/catalog/agents.go:144-157`, `internal/agent/wrapper.go:44,63`):** `parseAgent` limpia `bin` y `links` con `path.Clean` y `RenderWrapper` vuelve a limpiar cada enlace (y usa `path.Join` para `bin`); cubierto por `validate_test.go:974-983` y `TestRenderWrapper/enlace_con_barra_final`.
+  - **P2.3 (`internal/agent/builtin.go:11-21`, `internal/agent/layout.go:36-45`, `internal/catalog/load.go:86`, `internal/catalog/agents.go:163-177`, `internal/commands/entities.go:426-428`):** `agent.ReservedIDs()` reserva los 5 incorporados más `bin`, `runtimes` y `agent` (carpeta del agente SSH en `user/identities/<perfil>/agent/`); todo comando carga el catálogo mediante `loadCatalog` → `LoadReservingAgents`. Cubierto por `TestCatalogReservedAgentIDs`, que además cruza los nombres reservados contra las rutas reales de `Layout` y `target.Resolved.IdentityAgentDir`.
+  - **P2.4 (`internal/catalog/dotfiles.go:84-109`):** `parseDotfiles` rechaza ediciones sin identificador (`/` final) o cuyo destino normalizado sea el home, `/` o `.` (`isDotfileDir`), y acumula todos los problemas con `continue`; cubierto por `TestValidateProfileDotfiles/ediciones_sin_archivo_o_sin_identificador`.
+  - **P3.1 (`internal/commands/image.go:45-70`):** `ensureExperienceImage` inspecciona una sola vez cuando la imagen ya existe, una sola vez después de descargarla, y omite la inspección previa con `PullAlways`; cubierto por `TestOpenExperienceChannels/inspecciones_de_la_imagen`.
+  - **P3.2 (`internal/commands/open.go:579-583`):** el error `profile.dotfile_conflict` indica la sintaxis completa `"<archivo>/<id>" = { source = …, merge = true }`; cubierto por `open_test.go:1102-1108`.
+  - **P3.3 (`internal/cli/testdata/integration-open/experiencia.txtar:39-43`):** verifica `less --version` y los entry points `postgres` y `mysql` en `/opt/yoby/python/harlequin/bin/python` (coincide con `experience/Dockerfile:126-128`).
+- **Spec `catalogo` («Identificadores reservados de los agentes» y normalización en «Definiciones de agentes»):** coherente con el código, `openspec/specs/catalogo/spec.md`, `specs/agentes/spec.md`, `design.md`, ADR-0004 y ADR-0015, sin contradicciones nuevas.
+- **P1 / P2 / P3:** ninguno. Tarea 8.2 aprobada.

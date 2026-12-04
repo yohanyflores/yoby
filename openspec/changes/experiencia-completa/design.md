@@ -60,7 +60,7 @@ Cada bloque deja verdes los tests, incluidos los de integración que ya existen.
   - El `Dockerfile` copia `uv` desde su imagen oficial fijada por digest, solo en una etapa de construcción.
   - Instala cada aplicación con `--require-hashes` en `/opt/yoby/python/<app>`, con un enlace en `/usr/local/bin`.
   - Las aplicaciones son Posting y Harlequin, este con `harlequin-postgres` y `harlequin-mysql`.
-- **apt:** `python3`, `curl`, `sqlite3`, `less`, `procps`, `ncurses-term`, `kitty-terminfo`, `file`, `unzip`, `xz-utils` y `zstd`. Se mantiene `curl`: ya no se purga, porque los instaladores de los agentes lo necesitan.
+- **apt:** `python3`, `curl`, `sqlite3`, `less`, `procps`, `ncurses-term`, `kitty-terminfo`, `file`, `unzip`, `xz-utils`, `zstd` y `libatomic1` (la necesita Node desde la 26; agregada en la implementación). Se mantiene `curl`: ya no se purga, porque los instaladores de los agentes lo necesitan.
   - `xterm-ghostty` no existe en Debian trixie. Se compila con `infocmp -x ghostty | sed 's/^ghostty|/xterm-ghostty|/' | tic -x -` (la primera línea de `infocmp` es un comentario; verificado por agy) desde la entrada `ghostty` de `ncurses-term`.
   - El locale es `LANG=C.UTF-8`, que glibc trae incluido.
 - **Permisos:** `/home/yoby`, `~/.local`, `~/.local/share` y `~/.local/share/yoby` quedan en `0755`, para que un contenedor efímero con cualquier UID llegue a `~/.local/share/yoby/agents`.

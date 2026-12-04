@@ -1,0 +1,96 @@
+# Integración de la imagen completa de la experiencia con Docker real (spec
+# experiencia, ADR-0016): herramientas, básicos, shell, defaults y el historial
+# de atuin. No necesita red: las herramientas vienen en la imagen.
+trackws $IT_WS_EXP
+
+exec mkdir -p $WORK/repos/api
+cp readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_EXP --project $IT_PROJ
+
+# El perfil reemplaza ~/.bashrc y fija una clave de lazygit que la experiencia
+# también trae por defecto.
+cp profile-config.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+cp profile-bashrc $XDG_CONFIG_HOME/yoby/catalog/profile/bashrc
+cp profile-lazygit.yml $XDG_CONFIG_HOME/yoby/catalog/profile/lazygit.yml
+exec yoby catalog validate
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_EXP --json
+stdout '"state":"created"'
+
+# Escenario: Herramientas en el PATH, en una shell interactiva como la de un panel.
+dexec $IT_WS_EXP bash -ic 'for c in nvim micro fish rg fd fzf bat eza jq yq delta difft yazi lazygit starship zoxide atuin direnv just shfmt shellcheck xh gum glow gomplate resvg ast-grep gitleaks watchexec btop hyperfine gh glab hurl slumber atac lazysql gh-dash csvlens jnv fx lnav dua posting harlequin; do command -v "$c" >/dev/null || { echo "falta $c"; exit 1; }; done; echo todas'
+stdout '^todas$'
+
+# Escenario: Básicos disponibles.
+dexec $IT_WS_EXP python3 -c 'print(1)'
+stdout '^1$'
+dexec $IT_WS_EXP curl --version
+dexec $IT_WS_EXP sqlite3 --version
+dexec $IT_WS_EXP less --version
+# Harlequin trae los adaptadores de PostgreSQL y MySQL.
+dexec $IT_WS_EXP /opt/yoby/python/harlequin/bin/python -c 'from importlib.metadata import entry_points; print(" ".join(sorted(e.name for e in entry_points(group="harlequin.adapter"))))'
+stdout '\bpostgres\b'
+stdout '\bmysql\b'
+dexec $IT_WS_EXP ps -e
+dexec $IT_WS_EXP infocmp xterm-kitty
+dexec $IT_WS_EXP infocmp xterm-ghostty
+dexec $IT_WS_EXP locale
+stdout '^LANG=C\.UTF-8$'
+
+# Escenario: Perfil que reemplaza ~/.bashrc. La shell de la experiencia sigue
+# activa porque vive en /etc/bash.bashrc.
+dexec $IT_WS_EXP grep -q 'bashrc del perfil' /home/yoby/.bashrc
+dexec $IT_WS_EXP bash -ic 'type z >/dev/null && command -v rg'
+stdout 'rg$'
+
+# Escenario: fish.
+dexec $IT_WS_EXP bash -ic 'fish -i -c "functions -q z; and command -v rg"'
+stdout 'rg$'
+
+# Escenario: Clave fijada por el perfil. lazygit conserva el visor del perfil,
+# y atuin y starship reciben los defaults de la experiencia.
+dexec $IT_WS_EXP cat /home/yoby/.config/lazygit/config.yml
+stdout 'name: perfil'
+! stdout 'delta'
+dexec $IT_WS_EXP cat /home/yoby/.config/atuin/config.toml
+stdout 'auto_sync = false'
+exists $YOBY_TEST_ROOT/user/profile/config.toml
+dexec $IT_WS_EXP test -f /home/yoby/.config/starship.toml
+
+# Escenario: el historial de atuin sobrevive a recrear el contenedor.
+dexec $IT_WS_EXP bash -ic 'id=$(atuin history start -- "echo MARCA_ATUIN_42") && atuin history end --exit 0 "$id"'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_EXP/state/atuin/history.db
+savecid $IT_WS_EXP cid1.txt
+exec yoby open $IT_WS_EXP --recreate --json
+stdout '"state":"created"'
+! checkcid $IT_WS_EXP cid1.txt
+dexec $IT_WS_EXP bash -ic 'atuin search --cmd-only MARCA_ATUIN_42'
+stdout 'echo MARCA_ATUIN_42'
+
+-- readme.txt --
+api
+-- profile-config.toml --
+[dotfiles."~/.bashrc"]
+source = "bashrc"
+
+[dotfiles."~/.config/lazygit/config.yml/perfil"]
+source = "lazygit.yml"
+merge = true
+-- profile-bashrc --
+# bashrc del perfil
+-- profile-lazygit.yml --
+git:
+  diffRenderers:
+    - name: perfil
+      type: stdinFilter
+      command: cat

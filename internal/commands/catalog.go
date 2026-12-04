@@ -107,7 +107,7 @@ func initCatalogAt(ctx context.Context, catalogDir, url string, applier planAppl
 		return InitResult{}, initFailure("catalog.clone_failed", describeFailedStep(err, "clonar el catálogo desde "+local.RedactCredentials(url)), err, cleanupErr, catalogDir)
 	}
 
-	if _, err := catalog.Load(catalogDir); err != nil {
+	if _, err := loadCatalog(catalogDir); err != nil {
 		if cleanupErr := cleanup(); cleanupErr != nil {
 			// El catálogo clonado es inválido y además no se pudo eliminar: lo que
 			// queda a medias es lo más urgente, así que se informa como fallo general.
@@ -174,7 +174,7 @@ func ValidateCatalog() (ValidateResult, error) {
 // ValidateCatalogAt valida el catálogo en catalogDir y después localFile (opcional)
 // junto con sus referencias al catálogo.
 func ValidateCatalogAt(catalogDir, localFile string) (ValidateResult, error) {
-	cat, err := catalog.Load(catalogDir)
+	cat, err := loadCatalog(catalogDir)
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			return ValidateResult{}, WrapError(CategoryGeneral, "catalog.not_found", err.Error(), err)

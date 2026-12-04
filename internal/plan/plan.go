@@ -33,6 +33,11 @@ const (
 	KindExec       StepKind = "exec"
 	KindMiseLock   StepKind = "mise_lock"
 	KindWriteBytes StepKind = "write_bytes"
+	KindImagePull  StepKind = "image_pull"
+
+	// Pasos de los agentes de código (ADR-0015).
+	KindAgentInstall StepKind = "agent_install"
+	KindAgentVersion StepKind = "agent_version"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -84,10 +89,13 @@ func (s WriteFileStep) Kind() StepKind   { return KindWriteFile }
 func (s WriteFileStep) Describe() string { return fmt.Sprintf("write_file %s", s.Path) }
 func (s WriteFileStep) isStep()          {}
 
-// SymlinkStep crea un enlace simbólico en Link apuntando a Target.
+// SymlinkStep crea un enlace simbólico en Link apuntando a Target. Con
+// Replace, reemplaza de forma atómica un enlace que ya existe (un enlace
+// temporal y rename en la misma carpeta), y al deshacer repone el anterior.
 type SymlinkStep struct {
-	Target string `json:"target"`
-	Link   string `json:"link"`
+	Target  string `json:"target"`
+	Link    string `json:"link"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 func (s SymlinkStep) Kind() StepKind   { return KindSymlink }
@@ -291,6 +299,65 @@ func (s WriteBytesStep) Kind() StepKind   { return KindWriteBytes }
 func (s WriteBytesStep) Describe() string { return fmt.Sprintf("write_bytes %s", s.Path) }
 func (s WriteBytesStep) isStep()          {}
 
+// ImagePullStep descarga Image con `docker pull` (ADR-0016). Si la imagen no
+// cambió en el registro, no transfiere nada. No tiene deshacer: una imagen
+// descargada no es un cambio que haya que revertir.
+type ImagePullStep struct {
+	Image string `json:"image"`
+}
+
+func (s ImagePullStep) Kind() StepKind   { return KindImagePull }
+func (s ImagePullStep) Describe() string { return fmt.Sprintf("image_pull %s", s.Image) }
+func (s ImagePullStep) isStep()          {}
+
+// Mount es un montaje de una carpeta del host en un contenedor efímero.
+type Mount struct {
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// AgentInstallStep ejecuta el comando de instalación oficial de un agente
+// (Script, con bash y pipefail) en un contenedor efímero de Image, sin su
+// entrypoint, con el UID y el GID indicados y exactamente el entorno Env
+// (ADR-0015). Dir es la única carpeta con escritura: se monta en MountAt, su
+// ruta absoluta en los workspaces. ReadOnly son los demás montajes (el Node de
+// los agentes). No tiene deshacer: commands borra la carpeta si falla.
+type AgentInstallStep struct {
+	Image    string            `json:"image"`
+	UID      int               `json:"uid"`
+	GID      int               `json:"gid"`
+	Dir      string            `json:"dir"`
+	MountAt  string            `json:"mount_at"`
+	ReadOnly []Mount           `json:"read_only,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	Script   string            `json:"script"`
+}
+
+func (s AgentInstallStep) Kind() StepKind   { return KindAgentInstall }
+func (s AgentInstallStep) Describe() string { return fmt.Sprintf("agent_install %s", s.Dir) }
+func (s AgentInstallStep) isStep()          {}
+
+// AgentVersionStep ejecuta Args (el ejecutable del agente con --version) en un
+// contenedor efímero de Image, como AgentInstallStep pero con Dir en solo
+// lectura, y guarda su salida (estándar y de error) en Output, un archivo del
+// host. Al deshacer, borra Output.
+type AgentVersionStep struct {
+	Image    string            `json:"image"`
+	UID      int               `json:"uid"`
+	GID      int               `json:"gid"`
+	Dir      string            `json:"dir"`
+	MountAt  string            `json:"mount_at"`
+	ReadOnly []Mount           `json:"read_only,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	Args     []string          `json:"args"`
+	Output   string            `json:"output"`
+}
+
+func (s AgentVersionStep) Kind() StepKind   { return KindAgentVersion }
+func (s AgentVersionStep) Describe() string { return fmt.Sprintf("agent_version %s", s.Dir) }
+func (s AgentVersionStep) isStep()          {}
+
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
 	Path            string            `json:"path,omitempty"`
@@ -327,6 +394,11 @@ type stepEnvelope struct {
 	GID             *int              `json:"gid,omitempty"`
 	PassEnv         []string          `json:"pass_env,omitempty"`
 	Data            []byte            `json:"data,omitempty"`
+	Replace         bool              `json:"replace,omitempty"`
+	MountAt         string            `json:"mount_at,omitempty"`
+	ReadOnly        []Mount           `json:"read_only,omitempty"`
+	Script          string            `json:"script,omitempty"`
+	Output          string            `json:"output,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -425,7 +497,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case WriteFileStep:
 		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm, Atomic: s.Atomic}, nil
 	case SymlinkStep:
-		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link}, nil
+		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link, Replace: s.Replace}, nil
 	case RemoveStep:
 		return stepEnvelope{Kind: KindRemove, Path: s.Path, Recursive: s.Recursive}, nil
 	case AgentStartStep:
@@ -489,6 +561,16 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		}, nil
 	case WriteBytesStep:
 		return stepEnvelope{Kind: KindWriteBytes, Path: s.Path, Data: s.Data, Perm: s.Perm}, nil
+	case ImagePullStep:
+		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
+	case AgentInstallStep:
+		uid, gid := s.UID, s.GID
+		return stepEnvelope{Kind: KindAgentInstall, Image: s.Image, UID: &uid, GID: &gid, Dir: s.Dir,
+			MountAt: s.MountAt, ReadOnly: s.ReadOnly, Env: s.Env, Script: s.Script}, nil
+	case AgentVersionStep:
+		uid, gid := s.UID, s.GID
+		return stepEnvelope{Kind: KindAgentVersion, Image: s.Image, UID: &uid, GID: &gid, Dir: s.Dir,
+			MountAt: s.MountAt, ReadOnly: s.ReadOnly, Env: s.Env, Args: s.Args, Output: s.Output}, nil
 	default:
 		return stepEnvelope{}, fmt.Errorf("tipo de paso no soportado: %T", step)
 	}
@@ -501,7 +583,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindWriteFile:
 		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm, Atomic: env.Atomic}, nil
 	case KindSymlink:
-		return SymlinkStep{Target: env.Target, Link: env.Link}, nil
+		return SymlinkStep{Target: env.Target, Link: env.Link, Replace: env.Replace}, nil
 	case KindRemove:
 		return RemoveStep{Path: env.Path, Recursive: env.Recursive}, nil
 	case KindAgentStart:
@@ -566,6 +648,18 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			data = []byte{}
 		}
 		return WriteBytesStep{Path: env.Path, Data: data, Perm: env.Perm}, nil
+	case KindImagePull:
+		return ImagePullStep{Image: env.Image}, nil
+	case KindAgentInstall, KindAgentVersion:
+		if env.UID == nil || env.GID == nil {
+			return nil, fmt.Errorf("el paso %s necesita uid y gid", env.Kind)
+		}
+		if env.Kind == KindAgentInstall {
+			return AgentInstallStep{Image: env.Image, UID: *env.UID, GID: *env.GID, Dir: env.Dir,
+				MountAt: env.MountAt, ReadOnly: env.ReadOnly, Env: env.Env, Script: env.Script}, nil
+		}
+		return AgentVersionStep{Image: env.Image, UID: *env.UID, GID: *env.GID, Dir: env.Dir,
+			MountAt: env.MountAt, ReadOnly: env.ReadOnly, Env: env.Env, Args: env.Args, Output: env.Output}, nil
 	default:
 		return nil, fmt.Errorf("tipo de paso desconocido: %q", env.Kind)
 	}

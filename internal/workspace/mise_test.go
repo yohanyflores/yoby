@@ -398,20 +398,20 @@ func applyUserDirs(t *testing.T, p plan.Plan, rootDir string) {
 		if m.Path == rootDir || strings.HasPrefix(m.Path, rootDir+"/user/") {
 			mk.Add(m)
 		}
-		if m.Path == MiseDataDir(rootDir) || m.Path == ProfileDir(rootDir) {
+		if m.Path == MiseDataDir(rootDir) || m.Path == ProfileDir(rootDir) || m.Path == agentsDir(rootDir) {
 			found[m.Path] = true
 			if m.Perm != 0o700 {
 				t.Errorf("%s debe crearse con 0700, tiene %o", m.Path, m.Perm)
 			}
 		}
 	}
-	if len(found) != 2 {
-		t.Fatalf("faltan user/mise/ o user/profile/ en la estructura: %v", found)
+	if len(found) != 3 {
+		t.Fatalf("faltan user/mise/, user/profile/ o user/agents/ en la estructura: %v", found)
 	}
 	if err := local.NewExecutor().Apply(context.Background(), mk); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{MiseDataDir(rootDir), ProfileDir(rootDir)} {
+	for _, dir := range []string{MiseDataDir(rootDir), ProfileDir(rootDir), agentsDir(rootDir)} {
 		info, err := os.Stat(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -421,3 +421,6 @@ func applyUserDirs(t *testing.T, p plan.Plan, rootDir string) {
 		}
 	}
 }
+
+// agentsDir es user/agents/ de una raíz (ADR-0015).
+func agentsDir(rootDir string) string { return filepath.Join(rootDir, "user", "agents") }

@@ -34,6 +34,29 @@ func ParseTerminal(raw string) (TerminalName, error) {
 	}
 }
 
+// ExperienceChannel es el canal de la imagen de experiencia que elige
+// local.toml en esta máquina (ADR-0016). Su valor cero ("") indica que el campo
+// fue omitido: yoby usa la imagen que trae fijada.
+type ExperienceChannel string
+
+const (
+	ExperienceMain  ExperienceChannel = "main"
+	ExperienceLocal ExperienceChannel = "local"
+)
+
+// ParseExperienceChannel convierte un valor textual del campo experience de
+// local.toml en un ExperienceChannel válido.
+func ParseExperienceChannel(raw string) (ExperienceChannel, error) {
+	switch ExperienceChannel(raw) {
+	case ExperienceMain:
+		return ExperienceMain, nil
+	case ExperienceLocal:
+		return ExperienceLocal, nil
+	default:
+		return "", fmt.Errorf("valor inválido %q para experience (valores aceptados: \"main\", \"local\")", raw)
+	}
+}
+
 // LocalIdentity representa la configuración local de una identidad en local.toml.
 type LocalIdentity struct {
 	Keys []string
@@ -45,12 +68,14 @@ type LocalConfig struct {
 	Exists     bool
 	ThisTarget string
 	Terminal   TerminalName
+	Experience ExperienceChannel
 	Identities map[string]LocalIdentity
 }
 
 type rawLocalConfig struct {
 	ThisTarget string                      `toml:"this_target"`
 	Terminal   *string                     `toml:"terminal"`
+	Experience *string                     `toml:"experience"`
 	Identities map[string]rawLocalIdentity `toml:"identities"`
 }
 
@@ -170,6 +195,19 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		terminalName = parsed
 	}
 
+	var experienceChannel ExperienceChannel
+	if raw.Experience != nil {
+		parsed, err := ParseExperienceChannel(*raw.Experience)
+		if err != nil {
+			return LocalConfig{}, &LocalConfigError{
+				File:    path,
+				Field:   "experience",
+				Message: fmt.Sprintf("campo experience: %s", err.Error()),
+			}
+		}
+		experienceChannel = parsed
+	}
+
 	identities := make(map[string]LocalIdentity, len(raw.Identities))
 	for _, id := range slices.Sorted(maps.Keys(raw.Identities)) {
 		rawID := raw.Identities[id]
@@ -193,6 +231,7 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		Exists:     true,
 		ThisTarget: raw.ThisTarget,
 		Terminal:   terminalName,
+		Experience: experienceChannel,
 		Identities: identities,
 	}, nil
 }

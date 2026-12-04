@@ -8,13 +8,13 @@ cp key.txt $HOME/.ssh/cliente
 exitcode 1 yoby identity add cliente --key .ssh/cliente
 stderr '~/'
 ! exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
-! exists $XDG_CONFIG_HOME/yoby/local.toml
+! grep 'identities' $XDG_CONFIG_HOME/yoby/local.toml
 
 # Llave inexistente -> código 1 indicando la ruta sin crear nada.
 exitcode 1 yoby identity add cliente --key ~/.ssh/nada
 stderr 'nada'
 ! exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
-! exists $XDG_CONFIG_HOME/yoby/local.toml
+! grep 'identities' $XDG_CONFIG_HOME/yoby/local.toml
 
 # Identidad con llave válida -> guarda ~/ tal como se indicó y hace commit.
 exec yoby identity add cliente --key ~/.ssh/cliente

@@ -1,0 +1,52 @@
+# Agentes propios en el catálogo (spec catalogo, "Definiciones de agentes" y
+# "Campos opcionales de los agentes").
+exec yoby init
+
+# Escenario: Catálogo sin agentes propios.
+! exists $XDG_CONFIG_HOME/yoby/catalog/agents
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Escenario: Agente propio válido.
+mkdir $XDG_CONFIG_HOME/yoby/catalog/agents
+cp mi-agente.toml $XDG_CONFIG_HOME/yoby/catalog/agents/mi-agente.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Escenario: Identificador de un agente incorporado.
+cp mi-agente.toml $XDG_CONFIG_HOME/yoby/catalog/agents/claude.toml
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+stdout '"file":"agents/claude.toml"'
+stdout 'incorporado'
+rm $XDG_CONFIG_HOME/yoby/catalog/agents/claude.toml
+
+# Escenario: Ejecutable fuera de la carpeta.
+cp bin-fuera.toml $XDG_CONFIG_HOME/yoby/catalog/agents/mi-agente.toml
+exitcode 3 yoby catalog validate --json
+stdout '"file":"agents/mi-agente.toml","field":"bin"'
+
+# Escenario: Enlace fuera del home.
+cp enlace-fuera.toml $XDG_CONFIG_HOME/yoby/catalog/agents/mi-agente.toml
+exitcode 3 yoby catalog validate --json
+stdout '"file":"agents/mi-agente.toml","field":"links"'
+
+# Escenario: Variable inválida.
+cp variable-invalida.toml $XDG_CONFIG_HOME/yoby/catalog/agents/mi-agente.toml
+exitcode 3 yoby catalog validate --json
+stdout '"file":"agents/mi-agente.toml","field":"env"'
+
+-- mi-agente.toml --
+install = "curl -fsSL https://ejemplo.dev/install.sh | bash"
+bin = ".local/bin/mi-agente"
+-- bin-fuera.toml --
+install = "curl -fsSL https://ejemplo.dev/install.sh | bash"
+bin = "../bin/mi-agente"
+-- enlace-fuera.toml --
+install = "curl -fsSL https://ejemplo.dev/install.sh | bash"
+bin = ".local/bin/mi-agente"
+links = ["../../etc"]
+-- variable-invalida.toml --
+install = "curl -fsSL https://ejemplo.dev/install.sh | bash"
+bin = ".local/bin/mi-agente"
+env = { "MI-VAR" = "1" }

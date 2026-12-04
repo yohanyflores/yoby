@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -108,7 +107,7 @@ type openDeps struct {
 	executable           func() (string, error)
 	ownerUID             int
 	ownerGID             int
-	imageRef             string
+	publishedImage       string
 }
 
 func defaultOpenDeps() openDeps {
@@ -127,7 +126,7 @@ func defaultOpenDeps() openDeps {
 		executable:           os.Executable,
 		ownerUID:             os.Getuid(),
 		ownerGID:             os.Getgid(),
-		imageRef:             experience.DefaultImageRef,
+		publishedImage:       experience.PublishedImage,
 	}
 }
 
@@ -287,16 +286,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
-	// 10. Imagen de experiencia existe localmente (nunca hace pull).
-	imageRef := deps.imageRef
-	if imageRef == "" {
-		imageRef = experience.DefaultImageRef
-	}
-	// 11. La imagen cumple el contrato que espera esta versión de yoby.
-	imageID, imageLabels, err := checkExperienceImage(ctx, deps.dockerInspectImage, deps.dockerImageLabels, imageRef)
+	// 10. La imagen de experiencia del canal de local.toml está presente o se
+	// pudo descargar, y 11. cumple el contrato que espera esta versión de yoby.
+	image, err := ensureExperienceImage(ctx, imageDeps{
+		applier:   deps.targetApplier,
+		inspect:   deps.dockerInspectImage,
+		labels:    deps.dockerImageLabels,
+		published: deps.publishedImage,
+	}, localCfg.Experience)
 	if err != nil {
 		return OpenResult{}, err
 	}
+	imageRef, imageID, imageLabels := image.Ref, image.ID, image.Labels
 
 	// 12. Capas de mise (ADR-0014), antes de modificar nada: el perfil no
 	// redeclara herramientas de la experiencia, los lockfiles están al día y,
@@ -572,6 +573,15 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 			profile.ConfigPath(), strings.Join(conflicts, ", ")))
 	}
 
+	// Después de las herramientas, los dotfiles (ADR-0016): el perfil no puede
+	// reemplazar por completo un archivo al que la experiencia aplica defaults.
+	experienceDotfiles, _ := experience.Dotfiles(imageLabels)
+	if conflicts := profileDotfileConflicts(cat.Profile().Dotfiles(), experienceDotfiles); len(conflicts) > 0 {
+		return nil, NewError(CategoryGeneral, "profile.dotfile_conflict", fmt.Sprintf(
+			"%s reemplaza por completo %s, al que la experiencia aplica defaults; para fijar solo tus claves, decláralo como edición: `\"<archivo>/<id>\" = { source = …, merge = true }`",
+			profile.ConfigPath(), strings.Join(conflicts, ", ")))
+	}
+
 	var missing []string
 	describe := func(layer catalog.MiseLayer, tools []string, fix string) string {
 		if !layer.Lock().Exists() {
@@ -599,6 +609,24 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 			proj.ID(), strings.Join(shared, ", ")))
 	}
 	return warnings, nil
+}
+
+// profileDotfileConflicts devuelve, como los escribió el perfil, los archivos
+// que el perfil reemplaza por completo y a los que la experiencia aplica
+// defaults (spec capas, "Dotfiles del perfil sobre los defaults de la
+// experiencia").
+func profileDotfileConflicts(profile []catalog.Dotfile, experienceDotfiles []string) []string {
+	defaults := map[string]bool{}
+	for _, d := range experienceDotfiles {
+		defaults[catalog.NormalizeDotfileTarget(d)] = true
+	}
+	var out []string
+	for _, d := range profile {
+		if d.Kind() == catalog.DotfileReplace && defaults[d.Target()] {
+			out = append(out, d.DisplayTarget())
+		}
+	}
+	return out
 }
 
 // layersDiagnosticLines es cuántas líneas de la salida de mise lleva el
@@ -640,60 +668,6 @@ func mapTargetApplyError(err error) error {
 		return WrapError(CategoryGeneral, "docker.unavailable", formatWorkspaceApplyError(err), err)
 	}
 	return WrapError(CategoryGeneral, "workspace.open_failed", formatWorkspaceApplyError(err), err)
-}
-
-// checkExperienceImage comprueba que la imagen de experiencia exista
-// localmente (nunca hace pull) y que cumpla el contrato que espera esta versión
-// de yoby. Devuelve su ID y sus etiquetas.
-func checkExperienceImage(
-	ctx context.Context,
-	inspect func(ctx context.Context, imageRef string) (string, error),
-	labelsOf func(ctx context.Context, imageRef string) (map[string]string, error),
-	imageRef string,
-) (string, map[string]string, error) {
-	imageID, err := inspect(ctx, imageRef)
-	if err != nil {
-		return "", nil, mapImageError(err, imageRef)
-	}
-	labels, err := labelsOf(ctx, imageRef)
-	if err != nil {
-		return "", nil, mapImageError(err, imageRef)
-	}
-	if got := labels[experience.ContractLabel]; got != experience.ContractVersion {
-		declared := "no declara la versión del contrato"
-		if got != "" {
-			declared = fmt.Sprintf("declara la versión %q del contrato", got)
-		}
-		return "", nil, NewError(CategoryGeneral, "experience.image_incompatible",
-			fmt.Sprintf("la imagen de experiencia %s %s y esta versión de yoby espera la %q; reconstrúyela con `experience/build.sh`",
-				imageRef, declared, experience.ContractVersion))
-	}
-	// La lista de herramientas es parte del contrato (ADR-0014): sin ella, la
-	// comprobación profile.experience_tool no tendría con qué comparar.
-	tools := experience.Tools(labels)
-	var missing []string
-	for _, t := range experience.RequiredTools {
-		if !slices.Contains(tools, t) {
-			missing = append(missing, t)
-		}
-	}
-	if len(missing) > 0 {
-		return "", nil, NewError(CategoryGeneral, "experience.image_incompatible",
-			fmt.Sprintf("la imagen de experiencia %s declara la versión %q del contrato, pero su etiqueta %s no incluye %s; reconstrúyela con `experience/build.sh`",
-				imageRef, experience.ContractVersion, experience.ToolsLabel, strings.Join(missing, ", ")))
-	}
-	return imageID, labels, nil
-}
-
-func mapImageError(err error, imageRef string) error {
-	if errors.Is(err, local.ErrDockerUnavailable) {
-		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-	}
-	if errors.Is(err, local.ErrDockerImageMissing) {
-		return WrapError(CategoryGeneral, "experience.image_missing",
-			fmt.Sprintf("no existe la imagen de experiencia %s en Docker; constrúyela con `experience/build.sh`", imageRef), err)
-	}
-	return WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 }
 
 func mapContainerLookupError(err error) error {

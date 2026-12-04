@@ -378,6 +378,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return nil
 
 	case plan.SymlinkStep:
+		if s.Replace {
+			return replaceSymlink(s, recordUndo, state)
+		}
 		_, statErr := os.Lstat(s.Link)
 		existed := statErr == nil
 		if err := os.Symlink(s.Target, s.Link); err != nil {
@@ -499,6 +502,31 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.MiseLockStep:
 		return runMiseLockStep(ctx, s)
+
+	case plan.ImagePullStep:
+		return runImagePullStep(ctx, s)
+
+	case plan.AgentInstallStep:
+		return runAgentInstallStep(ctx, s)
+
+	case plan.AgentVersionStep:
+		if err := runAgentVersionStep(ctx, s); err != nil {
+			return err
+		}
+		if recordUndo {
+			out := s.Output
+			state.undo = append(state.undo, undoAction{
+				path: out,
+				fn: func() error {
+					err := os.Remove(out)
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				},
+			})
+		}
+		return nil
 
 	case plan.WriteBytesStep:
 		perm := s.Perm
@@ -633,6 +661,43 @@ func missingDirs(target string) ([]string, error) {
 	return missing, nil
 }
 
+// replaceSymlink crea o reemplaza el enlace s.Link de forma atómica: un enlace
+// temporal en la misma carpeta y rename. Así, un enlace current nunca falta
+// mientras se cambia. Al deshacer, repone el destino anterior o lo borra.
+func replaceSymlink(s plan.SymlinkStep, recordUndo bool, state *runState) error {
+	prevTarget, readErr := os.Readlink(s.Link)
+	existed := readErr == nil
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("%s existe y no es un enlace simbólico: %w", s.Link, readErr)
+	}
+	tmp := filepath.Join(filepath.Dir(s.Link), "."+filepath.Base(s.Link)+".yoby-tmp")
+	_ = os.Remove(tmp)
+	if err := os.Symlink(s.Target, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.Link); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if recordUndo {
+		link := s.Link
+		state.undo = append(state.undo, undoAction{
+			path: link,
+			fn: func() error {
+				if !existed {
+					err := os.Remove(link)
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				}
+				return replaceSymlink(plan.SymlinkStep{Target: prevTarget, Link: link, Replace: true}, false, nil)
+			},
+		})
+	}
+	return nil
+}
+
 func stepPath(step plan.Step) string {
 	switch s := step.(type) {
 	case plan.MkdirStep:
@@ -643,6 +708,10 @@ func stepPath(step plan.Step) string {
 		return s.Path
 	case plan.MiseLockStep:
 		return s.Dir
+	case plan.AgentInstallStep:
+		return s.Dir
+	case plan.AgentVersionStep:
+		return s.Output
 	case plan.SymlinkStep:
 		return s.Link
 	case plan.RemoveStep:

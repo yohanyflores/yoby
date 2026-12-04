@@ -62,6 +62,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newWorkspaceCmd(),
 		app.newOpenCmd(),
 		app.newAttachCmd(),
+		app.newAgentCmd(),
 	)
 	return app
 }

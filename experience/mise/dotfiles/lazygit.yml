@@ -1,0 +1,6 @@
+# delta como visor de diffs (lazygit 0.67: git.diffRenderers).
+git:
+  diffRenderers:
+    - name: delta
+      type: stdinFilter
+      command: delta --dark --paging=never

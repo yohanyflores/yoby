@@ -1,5 +1,6 @@
 # Integración de las capas de mise con Docker real (spec capas, ADR-0014).
-# Necesita red: `mise lock` consulta GitHub y la primera apertura descarga jq.
+# Necesita red: `mise lock` consulta GitHub y la primera apertura descarga
+# actionlint, que no es una herramienta de la experiencia.
 trackws $IT_WS_CAPAS
 trackws $IT_WS_CAPAS2
 
@@ -27,9 +28,21 @@ cp profile-bashrc $XDG_CONFIG_HOME/yoby/catalog/profile/bashrc
 
 # Escenario: Lista de herramientas (la imagen construida con experience/build.sh).
 exec docker image inspect --format '{{index .Config.Labels "dev.yoby.experience.contract"}} {{index .Config.Labels "dev.yoby.experience.tools"}}' localhost/yoby/experience:dev
-stdout '^2 git,mise,zellij$'
+stdout '^3 ast-grep,.*,zoxide$'
+stdout '[ ,]git,'
+stdout ',mise,'
+stdout ',zellij,'
+stdout ',ripgrep,'
+stdout ',fish,'
+stdout ',lazygit,'
+stdout ',posting,'
+! stdout 'actionlint'
 
-# Escenarios: Lockfile nuevo (jq para Linux en amd64 y arm64) y Lockfile del perfil.
+# Escenario: Lista de dotfiles.
+exec docker image inspect --format '{{index .Config.Labels "dev.yoby.experience.dotfiles"}}' localhost/yoby/experience:dev
+stdout '~/\.config/lazygit/config\.yml'
+
+# Escenarios: Lockfile nuevo (actionlint para Linux en amd64 y arm64) y Lockfile del perfil.
 exec yoby project lock $IT_PROJ --json
 stdout '"status":"created"'
 grep 'platforms.linux-x64' $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
@@ -53,15 +66,15 @@ exec yoby workspace create $IT_WS_CAPAS2 --project $IT_PROJ
 exec yoby open $IT_WS_CAPAS --json &
 exec yoby open $IT_WS_CAPAS2 --json &
 wait
-dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'jq --version'
-stdout '^jq-1\.7\.1$'
-dexecw $IT_WS_CAPAS2 /workspace/repositories/api bash -ic 'jq --version'
-stdout '^jq-1\.7\.1$'
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'actionlint --version'
+stdout '^1\.7\.4$'
+dexecw $IT_WS_CAPAS2 /workspace/repositories/api bash -ic 'actionlint --version'
+stdout '^1\.7\.4$'
 
-# Escenario: Misma herramienta en las dos capas (aviso que nombra jq).
+# Escenario: Misma herramienta en las dos capas (aviso que nombra actionlint).
 exec yoby open $IT_WS_CAPAS --json
 stdout '"state":"running"'
-stdout 'el perfil y el proyecto .* declaran jq'
+stdout 'el perfil y el proyecto .* declaran actionlint'
 savecid $IT_WS_CAPAS cid.txt
 
 # La capa de la experiencia es legible por el usuario del contenedor: si
@@ -114,8 +127,8 @@ dexecw $IT_WS_CAPAS /workspace/lanes/l1 mise env
 ! stdout DE_LANE
 
 # Escenario: Herramienta declarada pero no instalada (mise exec no instala).
-! dexecw $IT_WS_CAPAS /workspace/repositories/api mise exec yq@4.44.3 -- yq --version
-dexec $IT_WS_CAPAS sh -c 'test ! -e /home/yoby/.local/share/mise/installs/yq'
+! dexecw $IT_WS_CAPAS /workspace/repositories/api mise exec taplo@0.9.3 -- taplo --version
+dexec $IT_WS_CAPAS sh -c 'test ! -e /home/yoby/.local/share/mise/installs/taplo'
 
 # Escenario: Capas en solo lectura.
 ! dexec $IT_WS_CAPAS sh -c 'echo x >> /workspace/.mise/config.toml'
@@ -147,7 +160,7 @@ echo repo-build
 echo repo
 -- proj-mise.toml --
 [tools]
-jq = "1.7.1"
+actionlint = "1.7.4"
 
 [env]
 PUERTO = "8080"
@@ -156,7 +169,7 @@ PUERTO = "8080"
 run = "echo hola"
 -- proj-mise-2.toml --
 [tools]
-jq = "1.7.1"
+actionlint = "1.7.4"
 
 [env]
 PUERTO = "8080"
@@ -166,7 +179,7 @@ NUEVA = "1"
 run = "echo hola"
 -- profile-config.toml --
 [tools]
-jq = "1.6"
+actionlint = "1.7.1"
 
 [env]
 EDITOR = "nvim"

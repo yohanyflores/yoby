@@ -1,0 +1,36 @@
+# Dotfiles del perfil (spec capas, "Dotfiles del perfil sin choques entre sí").
+exec yoby init
+
+# Escenario: Bloque sobre un archivo reemplazado.
+cp reemplazo-y-bloque.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exitcode 3 yoby catalog validate
+stderr 'profile/config.toml'
+stderr '~/\.bashrc'
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+stdout '"file":"profile/config.toml"'
+
+# Escenario: Forma abreviada y bloque.
+cp abreviada-y-bloque.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exitcode 3 yoby catalog validate
+stderr '~/\.bashrc'
+
+# Escenario: Ediciones parciales del mismo archivo.
+cp dos-bloques.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+-- reemplazo-y-bloque.toml --
+[dotfiles."~/.bashrc"]
+source = "bashrc"
+
+[dotfiles."~/.bashrc/alias"]
+block = "alias ll='ls -l'"
+-- abreviada-y-bloque.toml --
+[dotfiles]
+"~/.bashrc" = "bashrc"
+"~/.bashrc/alias" = { block = "alias ll='ls -l'" }
+-- dos-bloques.toml --
+[dotfiles]
+"~/.bashrc/alias" = { block = "alias ll='ls -l'" }
+"~/.bashrc/editor" = { block = "export EDITOR=nvim" }

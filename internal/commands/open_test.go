@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -163,6 +164,7 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 			return map[string]string{
 				experience.ContractLabel: experience.ContractVersion,
 				experience.ToolsLabel:    "git,mise,zellij",
+				experience.DotfilesLabel: "~/.config/lazygit/config.yml",
 			}, nil
 		},
 		// Sin contenedor antes de aplicar; uno nuevo y listo después.
@@ -171,7 +173,6 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		executable:           func() (string, error) { return "/abs/yoby", nil },
 		ownerUID:             1000,
 		ownerGID:             1000,
-		imageRef:             experience.DefaultImageRef,
 	}
 }
 
@@ -415,7 +416,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 			RootDir:      fx.rootDir,
 			WorkspaceDir: fx.wsDir,
 			AgentDir:     filepath.Join(fx.rootDir, "user", "identities", "cliente", "agent"),
-			ImageRef:     experience.DefaultImageRef,
+			ImageRef:     experience.LocalImageRef,
 			OwnerUID:     1234,
 			OwnerGID:     1234,
 		})
@@ -681,12 +682,17 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 	}
 
 	for name, labels := range map[string]map[string]string{
-		"imagen sin la versión del contrato":      {},
-		"imagen con otra versión del contrato":    {experience.ContractLabel: "99"},
-		"contrato 2 sin la lista de herramientas": {experience.ContractLabel: experience.ContractVersion},
-		"contrato 2 con la lista de herramientas incompleta": {
+		"imagen sin la versión del contrato":           {},
+		"imagen con otra versión del contrato":         {experience.ContractLabel: "99"},
+		"contrato actual sin la lista de herramientas": {experience.ContractLabel: experience.ContractVersion, experience.DotfilesLabel: ""},
+		"contrato actual con la lista de herramientas incompleta": {
 			experience.ContractLabel: experience.ContractVersion,
 			experience.ToolsLabel:    "git,mise",
+			experience.DotfilesLabel: "",
+		},
+		"contrato actual sin la etiqueta de dotfiles": {
+			experience.ContractLabel: experience.ContractVersion,
+			experience.ToolsLabel:    "git,mise,zellij",
 		},
 	} {
 		t.Run(name+": experience.image_incompatible sin tocar contenedores", func(t *testing.T) {
@@ -1093,6 +1099,31 @@ func TestOpenMiseLayerChecks(t *testing.T) {
 			contains: []string{"zellij", "profile/config.toml"},
 		},
 		{
+			name: "Perfil que reemplaza la configuración de lazygit: profile.dotfile_conflict",
+			files: map[string]string{
+				"profile/config.toml": "[dotfiles.\"~/.config/lazygit/config.yml\"]\nsource = \"lazygit.yml\"\n",
+			},
+			code:     "profile.dotfile_conflict",
+			contains: []string{"profile/config.toml", "~/.config/lazygit/config.yml", `"<archivo>/<id>" = { source = …, merge = true }`},
+		},
+		{
+			name: "herramienta de la experiencia y dotfile en conflicto: primero profile.experience_tool",
+			files: map[string]string{
+				"profile/config.toml": "[tools]\nzellij = \"0.40.0\"\n[dotfiles]\n\"~/.config/lazygit/config.yml\" = \"lazygit.yml\"\n",
+			},
+			code:     "profile.experience_tool",
+			contains: []string{"zellij"},
+		},
+		{
+			name: "dotfile en conflicto y proyecto sin lockfile: primero profile.dotfile_conflict",
+			files: map[string]string{
+				"profile/config.toml":    "[dotfiles]\n\"/home/yoby/.config/lazygit/config.yml\" = { mode = \"absent\" }\n",
+				"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+			},
+			code:     "profile.dotfile_conflict",
+			contains: []string{"lazygit"},
+		},
+		{
 			name:     "proyecto sin lockfile",
 			files:    map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"},
 			code:     "mise.lock_missing",
@@ -1344,5 +1375,234 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 				t.Error("no debía conectar la terminal")
 			}
 		})
+	}
+}
+
+// readyChannelFixture es readyFixture con local.toml propio.
+func readyChannelFixture(t *testing.T, localTOML string) openFixture {
+	t.Helper()
+	fx := setupOpenFixture(t, localTOML, "", "")
+	if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return fx
+}
+
+// pulledImages devuelve las imágenes que descargaron los planes aplicados.
+func pulledImages(plans []plan.Plan) []string {
+	var out []string
+	for _, p := range plans {
+		for _, s := range p.Steps {
+			if pull, ok := s.(plan.ImagePullStep); ok {
+				out = append(out, pull.Image)
+			}
+		}
+	}
+	return out
+}
+
+// composeUses dice si algún plan escribe una configuración de compose que usa ref.
+func composeUses(plans []plan.Plan, ref string) bool {
+	for _, p := range plans {
+		for _, s := range p.Steps {
+			if w, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(w.Path, "compose.json") && strings.Contains(w.Content, `"`+ref+`"`) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Spec experiencia: canales, descarga de la imagen e imagen compatible.
+func TestOpenExperienceChannels(t *testing.T) {
+	const pinned = "ghcr.io/yohanyflores/yoby-experience@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	// presence simula la imagen en Docker: ausente hasta que un plan la descarga.
+	presence := func(present bool, applier *openRecordingApplier) func(context.Context, string) (string, error) {
+		return func(ctx context.Context, ref string) (string, error) {
+			if present || len(pulledImages(applier.plans)) > 0 {
+				return "sha256:img-" + ref, nil
+			}
+			return "", local.ErrDockerImageMissing
+		}
+	}
+
+	// La imagen se inspecciona una vez si está presente, y una vez después de
+	// descargarla; el canal main no la inspecciona antes de descargarla.
+	t.Run("inspecciones de la imagen", func(t *testing.T) {
+		for _, c := range []struct {
+			name, localTOML string
+			present         bool
+			want            []string
+		}{
+			{"fijada y presente", "this_target = \"laptop\"\n", true, []string{"inspect"}},
+			{"fijada y ausente", "this_target = \"laptop\"\n", false, []string{"inspect", "pull", "inspect"}},
+			{"canal main", "this_target = \"laptop\"\nexperience = \"main\"\n", true, []string{"pull", "inspect"}},
+			{"canal local", "this_target = \"laptop\"\nexperience = \"local\"\n", true, []string{"inspect"}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				fx := readyChannelFixture(t, c.localTOML)
+				var calls []string
+				applier := &openRecordingApplier{}
+				applier.fn = func(ctx context.Context, p plan.Plan) error {
+					if len(pulledImages([]plan.Plan{p})) > 0 {
+						calls = append(calls, "pull")
+					}
+					return nil
+				}
+				deps := makeTestDeps(fx, applier, applier)
+				deps.publishedImage = pinned
+				inspect := presence(c.present, applier)
+				deps.dockerInspectImage = func(ctx context.Context, ref string) (string, error) {
+					calls = append(calls, "inspect")
+					return inspect(ctx, ref)
+				}
+				if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+					t.Fatalf("openAt: %v", err)
+				}
+				if !slices.Equal(calls, c.want) {
+					t.Errorf("llamadas = %v, se esperaba %v", calls, c.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Imagen del contenedor: sin canal usa la imagen fijada por digest, presente, sin descargarla", func(t *testing.T) {
+		fx := readyFixture(t)
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.publishedImage = pinned
+		deps.dockerInspectImage = presence(true, applier)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if got := pulledImages(applier.plans); len(got) != 0 {
+			t.Errorf("una imagen fijada por digest y presente no se descarga; descargó %v", got)
+		}
+		if !composeUses(applier.plans, pinned) {
+			t.Error("el contenedor debe usar la imagen fijada por digest")
+		}
+	})
+
+	t.Run("Primera apertura: la imagen fijada ausente se descarga antes de modificar nada", func(t *testing.T) {
+		fx := readyFixture(t)
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.publishedImage = pinned
+		deps.dockerInspectImage = presence(false, applier)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if got := pulledImages(applier.plans); len(got) != 1 || got[0] != pinned {
+			t.Fatalf("esperaba descargar %s una vez, descargó %v", pinned, got)
+		}
+		if first := applier.plans[0].Steps; len(first) != 1 || first[0].Kind() != plan.KindImagePull {
+			t.Errorf("la descarga debe ser el primer plan, solo: %v", first)
+		}
+	})
+
+	t.Run("Sin red: experience.pull_failed sin crear ninguna carpeta", func(t *testing.T) {
+		fx := readyFixture(t)
+		applier := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if len(pulledImages([]plan.Plan{p})) > 0 {
+				return fmt.Errorf("%w ghcr.io/x: dial tcp: lookup ghcr.io: no such host", local.ErrDockerPullFailed)
+			}
+			t.Fatal("después de una descarga fallida no se aplica ningún otro plan")
+			return nil
+		}}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.publishedImage = pinned
+		deps.dockerInspectImage = func(context.Context, string) (string, error) { return "", local.ErrDockerImageMissing }
+		deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
+			t.Fatal("con la descarga fallida no se observan contenedores")
+			return nil, nil
+		}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "experience.pull_failed" || !strings.Contains(cmdErr.Message, pinned) {
+			t.Fatalf("esperaba experience.pull_failed indicando la imagen, obtuvo %#v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(fx.wsDir, ".yoby")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Error("no debía crear .yoby/")
+		}
+	})
+
+	t.Run("Canal main: se descarga en cada uso y el contenedor usa la etiqueta main", func(t *testing.T) {
+		fx := readyChannelFixture(t, "this_target = \"laptop\"\nexperience = \"main\"\n")
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.publishedImage = pinned
+		deps.dockerInspectImage = presence(true, applier)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if got := pulledImages(applier.plans); len(got) != 1 || got[0] != experience.MainImageRef {
+			t.Fatalf("esperaba descargar %s, descargó %v", experience.MainImageRef, got)
+		}
+		if !composeUses(applier.plans, experience.MainImageRef) {
+			t.Error("el contenedor debe usar la imagen del canal main")
+		}
+	})
+
+	t.Run("Canal main con otro contrato: sugiere actualizar yoby o quitar el canal", func(t *testing.T) {
+		fx := readyChannelFixture(t, "this_target = \"laptop\"\nexperience = \"main\"\n")
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.dockerImageLabels = func(context.Context, string) (map[string]string, error) {
+			return map[string]string{experience.ContractLabel: "99"}, nil
+		}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "experience.image_incompatible" ||
+			!strings.Contains(cmdErr.Message, "actualiza yoby") || !strings.Contains(cmdErr.Message, "local.toml") ||
+			strings.Contains(cmdErr.Message, "build.sh") {
+			t.Fatalf("esperaba experience.image_incompatible sugiriendo actualizar yoby o quitar el canal, obtuvo %#v", err)
+		}
+	})
+
+	t.Run("Imagen local ausente: experience.image_missing sin descargar nada", func(t *testing.T) {
+		for _, localTOML := range []string{"this_target = \"laptop\"\nexperience = \"local\"\n", "this_target = \"laptop\"\n"} {
+			fx := readyChannelFixture(t, localTOML)
+			applier := &openRecordingApplier{}
+			deps := makeTestDeps(fx, applier, applier)
+			deps.dockerInspectImage = func(context.Context, string) (string, error) { return "", local.ErrDockerImageMissing }
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr, ok := AsError(err)
+			if !ok || cmdErr.Code != "experience.image_missing" || !strings.Contains(cmdErr.Message, "experience/build.sh") {
+				t.Fatalf("%q: esperaba experience.image_missing sugiriendo experience/build.sh, obtuvo %#v", localTOML, err)
+			}
+			if len(applier.plans) != 0 {
+				t.Errorf("%q: no debía aplicar ningún plan (ni descargar)", localTOML)
+			}
+		}
+	})
+
+	t.Run("canal desconocido: config.local_invalid sin Docker", func(t *testing.T) {
+		fx := readyChannelFixture(t, "this_target = \"laptop\"\nexperience = \"beta\"\n")
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.dockerCheck = func(context.Context) error { t.Fatal("no debe consultar Docker"); return nil }
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr, ok := AsError(err)
+		if !ok || cmdErr.Code != "config.local_invalid" || !strings.Contains(cmdErr.Message, "experience") {
+			t.Fatalf("esperaba config.local_invalid, obtuvo %#v", err)
+		}
+	})
+}
+
+// Spec capas, "Perfil que ajusta la configuración de lazygit": con merge =
+// true, open no falla por los dotfiles del perfil.
+func TestOpenProfileDotfileMerge(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{
+		"profile/config.toml": "[dotfiles.\"~/.config/lazygit/config.yml/perfil\"]\nsource = \"lazygit.yml\"\nmerge = true\n",
+		"profile/lazygit.yml": "git: {}\n",
+	})
+	applier := &openRecordingApplier{}
+	deps := makeTestDeps(fx, applier, applier)
+	if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+		t.Fatalf("openAt: %v", err)
 	}
 }

@@ -1,0 +1,504 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/yohanyflores/yoby/internal/agent"
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+// agentsLockName es el nombre del candado de los agentes del target en la
+// carpeta de locks (<target>-_agentes.lock): serializa `agent install` y
+// `agent upgrade`. El guion bajo no es válido en un ID.
+const agentsLockName = "_agentes"
+
+// AgentInstallOptions agrupa los parámetros de `yoby agent install <agente>...`.
+type AgentInstallOptions struct {
+	Agents []string
+}
+
+// AgentUpgradeOptions agrupa los parámetros de `yoby agent upgrade [agente...]`.
+// Sin agentes, actualiza todos los instalados.
+type AgentUpgradeOptions struct {
+	Agents []string
+}
+
+// AgentOutcome es el resultado de un agente (o de Node) en `agent install` y
+// `agent upgrade` (spec agentes, "Resultado de los comandos de agentes").
+type AgentOutcome struct {
+	ID              string       `json:"id"`
+	Status          agent.Status `json:"status"`
+	Version         string       `json:"version,omitempty"`
+	PreviousVersion string       `json:"previous_version,omitempty"`
+	Error           string       `json:"error,omitempty"`
+}
+
+// AgentResult describe el resultado de `yoby agent install` y `yoby agent
+// upgrade`. Node aparece solo si hubo que instalarlo o actualizarlo.
+type AgentResult struct {
+	Upgrade bool           `json:"-"`
+	Agents  []AgentOutcome `json:"agents"`
+	Node    *AgentOutcome  `json:"node,omitempty"`
+}
+
+// Text devuelve la representación legible del resultado.
+func (r AgentResult) Text() string {
+	if r.Upgrade && len(r.Agents) == 0 {
+		return "No hay agentes instalados que actualizar"
+	}
+	var lines []string
+	if r.Node != nil {
+		lines = append(lines, outcomeLine(*r.Node, false))
+	}
+	for _, o := range r.Agents {
+		lines = append(lines, outcomeLine(o, r.Upgrade))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func outcomeLine(o AgentOutcome, upgrade bool) string {
+	switch o.Status {
+	case agent.StatusInstalled:
+		return fmt.Sprintf("%s: instalado (%s)", o.ID, o.Version)
+	case agent.StatusUpdated:
+		return fmt.Sprintf("%s: actualizado de %s a %s", o.ID, o.PreviousVersion, o.Version)
+	case agent.StatusUnchanged:
+		if upgrade || o.ID == agent.NodeID {
+			return fmt.Sprintf("%s: ya estaba en la última versión (%s)", o.ID, o.Version)
+		}
+		return fmt.Sprintf("%s: ya estaba instalado (%s); para actualizarlo, ejecuta `yoby agent upgrade %s`", o.ID, o.Version, o.ID)
+	}
+	return fmt.Sprintf("%s: falló: %s", o.ID, o.Error)
+}
+
+// AgentListEntry es un agente definido en `yoby agent list`.
+type AgentListEntry struct {
+	ID        string       `json:"id"`
+	Name      string       `json:"name,omitempty"`
+	Origin    agent.Origin `json:"origin"`
+	Installed bool         `json:"installed"`
+	Version   string       `json:"version,omitempty"`
+}
+
+// AgentListResult describe el resultado de `yoby agent list`.
+type AgentListResult struct {
+	Agents []AgentListEntry `json:"agents"`
+}
+
+// Text devuelve la representación legible del resultado.
+func (r AgentListResult) Text() string {
+	lines := make([]string, 0, len(r.Agents))
+	for _, a := range r.Agents {
+		version := "no instalado"
+		if a.Installed {
+			version = a.Version
+		}
+		lines = append(lines, fmt.Sprintf("%-10s %-9s %s", a.ID, a.Origin, version))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// agentDeps centraliza las observaciones y el aplicador de los comandos de
+// agentes, para probarlos sin Docker.
+type agentDeps struct {
+	applier            planApplier
+	dockerCheck        func(ctx context.Context) error
+	dockerInspectImage func(ctx context.Context, imageRef string) (string, error)
+	dockerImageLabels  func(ctx context.Context, imageRef string) (map[string]string, error)
+	ownerUID           int
+	ownerGID           int
+	publishedImage     string
+}
+
+func defaultAgentDeps() agentDeps {
+	return agentDeps{
+		applier:            local.NewExecutor(),
+		dockerCheck:        local.DockerCheckAvailable,
+		dockerInspectImage: local.DockerInspectImageID,
+		dockerImageLabels:  local.DockerImageLabels,
+		ownerUID:           os.Getuid(),
+		ownerGID:           os.Getgid(),
+		publishedImage:     experience.PublishedImage,
+	}
+}
+
+// AgentInstall instala agentes con su instalador oficial (ADR-0015).
+func AgentInstall(ctx context.Context, opts AgentInstallOptions) (AgentResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return AgentResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, false, defaultAgentDeps())
+}
+
+// AgentUpgrade actualiza los agentes instalados (o los indicados) a su última
+// versión oficial (ADR-0015).
+func AgentUpgrade(ctx context.Context, opts AgentUpgradeOptions) (AgentResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return AgentResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, true, defaultAgentDeps())
+}
+
+// AgentList lista los agentes definidos y su versión en la máquina actual, sin Docker.
+func AgentList(ctx context.Context) (AgentListResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return AgentListResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return agentListAt(paths.CatalogDir, paths.LocalFile)
+}
+
+// agentContext es lo que comparten los tres comandos: el catálogo, local.toml,
+// las definiciones y la raíz de la máquina actual.
+type agentContext struct {
+	localCfg config.LocalConfig
+	targetID string
+	root     string
+	layout   agent.Layout
+	defs     []agent.Definition
+}
+
+// loadAgentContext hace las dos primeras comprobaciones de los comandos de
+// agentes: catálogo y local.toml válidos, y la máquina actual declarada.
+func loadAgentContext(catalogDir, localFile string) (agentContext, error) {
+	cat, err := loadValidCatalog(catalogDir)
+	if err != nil {
+		return agentContext{}, err
+	}
+	localCfg, err := config.LoadLocal(localFile)
+	if err != nil {
+		return agentContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+		return agentContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if localCfg.ThisTarget == "" {
+		return agentContext{}, NewError(CategoryGeneral, "target.not_declared",
+			"local.toml no declara this_target; ejecuta `yoby target add <id> --this-machine`")
+	}
+	tgtID, err := catalog.ParseID(localCfg.ThisTarget)
+	if err != nil {
+		return agentContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return agentContext{}, WrapError(CategoryGeneral, "config.paths_error",
+			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
+	}
+	resolved := target.Resolve(cat.Targets()[tgtID], localCfg, homeDir)
+	return agentContext{
+		localCfg: localCfg,
+		targetID: tgtID.String(),
+		root:     resolved.RootDir,
+		layout:   agent.NewLayout(resolved.RootDir),
+		defs:     agent.Definitions(cat),
+	}, nil
+}
+
+func agentListAt(catalogDir, localFile string) (AgentListResult, error) {
+	ac, err := loadAgentContext(catalogDir, localFile)
+	if err != nil {
+		return AgentListResult{}, err
+	}
+	res := AgentListResult{Agents: []AgentListEntry{}}
+	for _, d := range ac.defs {
+		inst, err := agent.ObserveAgent(ac.layout, d.ID)
+		if err != nil {
+			return AgentListResult{}, WrapError(CategoryGeneral, "agent.observe_failed", err.Error(), err)
+		}
+		res.Agents = append(res.Agents, AgentListEntry{
+			ID: d.ID, Name: d.Name, Origin: d.Origin, Installed: inst.Installed(), Version: inst.Version,
+		})
+	}
+	return res, nil
+}
+
+// agentInstallAt implementa `agent install` y `agent upgrade` con el orden de
+// comprobaciones de la spec: catálogo y local.toml, máquina actual, agentes
+// definidos (e instalados, en upgrade), permisos de la raíz y, solo si queda
+// algo por instalar o actualizar, Docker y la imagen. Después crea la raíz y
+// user/agents/ con 0700 y, con el candado de los agentes tomado, instala Node
+// si hace falta y cada agente, sin que el fallo de uno detenga a los demás.
+func agentInstallAt(ctx context.Context, catalogDir, localFile string, names []string, upgrade bool, deps agentDeps) (AgentResult, error) {
+	ac, err := loadAgentContext(catalogDir, localFile)
+	if err != nil {
+		return AgentResult{}, err
+	}
+	result := AgentResult{Upgrade: upgrade, Agents: []AgentOutcome{}}
+
+	// Agentes pedidos: definidos y, en upgrade, instalados. Sin nombres,
+	// upgrade toma todos los instalados.
+	var selected []agent.Definition
+	if len(names) == 0 && upgrade {
+		selected = ac.defs
+	} else {
+		var unknown []string
+		seen := map[string]bool{}
+		for _, n := range names {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			d, ok := agent.Find(ac.defs, n)
+			if !ok {
+				unknown = append(unknown, n)
+				continue
+			}
+			selected = append(selected, d)
+		}
+		if len(unknown) > 0 {
+			return AgentResult{}, NewError(CategoryGeneral, "agent.not_found", fmt.Sprintf(
+				"no hay ningún agente definido como %s; `yoby agent list` muestra los definidos", quoteList(unknown)))
+		}
+	}
+	before := map[string]agent.Installation{}
+	var notInstalled []string
+	var pending []agent.Definition
+	for _, d := range selected {
+		inst, err := agent.ObserveAgent(ac.layout, d.ID)
+		if err != nil {
+			return AgentResult{}, WrapError(CategoryGeneral, "agent.observe_failed", err.Error(), err)
+		}
+		before[d.ID] = inst
+		switch {
+		case upgrade && !inst.Installed() && len(names) > 0:
+			notInstalled = append(notInstalled, d.ID)
+		case upgrade && !inst.Installed():
+			// Sin nombres, upgrade ignora los que no están instalados.
+		case !upgrade && inst.Installed():
+			result.Agents = append(result.Agents, AgentOutcome{ID: d.ID, Status: agent.StatusUnchanged, Version: inst.Version})
+		default:
+			pending = append(pending, d)
+		}
+	}
+	if len(notInstalled) > 0 {
+		return AgentResult{}, NewError(CategoryGeneral, "agent.not_installed", fmt.Sprintf(
+			"%s no está instalado en esta máquina; instálalo con `yoby agent install %s`",
+			quoteList(notInstalled), strings.Join(notInstalled, " ")))
+	}
+
+	obs, err := workspace.ObserveTarget(ac.root, ac.layout.Dir)
+	if err != nil {
+		return AgentResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if err := workspace.ValidateRootObservation(ac.root, obs.RootExists, obs.RootIsDir, obs.RootPerm); err != nil {
+		if errors.Is(err, workspace.ErrInsecureRoot) {
+			return AgentResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+		}
+		return AgentResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
+	}
+	if len(pending) == 0 {
+		return result, nil
+	}
+
+	// Docker solo cuando hace falta.
+	if err := deps.dockerCheck(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return AgentResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return AgentResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+	image, err := ensureExperienceImage(ctx, imageDeps{
+		applier:   deps.applier,
+		inspect:   deps.dockerInspectImage,
+		labels:    deps.dockerImageLabels,
+		published: deps.publishedImage,
+	}, ac.localCfg.Experience)
+	if err != nil {
+		return AgentResult{}, err
+	}
+
+	if err := deps.applier.Apply(ctx, agent.PlanAgentsDir(ac.root, ac.layout)); err != nil {
+		return AgentResult{}, WrapError(CategoryGeneral, "agent.install_failed", formatWorkspaceApplyError(err), err)
+	}
+
+	lockFile, err := acquireLockFile(ac.targetID, agentsLockName, deps.ownerUID, true)
+	if err != nil {
+		return AgentResult{}, err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	runner := agent.Runner{Image: image.Ref, UID: deps.ownerUID, GID: deps.ownerGID}
+
+	// Otro proceso pudo instalar o actualizar un agente mientras se esperaba
+	// el candado: se vuelve a observar, para numerar la versión nueva después
+	// de las suyas y comparar con la versión que dejó activa.
+	var still []agent.Definition
+	for _, d := range pending {
+		inst, err := agent.ObserveAgent(ac.layout, d.ID)
+		if err != nil {
+			return AgentResult{}, WrapError(CategoryGeneral, "agent.observe_failed", err.Error(), err)
+		}
+		before[d.ID] = inst
+		if !upgrade && inst.Installed() {
+			result.Agents = append(result.Agents, AgentOutcome{ID: d.ID, Status: agent.StatusUnchanged, Version: inst.Version})
+			continue
+		}
+		still = append(still, d)
+	}
+	pending = still
+
+	// Node, antes que los agentes que lo necesitan.
+	nodeReq := agent.NodeRequirement(pending)
+	nodeOK := true
+	nodeErr := ""
+	if nodeReq != "" {
+		result.Node, nodeOK = ensureNode(ctx, deps, ac.layout, runner, nodeReq, upgrade)
+		if !nodeOK && result.Node != nil {
+			nodeErr = result.Node.Error
+		}
+	}
+
+	for _, d := range pending {
+		prev := before[d.ID]
+		if d.Node != "" && !nodeOK {
+			result.Agents = append(result.Agents, AgentOutcome{ID: d.ID, Status: agent.StatusFailed,
+				PreviousVersion: prev.Version, Error: "no hay un Node de los agentes que cumpla " + d.Node + ": " + nodeErr})
+			continue
+		}
+		result.Agents = append(result.Agents, installOne(ctx, deps, ac.layout, runner, d, prev))
+	}
+
+	slices.SortStableFunc(result.Agents, func(a, b AgentOutcome) int {
+		return indexOf(ac.defs, a.ID) - indexOf(ac.defs, b.ID)
+	})
+	// Un Node que no se pudo instalar o actualizar es un fallo del comando,
+	// aunque los agentes sigan funcionando con el Node anterior.
+	var failed []string
+	if result.Node != nil && result.Node.Status == agent.StatusFailed {
+		failed = append(failed, fmt.Sprintf("%s: %s", result.Node.ID, result.Node.Error))
+	}
+	for _, o := range result.Agents {
+		if o.Status == agent.StatusFailed {
+			failed = append(failed, fmt.Sprintf("%s: %s", o.ID, o.Error))
+		}
+	}
+	if len(failed) > 0 {
+		verb := "instalar"
+		if upgrade {
+			verb = "actualizar"
+		}
+		return AgentResult{}, NewError(CategoryGeneral, "agent.install_failed", fmt.Sprintf(
+			"no se pudo %s:\n%s", verb, strings.Join(failed, "\n"))).WithDetails(result)
+	}
+	return result, nil
+}
+
+// installOne instala una versión nueva de un agente y la activa. Si algo
+// falla, borra la carpeta nueva y la versión que estaba en uso sigue intacta.
+func installOne(ctx context.Context, deps agentDeps, l agent.Layout, r agent.Runner, d agent.Definition, prev agent.Installation) AgentOutcome {
+	out := AgentOutcome{ID: d.ID, PreviousVersion: prev.Version}
+	n := prev.Next()
+	dir := l.ReleaseDir(d.ID, n)
+	fail := func(err error) AgentOutcome {
+		_ = deps.applier.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir))
+		out.Status = agent.StatusFailed
+		out.Error = agentDiagnostic(err)
+		return out
+	}
+	if err := deps.applier.Apply(ctx, agent.PlanRelease(l, d, n, r, d.Node != "")); err != nil {
+		return fail(err)
+	}
+	version, err := agent.ReadVersionOutput(l, d.ID, n)
+	if err != nil {
+		return fail(err)
+	}
+	p, status := agent.PlanActivate(l, d, n, version, prev)
+	if err := deps.applier.Apply(ctx, p); err != nil {
+		return fail(err)
+	}
+	out.Status = status
+	out.Version = version
+	if status == agent.StatusInstalled {
+		out.PreviousVersion = ""
+	}
+	return out
+}
+
+// ensureNode instala el Node de los agentes si falta o no cumple el mínimo, o
+// lo actualiza en upgrade (ADR-0015). Devuelve el resultado de Node (nil si no
+// hizo nada) y si hay un Node activo que cumple el mínimo.
+func ensureNode(ctx context.Context, deps agentDeps, l agent.Layout, r agent.Runner, req string, upgrade bool) (*AgentOutcome, bool) {
+	prev, err := agent.ObserveNode(l)
+	if err != nil {
+		return &AgentOutcome{ID: agent.NodeID, Status: agent.StatusFailed, Error: err.Error()}, false
+	}
+	if !upgrade && prev.Installed() && agent.NodeSatisfies(prev.Version, req) {
+		return nil, true
+	}
+	out := &AgentOutcome{ID: agent.NodeID, PreviousVersion: prev.Version}
+	n := prev.Next()
+	dir := l.NodeRelease(n)
+	fail := func(err error) (*AgentOutcome, bool) {
+		_ = deps.applier.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir))
+		out.Status = agent.StatusFailed
+		out.Error = agentDiagnostic(err)
+		// En upgrade, el Node anterior sigue sirviendo si cumple el mínimo.
+		return out, prev.Installed() && agent.NodeSatisfies(prev.Version, req)
+	}
+	if err := deps.applier.Apply(ctx, agent.PlanNodeRelease(l, n, r)); err != nil {
+		return fail(err)
+	}
+	version, err := agent.ReadNodeVersion(l, n)
+	if err != nil {
+		return fail(err)
+	}
+	if !agent.NodeSatisfies(version, req) {
+		return fail(fmt.Errorf("la última versión LTS de Node (%s) no cumple %s", version, req))
+	}
+	p, status := agent.PlanNodeActivate(l, n, version, prev)
+	if err := deps.applier.Apply(ctx, p); err != nil {
+		return fail(err)
+	}
+	out.Status = status
+	out.Version = version
+	if status == agent.StatusInstalled {
+		out.PreviousVersion = ""
+	}
+	return out, true
+}
+
+// agentDiagnostic resume el fallo de una instalación con las últimas líneas
+// de la salida del instalador.
+func agentDiagnostic(err error) string {
+	var cmdErr *local.CommandError
+	if errors.As(err, &cmdErr) {
+		if tail := cmdErr.Tail(layersDiagnosticLines); tail != "" {
+			return tail
+		}
+	}
+	return formatWorkspaceApplyError(err)
+}
+
+func indexOf(defs []agent.Definition, id string) int {
+	for i, d := range defs {
+		if d.ID == id {
+			return i
+		}
+	}
+	return len(defs)
+}
+
+func quoteList(items []string) string {
+	q := make([]string, len(items))
+	for i, s := range items {
+		q[i] = fmt.Sprintf("%q", s)
+	}
+	return strings.Join(q, ", ")
+}

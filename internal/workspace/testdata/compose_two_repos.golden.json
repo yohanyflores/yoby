@@ -10,6 +10,7 @@
         "HISTFILE": "/persistent/state/bash_history",
         "SSH_AUTH_SOCK": "/run/yoby/agent/agent.sock",
         "YOBY_GID": "1000",
+        "YOBY_IDENTITY": "cliente",
         "YOBY_UID": "1000"
       },
       "volumes": [
@@ -78,10 +79,27 @@
           "bind": {
             "create_host_path": false
           }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/user/agents",
+          "target": "/home/yoby/.local/share/yoby/agents",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/user/identities/cliente",
+          "target": "/persistent/identities/cliente",
+          "bind": {
+            "create_host_path": false
+          }
         }
       ],
       "labels": {
-        "yoby.config": "b4464aa22056abd1967ba4b99d2e260964f71db84617b39eb5bcca7c76d3cc96",
+        "yoby.config": "db85421af1c0c0fe2903e15e885dd675fef3bd0bdb3cadd301a39ed8ec38101d",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -830,4 +831,212 @@ func mustID(t *testing.T, raw string) ID {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// Spec capas: "Dotfiles del perfil sin choques entre sí" (ADR-0016).
+func TestValidateProfileDotfiles(t *testing.T) {
+	load := func(t *testing.T, config string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/config.toml"] = config
+		writeCatalogFiles(t, root, files)
+		return Load(root)
+	}
+
+	conflicts := map[string]string{
+		"Bloque sobre un archivo reemplazado": "[dotfiles.\"~/.bashrc\"]\nsource = \"bashrc\"\n[dotfiles]\n\"~/.bashrc/alias\" = { block = \"alias ll='ls -l'\" }\n",
+		"Forma abreviada y bloque":            "[dotfiles]\n\"~/.bashrc\" = \"bashrc\"\n\"~/.bashrc/alias\" = { block = \"alias ll='ls -l'\" }\n",
+		"línea y contenido":                   "[dotfiles]\n\"~/.bashrc\" = { content = \"x\" }\n\"~/.bashrc/l\" = { line = \"export A=1\" }\n",
+		"merge y mode absent":                 "[dotfiles]\n\"~/.bashrc\" = { mode = \"absent\" }\n\"~/.bashrc/m\" = { source = \"m\", merge = true }\n",
+		"reemplazo en copy y edición":         "[dotfiles]\n\"~/.bashrc\" = { source = \"b\", mode = \"copy\" }\n\"~/.bashrc/a\" = { block = \"x\" }\n",
+		"ruta absoluta y ruta con ~":          "[dotfiles]\n\"/home/yoby/.bashrc\" = \"bashrc\"\n\"~/.bashrc/alias\" = { block = \"x\" }\n",
+	}
+	for name, config := range conflicts {
+		t.Run(name+": código 3 con profile/config.toml y el archivo", func(t *testing.T) {
+			_, err := load(t, config)
+			ve := requireValidationError(t, err)
+			if len(ve.Problems) != 1 || ve.Problems[0].File != "profile/config.toml" ||
+				!strings.Contains(ve.Problems[0].Message, ".bashrc") {
+				t.Fatalf("problemas = %+v", ve.Problems)
+			}
+		})
+	}
+
+	valid := map[string]string{
+		"Ediciones parciales del mismo archivo": "[dotfiles]\n\"~/.bashrc/a\" = { block = \"x\" }\n\"~/.bashrc/b\" = { block = \"y\" }\n",
+		"track y edición":                       "[dotfiles]\n\"~/.bashrc\" = { source = \"b\", mode = \"track\" }\n\"~/.bashrc/a\" = { block = \"x\" }\n",
+		"solo permisos y edición":               "[dotfiles]\n\"~/.bashrc\" = { permissions = \"0600\" }\n\"~/.bashrc/a\" = { block = \"x\" }\n",
+		"reemplazos de archivos distintos":      "[dotfiles]\n\"~/.bashrc\" = \"bashrc\"\n\"~/.profile/a\" = { block = \"x\" }\n",
+	}
+	for name, config := range valid {
+		t.Run(name+": válido", func(t *testing.T) {
+			if _, err := load(t, config); err != nil {
+				t.Fatalf("Load falló: %v", err)
+			}
+		})
+	}
+
+	t.Run("clasificación de las entradas", func(t *testing.T) {
+		cat, err := load(t, "[dotfiles]\n"+
+			"\"~/.bashrc\" = \"bashrc\"\n"+
+			"\"~/.config/lazygit/config.yml/perfil\" = { source = \"lg.yml\", merge = true }\n"+
+			"\"~/.config/starship.toml\" = { source = \"s.toml\", mode = \"symlink\" }\n"+
+			"\"~/.gitconfig\" = { source = \"g\", mode = \"track\" }\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		type entry struct {
+			key, target, display string
+			kind                 DotfileKind
+		}
+		var got []entry
+		for _, d := range cat.Profile().Dotfiles() {
+			got = append(got, entry{d.Key(), d.Target(), d.DisplayTarget(), d.Kind()})
+		}
+		want := []entry{
+			{"~/.bashrc", "/home/yoby/.bashrc", "~/.bashrc", DotfileReplace},
+			{"~/.config/lazygit/config.yml/perfil", "/home/yoby/.config/lazygit/config.yml", "~/.config/lazygit/config.yml", DotfileEdit},
+			{"~/.config/starship.toml", "/home/yoby/.config/starship.toml", "~/.config/starship.toml", DotfileReplace},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Dotfiles() = %+v\nse esperaba %+v", got, want)
+		}
+	})
+
+	// Una edición necesita archivo e identificador; se informan todas juntas.
+	t.Run("ediciones sin archivo o sin identificador", func(t *testing.T) {
+		_, err := load(t, "[dotfiles]\n"+
+			"\"~/.bashrc\" = { block = \"x\" }\n"+
+			"\"~/.profile/\" = { line = \"y\" }\n"+
+			"\"/alias\" = { block = \"z\" }\n"+
+			"\"./alias\" = { block = \"z\" }\n"+
+			"\"/home/yoby/m\" = { source = \"m\", merge = true }\n"+
+			"\"~/.zshrc/bien\" = { block = \"ok\" }\n")
+		ve := requireValidationError(t, err)
+		var fields []string
+		for _, p := range ve.Problems {
+			if p.File != "profile/config.toml" || !strings.Contains(p.Message, "<archivo>/<identificador>") {
+				t.Errorf("problema inesperado: %+v", p)
+			}
+			fields = append(fields, p.Field)
+		}
+		want := []string{"dotfiles../alias", "dotfiles./alias", "dotfiles./home/yoby/m", "dotfiles.~/.bashrc", "dotfiles.~/.profile/"}
+		if !slices.Equal(fields, want) {
+			t.Fatalf("campos = %q, se esperaba %q", fields, want)
+		}
+	})
+
+	t.Run("[dotfiles] que no es una tabla", func(t *testing.T) {
+		_, err := load(t, "dotfiles = 1\n")
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 || ve.Problems[0].Field != "dotfiles" {
+			t.Fatalf("problemas = %+v", ve.Problems)
+		}
+	})
+}
+
+// Spec catalogo: "Definiciones de agentes" y "Campos opcionales de los agentes".
+func TestValidateAgents(t *testing.T) {
+	load := func(t *testing.T, files map[string]string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		all := miseBaseCatalog()
+		maps.Copy(all, files)
+		writeCatalogFiles(t, root, all)
+		return Load(root)
+	}
+
+	t.Run("Agente propio válido, con los campos opcionales", func(t *testing.T) {
+		cat, err := load(t, map[string]string{"agents/mi-agente.toml": `id = "mi-agente"
+name = "Mi agente"
+install = "curl -fsSL https://ejemplo.dev/install.sh | bash"
+bin = ".local/bin/mi-agente"
+env = { MI_HOME = "{identity}", _X1 = "1" }
+links = [".config/mi-agente", ".local/share/mi-agente"]
+args = ["--sin-actualizar"]
+node = ">=22.19"
+`})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		a, ok := cat.Agents()[mustID(t, "mi-agente")]
+		if !ok {
+			t.Fatal("falta mi-agente")
+		}
+		if a.Name() != "Mi agente" || a.Bin() != ".local/bin/mi-agente" || a.Node() != ">=22.19" ||
+			a.Env()["MI_HOME"] != "{identity}" || !slices.Equal(a.Links(), []string{".config/mi-agente", ".local/share/mi-agente"}) ||
+			!slices.Equal(a.Args(), []string{"--sin-actualizar"}) || !strings.Contains(a.Install(), "install.sh") {
+			t.Errorf("agente = %+v", a)
+		}
+	})
+
+	t.Run("rutas con barra final o ./ quedan limpias", func(t *testing.T) {
+		cat, err := load(t, map[string]string{"agents/mi-agente.toml": "install = \"i\"\nbin = \"./bin/mi-agente\"\nlinks = [\".mi-agente/\", \"./.config//mi-agente/\"]\n"})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		a := cat.Agents()[mustID(t, "mi-agente")]
+		if a.Bin() != "bin/mi-agente" || !slices.Equal(a.Links(), []string{".mi-agente", ".config/mi-agente"}) {
+			t.Errorf("bin = %q, links = %q", a.Bin(), a.Links())
+		}
+	})
+
+	t.Run("Catálogo sin agentes propios", func(t *testing.T) {
+		cat, err := load(t, nil)
+		if err != nil || len(cat.Agents()) != 0 {
+			t.Fatalf("Load: %v, agentes %v", err, cat.Agents())
+		}
+	})
+
+	t.Run("archivo oculto en agents/", func(t *testing.T) {
+		if _, err := load(t, map[string]string{"agents/.gitkeep": ""}); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
+
+	invalid := []struct {
+		name, content, field string
+	}{
+		{"sin install", "bin = \"x\"\n", "install"},
+		{"install vacío", "install = \"  \"\nbin = \"x\"\n", "install"},
+		{"sin bin", "install = \"i\"\n", "bin"},
+		{"bin vacío", "install = \"i\"\nbin = \"\"\n", "bin"},
+		{"bin punto", "install = \"i\"\nbin = \".\"\n", "bin"},
+		{"bin absoluto", "install = \"i\"\nbin = \"/usr/bin/x\"\n", "bin"},
+		{"Ejecutable fuera de la carpeta", "install = \"i\"\nbin = \"../bin/mi-agente\"\n", "bin"},
+		{"Enlace fuera del home", "install = \"i\"\nbin = \"x\"\nlinks = [\"../../etc\"]\n", "links"},
+		{"enlace vacío", "install = \"i\"\nbin = \"x\"\nlinks = [\"\"]\n", "links"},
+		{"enlace punto", "install = \"i\"\nbin = \"x\"\nlinks = [\"./\"]\n", "links"},
+		{"enlace absoluto", "install = \"i\"\nbin = \"x\"\nlinks = [\"/etc\"]\n", "links"},
+		{"Variable inválida", "install = \"i\"\nbin = \"x\"\nenv = { \"MI-VAR\" = \"1\" }\n", "env"},
+		{"variable que empieza con número", "install = \"i\"\nbin = \"x\"\nenv = { \"1A\" = \"1\" }\n", "env"},
+		{"node sin >=", "install = \"i\"\nbin = \"x\"\nnode = \"22\"\n", "node"},
+		{"node con texto", "install = \"i\"\nbin = \"x\"\nnode = \">=lts\"\n", "node"},
+		{"id distinto del archivo", "id = \"otro\"\ninstall = \"i\"\nbin = \"x\"\n", "id"},
+		{"campo desconocido", "install = \"i\"\nbin = \"x\"\nversion = \"1\"\n", "version"},
+	}
+	for _, c := range invalid {
+		t.Run(c.name+": código 3 con el archivo y el campo", func(t *testing.T) {
+			_, err := load(t, map[string]string{"agents/mi-agente.toml": c.content})
+			ve := requireValidationError(t, err)
+			found := false
+			for _, p := range ve.Problems {
+				if p.File == "agents/mi-agente.toml" && p.Field == c.field {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("se esperaba un problema en agents/mi-agente.toml, campo %s: %+v", c.field, ve.Problems)
+			}
+		})
+	}
+
+	t.Run("archivo inesperado en agents/", func(t *testing.T) {
+		_, err := load(t, map[string]string{"agents/README.md": "x"})
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 || ve.Problems[0].File != "agents/README.md" {
+			t.Fatalf("problemas = %+v", ve.Problems)
+		}
+	})
 }

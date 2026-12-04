@@ -290,4 +290,44 @@ func TestLoadLocal(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("canal de la experiencia válido se acepta (main y local) y omitido deja vacío", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+			want    ExperienceChannel
+		}{
+			{"omitido", "this_target = \"laptop\"\n", ""},
+			{"main", "experience = \"main\"\n", ExperienceMain},
+			{"local", "experience = \"local\"\n", ExperienceLocal},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := ParseLocal("local.toml", []byte(tc.content))
+				if err != nil {
+					t.Fatalf("ParseLocal() falló: %v", err)
+				}
+				if cfg.Experience != tc.want {
+					t.Errorf("Experience = %q, esperaba %q", cfg.Experience, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("canal de la experiencia desconocido se rechaza indicando archivo, campo y valores aceptados", func(t *testing.T) {
+		for _, bad := range []string{"beta", "", "MAIN", "v1"} {
+			_, err := ParseLocal("/x/local.toml", []byte("experience = \""+bad+"\"\n"))
+			var localErr *LocalConfigError
+			if !errors.As(err, &localErr) {
+				t.Fatalf("para %q esperaba *LocalConfigError, obtuvo %T: %v", bad, err, err)
+			}
+			if localErr.Field != "experience" {
+				t.Errorf("para %q Field = %q, esperaba experience", bad, localErr.Field)
+			}
+			for _, want := range []string{"local.toml", "experience", `"main"`, `"local"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("mensaje %q para %q debe mencionar %q", err.Error(), bad, want)
+				}
+			}
+		}
+	})
 }

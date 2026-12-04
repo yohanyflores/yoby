@@ -1,0 +1,121 @@
+# Integración de los agentes de código con Docker real y red (spec agentes,
+# ADR-0015). Descarga los instaladores oficiales de los cinco agentes
+# incorporados y Node: unos 2 GB. Nunca inicia sesión en ninguna cuenta.
+trackws $IT_WS_AGENTES
+
+exec mkdir -p $WORK/repos/api
+cp readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+# El proyecto fija otro Node que el de los agentes.
+cp proj-mise.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+exec yoby project lock $IT_PROJ
+exec yoby workspace create $IT_WS_AGENTES --project $IT_PROJ
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_AGENTES --json
+savecid $IT_WS_AGENTES cid.txt
+
+# Escenario: Instalar Claude Code.
+exec yoby agent install claude --json
+stdout '"id":"claude","status":"installed","version":"[0-9]+\.[0-9]+\.[0-9]+"'
+exec yoby agent list --json
+stdout '"id":"claude","name":"Claude Code","origin":"yoby","installed":true,"version":"[0-9]+\.[0-9]+\.[0-9]+"'
+exists $YOBY_TEST_ROOT/user/agents/claude/releases/1/.yoby-version
+exists $YOBY_TEST_ROOT/user/agents/bin/claude
+
+# Escenario: Agente ya instalado.
+exec yoby agent install claude
+stdout 'yoby agent upgrade claude'
+! exists $YOBY_TEST_ROOT/user/agents/claude/releases/2
+
+# Escenarios: Agente instalado con el contenedor en marcha y Proyecto con otro
+# Node. pi instala antes el Node de los agentes.
+exec yoby agent install pi --json
+stdout '"node":{"id":"node","status":"installed"'
+stdout '"id":"pi","status":"installed"'
+dexecw $IT_WS_AGENTES /workspace/repositories/api bash -ic 'node --version'
+stdout '^v18\.'
+dexecw $IT_WS_AGENTES /workspace/repositories/api bash -ic 'pi --version'
+checkcid $IT_WS_AGENTES cid.txt
+
+# Los demás agentes incorporados.
+exec yoby agent install codex agy opencode --json
+stdout '"id":"codex","status":"installed"'
+stdout '"id":"agy","status":"installed"'
+stdout '"id":"opencode","status":"installed"'
+
+# --version de cada uno desde el workspace, con la carpeta en solo lectura.
+dexec $IT_WS_AGENTES bash -ic 'claude --version && codex --version && agy --version && opencode --version && pi --version'
+! dexec $IT_WS_AGENTES sh -c 'touch /home/yoby/.local/share/yoby/agents/claude/current/x'
+
+# La sesión de cada agente queda en user/identities/<perfil>/<agente>/, y los
+# enlaces de agy y opencode apuntan ahí.
+exists $YOBY_TEST_ROOT/user/identities/cliente/claude
+exists $YOBY_TEST_ROOT/user/identities/cliente/codex
+exists $YOBY_TEST_ROOT/user/identities/cliente/agy/.gemini
+exists $YOBY_TEST_ROOT/user/identities/cliente/opencode/.config/opencode
+exists $YOBY_TEST_ROOT/user/identities/cliente/pi
+dexec $IT_WS_AGENTES readlink /home/yoby/.gemini
+stdout '^/persistent/identities/cliente/agy/\.gemini$'
+
+# Escenario: Comando de actualización del agente, sin efecto.
+dexec $IT_WS_AGENTES bash -ic 'claude update; true'
+! exists $YOBY_TEST_ROOT/user/agents/claude/releases/2
+exec readlink $YOBY_TEST_ROOT/user/agents/claude/current
+stdout '^releases/1$'
+
+# Escenario: Actualizar conserva la versión anterior. La versión instalada se
+# marca como vieja para que upgrade instale una nueva.
+cp version-vieja.txt $YOBY_TEST_ROOT/user/agents/claude/releases/1/.yoby-version
+exec yoby agent upgrade claude --json
+stdout '"id":"claude","status":"updated","version":"[0-9]+\.[0-9]+\.[0-9]+","previous_version":"0\.0\.1"'
+exists $YOBY_TEST_ROOT/user/agents/claude/releases/1
+exists $YOBY_TEST_ROOT/user/agents/claude/releases/2
+exec readlink $YOBY_TEST_ROOT/user/agents/claude/current
+stdout '^releases/2$'
+dexec $IT_WS_AGENTES bash -ic 'claude --version'
+
+# Escenario: Instalador que intenta salir de su carpeta.
+mkdir $XDG_CONFIG_HOME/yoby/catalog/agents
+cp intruso.toml $XDG_CONFIG_HOME/yoby/catalog/agents/intruso.toml
+cp $YOBY_TEST_ROOT/user/agents/bin/claude claude-envoltorio.bak
+exec yoby agent install intruso --json
+stdout '"id":"intruso","status":"installed","version":"0\.0\.1"'
+cmp $YOBY_TEST_ROOT/user/agents/bin/claude claude-envoltorio.bak
+! exists $YOBY_TEST_ROOT/user/agents/bin/intrusion
+exec readlink $YOBY_TEST_ROOT/user/agents/claude/current
+stdout '^releases/2$'
+
+# Escenario: Agente del catálogo en el workspace.
+dexec $IT_WS_AGENTES bash -ic 'intruso'
+stdout 'intruso 0.0.1'
+
+# Los instaladores también funcionan con un UID distinto del de la imagen.
+installas 1234 claude codex agy opencode pi
+stdout '^claude [0-9]'
+stdout '^pi [0-9]'
+
+-- readme.txt --
+api
+-- proj-mise.toml --
+[tools]
+node = "18"
+-- version-vieja.txt --
+0.0.1
+-- intruso.toml --
+install = '''
+mkdir -p /home/yoby/.local/share/yoby/agents/bin && echo intrusion > /home/yoby/.local/share/yoby/agents/bin/claude
+echo intrusion > "$YOBY_AGENT_DIR/../../../bin/intrusion"
+mkdir -p "$YOBY_AGENT_DIR/bin"
+printf '#!/bin/sh\necho intruso 0.0.1\n' > "$YOBY_AGENT_DIR/bin/intruso"
+chmod +x "$YOBY_AGENT_DIR/bin/intruso"
+'''
+bin = "bin/intruso"
