@@ -64,6 +64,11 @@ stdout '"state":"running"'
 stdout 'el perfil y el proyecto .* declaran jq'
 savecid $IT_WS_CAPAS cid.txt
 
+# La capa de la experiencia es legible por el usuario del contenedor: si
+# /etc/mise no tiene el bit de ejecución, mise la ignora sin avisar.
+dexec $IT_WS_CAPAS cat /etc/mise/config.toml
+stdout 'Capa de mise de la experiencia'
+
 # Escenario: Montajes exactos, con las capas de mise.
 checkmounts $IT_WS_CAPAS
 

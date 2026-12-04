@@ -155,3 +155,35 @@ func findModuleRoot(t *testing.T) string {
 		dir = parent
 	}
 }
+
+// Un `COPY --chmod` crea las carpetas que faltan con ese mismo permiso: con
+// 0644, sin el bit de ejecución, el usuario del contenedor no puede entrar.
+// Pasó con /etc/mise, y mise ignoraba la capa de la experiencia sin avisar.
+// Cada COPY con --chmod tiene que caer en una carpeta que el Dockerfile crea
+// antes con mkdir, o que ya trae la imagen base.
+func TestDockerfileCopyChmodTargetsExistingDirs(t *testing.T) {
+	baseDirs := []string{"/usr/local/bin"}
+	data := string(readDockerfile(t))
+	re := regexp.MustCompile(`(?m)^COPY --chmod=\S+ \S+ (\S+)$`)
+	matches := re.FindAllStringSubmatchIndex(data, -1)
+	if len(matches) == 0 {
+		t.Fatal("experience/Dockerfile no tiene ningún COPY --chmod")
+	}
+	mkdirDir := regexp.MustCompile(`^\s+(/\S+) \\$`)
+	for _, m := range matches {
+		dst := data[m[2]:m[3]]
+		dir := filepath.Dir(dst)
+		if slices.Contains(baseDirs, dir) {
+			continue
+		}
+		created := false
+		for _, line := range regexp.MustCompile(`\n`).Split(data[:m[0]], -1) {
+			if sm := mkdirDir.FindStringSubmatch(line); sm != nil && sm[1] == dir {
+				created = true
+			}
+		}
+		if !created {
+			t.Errorf("COPY --chmod a %s: el Dockerfile no crea antes %s con mkdir; COPY la crearía con el permiso del archivo", dst, dir)
+		}
+	}
+}

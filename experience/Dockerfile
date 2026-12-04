@@ -55,6 +55,7 @@ RUN set -eux; \
         /run/yoby/agent \
         /opt/yoby/bin \
         /etc/yoby/zellij \
+        /etc/mise \
         /home/yoby/.config/mise \
         /home/yoby/.local/share/mise \
         /home/yoby/.local/share/yoby/agents; \
