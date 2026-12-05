@@ -1,8 +1,8 @@
 # Handoff: experiencia-completa
 
 ## Estado
-- **Tarea:** 8.2 — «Revisión del código — Ronda 2» **aprobada** (0 P1, 0 P2, 0 P3). Falta 8.3 (verificación en vivo del usuario) y el bloque 9 (cierre). En `main`, sin commitear.
-- **Agente y fecha:** agy:revisor, 2026-12-04.
+- **Tarea:** 8.3 — verificación en vivo **cerrada** por el usuario. Falta el bloque 9 (cierre), **solo con autorización explícita del usuario**. El código y el pin de `experience-v1` ya están en `main` (commits del usuario `f45be5d` y `3b0a8a9`); sin commitear queda solo el seguimiento en `handoff.md` y `tasks.md`.
+- **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-04. (8.2 la aprobó agy:revisor, Ronda 2, 0 P1/P2/P3.)
 - **Verificación de Ronda 2 (2026-12-04):** `gofmt -l` vacío, `go vet ./...`, `CGO_ENABLED=0 go build ./...` y `go test -count=1 ./...` en verde; `mise exec -- openspec validate experiencia-completa --strict` válido. Sin integración (para no interferir con la verificación en vivo del usuario sobre `localhost/yoby/experience:dev`).
 - **Verificación de las correcciones por el implementador (2026-12-04):** integración solo de `experiencia.txtar` (`TMPDIR=/var/tmp YOBY_INTEGRATION=1 … -run 'TestIntegrationOpen/scripts/experiencia$'`) en verde; `agentes.txtar` no se volvió a correr (las correcciones no cambian a los incorporados).
 - **Verificación 8.1 (2026-12-04):** `gofmt`, `vet`, build y `go test` en verde; la integración completa con `TMPDIR=/var/tmp`, en verde salvo un fallo de red transitorio (`pi.dev`) que pasó al repetir `agentes`; `openspec validate --strict` válido.
@@ -13,22 +13,28 @@
 - **Revisor:** agy, asignado por el usuario el 2026-12-04. **Cada revisión, de la planificación o del código, va en una sesión nueva.**
 
 ## Próximo paso
-1. **Usuario (8.3), verificación en vivo** (no correr la integración mientras tanto, porque reconstruye `localhost/yoby/experience:dev`):
+1. ~~**Usuario (8.3), verificación en vivo**~~ **hecha** (detalle abajo):
    - con `experience = "local"` en `local.toml`: `experience/build.sh`, `yoby open <ws> --recreate` y las herramientas en la ventana de kitty;
    - `yoby agent install claude codex agy opencode pi`, e iniciar sesión en cada uno dentro del workspace (agy con la cuenta Gemini Pro, por navegador);
-   - la sesión sigue después de `--recreate`;
-   - Codex: confirmar si hace falta `sandbox_mode = "danger-full-access"` (ver Hallazgos);
-   - en GitHub: habilitar "Allow GitHub Actions to create and approve pull requests";
-   - después del push a `main`, pasar a público el paquete de GHCR y probar `experience = "main"`;
-   - crear la etiqueta `experience-v1`, comprobar las dos arquitecturas con `gh attestation verify` y revisar el PR que fija el digest.
-2. **Cierre (bloque 9), tras confirmación del usuario:** promover hallazgos durables, actualizar estados de ADRs (9.1), revisar `ARCHITECTURE.md` / `ROADMAP.md` y archivar el cambio.
+   - ~~la sesión sigue después de `--recreate`~~ hecho: el login de Codex sobrevive (usuario, 2026-12-04);
+   - ~~Codex: `sandbox_mode = "danger-full-access"`~~ hecho y funciona (ver Hallazgos);
+   - en GitHub: habilitar "Allow GitHub Actions to create and approve pull requests" (no se pudo comprobar por API sin autenticación; lo confirma el usuario);
+   - ~~push a `main` y paquete público~~ hecho: el usuario commiteó y empujó `f45be5d`; el run 47431875675 de `experience` quedó en verde (build amd64/arm64, merge, pin omitido) y `ghcr.io/yohanyflores/yoby-experience:main` se baja sin autenticación (índice con amd64 y arm64). Con `experience = "main"`, `yoby open mig --recreate` usa la imagen de GHCR y `lazygit` y `codex` funcionan (usuario, 2026-12-04);
+   - ~~etiqueta `experience-v1` y attestation~~ hecho (2026-12-04): el usuario empujó la etiqueta; el run 47457030136 quedó en verde (build amd64/arm64, merge, pin). El índice `experience-v1` (`sha256:14976d1a…0e75e`) tiene amd64 (`sha256:3a42634a…`) y arm64 (`sha256:e937d4ca…`) y se baja sin credenciales. `gh attestation verify oci://…:experience-v1 --repo yohanyflores/yoby` sale con 0: el sujeto es el digest del índice, firmado por `experience.yml@refs/tags/experience-v1` (hay que correrlo fuera del sandbox de Claude Code, que no deja escribir `~/.sigstore`);
+   - ~~PR #1~~ hecho: el workflow lo abrió (`experience/pin-experience-v1`, solo cambia `PublishedImage` al digest del índice, que coincide con el de GHCR) y el usuario lo fusionó (`3b0a8a9`). Con yoby reconstruido y sin `experience` en `local.toml`, `yoby open mig --recreate` usa `ghcr.io/yohanyflores/yoby-experience:experience-v1` (usuario, 2026-12-04). Inicio de sesión confirmado por el usuario en los cinco: Codex, Claude, agy, opencode y pi. **8.3 cerrada por el usuario (2026-12-04).**
+2. **Cierre (bloque 9), solo cuando el usuario lo autorice:** decidir con él los pendientes (aviso de locale de harlequin, plural de `profile.experience_tool`, mensaje de descarga, `TMPDIR` como trampa en §4, CLI de Rundeck para `experience-v2`); promover hallazgos durables (ajuste del sandbox de Codex, `libatomic1`, etc.); estados de ADRs (9.1); revisar `ARCHITECTURE.md` y `ROADMAP.md`, y archivar.
 
 ## Hallazgos
+- **Verificación en vivo (8.3, 2026-12-04, usuario):** `yoby open mig --recreate` con la imagen local: `lazygit`, `yazi` y `harlequin` funcionan. `jq --version` da 1.7.1 porque el proyecto `migracion` lo fija (capa del proyecto sobre la de la experiencia, como dice la spec). El perfil del usuario fijaba `jq = "1.6"` y `open` lo rechazó con `profile.experience_tool`, como se esperaba; el usuario lo quitó y regeneró el lock. → nada que promover.
+- **8.3, agentes (2026-12-04, usuario):** `yoby agent install claude codex agy opencode pi` instaló Node 26.14.0, claude 2.1.337, codex 0.174.0, agy 1.5.24, opencode 2.4.4 y pi 1.8.0, y los cinco responden `--version` dentro de `mig` sin recrear el contenedor. → nada que promover.
+- **Harlequin avisa del locale** (`System Locale Not Set`) porque la imagen usa `LANG=C.UTF-8`; funciona igual. Se podría apagar con un default de la experiencia (opción `locale` de su configuración, ver `harlequin/cli.py`). → pendiente: decidir con el usuario, fuera de este cambio.
+- **La descarga de la imagen no da señal** (usuario, 2026-12-04): con `experience-v1`, `yoby open mig --recreate` pasó cerca de un minuto en silencio. `ensureExperienceImage` (`internal/commands/image.go`) descarga con `docker pull --quiet` (`internal/sys/docker/exec.go`) antes del primer mensaje de progreso de `open` («Levantando contenedor…», `open.go`), y lo mismo ocurre en `agent` y `lock`. Arreglo posible: un mensaje «Descargando la imagen de la experiencia <ref>…» en `opts.Progress` antes del pull. → pendiente: decidir con el usuario si entra en este cambio.
+- **Mensaje de `profile.experience_tool` en plural** («declara jq … quítalas») aunque sea una sola herramienta. → pendiente (detalle menor).
 - **Herramientas de la experiencia (tarea 2.1, 2026-12-04):** las 43 de `experience/mise/config.toml` tienen URL y checksum para `linux-x64` y `linux-arm64` en `mise.lock`. Criterio de confianza: en las 42 alojadas en GitHub, el checksum del lock coincide con el `digest` de la API de releases (comprobado con `gh api` sobre cada `url_api`); glab (GitLab) coincide con el `checksums.txt` de su release v1.135.0. `neovim` va con alias a `aqua:neovim/neovim`, porque el registro lo resuelve primero con vfox. → pendiente (nada que promover).
 - **Imagen completa (tarea 2.4, 2026-12-04):** `experience/build.sh` tardó unos 2 min con la base ya descargada; la imagen ocupa 2,64 GB en disco y 660 MB comprimida (`docker image ls`). Lo más pesado son las herramientas de mise; medir de nuevo con `docker image ls localhost/yoby/experience:dev`.
 - **lazygit 0.67** ya no usa `git.paging.pager`: el visor va en la lista `git.diffRenderers` (`type: stdinFilter`, `command`). Con el esquema viejo, lazygit migra y reescribe el archivo, y el `merge = "missing"` no se estabilizaría.
 - **`mise lock` de un proyecto** con la imagen nueva no mete las herramientas de `/etc/mise/config.toml` en su lockfile (comprobado con `tokei`).
-- **Sandbox de Codex en el contenedor (5.7, 2026-12-04):** `codex sandbox linux -- echo` falla con `bwrap: No permissions to create a new namespace`: el seccomp por defecto de Docker no permite user namespaces sin privilegios. El contenedor ya aísla; el ajuste va en el perfil (`sandbox_mode = "danger-full-access"` en la configuración de Codex). Confirmarlo en la verificación en vivo (8.3). → pendiente (documentar al archivar).
+- **Sandbox de Codex en el contenedor (5.7, 2026-12-04):** `codex sandbox linux -- echo` falla con `bwrap: No permissions to create a new namespace`: el seccomp por defecto de Docker no permite user namespaces sin privilegios. El contenedor ya aísla; el ajuste va en el perfil (`sandbox_mode = "danger-full-access"` en la configuración de Codex). **Confirmado por el usuario en vivo (8.3, 2026-12-04)** con el mismo error; el ajuste va en `/persistent/identities/<perfil>/codex/config.toml` (línea al principio del archivo), como prevé `design.md`. **El ajuste funciona:** con esa línea, `/status` de Codex muestra `Permissions: Custom (danger-full-access, Ask for approval)` (usuario, perfil `prueba`). → pendiente (documentar al archivar).
 - **La integración de agentes ocupa unos 4 GB en `TMPDIR`** (cinco agentes, Node, el Node 18 del proyecto, una actualización y la instalación con UID 1234). Con `/tmp` en tmpfs de 7,7 GB se llenó (`No space left on device`); se corre con `TMPDIR=/var/tmp`, que es una ruta corta en disco (los sockets necesitan ≤ 108 bytes). → pendiente (¿trampa de entorno para AGENTS.md §4?).
 - **Node 26 necesita `libatomic1`** (5.7, 2026-12-04): `mise install node@lts` instaló 26.14.0 y su `node` no arrancó (`libatomic.so.1: cannot open shared object file`). Se agregó `libatomic1` a los paquetes de apt de la imagen y a `design.md`. Afecta también al Node que fije un proyecto. → test `agentes.txtar` (pendiente de promover).
 - **`useradd -m` deja el home en 0700** (verificado por agy en la planificación) → promovido a AGENTS.md §4 (tarea 7.2).
@@ -109,7 +115,7 @@ Todas las tomó el usuario en la conversación del 2026-12-03, salvo que diga ot
 - **Verificar la attestation desde yoby:** queda fuera de H3b.
 
 ## Preguntas para el usuario
-- (ninguna)
+- **CLI de Rundeck (`rd`) en la experiencia** (pedido del usuario, 2026-12-04, con `experience-v1` ya en publicación): no está en el registro de mise y necesita Java, que la imagen no trae. Recomendación del implementador: un cambio aparte después de archivar, que salga en `experience-v2`. → pendiente de la decisión del usuario.
 
 ## Revisiones de la planificación
 - **Ronda 1** (agy, 2026-12-04, en una sesión nueva): cambios requeridos (6 P1, 5 P2, 4 P3), verificados en contenedores efímeros.

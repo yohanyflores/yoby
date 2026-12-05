@@ -161,7 +161,7 @@
 
 - [x] 8.1 Correr `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (vacío), `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...`, `YOBY_INTEGRATION=1 go test -count=1 ./...` y `mise exec -- openspec validate experiencia-completa --strict`; anotar los resultados en `handoff.md`.
 - [x] 8.2 Revisión independiente del código, en una sesión nueva, por el revisor asignado.
-- [ ] 8.3 Verificación en vivo, **a cargo del usuario**:
+- [x] 8.3 Verificación en vivo, **a cargo del usuario** (hecha el 2026-12-04, con inicio de sesión en los cinco agentes; ver `handoff.md`):
   - con el canal `local`: `yoby open <ws> --recreate` y las herramientas en la ventana de kitty;
   - `yoby agent install claude codex agy opencode pi` e inicio de sesión en cada uno dentro del workspace (agy con la cuenta Gemini Pro, por navegador);
   - la sesión sigue después de `--recreate`;
