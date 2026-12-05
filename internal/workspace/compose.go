@@ -22,9 +22,11 @@ const (
 	// LabelComposeProject es la etiqueta que pone compose con el nombre del
 	// proyecto. El contenedor de un workspace es el de su proyecto (ADR-0013).
 	LabelComposeProject = "com.docker.compose.project"
+	LabelComposeService = "com.docker.compose.service"
 
 	// ComposeService es el servicio de la experiencia en el proyecto de compose.
-	ComposeService = "workspace"
+	ComposeService           = "workspace"
+	ContainerRepositoriesDir = "/workspace/repositories"
 
 	// HealthHealthy es el estado del healthcheck de un contenedor listo.
 	HealthHealthy = "healthy"
@@ -55,9 +57,9 @@ func ComposeEnvPath(workspaceDir string) string {
 // principal o, sin repositorios, `/workspace/repositories`.
 func ContainerWorkDir(project catalog.Project) string {
 	if repos := project.Repositories(); len(repos) > 0 {
-		return "/workspace/repositories/" + repos[0].Name()
+		return ContainerRepositoriesDir + "/" + repos[0].Name()
 	}
-	return "/workspace/repositories"
+	return ContainerRepositoriesDir
 }
 
 // ComposeConfigInput agrupa los datos puros para generar `.yoby/compose.json`.
@@ -77,7 +79,7 @@ type composeFile struct {
 }
 
 type composeService struct {
-	Image       string             `json:"image"`
+	Image       string             `json:"image,omitempty"`
 	PullPolicy  string             `json:"pull_policy"`
 	Init        bool               `json:"init"`
 	Hostname    string             `json:"hostname"`
@@ -115,9 +117,14 @@ func composeLiteral(s string) string {
 }
 
 // RenderComposeJSON genera el contenido de `.yoby/compose.json` y el SHA-256 de
-// la configuración, calculado sin la etiqueta `yoby.config` (ADR-0013). Cada
+// la configuración, calculado sin la referencia de imagen ni `yoby.config`. Cada
 // valor de texto va escapado para que compose lo use literal.
 func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string, err error) {
+	content, configHash, _, err = renderComposeJSON(in, "")
+	return content, configHash, err
+}
+
+func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, configHash, legacyHash string, err error) {
 	imageRef := in.ImageRef
 	if imageRef == "" {
 		imageRef = experience.LocalImageRef
@@ -158,7 +165,7 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 			agent.IdentityEnv: composeLiteral(profile),
 		},
 		Volumes: []composeVolume{
-			bind(filepath.Join(in.WorkspaceDir, "repositories"), "/workspace/repositories"),
+			bind(filepath.Join(in.WorkspaceDir, "repositories"), ContainerRepositoriesDir),
 			bind(filepath.Join(in.WorkspaceDir, "inbox"), "/workspace/inbox"),
 			bind(filepath.Join(in.WorkspaceDir, "sandbox"), "/workspace/sandbox"),
 			bind(filepath.Join(in.WorkspaceDir, "state"), "/persistent/state"),
@@ -184,19 +191,35 @@ func RenderComposeJSON(in ComposeConfigInput) (content string, configHash string
 		},
 	}
 
-	base, err := json.Marshal(composeFile{Services: map[string]composeService{ComposeService: svc}})
+	hashConfig := svc
+	hashConfig.Image = ""
+	configHash, err = composeConfigHash(hashConfig)
 	if err != nil {
-		return "", "", fmt.Errorf("serializar configuración de compose: %w", err)
+		return "", "", "", err
 	}
-	sum := sha256.Sum256(base)
-	configHash = hex.EncodeToString(sum[:])
+	if legacyImageRef != "" {
+		hashConfig.Image = composeLiteral(legacyImageRef)
+		legacyHash, err = composeConfigHash(hashConfig)
+		if err != nil {
+			return "", "", "", err
+		}
+	}
 
 	svc.Labels[LabelConfig] = configHash
 	pretty, err := json.MarshalIndent(composeFile{Services: map[string]composeService{ComposeService: svc}}, "", "  ")
 	if err != nil {
-		return "", "", fmt.Errorf("serializar compose.json: %w", err)
+		return "", "", "", fmt.Errorf("serializar compose.json: %w", err)
 	}
-	return string(pretty) + "\n", configHash, nil
+	return string(pretty) + "\n", configHash, legacyHash, nil
+}
+
+func composeConfigHash(service composeService) (string, error) {
+	base, err := json.Marshal(composeFile{Services: map[string]composeService{ComposeService: service}})
+	if err != nil {
+		return "", fmt.Errorf("serializar configuración de compose: %w", err)
+	}
+	sum := sha256.Sum256(base)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Container es lo que el núcleo necesita saber de un contenedor encontrado
@@ -231,37 +254,41 @@ func ReadyContainer(containers []Container, project string) (Container, bool) {
 
 // IsStale indica si el contenedor se creó con otra imagen de experiencia o con
 // una configuración distinta de la recién generada (ADR-0013).
-func IsStale(c Container, imageID, configHash string) bool {
-	return c.ImageID != imageID || c.Labels[LabelConfig] != configHash
+func IsStale(c Container, imageID, configHash, legacyHash string) bool {
+	observed := c.Labels[LabelConfig]
+	return c.ImageID != imageID || (observed != configHash && (legacyHash == "" || observed != legacyHash))
 }
 
 // OpenPlanInput agrupa las entradas resueltas y observadas para armar el plan
 // del target de `yoby open`.
 type OpenPlanInput struct {
-	Workspace    catalog.Workspace
-	Project      catalog.Project
-	Target       target.Resolved
-	Observation  OpenObservation
-	OwnerUID     int
-	OwnerGID     int
-	ImageRef     string
-	AgentAlive   bool
-	IdentityKeys []string
-	SSHConfigDir string
-	HomeDir      string
-	Recreate     bool
+	Workspace      catalog.Workspace
+	Project        catalog.Project
+	Target         target.Resolved
+	Observation    OpenObservation
+	OwnerUID       int
+	OwnerGID       int
+	ImageRef       string
+	LegacyImageRef string
+	AgentAlive     bool
+	IdentityKeys   []string
+	SSHConfigDir   string
+	HomeDir        string
+	Recreate       bool
 }
 
 // OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
 type OpenPlanResult struct {
-	Plan         plan.Plan
-	WorkspaceDir string
-	ComposePath  string
-	EnvPath      string
-	ConfigHash   string
-	ProjectName  string
-	IDLabels     map[string]string
-	ClonedRepos  []PlannedRepo
+	Plan             plan.Plan
+	StructureSteps   int
+	WorkspaceDir     string
+	ComposePath      string
+	EnvPath          string
+	ConfigHash       string
+	LegacyConfigHash string
+	ProjectName      string
+	IDLabels         map[string]string
+	ClonedRepos      []PlannedRepo
 }
 
 // PlanOpen arma el plan puro del target para `yoby open`:
@@ -288,7 +315,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		return OpenPlanResult{}, err
 	}
 
-	cfgContent, cfgHash, err := RenderComposeJSON(ComposeConfigInput{
+	cfgContent, cfgHash, legacyHash, err := renderComposeJSON(ComposeConfigInput{
 		WorkspaceID:  wsID,
 		Project:      in.Project,
 		RootDir:      rootDir,
@@ -297,13 +324,14 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		ImageRef:     in.ImageRef,
 		OwnerUID:     in.OwnerUID,
 		OwnerGID:     in.OwnerGID,
-	})
+	}, in.LegacyImageRef)
 	if err != nil {
 		return OpenPlanResult{}, err
 	}
 
 	var p plan.Plan
 	addWorkspaceStructure(&p, rootDir, agentDir, wsDir)
+	structureSteps := len(p.Steps)
 	cloned, err := addMissingClones(&p, cloneInput{
 		Workspace:    in.Workspace,
 		Project:      in.Project,
@@ -338,14 +366,16 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	})
 
 	return OpenPlanResult{
-		Plan:         p,
-		WorkspaceDir: wsDir,
-		ComposePath:  composePath,
-		EnvPath:      envPath,
-		ConfigHash:   cfgHash,
-		ProjectName:  project,
-		IDLabels:     ContainerIDLabels(wsID, in.Project.ID(), in.OwnerUID),
-		ClonedRepos:  cloned,
+		Plan:             p,
+		StructureSteps:   structureSteps,
+		WorkspaceDir:     wsDir,
+		ComposePath:      composePath,
+		EnvPath:          envPath,
+		ConfigHash:       cfgHash,
+		LegacyConfigHash: legacyHash,
+		ProjectName:      project,
+		IDLabels:         ContainerIDLabels(wsID, in.Project.ID(), in.OwnerUID),
+		ClonedRepos:      cloned,
 	}, nil
 }
 

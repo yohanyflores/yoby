@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,11 +27,13 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 )
 
 const integrationExperienceRef = "localhost/yoby/experience:dev"
+const integrationExperienceLock = "/tmp/yoby-integration-dev.lock"
 
 // integrationMinTempBytes es el espacio libre que pide la suite en TMPDIR: los
 // cinco agentes, su Node, el Node 18 de un proyecto, una actualización y la
@@ -87,8 +91,10 @@ func TestIntegrationOpen(t *testing.T) {
 	wsCapas := runPrefix + "-capas"
 	wsCapas2 := runPrefix + "-capas2"
 	wsExp := runPrefix + "-exp"
+	wsUpgrade := runPrefix + "-upgrade"
+	wsStay := runPrefix + "-stay"
 	wsAgentes := runPrefix + "-agentes"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsAgentes}
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -96,13 +102,26 @@ func TestIntegrationOpen(t *testing.T) {
 
 	modRoot := findModuleRoot(t)
 	buildScript := filepath.Join(modRoot, "experience", "build.sh")
+	preserveIntegrationExperience(t, runPrefix)
+	t.Cleanup(func() {
+		out, err := exec.Command("docker", "image", "ls", "--no-trunc", "--format", "{{.ID}}",
+			"--filter", "label=yoby.test.rebuilt="+runPrefix).CombinedOutput()
+		if err != nil {
+			t.Errorf("buscar las variantes de experiencia de la prueba: %v\n%s", err, out)
+			return
+		}
+		for _, id := range strings.Fields(string(out)) {
+			if out, err := exec.Command("docker", "image", "rm", "--no-prune", id).CombinedOutput(); err != nil {
+				t.Errorf("quitar la variante de experiencia %s: %v\n%s", id, err, out)
+			}
+		}
+	})
 
 	// Construir la imagen de experiencia una vez al inicio.
 	if out, err := exec.Command(buildScript).CombinedOutput(); err != nil {
 		t.Fatalf("experience/build.sh falló: %v\n%s", err, out)
 	}
-	// Reconstruir sin cambios conserva el ID de la imagen: si cambiara, cada
-	// build.sh marcaría como desactualizados todos los contenedores.
+	// Reconstruir sin cambios conserva el ID de la imagen.
 	firstID := imageID(t, integrationExperienceRef)
 	if out, err := exec.Command(buildScript).CombinedOutput(); err != nil {
 		t.Fatalf("experience/build.sh falló al reconstruir: %v\n%s", err, out)
@@ -170,6 +189,8 @@ func TestIntegrationOpen(t *testing.T) {
 				// Limpiar al terminar los workspaces de este script.
 				var trackedWS []string
 				env.Values["trackedWS"] = &trackedWS
+				var variantBase string
+				env.Values["variantBase"] = &variantBase
 				env.Defer(func() {
 					for _, ws := range trackedWS {
 						cleanupWorkspace(ws)
@@ -201,6 +222,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"YOBY_TEST_ROOT="+shortRoot,
 					"YOBY_MOD_ROOT="+modRoot,
 					"YOBY_BUILD_SCRIPT="+buildScript,
+					"IT_RUN_PREFIX="+runPrefix,
 					"YOBY_HOST_UID="+strconv.Itoa(os.Getuid()),
 					"IT_PROJ="+projName,
 					"IT_WS_OPEN="+wsOpen,
@@ -210,6 +232,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_CAPAS="+wsCapas,
 					"IT_WS_CAPAS2="+wsCapas2,
 					"IT_WS_EXP="+wsExp,
+					"IT_WS_UPGRADE="+wsUpgrade,
+					"IT_WS_STAY="+wsStay,
 					"IT_WS_AGENTES="+wsAgentes,
 				)
 				env.Vars = filtered
@@ -222,6 +246,9 @@ func TestIntegrationOpen(t *testing.T) {
 				"hideexperience":      cmdHideExperience,
 				"restoreexperience":   cmdRestoreExperience,
 				"rebuildchangedimage": cmdRebuildChangedImage,
+				"experiencevariant":   cmdExperienceVariant,
+				"legacyworkspace":     cmdLegacyWorkspace,
+				"checkworkspaceimage": cmdCheckWorkspaceImage,
 				"checkmounts":         cmdCheckMounts,
 				"checkrestart":        cmdCheckRestart,
 				"checkhistsize":       cmdCheckHistSize,
@@ -250,6 +277,65 @@ func TestIntegrationOpen(t *testing.T) {
 	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar
 	// nada del test en Docker.
 	assertNoLeftovers(t, allTestWS)
+}
+
+// preserveIntegrationExperience guarda :dev antes de que la suite la mueva.
+// Las limpiezas de testing corren en orden inverso: restaura antes de soltar el
+// candado, también si un subtest o la primera construcción fallan.
+func preserveIntegrationExperience(t *testing.T, runPrefix string) {
+	t.Helper()
+	fd, err := syscall.Open(integrationExperienceLock, syscall.O_CREAT|syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		t.Fatalf("abrir el candado de integración: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("tomar el candado de integración: %v", err)
+	}
+
+	ctx := context.Background()
+	original, err := local.DockerInspectImageID(ctx, integrationExperienceRef)
+	if errors.Is(err, local.ErrDockerImageMissing) {
+		t.Cleanup(func() {
+			_, err := local.DockerInspectImageID(ctx, integrationExperienceRef)
+			switch {
+			case errors.Is(err, local.ErrDockerImageMissing):
+			case err != nil:
+				t.Errorf("comprobar la etiqueta :dev tras la suite: %v", err)
+			default:
+				if out, err := exec.Command("docker", "image", "rm", "--no-prune", integrationExperienceRef).CombinedOutput(); err != nil {
+					t.Errorf("quitar la etiqueta :dev creada por la suite: %v\n%s", err, out)
+				}
+			}
+		})
+		return
+	}
+	if err != nil {
+		t.Fatalf("guardar el ID original de :dev: %v", err)
+	}
+	backup := "localhost/yoby/experience:" + runPrefix + "-original"
+	if out, err := exec.Command("docker", "tag", original, backup).CombinedOutput(); err != nil {
+		t.Fatalf("guardar la imagen original con %s: %v\n%s", backup, err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("docker", "tag", backup, integrationExperienceRef).CombinedOutput(); err != nil {
+			t.Errorf("restaurar :dev desde %s: %v\n%s", backup, err, out)
+			return
+		}
+		if restored, err := local.DockerInspectImageID(ctx, integrationExperienceRef); err != nil || restored != original {
+			t.Errorf("la etiqueta :dev quedó en %q, se esperaba %q: %v", restored, original, err)
+			return
+		}
+		if out, err := exec.Command("docker", "image", "rm", "--no-prune", backup).CombinedOutput(); err != nil {
+			t.Errorf("quitar la etiqueta temporal %s: %v\n%s", backup, err, out)
+		}
+	})
 }
 
 // composeProject es el nombre del proyecto de compose de un workspace del test
@@ -365,7 +451,7 @@ func cmdHideExperience(ts *testscript.TestScript, neg bool, args []string) {
 	if neg {
 		ts.Fatalf("hideexperience no admite negación")
 	}
-	const backupTag = "localhost/yoby/experience:test-backup"
+	backupTag := "localhost/yoby/experience:" + ts.Getenv("IT_RUN_PREFIX") + "-hidden"
 	if out, err := exec.Command("docker", "tag", integrationExperienceRef, backupTag).CombinedOutput(); err != nil {
 		ts.Fatalf("docker tag backup: %v\n%s", err, out)
 	}
@@ -413,12 +499,131 @@ func cmdRebuildChangedImage(ts *testscript.TestScript, neg bool, args []string) 
 	if err != nil {
 		ts.Fatalf("leer Dockerfile: %v", err)
 	}
-	changedDF := string(dfBytes) + "\nLABEL yoby.test.rebuilt=\"1\"\n"
+	changedDF := string(dfBytes) + "\nLABEL yoby.test.rebuilt=" + strconv.Quote(ts.Getenv("IT_RUN_PREFIX")) + "\n"
 	if err := os.WriteFile(dfPath, []byte(changedDF), 0o644); err != nil {
 		ts.Fatalf("escribir Dockerfile modificado: %v", err)
 	}
-	if out, err := exec.Command("docker", "build", "-t", integrationExperienceRef, ctxCopy).CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", "build", "--provenance=false", "-t", integrationExperienceRef, ctxCopy).CombinedOutput(); err != nil {
 		ts.Fatalf("docker build imagen modificada falló: %v\n%s", err, out)
+	}
+}
+
+// cmdLegacyWorkspace recrea un workspace de la prueba con la referencia y el
+// hash que escribía yoby antes del registro de experiencias.
+func cmdLegacyWorkspace(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: legacyworkspace <ws>")
+	}
+	ws := args[0]
+	dir := filepath.Join(ts.Getenv("YOBY_TEST_ROOT"), "workspaces", ws, ".yoby")
+	path := filepath.Join(dir, "compose.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		ts.Fatalf("leer compose.json: %v", err)
+	}
+	imageField := regexp.MustCompile(`"image": "[^"]+"`)
+	hashField := regexp.MustCompile(`"yoby.config": "[0-9a-f]{64}"`)
+	if len(imageField.FindAll(data, -1)) != 1 || len(hashField.FindAll(data, -1)) != 1 {
+		ts.Fatalf("no se encontró una sola referencia de imagen y un solo hash en %s", path)
+	}
+	data = imageField.ReplaceAll(data, []byte(`"image": "`+integrationExperienceRef+`"`))
+	unlabeled := bytes.Replace(data, append(bytes.Clone(hashField.Find(data)), ','), nil, 1)
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, unlabeled); err != nil {
+		ts.Fatalf("serializar la configuración anterior: %v", err)
+	}
+	legacy := sha256.Sum256(compact.Bytes())
+	data = hashField.ReplaceAll(data, []byte(fmt.Sprintf(`"yoby.config": "%x"`, legacy)))
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		ts.Fatalf("escribir la configuración anterior: %v", err)
+	}
+	project := "yoby-" + strconv.Itoa(os.Getuid()) + "-" + ws
+	if out, err := exec.Command("docker", "compose", "-p", project, "-f", path,
+		"--env-file", filepath.Join(dir, "compose.env"), "--project-directory", dir,
+		"up", "-d", "--wait", "--force-recreate").CombinedOutput(); err != nil {
+		ts.Fatalf("recrear el contenedor anterior al registro: %v\n%s", err, out)
+	}
+	if err := os.Remove(filepath.Join(dir, "experience.json")); err != nil {
+		ts.Fatalf("quitar el registro del workspace de la prueba: %v", err)
+	}
+}
+
+func cmdCheckWorkspaceImage(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) != 2 {
+		ts.Fatalf("uso: checkworkspaceimage <ws> <ref>")
+	}
+	cid := findSingleWSContainer(ts, args[0])
+	target, err := local.DockerInspectImageID(context.Background(), args[1])
+	if err != nil {
+		ts.Fatalf("buscar la imagen %s: %v", args[1], err)
+	}
+	out, err := exec.Command("docker", "inspect", "--format", "{{.Image}}", cid).Output()
+	if err != nil {
+		ts.Fatalf("buscar la imagen del contenedor %s: %v", cid, err)
+	}
+	actual := strings.TrimSpace(string(out))
+	if (actual == target) == neg {
+		ts.Fatalf("el contenedor %s usa %q; referencia %s = %q, negación = %t", cid, actual, args[1], target, neg)
+	}
+}
+
+// cmdExperienceVariant deriva una imagen con una herramienta propia por prueba
+// y le mueve la etiqueta :dev. Guarda el ID para seguir la imagen sin etiqueta.
+func cmdExperienceVariant(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("uso: experiencevariant <herramienta> <archivo-id>")
+	}
+	tool, err := catalog.ParseID(args[0])
+	if err != nil {
+		ts.Fatalf("nombre de herramienta de prueba: %v", err)
+	}
+	prefix := ts.Getenv("IT_RUN_PREFIX")
+	base := ts.Value("variantBase").(*string)
+	if *base == "" {
+		tag := "localhost/yoby/experience:" + prefix + "-variant-base"
+		if out, err := exec.Command("docker", "tag", integrationExperienceRef, tag).CombinedOutput(); err != nil {
+			ts.Fatalf("guardar la base de las variantes: %v\n%s", err, out)
+		}
+		*base = tag
+		ts.Defer(func() {
+			if out, err := exec.Command("docker", "tag", tag, integrationExperienceRef).CombinedOutput(); err != nil {
+				ts.Fatalf("restaurar la base de las variantes: %v\n%s", err, out)
+			}
+			if out, err := exec.Command("docker", "image", "rm", "--no-prune", tag).CombinedOutput(); err != nil {
+				ts.Fatalf("quitar la etiqueta de la base: %v\n%s", err, out)
+			}
+		})
+	}
+	info, err := local.DockerInspectImage(context.Background(), *base)
+	if err != nil {
+		ts.Fatalf("leer las herramientas de la base: %v", err)
+	}
+	tools := strings.Join(append(experience.Tools(info.Labels), tool.String()), ",")
+	out, err := exec.Command("docker", "create", "--pull", "never", "--", *base).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("crear el contenedor para la variante: %v\n%s", err, out)
+	}
+	container := strings.TrimSpace(string(out))
+	defer func() {
+		if out, err := exec.Command("docker", "rm", "--force", "--volumes", container).CombinedOutput(); err != nil {
+			ts.Fatalf("quitar el contenedor para la variante: %v\n%s", err, out)
+		}
+	}()
+	file := ts.MkAbs(tool.String())
+	script := "#!/bin/sh\necho " + tool.String() + "\n"
+	if err := os.WriteFile(file, []byte(script), 0o755); err != nil {
+		ts.Fatalf("guardar la herramienta de prueba: %v", err)
+	}
+	if out, err := exec.Command("docker", "cp", file, container+":/usr/local/bin/"+tool.String()).CombinedOutput(); err != nil {
+		ts.Fatalf("copiar la herramienta de prueba: %v\n%s", err, out)
+	}
+	out, err = exec.Command("docker", "commit", "--change", "LABEL "+experience.ToolsLabel+"="+tools,
+		"--change", "LABEL yoby.test.rebuilt="+prefix, container, integrationExperienceRef).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("crear la variante %s: %v\n%s", tool, err, out)
+	}
+	if err := os.WriteFile(ts.MkAbs(args[1]), []byte(strings.TrimSpace(string(out))+"\n"), 0o600); err != nil {
+		ts.Fatalf("guardar el ID de la variante: %v", err)
 	}
 }
 
@@ -621,21 +826,23 @@ func cmdLiveHistoryRecreate(ts *testscript.TestScript, neg bool, args []string) 
 	if err := bashCmd.Start(); err != nil {
 		ts.Fatalf("iniciar bash -i: %v", err)
 	}
-	defer func() {
+	stopBash := sync.OnceFunc(func() {
 		_ = stdin.Close()
 		if bashCmd.Process != nil {
 			_ = bashCmd.Process.Kill()
 		}
 		_ = bashCmd.Wait()
-	}()
+	})
+	defer stopBash()
 
 	// Enviar el comando marca a la shell viva sin cerrarla (queda esperando más entrada).
 	if _, err := io.WriteString(stdin, "echo "+marker+"\n"); err != nil {
 		ts.Fatalf("escribir comando en bash -i: %v", err)
 	}
-	// Esperar a que PROMPT_COMMAND='history -a' haya volcado el comando en state/bash_history.
+	// Bajo carga, el arranque interactivo de bash puede tardar varios segundos.
+	// Esperar a que PROMPT_COMMAND haya volcado el comando, con la shell viva.
 	histPath := filepath.Join(ts.Getenv("YOBY_TEST_ROOT"), "workspaces", ws, "state", "bash_history")
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	flushed := false
 	for time.Now().Before(deadline) {
 		if data, readErr := os.ReadFile(histPath); readErr == nil && strings.Contains(string(data), marker) {
@@ -645,6 +852,7 @@ func cmdLiveHistoryRecreate(ts *testscript.TestScript, neg bool, args []string) 
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !flushed {
+		stopBash()
 		ts.Fatalf("el comando %q no llegó a %s antes de recrear (salida bash: %s)", marker, histPath, outBuf.String())
 	}
 

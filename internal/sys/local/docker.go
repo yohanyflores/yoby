@@ -12,13 +12,16 @@ import (
 // Re-exportaciones de Docker para que internal/commands observe
 // y traduzca errores sin importar directamente los adaptadores hoja.
 var (
-	ErrDockerUnavailable        = docker.ErrUnavailable
-	ErrDockerImageMissing       = docker.ErrImageMissing
-	ErrDockerComposeUnavailable = docker.ErrComposeUnavailable
-	ErrDockerPullFailed         = docker.ErrPullFailed
+	ErrDockerUnavailable               = docker.ErrUnavailable
+	ErrDockerImageMissing              = docker.ErrImageMissing
+	ErrDockerComposeUnavailable        = docker.ErrComposeUnavailable
+	ErrDockerPullFailed                = docker.ErrPullFailed
+	ErrDockerTemporaryContainerCleanup = docker.ErrTemporaryContainerCleanup
 )
 
 type ContainerInfo = docker.ContainerInfo
+type ContainerMount = docker.ContainerMount
+type ImageInfo = docker.ImageInfo
 type AttachError = docker.AttachError
 
 // CommandError es el error de un comando no interactivo de Docker (ExecStep o
@@ -47,6 +50,16 @@ func DockerCheckCompose(ctx context.Context) error {
 // DockerImageLabels devuelve las etiquetas de una imagen local o ErrDockerImageMissing.
 func DockerImageLabels(ctx context.Context, imageRef string) (map[string]string, error) {
 	return docker.ImageLabels(ctx, imageRef)
+}
+
+// DockerInspectImage observa las etiquetas y los RepoDigests de una imagen.
+func DockerInspectImage(ctx context.Context, image string) (ImageInfo, error) {
+	return docker.InspectImage(ctx, image)
+}
+
+// DockerReadImageFile lee un archivo de una imagen sin arrancar un contenedor.
+func DockerReadImageFile(ctx context.Context, image, file string) ([]byte, error) {
+	return docker.ReadImageFile(ctx, image, file)
 }
 
 // DockerFindContainersByLabels lista e inspecciona los contenedores que coinciden con labels.
@@ -109,6 +122,14 @@ func runMiseLockStep(ctx context.Context, s plan.MiseLockStep) error {
 // runImagePullStep descarga la imagen de experiencia con `docker pull` (ADR-0016).
 func runImagePullStep(ctx context.Context, s plan.ImagePullStep) error {
 	return docker.Pull(ctx, s.Image)
+}
+
+func runContainerRemoveStep(ctx context.Context, s plan.ContainerRemoveStep) error {
+	return docker.RemoveContainer(ctx, s.Container)
+}
+
+func runImageRemoveStep(ctx context.Context, s plan.ImageRemoveStep) error {
+	return docker.RemoveImage(ctx, s.Image)
 }
 
 // agentMounts arma los montajes de un contenedor efímero de agentes: la

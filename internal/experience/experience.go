@@ -9,7 +9,7 @@ const LocalImageRef = "localhost/yoby/experience:dev"
 
 // MainImageRef es la imagen del canal main: la última que publicó el workflow
 // de la experiencia con un cambio integrado en main (ADR-0016).
-const MainImageRef = "ghcr.io/yohanyflores/yoby-experience:main"
+const MainImageRef = publishedRepository + ":main"
 
 // ContractLabel es la etiqueta con la que la imagen de experiencia declara la
 // versión del contrato que cumple con yoby (ADR-0013).

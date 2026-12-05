@@ -64,7 +64,7 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
 | `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes; resuelve, descarga y comprueba la imagen de experiencia | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
 | `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil, sus dotfiles y los agentes propios), refs de `local.toml` y planes del catálogo, incluidos los del lockfile | `internal/config`, `internal/plan` |
-| `internal/experience` | Slice | Núcleo puro: canal → imagen y política de descarga, imagen publicada fijada por digest, versión del contrato, herramientas y dotfiles que declara y entorno de mise que fija | — |
+| `internal/experience` | Slice | Núcleo puro de canales, identidades de imagen, registro y transiciones de cada workspace, diferencias, retención y contrato de la imagen | — |
 | `internal/agent` | Slice | Borde de solo lectura (versiones instaladas) y núcleo puro de los agentes: definiciones incorporadas y del catálogo, planes de instalación, activación y Node, y el envoltorio | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/target` | Slice | Núcleo puro: resuelve targets y sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
@@ -84,11 +84,11 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 - **Transporte según target:** el local se opera directo y los remotos por SSH; la capacidad es la misma ([ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md)).
 - **Clonado:** en el target, fuera del contenedor, con el agente del perfil del workspace ([ADR-0008](adr/0008-clonado-de-repositorios.md)).
 - **Aislamiento SSH por perfil:** toda conexión en nombre de un perfil usa un config temporal con `ssh -F` (`IdentityFile none`, `IdentityAgent` del perfil y `UserKnownHostsFile` absoluto), ignorando `~/.ssh/config` y las llaves por defecto ([ADR-0011](adr/0011-configuracion-ssh-generada-por-perfil.md)).
-- **Fuente de verdad:** el catálogo guarda lo deseado; lo observado se consulta en los targets y nunca se guarda.
+- **Fuente de verdad:** el catálogo guarda lo deseado. El estado de Docker se consulta en el target. yoby mantiene la elección de experiencia del workspace en su registro del target.
 - **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Ejecución:** compose corre donde está Docker, con un proyecto por workspace, y yoby nunca lee la configuración de compose, de devcontainer ni de mise de los repositorios. Los procesos del usuario solo corren en un contenedor listo, con `docker exec --user yoby`, y nunca se construye una imagen por workspace ([ADR-0013](adr/0013-motor-con-docker-compose.md)).
 - **Agentes de código:** se instalan solo con su instalador oficial, en un contenedor efímero con el UID del usuario y escritura únicamente en la carpeta de la versión nueva; en el workspace, `user/agents/` va en solo lectura y su versión solo cambia con `yoby agent upgrade`, que conserva la anterior inmediata ([ADR-0015](adr/0015-agentes-de-codigo-en-el-target.md)).
-- **Imagen de experiencia:** yoby usa la que trae fijada por digest, salvo que `local.toml` elija el canal `main` o `local`; la descarga yoby antes de compose, que nunca descarga ([ADR-0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md)).
+- **Imagen de experiencia:** el canal resuelve la imagen actual de yoby. Cada workspace conserva su imagen actual y anterior en `.yoby/experience.json` y `open` usa su imagen registrada. yoby se encarga de las descargas por digest antes de Compose. [ADR-0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) · [ADR-0018](adr/0018-experiencia-de-cada-workspace.md).
 - **Capas de mise:** dentro del contenedor, mise ignora la configuración y las tareas de los repositorios y de las lanes, y nunca instala por su cuenta; las capas del perfil, del proyecto y del workspace se montan en solo lectura. Las versiones solo cambian con `yoby project lock` o `yoby profile lock` ([ADR-0014](adr/0014-aplicacion-de-las-capas-de-mise.md)).
 - **Contenedor desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
 - **Secretos:** nunca en el catálogo ni en la imagen; cada workspace accede solo a las identidades que su proyecto permite; nunca se montan el home del host, `~/.ssh` ni el socket de Docker.
@@ -108,10 +108,11 @@ sequenceDiagram
     participant W as Workspace
     U->>L: yoby open sgaweb-issue-142
     L->>L: lee catálogo y local.toml
-    L->>T: comprueba Docker y compose; resuelve la imagen del canal y la descarga si hace falta
-    L->>T: comprueba el contrato de la imagen
+    L->>T: toma el candado del proyecto Compose y observa el registro y el contenedor propio
+    L->>T: resuelve y valida la experiencia del workspace; recupera la imagen por digest si falta
     L->>L: perfil sin herramientas ni reemplazos de dotfiles de la experiencia, y lockfiles al día
     L->>T: con el candado del perfil del target, sincroniza profile/ del catálogo a user/profile/
+    L->>T: prepara la estructura y confirma la experiencia si el workspace aún no tiene registro
     L->>T: publica el agente del perfil (local: monta / remoto: ssh -R)
     opt primera vez o faltan repos
         T->>T: git clone en repositories/ con el agente del perfil
@@ -120,12 +121,16 @@ sequenceDiagram
     T->>D: docker compose up --wait (proyecto yoby-UID-ws)
     D->>W: crea o arranca el contenedor con los bind mounts
     W->>W: el entrypoint ajusta el UID y marca el contenedor listo
-    opt el contenedor usa la imagen actual
+    opt el contenedor es propio y usa la imagen del workspace
         L->>W: docker exec: flock + mise install --locked, mise dot apply
     end
     L->>U: abre kitty/ghostty con la identidad del workspace
     U->>W: docker exec (remoto: vía ssh) → zellij attach
 ```
+
+### Actualizar la experiencia (`yoby experience upgrade` / `rollback`)
+
+La revisión compara el origen con la experiencia actual de yoby o con la anterior registrada. Informa las diferencias de contrato y herramientas, los choques con el perfil y el contenedor afectado. Con `--yes`, yoby toma los candados del lote, vuelve a revisar y confirma el origen si faltaba. Elimina por ID el contenedor propio y escribe el registro nuevo de forma atómica. El siguiente `open` crea el contenedor. Tras un upgrade, yoby retira las imágenes publicadas que salieron de `previous` según el inventario de la raíz y las restricciones de Docker. [ADR-0018](adr/0018-experiencia-de-cada-workspace.md).
 
 ### Fijar herramientas (`yoby project lock` / `yoby profile lock`)
 
@@ -157,3 +162,4 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0014](adr/0014-aplicacion-de-las-capas-de-mise.md) | Aplicación de las capas de mise en cada `open`, configuración de los repositorios ignorada y lockfiles generados en un contenedor efímero |
 | [0015](adr/0015-agentes-de-codigo-en-el-target.md) | Agentes de código con su instalador oficial en `user/agents/`, montados en solo lectura, sin autoactualización y con sesión por perfil |
 | [0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) | Publicación de la experiencia en GHCR con canales, herramientas con lockfile y dotfiles sin choques |
+| [0018](adr/0018-experiencia-de-cada-workspace.md) (propuesto) | Experiencia por workspace, actualización con revisión previa y vuelta a la imagen anterior |

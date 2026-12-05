@@ -1,6 +1,7 @@
 package local
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"os"
@@ -829,6 +830,149 @@ func TestExecutorImagePullStep(t *testing.T) {
 			t.Fatalf("esperaba ErrDockerPullFailed, obtuvo %v", err)
 		}
 	})
+}
+
+func TestDockerRemovalSteps(t *testing.T) {
+	dir := fakeDockerArgs(t)
+	var p plan.Plan
+	p.Add(plan.ContainerRemoveStep{Container: "container-id"}, plan.ImageRemoveStep{Image: "sha256:image-id"})
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	want := "rm\n--force\n--\ncontainer-id\n--\nimage\nrm\n--no-prune\n--\nsha256:image-id\n--\n"
+	got, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil || string(got) != want {
+		t.Fatalf("invocaciones = %q, %v, se esperaba %q", got, err, want)
+	}
+	t.Setenv("FAKE_RUN_EXIT", "1")
+	var remove plan.Plan
+	remove.Add(plan.ImageRemoveStep{Image: "sha256:image-id"})
+	var failure *StepError
+	if err := NewExecutor().Apply(context.Background(), remove); !errors.As(err, &failure) || failure.Step.Kind() != plan.KindImageRemove {
+		t.Fatalf("fallo de borrado de imagen = %v", err)
+	}
+}
+
+func TestDockerExperienceObservations(t *testing.T) {
+	fakeDockerArgs(t)
+	t.Setenv("FAKE_RUN_OUT", `[{"RepoDigests":["repo@sha256:123"],"Config":{"Labels":{"contract":"3"}}}]`)
+	image, err := DockerInspectImage(context.Background(), "sha256:123")
+	if err != nil || image.Labels["contract"] != "3" || !slices.Equal(image.RepoDigests, []string{"repo@sha256:123"}) {
+		t.Fatalf("imagen = %+v, %v", image, err)
+	}
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$1" in
+  ps) printf 'container-id\n' ;;
+  inspect) printf '%s' '[{"Id":"container-id","Image":"sha256:123","Config":{"Image":"repo:tag"},"Mounts":[{"Type":"bind","Source":"/root/repositories","Destination":"/workspace/repositories"}]}]' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	containers, err := DockerFindContainersByLabels(context.Background(), map[string]string{"service": "workspace"})
+	if err != nil || len(containers) != 1 {
+		t.Fatalf("contenedores = %+v, %v", containers, err)
+	}
+	wantMounts := []ContainerMount{{Type: "bind", Source: "/root/repositories", Destination: "/workspace/repositories"}}
+	if got := containers[0]; got.ImageRef != "repo:tag" || got.ImageID != "sha256:123" || !slices.Equal(got.Mounts, wantMounts) {
+		t.Fatalf("contenedor = %+v", got)
+	}
+}
+
+func TestDockerReadImageFileCleansUp(t *testing.T) {
+	const data = "lockfile_version = 5\n"
+	for _, mode := range []string{"copia", "fallo", "cancelación"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			file, err := os.Create(filepath.Join(dir, "lock.tar"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := tar.NewWriter(file)
+			if err := writer.WriteHeader(&tar.Header{Name: "mise.lock", Mode: 0o600, Size: int64(len(data))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write([]byte(data)); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(writer.Close(), file.Close()); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_DIR/calls"
+case "$1" in
+  create) printf 'container-id\n' ;;
+  cp)
+    case "$FAKE_MODE" in
+      copia) exec /bin/cat "$FAKE_DIR/lock.tar" ;;
+      fallo) printf 'no existe el archivo\n' >&2; exit 1 ;;
+      *) : > "$FAKE_DIR/copying"; exec /bin/sleep 20 ;;
+    esac ;;
+  rm) : ;;
+  *) exit 99 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("FAKE_DIR", dir)
+			t.Setenv("FAKE_MODE", mode)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if mode == "cancelación" {
+				go func() {
+					tick := time.NewTicker(time.Millisecond)
+					defer tick.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-tick.C:
+							if _, err := os.Stat(filepath.Join(dir, "copying")); err == nil {
+								cancel()
+								return
+							}
+						}
+					}
+				}()
+			}
+			got, err := DockerReadImageFile(ctx, "sha256:abc", "/etc/mise/mise.lock")
+			switch mode {
+			case "copia":
+				if err != nil || string(got) != data {
+					t.Fatalf("contenido = %q, %v", got, err)
+				}
+			case "fallo":
+				if err == nil || !strings.Contains(err.Error(), "no existe el archivo") {
+					t.Fatalf("fallo de la copia = %v", err)
+				}
+			case "cancelación":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("copia cancelada = %v", err)
+				}
+			}
+			calls := dockerCalls(t, dir)
+			if len(calls) != 3 {
+				t.Fatalf("invocaciones = %v", calls)
+			}
+			fields := strings.Fields(calls[0])
+			if len(fields) != 9 || !strings.HasPrefix(fields[4], "yoby-experience-read-") {
+				t.Fatalf("invocación de create = %v", fields)
+			}
+			name := fields[4]
+			want := []string{
+				"create --pull never --name " + name + " --label dev.yoby.experience.read=true -- sha256:abc",
+				"cp -- " + name + ":/etc/mise/mise.lock -",
+				"rm --force --volumes -- " + name,
+			}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("invocaciones = %v, se esperaba %v", calls, want)
+			}
+		})
+	}
 }
 
 // fakeDockerArgs instala un `docker` falso que guarda los argumentos de cada

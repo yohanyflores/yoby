@@ -18,7 +18,7 @@ Al actualizar yoby cambia la experiencia fijada, y cada workspace queda sin capa
 
 ### Modified Capabilities
 - `experiencia`: la imagen de cada workspace, `experience upgrade` y `experience rollback`, y la limpieza de imágenes.
-- `workspaces`: `open` y `--recreate` usan la experiencia del workspace; cambia el aviso de desactualizado; el contenedor se busca por su proyecto de compose y se rechaza el de otra raíz.
+- `workspaces`: `open` y `--recreate` usan la experiencia del workspace; cambia el aviso de desactualizado; `open` y `attach` buscan el contenedor por su proyecto de compose y rechazan el de otra raíz.
 - `capas`: se aplican con cualquier experiencia compatible del workspace.
 
 ## Non-goals

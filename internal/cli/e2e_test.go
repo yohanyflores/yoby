@@ -150,12 +150,17 @@ func cmdFakeDocker(ts *testscript.TestScript, neg bool, args []string) {
 			experience.ContractLabel, experience.ContractVersion, experience.ToolsLabel, experience.DotfilesLabel)
 		cases = fmt.Sprintf(`compose) echo "Docker Compose version v5.0.0"; exit 0 ;;
 image)
-  if [ "$3" = --format ]; then echo sha256:fakeimage; else echo '%s'; fi
+  if [ "$3" = --format ]; then echo sha256:1111111111111111111111111111111111111111111111111111111111111111; else echo '%s'; fi
   exit 0 ;;
+ps) exit 0 ;;
+create) echo container-temporal; exit 0 ;;
+cp) echo "Error response from daemon: no existe el lockfile de prueba" >&2; exit 1 ;;
+rm) exit 0 ;;
 run) echo "mise ERROR no se pudo resolver jq@9.9.9 en GitHub" >&2; exit 1 ;;`, labels)
 	}
 	if args[0] == "sin-imagen" {
 		cases = `compose) echo "Docker Compose version v5.0.0"; exit 0 ;;
+ps) exit 0 ;;
 image) echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
 pull) echo "Error response from daemon: dial tcp: lookup ghcr.io: no such host" >&2; exit 1 ;;`
 	}

@@ -506,6 +506,12 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 	case plan.ImagePullStep:
 		return runImagePullStep(ctx, s)
 
+	case plan.ContainerRemoveStep:
+		return runContainerRemoveStep(ctx, s)
+
+	case plan.ImageRemoveStep:
+		return runImageRemoveStep(ctx, s)
+
 	case plan.AgentInstallStep:
 		return runAgentInstallStep(ctx, s)
 

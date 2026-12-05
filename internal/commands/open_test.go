@@ -17,11 +17,21 @@ import (
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
+
+const (
+	testExperienceID      = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	testOtherExperienceID = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+)
+
+func testReadExperienceLockfile(context.Context, string, string) ([]byte, error) {
+	return []byte("lockfile_version = 5\n"), nil
+}
 
 type openRecordingApplier struct {
 	plans []plan.Plan
@@ -110,7 +120,7 @@ const testProject = "yoby-1000-api-fix"
 func projectContainer(id string, running bool, health string) local.ContainerInfo {
 	return local.ContainerInfo{
 		ID:      id,
-		ImageID: "sha256:baseimage111",
+		ImageID: testExperienceID,
 		Running: running,
 		Health:  health,
 		Labels: map[string]string{
@@ -122,28 +132,27 @@ func projectContainer(id string, running bool, health string) local.ContainerInf
 	}
 }
 
-// findSequence devuelve una observación por llamada (la última se repite). Falla
-// si la búsqueda no lleva las etiquetas del proyecto de compose de api-fix:
-// yoby solo mira los contenedores de ese proyecto.
-func findSequence(lists ...[]local.ContainerInfo) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+// findSequence devuelve una observación por llamada (la última se repite).
+func findSequence(wsDir string, lists ...[]local.ContainerInfo) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 	calls := 0
 	return func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
-		owner := labels[workspace.LabelOwner]
+		project := labels[workspace.LabelComposeProject]
 		want := map[string]string{
-			workspace.LabelWorkspace:      "api-fix",
-			workspace.LabelProject:        "api",
-			workspace.LabelOwner:          owner,
-			workspace.LabelComposeProject: "yoby-" + owner + "-api-fix",
+			workspace.LabelComposeProject: project,
+			workspace.LabelComposeService: workspace.ComposeService,
 		}
-		if !maps.Equal(labels, want) {
+		if !maps.Equal(labels, want) || !strings.HasSuffix(project, "-api-fix") {
 			return nil, fmt.Errorf("búsqueda de contenedores con %v, se esperaba %v", labels, want)
 		}
-		i := calls
-		if i >= len(lists) {
-			i = len(lists) - 1
-		}
+		i := min(calls, len(lists)-1)
 		calls++
-		return lists[i], nil
+		infos := slices.Clone(lists[i])
+		for j := range infos {
+			if infos[j].Mounts == nil {
+				infos[j].Mounts = []local.ContainerMount{{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir}}
+			}
+		}
+		return infos, nil
 	}
 }
 
@@ -158,21 +167,23 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		dockerCheck:        func(ctx context.Context) error { return nil },
 		dockerCheckCompose: func(ctx context.Context) error { return nil },
 		dockerInspectImage: func(ctx context.Context, imageRef string) (string, error) {
-			return "sha256:baseimage111", nil
+			return testExperienceID, nil
 		},
-		dockerImageLabels: func(ctx context.Context, imageRef string) (map[string]string, error) {
-			return map[string]string{
+		dockerImageDetails: func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{
 				experience.ContractLabel: experience.ContractVersion,
 				experience.ToolsLabel:    "git,mise,zellij",
 				experience.DotfilesLabel: "~/.config/lazygit/config.yml",
-			}, nil
+			}}, nil
 		},
+		dockerReadImageFile: testReadExperienceLockfile,
 		// Sin contenedor antes de aplicar; uno nuevo y listo después.
-		dockerFindContainers: findSequence(nil, []local.ContainerInfo{projectContainer("cid-new", true, "healthy")}),
+		dockerFindContainers: findSequence(fx.wsDir, nil, []local.ContainerInfo{projectContainer("cid-new", true, "healthy")}),
 		agentIsAlive:         func(ctx context.Context, socketPath string) bool { return false },
 		executable:           func() (string, error) { return "/abs/yoby", nil },
 		ownerUID:             1000,
 		ownerGID:             1000,
+		workspaceLockBase:    filepath.Join(filepath.Dir(fx.rootDir), "runtime"),
 	}
 }
 
@@ -256,7 +267,7 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		targetApp := &openRecordingApplier{}
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, targetApp, hostApp)
-		deps.dockerFindContainers = findSequence(nil, []local.ContainerInfo{projectContainer("cid-new-1234", true, "healthy")})
+		deps.dockerFindContainers = findSequence(fx.wsDir, nil, []local.ContainerInfo{projectContainer("cid-new-1234", true, "healthy")})
 
 		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if err != nil {
@@ -265,9 +276,7 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		if res.Container.ID != "cid-new-1234" || res.Container.State != "created" || res.Terminal != "kitty" {
 			t.Fatalf("OpenResult inesperado: %+v", res)
 		}
-		// Tres planes del target: la copia del perfil, el de open y el de las
-		// capas de mise.
-		if len(targetApp.plans) != 3 || len(targetApp.plans[1].AlwaysSteps) != 0 {
+		if len(targetApp.plans) != 5 || len(targetApp.plans[3].AlwaysSteps) != 0 {
 			t.Errorf("no debía iniciar ningún agente cuando todos los repos existen")
 		}
 	})
@@ -380,7 +389,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		}
 
 		// Mantener el lock abierto desde otro descriptor mientras corre el segundo open.
-		lock, err := acquireWorkspaceLock("laptop", "api-fix", 1000)
+		lock, err := acquireWorkspaceLock(filepath.Join(filepath.Dir(fx.rootDir), "runtime"), testProject, os.Getuid())
 		if err != nil {
 			t.Fatalf("acquireWorkspaceLock: %v", err)
 		}
@@ -416,7 +425,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 			RootDir:      fx.rootDir,
 			WorkspaceDir: fx.wsDir,
 			AgentDir:     filepath.Join(fx.rootDir, "user", "identities", "cliente", "agent"),
-			ImageRef:     experience.LocalImageRef,
+			ImageRef:     testExperienceID,
 			OwnerUID:     1234,
 			OwnerGID:     1234,
 		})
@@ -431,7 +440,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		existing.Labels[workspace.LabelOwner] = "1234"
 		existing.Labels[workspace.LabelComposeProject] = "yoby-1234-api-fix"
 		existing.Labels[workspace.LabelConfig] = cfgHash
-		deps.dockerFindContainers = findSequence([]local.ContainerInfo{existing})
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{existing})
 
 		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if err != nil {
@@ -444,10 +453,9 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 			t.Errorf("Container = %+v, esperaba cid-existing running", res.Container)
 		}
 
-		// Imagen reconstruida: sí avisa sugiriendo --recreate, y usa el mismo contenedor.
-		deps.dockerInspectImage = func(ctx context.Context, imageRef string) (string, error) {
-			return "sha256:baseimage222", nil
-		}
+		// Un contenedor con otra imagen que la registrada requiere --recreate.
+		storeTestExperience(t, fx, testOtherExperienceID, "")
+		deps.dockerInspectImage = func(context.Context, string) (string, error) { return testOtherExperienceID, nil }
 		res2, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if err != nil {
 			t.Fatalf("openAt con imagen nueva falló: %v", err)
@@ -475,7 +483,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 
 		applier := &openRecordingApplier{}
 		deps := makeTestDeps(fx, applier, applier)
-		deps.dockerFindContainers = findSequence(
+		deps.dockerFindContainers = findSequence(fx.wsDir,
 			[]local.ContainerInfo{projectContainer("cid-json-1", false, "")},
 			[]local.ContainerInfo{projectContainer("cid-json-1", true, "healthy")},
 		)
@@ -638,9 +646,9 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		deps.dockerInspectImage = func(ctx context.Context, imageRef string) (string, error) {
 			return "", local.ErrDockerImageMissing
 		}
-		deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
+		deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
 			t.Fatal("el contrato se comprueba después de la imagen")
-			return nil, nil
+			return local.ImageInfo{}, nil
 		}
 		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "experience.image_missing" {
@@ -662,12 +670,11 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 					return "", cause
 				}
 			} else {
-				deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
-					return nil, cause
+				deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+					return local.ImageInfo{}, cause
 				}
 			}
 			deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
-				t.Fatal("con un fallo al leer la imagen no debe llegar a observar contenedores")
 				return nil, nil
 			}
 			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
@@ -699,11 +706,10 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 			fx := readyFixture(t)
 			applier := &openRecordingApplier{}
 			deps := makeTestDeps(fx, applier, applier)
-			deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
-				return labels, nil
+			deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+				return local.ImageInfo{Labels: labels}, nil
 			}
 			deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
-				t.Fatal("con una imagen incompatible no debe llegar a observar ni modificar contenedores")
 				return nil, nil
 			}
 			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
@@ -722,7 +728,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		targetApp := &openRecordingApplier{}
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, targetApp, hostApp)
-		deps.dockerFindContainers = findSequence(
+		deps.dockerFindContainers = findSequence(fx.wsDir,
 			[]local.ContainerInfo{projectContainer("cid-old", true, "healthy")},
 			[]local.ContainerInfo{projectContainer("cid-new2", true, "healthy")},
 		)
@@ -731,7 +737,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt --here --recreate falló: %v", err)
 		}
-		up := targetApp.plans[1].Steps[len(targetApp.plans[1].Steps)-1].(plan.ComposeUpStep)
+		up := targetApp.plans[3].Steps[len(targetApp.plans[3].Steps)-1].(plan.ComposeUpStep)
 		if !up.Recreate || up.Project != testProject {
 			t.Errorf("ComposeUpStep = %+v, esperaba Recreate en %s", up, testProject)
 		}
@@ -745,11 +751,13 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 	})
 
 	for name, tc := range map[string]struct {
-		find     func(context.Context, map[string]string) ([]local.ContainerInfo, error)
+		find     func(string) func(context.Context, map[string]string) ([]local.ContainerInfo, error)
 		recreate bool
 	}{
-		"ningún contenedor listo": {find: findSequence(nil, []local.ContainerInfo{projectContainer("cid-start", true, "starting")})},
-		"falla la observación": {find: func() func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+		"ningún contenedor listo": {find: func(dir string) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return findSequence(dir, nil, []local.ContainerInfo{projectContainer("cid-start", true, "starting")})
+		}},
+		"falla la observación": {find: func(string) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 			calls := 0
 			return func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
 				calls++
@@ -758,14 +766,13 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 				}
 				return nil, errors.New("docker inspect: boom")
 			}
-		}()},
+		}},
 		// Con --recreate nunca se vuelve al contenedor anterior, aunque estuviera
 		// sano y el nuevo siga arrancando.
 		"con --recreate, solo el nuevo y arrancando": {
-			find: findSequence(
-				[]local.ContainerInfo{projectContainer("cid-old", true, "healthy")},
-				[]local.ContainerInfo{projectContainer("cid-new", true, "starting")},
-			),
+			find: func(dir string) func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+				return findSequence(dir, []local.ContainerInfo{projectContainer("cid-old", true, "healthy")}, []local.ContainerInfo{projectContainer("cid-new", true, "starting")})
+			},
 			recreate: true,
 		},
 	} {
@@ -773,7 +780,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 			fx := readyFixture(t)
 			hostApp := &openRecordingApplier{}
 			deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
-			deps.dockerFindContainers = tc.find
+			deps.dockerFindContainers = tc.find(fx.wsDir)
 			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true, Recreate: tc.recreate}, deps)
 			if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "docker.error" {
 				t.Fatalf("esperaba docker.error, obtuvo %#v", err)
@@ -858,7 +865,7 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 	t.Run("contenedor reemplazado por fuera de yoby entre las dos observaciones: created", func(t *testing.T) {
 		fx := readyFixture(t)
 		deps := makeTestDeps(fx, &openRecordingApplier{}, &openRecordingApplier{})
-		deps.dockerFindContainers = findSequence(
+		deps.dockerFindContainers = findSequence(fx.wsDir,
 			[]local.ContainerInfo{projectContainer("cid-before", true, "healthy")},
 			[]local.ContainerInfo{projectContainer("cid-other", true, "healthy")},
 		)
@@ -912,9 +919,7 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 
 		// 5. Contenedor detenido -> workspace.not_running sugiriendo yoby open
 		stoppedDeps := deps
-		stoppedDeps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
-			return []local.ContainerInfo{{ID: "cid-1", Running: false}}, nil
-		}
+		stoppedDeps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{projectContainer("cid-1", false, "")})
 		_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, stoppedDeps)
 		if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "workspace.not_running" || !strings.Contains(cmdErr.Message, "yoby open api-fix") {
 			t.Fatalf("esperaba workspace.not_running sugiriendo yoby open api-fix, obtuvo %#v", err)
@@ -932,7 +937,7 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 				fx := setupOpenFixture(t, "", "", "")
 				hostApp := &openRecordingApplier{}
 				deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
-				deps.dockerFindContainers = findSequence(containers)
+				deps.dockerFindContainers = findSequence(fx.wsDir, containers)
 
 				_, err := attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
 				cmdErr, ok := AsError(err)
@@ -950,7 +955,7 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 		fx := setupOpenFixture(t, "", "", "")
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
-		deps.dockerFindContainers = findSequence([]local.ContainerInfo{
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{
 			projectContainer("cid-start", true, "starting"),
 			projectContainer("cid-ready", true, "healthy"),
 		})
@@ -979,7 +984,7 @@ func TestAcquireWorkspaceLockFallbackValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := acquireWorkspaceLock("laptop", "api-fix", uid)
+		_, err := acquireWorkspaceLock(filepath.Join(tmp, "yoby-"+strconv.Itoa(uid)), testProject, uid)
 		cmdErr, ok := AsError(err)
 		if !ok || cmdErr.Code != "workspace.lock_failed" || cmdErr.Category != CategoryGeneral {
 			t.Fatalf("error = %#v, esperaba workspace.lock_failed", err)
@@ -1003,7 +1008,7 @@ func TestAcquireWorkspaceLockFallbackValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := acquireWorkspaceLock("laptop", "api-fix", uid)
+		_, err := acquireWorkspaceLock(filepath.Join(tmp, "yoby-"+strconv.Itoa(uid)), testProject, uid)
 		cmdErr, ok := AsError(err)
 		if !ok || cmdErr.Code != "workspace.lock_failed" || cmdErr.Category != CategoryGeneral {
 			t.Fatalf("error = %#v, esperaba workspace.lock_failed", err)
@@ -1028,7 +1033,7 @@ func TestAcquireWorkspaceLockFallbackValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := acquireWorkspaceLock("laptop", "api-fix", otherUID)
+		_, err := acquireWorkspaceLock(baseDir, testProject, otherUID)
 		cmdErr, ok := AsError(err)
 		if !ok || cmdErr.Code != "workspace.lock_failed" {
 			t.Fatalf("error = %#v, esperaba workspace.lock_failed por dueño distinto", err)
@@ -1040,7 +1045,7 @@ func TestAcquireWorkspaceLockFallbackValidation(t *testing.T) {
 		t.Setenv("XDG_RUNTIME_DIR", "")
 		t.Setenv("TMPDIR", tmp)
 
-		f, err := acquireWorkspaceLock("laptop", "api-fix", uid)
+		f, err := acquireWorkspaceLock(filepath.Join(tmp, "yoby-"+strconv.Itoa(uid)), testProject, uid)
 		if err != nil {
 			t.Fatalf("acquireWorkspaceLock falló: %v", err)
 		}
@@ -1263,6 +1268,264 @@ func TestOpenProfileSyncWaitsForProfileLock(t *testing.T) {
 }
 
 // Capas aplicadas con el contenedor listo, antes de conectar la terminal.
+func storeTestExperience(t *testing.T, fx openFixture, id, digest string) {
+	t.Helper()
+	image, err := experience.ParseIdentity(id, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(experienceRecordPath(fx.wsDir)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkspaceExperience(context.Background(), local.NewExecutor(), fx.wsDir, (experience.Record{}).Upgrade(image)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenExcludesTheSameComposeProjectAcrossTargets(t *testing.T) {
+	first := readyFixture(t)
+	plans := &openRecordingApplier{}
+	firstDeps := makeTestDeps(first, plans, plans)
+	lock, err := acquireWorkspaceLock(firstDeps.workspaceLockBase, testProject, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	second := readyFixture(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	writeCatalog(t, second, map[string]string{
+		"targets/otra.toml":       "id = \"otra\"\nroot = \"" + second.rootDir + "\"\n",
+		"workspaces/api-fix.toml": "id = \"api-fix\"\nproject = \"api\"\ntarget = \"otra\"\nidentity = \"cliente\"\n",
+	})
+	if err := os.WriteFile(second.localFile, []byte("this_target = \"otra\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deps := makeTestDeps(second, plans, plans)
+	deps.workspaceLockBase = firstDeps.workspaceLockBase
+	deps.dockerCheck = func(context.Context) error {
+		t.Fatal("open consultó Docker con el candado tomado por otra raíz")
+		return nil
+	}
+	_, err = openAt(context.Background(), second.catalogDir, second.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+	requireCode(t, err, "workspace.busy", CategoryGeneral)
+	if len(plans.plans) != 0 {
+		t.Fatalf("se aplicaron planes con el workspace ocupado: %+v", plans.plans)
+	}
+}
+
+func TestOpenAndAttachRejectForeignContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		catalogProject string
+		registered     bool
+		recreate       bool
+	}{
+		{"mismo proyecto sin registro", "api", false, false},
+		{"otro proyecto sin registro con recreate", "web", false, true},
+		{"otro proyecto con registro", "web", true, false},
+		{"mismo proyecto con registro y recreate", "api", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			if tc.registered {
+				storeTestExperience(t, fx, testExperienceID, "")
+			}
+			recordPath := experienceRecordPath(fx.wsDir)
+			before, _ := os.ReadFile(recordPath)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			foreign := projectContainer("cid-ajeno", true, "healthy")
+			foreign.Labels[workspace.LabelProject] = tc.catalogProject
+			foreign.Mounts = []local.ContainerMount{{Type: "bind", Source: t.TempDir(), Destination: workspace.ContainerRepositoriesDir}}
+			deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{foreign})
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: tc.recreate}, deps)
+			requireCode(t, err, "workspace.foreign_container", CategoryGeneral)
+			_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
+			requireCode(t, err, "workspace.foreign_container", CategoryGeneral)
+			if len(app.plans) != 0 {
+				t.Fatalf("se aplicaron planes contra un contenedor ajeno: %+v", app.plans)
+			}
+			after, err := os.ReadFile(recordPath)
+			if (tc.registered && (err != nil || string(before) != string(after))) ||
+				(!tc.registered && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("el registro del workspace cambió: %q, %v", after, err)
+			}
+		})
+	}
+}
+
+func TestOpenKeepsConfirmedExperienceAfterFailure(t *testing.T) {
+	for _, failure := range []string{"compose", "capas", "contenedor ajeno"} {
+		t.Run(failure, func(t *testing.T) {
+			fx := readyFixture(t)
+			own := projectContainer("cid-propio", true, "healthy")
+			own.ImageRef = experience.LocalImageRef
+			host := &openRecordingApplier{}
+			executor := local.NewExecutor()
+			first := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+				switch {
+				case hasStep(p, plan.KindComposeUp):
+					id, _ := catalog.ParseID("api-fix")
+					record, err := readWorkspaceExperience(fx.wsDir, id)
+					if err != nil || record.Current().ID() != testExperienceID || record.Current().Digest() != "" {
+						t.Fatalf("registro antes de compose = %+v, %v", record, err)
+					}
+					if failure == "compose" {
+						return errors.New("compose falló")
+					}
+					return nil
+				case hasStep(p, plan.KindExec):
+					if failure == "capas" {
+						return errors.New("mise falló")
+					}
+					t.Fatal("se ejecutaron las capas con un contenedor ajeno")
+					return nil
+				default:
+					return executor.Apply(ctx, p)
+				}
+			}}
+			deps := makeTestDeps(fx, first, host)
+			deps.publishedImage = "ghcr.io/yohanyflores/yoby-experience@" + testOtherExperienceID
+			details := deps.dockerImageDetails
+			deps.dockerImageDetails = func(ctx context.Context, ref string) (local.ImageInfo, error) {
+				info, err := details(ctx, ref)
+				info.RepoDigests = []string{"localhost/yoby/experience@" + testExperienceID}
+				return info, err
+			}
+			observed := own
+			if failure == "contenedor ajeno" {
+				observed = projectContainer("cid-ajeno", true, "healthy")
+				observed.Mounts = []local.ContainerMount{{Type: "bind", Source: t.TempDir(), Destination: workspace.ContainerRepositoriesDir}}
+			}
+			deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own}, []local.ContainerInfo{observed})
+			deps.dockerInspectImage = func(context.Context, string) (string, error) {
+				t.Fatal("no se debe resolver el canal al adoptar un contenedor")
+				return "", nil
+			}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			if err == nil {
+				t.Fatal("open debía fallar")
+			}
+			if failure == "contenedor ajeno" {
+				requireCode(t, err, "workspace.foreign_container", CategoryGeneral)
+			}
+			if len(host.plans) != 0 {
+				t.Fatal("open se conectó después del fallo")
+			}
+			retry := &openRecordingApplier{}
+			deps.targetApplier = retry
+			deps.dockerFindContainers = findSequence(fx.wsDir, nil, []local.ContainerInfo{own})
+			if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps); err != nil {
+				t.Fatal(err)
+			}
+			if !composeUses(retry.plans, testExperienceID) || len(pulledImages(retry.plans)) != 0 {
+				t.Fatalf("el reintento no conservó el ID adoptado: %+v", retry.plans)
+			}
+		})
+	}
+}
+
+func TestOpenStoredExperienceRecovery(t *testing.T) {
+	const digest = "ghcr.io/yohanyflores/yoby-experience@" + testExperienceID
+	for _, tc := range []struct {
+		name      string
+		digest    string
+		wantError string
+	}{
+		{"la publicada se recupera", digest, ""},
+		{"la local falta", "", "experience.image_missing"},
+		{"el contrato debe ser compatible", digest, "experience.image_incompatible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			storeTestExperience(t, fx, testExperienceID, tc.digest)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.publishedImage = digest
+			details := deps.dockerImageDetails
+			deps.dockerImageDetails = func(ctx context.Context, ref string) (local.ImageInfo, error) {
+				if tc.wantError == "experience.image_incompatible" {
+					return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: "99"}}, nil
+				}
+				if len(pulledImages(app.plans)) == 0 {
+					return local.ImageInfo{}, local.ErrDockerImageMissing
+				}
+				return details(ctx, ref)
+			}
+			deps.dockerInspectImage = func(ctx context.Context, ref string) (string, error) {
+				if ref != digest {
+					t.Fatalf("ref de recuperación = %q", ref)
+				}
+				return testExperienceID, nil
+			}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			if tc.wantError != "" {
+				cmdErr := requireCode(t, err, tc.wantError, CategoryGeneral)
+				if !strings.Contains(cmdErr.Message, "yoby experience upgrade api-fix") || len(app.plans) != 0 {
+					t.Fatalf("fallo de open = %v; planes = %+v", err, app.plans)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(pulledImages(app.plans), []string{digest}) || !composeUses(app.plans, digest) {
+				t.Fatalf("recuperación = %v, planes = %+v", err, app.plans)
+			}
+		})
+	}
+}
+
+func TestOpenNoticesAnotherExperienceWithoutPullingIt(t *testing.T) {
+	const oldDigest = "ghcr.io/yohanyflores/yoby-experience@" + testExperienceID
+	const newDigest = "ghcr.io/yohanyflores/yoby-experience@" + testOtherExperienceID
+	for _, tc := range []struct {
+		name    string
+		channel string
+		localID string
+		notice  bool
+	}{
+		{"pin nuevo sin consultar Docker por él", "", "", true},
+		{"main disponible en Docker", "main", testOtherExperienceID, true},
+		{"main ausente en Docker", "main", "", false},
+		{"construcción local nueva", "local", testOtherExperienceID, true},
+		{"misma construcción local", "local", testExperienceID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			if tc.channel != "" {
+				if err := os.WriteFile(fx.localFile, []byte("this_target = \"laptop\"\nexperience = \""+tc.channel+"\"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			storeTestExperience(t, fx, testExperienceID, oldDigest)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.publishedImage = newDigest
+			deps.dockerInspectImage = func(_ context.Context, ref string) (string, error) {
+				if tc.channel == "" || !strings.HasSuffix(ref, ":"+map[string]string{"local": "dev", "main": "main"}[tc.channel]) {
+					t.Fatalf("consulta inesperada de imagen: %s", ref)
+				}
+				if tc.localID == "" {
+					return "", local.ErrDockerImageMissing
+				}
+				return tc.localID, nil
+			}
+			result, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := slices.ContainsFunc(result.Warnings, func(w string) bool {
+				return strings.Contains(w, "otra experiencia disponible") && strings.Contains(w, "experience upgrade api-fix")
+			})
+			if found != tc.notice || len(pulledImages(app.plans)) != 0 || !composeUses(app.plans, oldDigest) {
+				t.Fatalf("avisos = %v, planes = %+v", result.Warnings, app.plans)
+			}
+			if !slices.ContainsFunc(app.plans, func(p plan.Plan) bool { return hasStep(p, plan.KindExec) }) {
+				t.Fatal("faltaron las capas de la experiencia registrada")
+			}
+		})
+	}
+}
+
 func TestOpenAppliesMiseLayers(t *testing.T) {
 	t.Run("plan de las capas, aviso de perfil y proyecto y perfil sincronizado", func(t *testing.T) {
 		fx := readyFixture(t)
@@ -1282,13 +1545,13 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt: %v", err)
 		}
-		if len(targetApp.plans) != 3 {
-			t.Fatalf("se esperaban la copia del perfil, el plan del target y el de las capas, hubo %d", len(targetApp.plans))
+		if len(targetApp.plans) != 5 {
+			t.Fatalf("se esperaban los planes del perfil, la estructura, el registro, compose y las capas, hubo %d", len(targetApp.plans))
 		}
-		ready := workspace.Container{ID: "cid-new", ImageID: "sha256:baseimage111"}
-		wantLayers, _ := workspace.LayersPlan(ready, "sha256:baseimage111")
-		if !reflect.DeepEqual(targetApp.plans[2], wantLayers) {
-			t.Errorf("plan de las capas:\n got  %#v\n want %#v", targetApp.plans[2], wantLayers)
+		ready := workspace.Container{ID: "cid-new", ImageID: testExperienceID}
+		wantLayers, _ := workspace.LayersPlan(ready, testExperienceID)
+		if !reflect.DeepEqual(targetApp.plans[4], wantLayers) {
+			t.Errorf("plan de las capas:\n got  %#v\n want %#v", targetApp.plans[4], wantLayers)
 		}
 		if len(hostApp.plans) != 1 {
 			t.Error("después de las capas se conecta la terminal")
@@ -1320,8 +1583,9 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, targetApp, hostApp)
 		old := projectContainer("cid-old", true, "healthy")
-		old.ImageID = "sha256:anterior"
-		deps.dockerFindContainers = findSequence([]local.ContainerInfo{old})
+		old.ImageID = testOtherExperienceID
+		storeTestExperience(t, fx, testExperienceID, "")
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{old})
 		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if err != nil {
 			t.Fatalf("openAt: %v", err)
@@ -1424,6 +1688,60 @@ func composeUses(plans []plan.Plan, ref string) bool {
 	return false
 }
 
+func TestExperienceImageResolvesAnImmutableReference(t *testing.T) {
+	const repo = "ghcr.io/yohanyflores/yoby-experience"
+	const publishedDigest = repo + "@" + testExperienceID
+	const localDigest = "localhost/yoby/experience@" + testExperienceID
+	for _, tc := range []struct {
+		channel config.ExperienceChannel
+		tag     string
+		digests []string
+		want    string
+	}{
+		{"main", experience.MainImageRef, []string{localDigest, repo + "@" + testOtherExperienceID, publishedDigest}, publishedDigest},
+		{"main", experience.MainImageRef, []string{localDigest}, testExperienceID},
+		{"local", experience.LocalImageRef, []string{localDigest, publishedDigest}, testExperienceID},
+		{"", repo + ":experience-v1@" + testOtherExperienceID, []string{publishedDigest}, repo + "@" + testOtherExperienceID},
+	} {
+		t.Run(tc.tag+tc.want, func(t *testing.T) {
+			var inspected []string
+			deps := imageDeps{
+				applier: &openRecordingApplier{},
+				inspect: func(_ context.Context, ref string) (string, error) {
+					inspected = append(inspected, ref)
+					return testExperienceID, nil
+				},
+				details: func(_ context.Context, id string) (local.ImageInfo, error) {
+					inspected = append(inspected, id)
+					return local.ImageInfo{RepoDigests: tc.digests, Labels: map[string]string{
+						experience.ContractLabel: experience.ContractVersion,
+						experience.ToolsLabel:    "git,mise,zellij,jq",
+						experience.DotfilesLabel: "",
+					}}, nil
+				},
+				readFile: func(_ context.Context, id, file string) ([]byte, error) {
+					inspected = append(inspected, id)
+					if file != experienceLockfile {
+						t.Fatalf("ruta del lockfile = %s", file)
+					}
+					return []byte("[[tools.jq]]\nversion = \"1.8\"\n"), nil
+				},
+				published: tc.tag,
+			}
+			result, err := ensureExperienceImage(context.Background(), deps, tc.channel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Identity.Ref() != tc.want || !slices.Equal(result.Versions["jq"], []string{"1.8"}) {
+				t.Fatalf("identidad y versiones = %+v", result)
+			}
+			if want := []string{tc.tag, testExperienceID, testExperienceID}; !slices.Equal(inspected, want) {
+				t.Fatalf("observaciones = %v, se esperaba %v", inspected, want)
+			}
+		})
+	}
+}
+
 // Spec experiencia: canales, descarga de la imagen e imagen compatible.
 func TestOpenExperienceChannels(t *testing.T) {
 	const pinned = "ghcr.io/yohanyflores/yoby-experience@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -1431,7 +1749,7 @@ func TestOpenExperienceChannels(t *testing.T) {
 	presence := func(present bool, applier *openRecordingApplier) func(context.Context, string) (string, error) {
 		return func(ctx context.Context, ref string) (string, error) {
 			if present || len(pulledImages(applier.plans)) > 0 {
-				return "sha256:img-" + ref, nil
+				return testExperienceID, nil
 			}
 			return "", local.ErrDockerImageMissing
 		}
@@ -1543,7 +1861,6 @@ func TestOpenExperienceChannels(t *testing.T) {
 		deps.publishedImage = pinned
 		deps.dockerInspectImage = func(context.Context, string) (string, error) { return "", local.ErrDockerImageMissing }
 		deps.dockerFindContainers = func(ctx context.Context, l map[string]string) ([]local.ContainerInfo, error) {
-			t.Fatal("con la descarga fallida no se observan contenedores")
 			return nil, nil
 		}
 		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
@@ -1556,7 +1873,7 @@ func TestOpenExperienceChannels(t *testing.T) {
 		}
 	})
 
-	t.Run("Canal main: se descarga en cada uso y el contenedor usa la etiqueta main", func(t *testing.T) {
+	t.Run("Canal main: se descarga en cada uso y el contenedor usa el ID si falta el digest", func(t *testing.T) {
 		fx := readyChannelFixture(t, "this_target = \"laptop\"\nexperience = \"main\"\n")
 		applier := &openRecordingApplier{}
 		deps := makeTestDeps(fx, applier, applier)
@@ -1568,7 +1885,7 @@ func TestOpenExperienceChannels(t *testing.T) {
 		if got := pulledImages(applier.plans); len(got) != 1 || got[0] != experience.MainImageRef {
 			t.Fatalf("esperaba descargar %s, descargó %v", experience.MainImageRef, got)
 		}
-		if !composeUses(applier.plans, experience.MainImageRef) {
+		if !composeUses(applier.plans, testExperienceID) {
 			t.Error("el contenedor debe usar la imagen del canal main")
 		}
 	})
@@ -1577,8 +1894,8 @@ func TestOpenExperienceChannels(t *testing.T) {
 		fx := readyChannelFixture(t, "this_target = \"laptop\"\nexperience = \"main\"\n")
 		applier := &openRecordingApplier{}
 		deps := makeTestDeps(fx, applier, applier)
-		deps.dockerImageLabels = func(context.Context, string) (map[string]string, error) {
-			return map[string]string{experience.ContractLabel: "99"}, nil
+		deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: "99"}}, nil
 		}
 		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		cmdErr, ok := AsError(err)

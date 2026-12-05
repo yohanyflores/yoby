@@ -37,11 +37,21 @@ exists $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/repositories/api/README.md
 livehistoryrecreate $IT_WS_REC YOBY_HIST_MARKER_42
 savecid $IT_WS_REC cid3.txt
 
-# Escenario: Imagen reconstruida (cambiando una fuente de la experiencia) -> mismo contenedor + aviso --recreate.
+# Reconstruir la imagen disponible conserva el contenedor y su experiencia.
 rebuildchangedimage
 exec yoby open $IT_WS_REC --json
 stdout '"state":"running"'
-stdout '--recreate'
+stdout 'otra experiencia disponible'
+! stdout 'desactualizado|--recreate'
+checkcid $IT_WS_REC cid3.txt
+
+# Cambiar la identidad sí altera los montajes de Compose.
+exec yoby identity add otra --key $WORK/cliente_key
+exec sed -i 's/"cliente"/"otra"/g' $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/project.toml
+exec sed -i 's/"cliente"/"otra"/g' $XDG_CONFIG_HOME/yoby/catalog/workspaces/$IT_WS_REC.toml
+exec yoby open $IT_WS_REC --json
+stdout '"state":"running"'
+stdout 'desactualizado.*--recreate'
 checkcid $IT_WS_REC cid3.txt
 
 -- readme.txt --

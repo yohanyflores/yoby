@@ -1,0 +1,588 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+func TestExperienceReviewIsReadOnlyAndReportsConflicts(t *testing.T) {
+	fx := readyFixture(t)
+	app := &openRecordingApplier{}
+	deps := makeTestDeps(fx, app, app)
+	lock, err := acquireWorkspaceLock(deps.workspaceLockBase, testProject, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	writeCatalog(t, fx, map[string]string{
+		"profile/config.toml": "[tools]\nrd = \"1.0\"\n[dotfiles.\"~/.config/lazygit/config.yml\"]\nsource = \"config.yml\"\n",
+		"profile/config.yml":  "git: {}\n",
+	})
+	own := projectContainer("cid-origen", true, "healthy")
+	own.ImageID = testOtherExperienceID
+	own.ImageRef = experience.LocalImageRef
+	deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own})
+	deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+		if id == testOtherExperienceID {
+			// El origen no tiene que cumplir el contrato actual.
+			return local.ImageInfo{Labels: map[string]string{
+				experience.ContractLabel: "1", experience.ToolsLabel: "git,mise,zellij,jq",
+			}}, nil
+		}
+		return compatibleExperienceInfo("git,mise,zellij,rd"), nil
+	}
+	result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+		ExperienceOptions{Workspaces: []string{"api-fix", "api-fix"}}, false, deps)
+	if err != nil || len(result.Workspaces) != 1 {
+		t.Fatalf("revisión = %+v, %v", result, err)
+	}
+	item := result.Workspaces[0]
+	if item.Status != experiencePending || item.Source.ID() != testOtherExperienceID ||
+		item.Destination.ID() != testExperienceID || item.Container.ID != own.ID || !item.Container.Running {
+		t.Fatalf("workspace = %+v", item)
+	}
+	if !slices.Equal(item.Conflicts.Tools, []string{"rd"}) ||
+		!slices.Equal(item.Conflicts.Dotfiles, []string{"~/.config/lazygit/config.yml"}) {
+		t.Fatalf("choques = %+v", item.Conflicts)
+	}
+	if item.Diff == nil || !item.Diff.ContractChanged || item.Diff.Added[0].Name != "rd" || item.Diff.Removed[0].Name != "jq" {
+		t.Fatalf("diff = %+v", item.Diff)
+	}
+	if _, err := os.Stat(experienceRecordPath(fx.wsDir)); !errors.Is(err, os.ErrNotExist) || len(app.plans) != 0 {
+		t.Fatalf("la revisión modificó el workspace: %v, planes %+v", err, app.plans)
+	}
+}
+
+func TestExperienceReviewHandlesMissingOrigin(t *testing.T) {
+	fx := readyFixture(t)
+	storeTestExperience(t, fx, testOtherExperienceID, "")
+	app := &openRecordingApplier{}
+	deps := makeTestDeps(fx, app, app)
+	deps.dockerFindContainers = findSequence(fx.wsDir, nil)
+	details := deps.dockerImageDetails
+	deps.dockerImageDetails = func(ctx context.Context, id string) (local.ImageInfo, error) {
+		if id == testOtherExperienceID {
+			return local.ImageInfo{}, local.ErrDockerImageMissing
+		}
+		return details(ctx, id)
+	}
+	result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, ExperienceOptions{}, false, deps)
+	if err != nil || len(result.Workspaces) != 1 {
+		t.Fatalf("revisión = %+v, %v", result, err)
+	}
+	item := result.Workspaces[0]
+	if item.Status != experiencePending || item.Diff == nil || item.Diff.SourceToolsKnown || item.Diff.SourceVersionsKnown {
+		t.Fatalf("origen ausente = %+v", item)
+	}
+}
+
+func TestExperienceReviewChecksTargetsAndRootBeforeDocker(t *testing.T) {
+	for _, tc := range []struct {
+		name, localTOML, workspace, code string
+		mode                             os.FileMode
+	}{
+		{"sin máquina", "experience = \"local\"\n", "ausente", "target.not_declared", 0o700},
+		{"sin workspace", "this_target = \"laptop\"\n", "ausente", "workspace.not_found", 0o700},
+		{"workspace remoto", "this_target = \"laptop\"\n", "api-remoto", "target.remote_unsupported", 0o700},
+		{"raíz insegura", "this_target = \"laptop\"\n", "api-fix", "workspace.insecure_root", 0o755},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyChannelFixture(t, tc.localTOML)
+			if err := os.Chmod(fx.rootDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerCheck = func(context.Context) error { t.Fatal("se consultó Docker"); return nil }
+			_, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Workspaces: []string{tc.workspace}}, false, deps)
+			requireCode(t, err, tc.code, CategoryGeneral)
+		})
+	}
+}
+
+func compatibleExperienceInfo(tools string) local.ImageInfo {
+	return local.ImageInfo{Labels: map[string]string{
+		experience.ContractLabel: experience.ContractVersion,
+		experience.ToolsLabel:    tools,
+		experience.DotfilesLabel: "~/.config/lazygit/config.yml",
+	}}
+}
+
+func testExperienceRecord(t *testing.T, dir string) experience.Record {
+	t.Helper()
+	id, _ := catalog.ParseID(filepath.Base(dir))
+	record, err := readWorkspaceExperience(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+func testApplyExperienceFileSteps(ctx context.Context, p plan.Plan) error {
+	for _, step := range p.Steps {
+		switch step.(type) {
+		case plan.MkdirStep, plan.WriteFileStep, plan.CheckpointStep:
+		default:
+			return errors.New("paso inesperado: " + step.Describe())
+		}
+	}
+	return local.NewExecutor().Apply(ctx, p)
+}
+
+func ownedExperienceContainer(wsDir, id, imageID string) local.ContainerInfo {
+	return local.ContainerInfo{ID: id, ImageID: imageID, Running: true, Health: "healthy",
+		Mounts: []local.ContainerMount{{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir}}}
+}
+
+func putExperienceRecord(t *testing.T, dir string, record experience.Record) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(experienceRecordPath(dir)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkspaceExperience(context.Background(), local.NewExecutor(), dir, record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testExperienceIdentity(t *testing.T, digit string, published bool) experience.Identity {
+	t.Helper()
+	id := "sha256:" + strings.Repeat(digit, 64)
+	var digest string
+	if published {
+		digest = "ghcr.io/yohanyflores/yoby-experience@" + id
+	}
+	value, err := experience.ParseIdentity(id, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func TestExperienceUpgradePreservesOriginAcrossFailures(t *testing.T) {
+	for _, tc := range []struct {
+		stage   string
+		wantID  string
+		present bool
+		fail    bool
+	}{
+		{"antes de registrar origen", "", true, true},
+		{"rm falla presente", testOtherExperienceID, true, true},
+		{"rm falla ausente", testExperienceID, false, false},
+		{"registro de destino falla", testOtherExperienceID, false, true},
+		{"respuesta perdida", testExperienceID, false, true},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			fx := readyFixture(t)
+			present := true
+			inject := true
+			container := ownedExperienceContainer(fx.wsDir, "cid-origen", testOtherExperienceID)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+				if present {
+					return []local.ContainerInfo{container}, nil
+				}
+				return nil, nil
+			}
+			app.fn = func(ctx context.Context, p plan.Plan) error {
+				if len(p.Steps) != 1 {
+					t.Fatalf("cada fase requiere su propio plan: %+v", p)
+				}
+				switch step := p.Steps[0].(type) {
+				case plan.ContainerRemoveStep:
+					if step.Container != container.ID || testExperienceRecord(t, fx.wsDir).Current().ID() != testOtherExperienceID {
+						t.Fatal("se eliminó el contenedor sin confirmar su origen")
+					}
+					if inject && tc.stage == "rm falla presente" {
+						return errors.New("rm falló")
+					}
+					present = false
+					if inject && tc.stage == "rm falla ausente" {
+						return errors.New("rm perdió su respuesta")
+					}
+					return nil
+				case plan.WriteFileStep:
+					if inject && ((present && tc.stage == "antes de registrar origen") ||
+						(!present && tc.stage == "registro de destino falla")) {
+						return errors.New("fallo de escritura")
+					}
+					if err := testApplyExperienceFileSteps(ctx, p); err != nil {
+						return err
+					}
+					if inject && !present && tc.stage == "respuesta perdida" {
+						return errors.New("respuesta perdida después de escribir")
+					}
+					return nil
+				default:
+					return testApplyExperienceFileSteps(ctx, p)
+				}
+			}
+			opts := ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}
+			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, false, deps)
+			if tc.fail {
+				requireCode(t, err, "experience.upgrade_failed", CategoryGeneral)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got := testExperienceRecord(t, fx.wsDir).Current().ID(); got != tc.wantID || present != tc.present {
+				t.Fatalf("estado = %q y contenedor presente %t; resultado = %+v", got, present, result)
+			}
+			inject = false
+			result, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, false, deps)
+			wantStatus := experienceUpdated
+			if tc.wantID == testExperienceID {
+				wantStatus = experienceUpToDate
+			}
+			record := testExperienceRecord(t, fx.wsDir)
+			if err != nil || present || result.Workspaces[0].Status != wantStatus ||
+				record.Current().ID() != testExperienceID || record.Previous().ID() != testOtherExperienceID {
+				t.Fatalf("reintento = %+v, %v, registro %+v, contenedor presente %t", result, err, record, present)
+			}
+		})
+	}
+}
+
+func TestExperienceApplyChecksWorkspaceLocksAndConflicts(t *testing.T) {
+	fx := readyFixture(t)
+	app := &openRecordingApplier{}
+	deps := makeTestDeps(fx, app, app)
+	writeCatalog(t, fx, map[string]string{
+		"workspaces/web.toml": "id = \"web\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+		"profile/config.toml": "[tools]\nrd = \"1\"\n[dotfiles.\"~/.config/lazygit/config.yml\"]\nsource = \"config.yml\"\n",
+		"profile/config.yml":  "git: {}\n",
+	})
+	opts := ExperienceOptions{Yes: true, Workspaces: []string{"web", "api-fix"}}
+	web, _ := catalog.ParseID("web")
+	lock, err := acquireWorkspaceLock(deps.workspaceLockBase, workspace.ComposeProjectName(deps.ownerUID, web), os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	deps.dockerCheck = func(context.Context) error {
+		t.Fatal("se consultó Docker antes de conseguir todos los candados")
+		return nil
+	}
+	_, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, false, deps)
+	requireCode(t, err, "workspace.busy", CategoryGeneral)
+	// También se liberó api-fix, aunque su candado se consiguió antes de web.
+	first, err := acquireWorkspaceLock(deps.workspaceLockBase, testProject, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+	_ = lock.Close()
+
+	storeTestExperience(t, fx, testOtherExperienceID, "")
+	deps.dockerCheck = func(context.Context) error { return nil }
+	deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) { return nil, nil }
+	deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		return compatibleExperienceInfo("git,mise,zellij,rd"), nil
+	}
+	_, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, false, deps)
+	detail := requireCode(t, err, "profile.experience_tool", CategoryGeneral)
+	if !strings.Contains(detail.Message, "rd") || !strings.Contains(detail.Message, "~/.config/lazygit/config.yml") ||
+		len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir).Current().ID() != testOtherExperienceID {
+		t.Fatalf("fallo con choques = %v, planes %+v", err, app.plans)
+	}
+}
+
+func TestExperienceApplyPartialFailureAndRetention(t *testing.T) {
+	for _, mode := range []string{"se borra", "uso actual", "uso anterior", "registro ilegible", "Docker rechaza"} {
+		t.Run(mode, func(t *testing.T) {
+			fx := readyFixture(t)
+			writeCatalog(t, fx, map[string]string{
+				"workspaces/web.toml":  "id = \"web\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+				"workspaces/otro.toml": "id = \"otro\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+			})
+			old := testExperienceIdentity(t, "2", false)
+			retired := testExperienceIdentity(t, "3", true)
+			webDir := filepath.Join(filepath.Dir(fx.wsDir), "web")
+			otherDir := filepath.Join(filepath.Dir(fx.wsDir), "otro")
+			putExperienceRecord(t, fx.wsDir, (experience.Record{}).Upgrade(retired).Upgrade(old))
+			putExperienceRecord(t, webDir, (experience.Record{}).Upgrade(old))
+			switch mode {
+			case "uso actual":
+				putExperienceRecord(t, otherDir, (experience.Record{}).Upgrade(retired))
+			case "uso anterior":
+				putExperienceRecord(t, otherDir, (experience.Record{}).Upgrade(retired).Upgrade(old))
+			case "registro ilegible":
+				putExperienceRecord(t, otherDir, (experience.Record{}).Upgrade(old))
+				if err := os.WriteFile(experienceRecordPath(otherDir), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			web := ownedExperienceContainer(webDir, "web-bloqueado", old.ID())
+			var removed []string
+			app := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+				switch step := p.Steps[0].(type) {
+				case plan.ContainerRemoveStep:
+					if step.Container != web.ID {
+						t.Fatalf("intento de borrar el contenedor %s", step.Container)
+					}
+					return errors.New("contenedor ocupado")
+				case plan.ImageRemoveStep:
+					removed = append(removed, step.Image)
+					if mode == "Docker rechaza" {
+						return errors.New("imagen con varias etiquetas")
+					}
+					return nil
+				default:
+					return testApplyExperienceFileSteps(ctx, p)
+				}
+			}}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = func(_ context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+				if strings.HasSuffix(labels[workspace.LabelComposeProject], "-web") {
+					return []local.ContainerInfo{web}, nil
+				}
+				return nil, nil
+			}
+			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Yes: true, Workspaces: []string{"api-fix", "web"}}, false, deps)
+			partial := requireCode(t, err, "experience.upgrade_failed", CategoryGeneral)
+			details, ok := partial.Details.(ExperienceResult)
+			if !ok || details.Workspaces[0].Status != experienceUpdated || details.Workspaces[1].Status != experienceFailed ||
+				testExperienceRecord(t, webDir).Current() != old {
+				t.Fatalf("resultado parcial = %+v, %v", result, err)
+			}
+			wantRemove := mode == "se borra" || mode == "Docker rechaza"
+			if (len(removed) > 0) != wantRemove || (wantRemove && !slices.Equal(removed, []string{retired.ID()})) ||
+				(len(result.DeletedImages) > 0) != (mode == "se borra") ||
+				(len(result.Warnings) > 0) != (mode == "registro ilegible" || mode == "Docker rechaza") {
+				t.Fatalf("retención = %+v, intentos %v", result, removed)
+			}
+		})
+	}
+}
+
+func TestExperienceApplyRejectsForeignContainerAndInvalidDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		mutate     func(t *testing.T, fx openFixture)
+	}{
+		{"contenedor ajeno", "workspace.foreign_container", func(t *testing.T, fx openFixture) {}},
+		{"enlace hacia afuera", "workspace.invalid", func(t *testing.T, fx openFixture) {
+			t.Helper()
+			outside := t.TempDir()
+			if err := os.WriteFile(filepath.Join(outside, "experience.json"), []byte("registro ajeno"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(fx.wsDir, ".yoby")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"enlace colgante", "workspace.invalid", func(t *testing.T, fx openFixture) {
+			t.Helper()
+			if err := os.Symlink(filepath.Join(t.TempDir(), "ausente"), filepath.Join(fx.wsDir, ".yoby")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			tc.mutate(t, fx)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+				if tc.code != "workspace.foreign_container" {
+					t.Fatal("no debe observar el contenedor cuando .yoby es inválida")
+				}
+				return []local.ContainerInfo{ownedExperienceContainer(t.TempDir(), "ajeno", testOtherExperienceID)}, nil
+			}
+			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, false, deps)
+			requireCode(t, err, "experience.upgrade_failed", CategoryGeneral)
+			if item := result.Workspaces[0]; item.Status != experienceFailed || item.Error.Code != tc.code || len(app.plans) != 0 {
+				t.Fatalf("workspace rechazado = %+v, planes %+v", item, app.plans)
+			}
+		})
+	}
+}
+
+func TestExperienceRollbackChecksPreviousAndSwapsBothWays(t *testing.T) {
+	for _, mode := range []string{"sin anterior", "otro contrato", "anterior fuera de Docker", "dos intercambios"} {
+		t.Run(mode, func(t *testing.T) {
+			fx := readyFixture(t)
+			current := testExperienceIdentity(t, "1", false)
+			previous := testExperienceIdentity(t, "2", false)
+			record := (experience.Record{}).Upgrade(current)
+			if mode != "sin anterior" {
+				record = (experience.Record{}).Upgrade(previous).Upgrade(current)
+			}
+			putExperienceRecord(t, fx.wsDir, record)
+			app := &openRecordingApplier{fn: testApplyExperienceFileSteps}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = findSequence(fx.wsDir, nil)
+			deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+				if id == previous.ID() {
+					switch mode {
+					case "otro contrato":
+						return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: "99"}}, nil
+					case "anterior fuera de Docker":
+						return local.ImageInfo{}, local.ErrDockerImageMissing
+					}
+				}
+				return compatibleExperienceInfo("git,mise,zellij"), nil
+			}
+			opts := ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}
+			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, true, deps)
+			codes := map[string]string{
+				"sin anterior": "experience.no_previous", "otro contrato": "experience.image_incompatible",
+				"anterior fuera de Docker": "experience.image_missing",
+			}
+			if code := codes[mode]; code != "" {
+				cmdErr := requireCode(t, err, code, CategoryGeneral)
+				if (mode == "otro contrato" && !strings.Contains(cmdErr.Message, "con esta versión de yoby")) ||
+					len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir) != record {
+					t.Fatalf("rollback rechazado: %v, planes %+v", err, app.plans)
+				}
+				return
+			}
+			swapped, _ := record.Rollback()
+			if err != nil || result.Workspaces[0].Status != experienceUpdated || testExperienceRecord(t, fx.wsDir) != swapped {
+				t.Fatalf("primer intercambio = %+v, %v", result, err)
+			}
+			result, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, true, deps)
+			if err != nil || result.Workspaces[0].Status != experienceUpdated || testExperienceRecord(t, fx.wsDir) != record {
+				t.Fatalf("segundo intercambio = %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestExperienceRetiredDuringOpenRecoversOnNextOpen(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{
+		"workspaces/web.toml": "id = \"web\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+	})
+	retired := testExperienceIdentity(t, "3", true)
+	current := testExperienceIdentity(t, "2", false)
+	next := testExperienceIdentity(t, "1", false)
+	putExperienceRecord(t, fx.wsDir, (experience.Record{}).Upgrade(retired).Upgrade(current))
+	webDir := filepath.Join(filepath.Dir(fx.wsDir), "web")
+	if err := os.MkdirAll(filepath.Join(webDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var imagePresent atomic.Bool
+	imagePresent.Store(true)
+	atCompose := make(chan struct{})
+	removed := make(chan struct{})
+	openErr := make(chan error, 1)
+	startOpen := make(chan struct{})
+	containerExists := false
+	var observedRef string
+	var pulled []string
+	webApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if hasStep(p, plan.KindImagePull) {
+			pulled = append(pulled, p.Steps[0].(plan.ImagePullStep).Image)
+			imagePresent.Store(true)
+			return nil
+		}
+		if hasStep(p, plan.KindComposeUp) {
+			for _, s := range p.Steps {
+				if step, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(step.Path, "compose.json") {
+					observedRef = step.Content
+				}
+			}
+			if len(pulled) == 0 {
+				close(atCompose)
+				select {
+				case <-removed:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if !imagePresent.Load() {
+				return errors.New("imagen retirada antes de compose")
+			}
+			containerExists = true
+			return nil
+		}
+		if hasStep(p, plan.KindExec) {
+			return nil
+		}
+		return testApplyExperienceFileSteps(ctx, p)
+	}}
+	host := &openRecordingApplier{}
+	depsB := makeTestDeps(fx, webApp, host)
+	depsB.publishedImage = retired.Ref()
+	depsB.dockerInspectImage = func(context.Context, string) (string, error) { return retired.ID(), nil }
+	depsB.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		if !imagePresent.Load() {
+			return local.ImageInfo{}, local.ErrDockerImageMissing
+		}
+		return compatibleExperienceInfo("git,mise,zellij"), nil
+	}
+	depsB.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+		if !containerExists {
+			return nil, nil
+		}
+		c := ownedExperienceContainer(webDir, "web", retired.ID())
+		c.Labels = map[string]string{workspace.LabelComposeProject: "yoby-1000-web"}
+		return []local.ContainerInfo{c}, nil
+	}
+	go func() {
+		select {
+		case <-startOpen:
+		case <-ctx.Done():
+			openErr <- ctx.Err()
+			return
+		}
+		_, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "web"}, depsB)
+		openErr <- err
+	}()
+	depsA := makeTestDeps(fx, &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if hasStep(p, plan.KindImageRemove) {
+			if id := p.Steps[0].(plan.ImageRemoveStep).Image; id != retired.ID() {
+				t.Fatalf("quiso borrar %s, se esperaba %s", id, retired.ID())
+			}
+			close(startOpen)
+			select {
+			case <-atCompose:
+			case err := <-openErr:
+				t.Fatalf("la apertura terminó antes de llegar a compose: %v", err)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if testExperienceRecord(t, webDir).Current() != retired {
+				t.Fatal("B debe tener su registro confirmado antes del borrado")
+			}
+			imagePresent.Store(false)
+			close(removed)
+			return nil
+		}
+		return testApplyExperienceFileSteps(ctx, p)
+	}}, host)
+	depsA.dockerFindContainers = findSequence(fx.wsDir, nil)
+	depsA.dockerInspectImage = func(context.Context, string) (string, error) { return next.ID(), nil }
+	result, err := experienceChangeAt(ctx, fx.catalogDir, fx.localFile,
+		ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, false, depsA)
+	if err != nil || !slices.Equal(result.DeletedImages, []string{retired.ID()}) {
+		t.Fatalf("actualización = %+v, %v", result, err)
+	}
+	if err := <-openErr; err == nil || containerExists || testExperienceRecord(t, webDir).Current() != retired {
+		t.Fatalf("apertura concurrente = %v, contenedor creado = %t", err, containerExists)
+	}
+	if _, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "web"}, depsB); err != nil {
+		t.Fatal(err)
+	}
+	if !containerExists || !slices.Equal(pulled, []string{retired.Ref()}) || !strings.Contains(observedRef, retired.Ref()) {
+		t.Fatalf("recuperación = %v, contenedor = %t, composición = %s", pulled, containerExists, observedRef)
+	}
+}

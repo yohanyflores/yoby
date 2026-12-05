@@ -99,7 +99,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "562e459a08469582e6d1f1a85a3245b15fb1d5d783a86a294e9017730836335d",
+        "yoby.config": "15b157d2bebba53c6fd6173464c1c54d4dde859c7f77ea347b657eaa386ce075",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

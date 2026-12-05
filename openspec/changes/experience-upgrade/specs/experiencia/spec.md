@@ -243,6 +243,10 @@ Después de aplicar `yoby experience upgrade`, por cada workspace actualizado, y
 - **WHEN** `api-fix` tiene la `v2` con la `v1` como anterior, `web` tiene la `v1`, yoby trae fijada la `v3`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
 - **THEN** la imagen de la `v1` sigue en Docker y el resultado no la lista como borrada
 
+#### Scenario: Imagen retirada durante otra apertura
+- **WHEN** `yoby experience upgrade api-fix --yes` borra la imagen de la `v1` justo cuando un `yoby open web` en curso acaba de registrar la `v1` como experiencia de `web` y todavía no creó su contenedor
+- **THEN** ese `yoby open web` falla con código 1 sin crear un contenedor con otra experiencia, la experiencia registrada de `web` sigue siendo la `v1`, y el siguiente `yoby open web` descarga la `v1` por su digest
+
 #### Scenario: Imagen que otra raíz tiene como anterior
 - **WHEN** otra raíz de yoby registra la `v1` como anterior de uno de sus workspaces, `api-fix` tiene la `v2` con la `v1` como anterior, ningún otro workspace de la raíz actual registra la `v1`, y el usuario actualiza `api-fix` a la `v3`
 - **THEN** la imagen de la `v1` se borra, y esa otra raíz la vuelve a descargar por su digest si vuelve a ella
@@ -310,7 +314,7 @@ Si la imagen que corresponde (la experiencia actual de yoby, o la del workspace 
 - **THEN** yoby descarga esa misma imagen por su digest, y el contenedor de `api-fix` la usa
 
 ### Requirement: Canal main
-Con `experience = "main"` en `local.toml`, la experiencia actual de yoby SHALL ser la última imagen publicada en el canal `main`. Los comandos que usan la experiencia actual de yoby SHALL descargarla en cada uso si cambió, y la experiencia que queda registrada en un workspace SHALL guardar su digest, si Docker lo informa.
+Con `experience = "main"` en `local.toml`, la experiencia actual de yoby SHALL ser la última imagen publicada en el canal `main`. Los comandos que usan la experiencia actual de yoby SHALL descargarla en cada uso si cambió, y la experiencia que queda registrada en un workspace SHALL guardar su digest del repositorio publicado, si Docker lo informa.
 
 #### Scenario: Canal main actualizado
 - **WHEN** `local.toml` declara `experience = "main"`, `api-fix` tiene la imagen anterior de `main`, se publica una imagen nueva en `main` y el usuario ejecuta `yoby experience upgrade api-fix --yes`
@@ -321,7 +325,11 @@ Con `experience = "main"` en `local.toml`, la experiencia actual de yoby SHALL s
 - **THEN** el contenedor sigue con la experiencia registrada de `api-fix` y no se descarga ninguna imagen
 
 ### Requirement: Imagen local
-Con `experience = "local"` en `local.toml`, la experiencia actual de yoby SHALL ser la imagen construida con `experience/build.sh`, y los comandos que la usan MUST NOT descargar ninguna. Si no existe, MUST fallar con código 1 y `experience.image_missing`, antes de crear ningún contenedor, sugiriendo `experience/build.sh`.
+Con `experience = "local"` en `local.toml`, la experiencia actual de yoby SHALL ser la imagen construida con `experience/build.sh`, y los comandos que la usan MUST NOT descargar ninguna. Si no existe, MUST fallar con código 1 y `experience.image_missing`, antes de crear ningún contenedor, sugiriendo `experience/build.sh`. Una construcción local SHALL registrarse solo por su identificador, aunque Docker le informe un digest de otro repositorio.
+
+#### Scenario: Construcción local registrada sin digest
+- **WHEN** `local.toml` declara `experience = "local"`, Docker informa un digest `localhost/yoby/experience@sha256:…` para la imagen local, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
+- **THEN** la experiencia registrada de `api-fix` tiene el identificador de la imagen local y ningún digest
 
 #### Scenario: Imagen local ausente
 - **WHEN** `local.toml` declara `experience = "local"`, la imagen local no existe, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`

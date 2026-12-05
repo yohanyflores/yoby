@@ -664,6 +664,23 @@ func TestIntegrationDockerAdapter(t *testing.T) {
 		t.Skipf("Docker no disponible: %v", err)
 	}
 
+	// El arnés del CLI mueve :dev durante sus pruebas. Esperar al mismo
+	// candado también cuando Go ejecuta los dos paquetes en paralelo.
+	fd, err := syscall.Open("/tmp/yoby-integration-dev.lock", syscall.O_CREAT|syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		t.Fatalf("abrir el candado de integración: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("tomar el candado de integración: %v", err)
+	}
+
 	const imageRef = "localhost/yoby/experience:dev"
 	imgID, err := InspectImageID(ctx, imageRef)
 	if err != nil {

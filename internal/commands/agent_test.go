@@ -112,17 +112,18 @@ func newAgentFixture(t *testing.T, catalogFiles map[string]string) *agentFixture
 		}},
 		dockerCheck: func(ctx context.Context) error { fx.docker++; return nil },
 		dockerInspectImage: func(ctx context.Context, ref string) (string, error) {
-			return "sha256:img", nil
+			return testExperienceID, nil
 		},
-		dockerImageLabels: func(ctx context.Context, ref string) (map[string]string, error) {
-			return map[string]string{
+		dockerImageDetails: func(ctx context.Context, ref string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{
 				experience.ContractLabel: experience.ContractVersion,
 				experience.ToolsLabel:    "git,mise,zellij",
 				experience.DotfilesLabel: "",
-			}, nil
+			}}, nil
 		},
-		ownerUID: os.Getuid(),
-		ownerGID: os.Getgid(),
+		dockerReadImageFile: testReadExperienceLockfile,
+		ownerUID:            os.Getuid(),
+		ownerGID:            os.Getgid(),
 	}
 	return fx
 }

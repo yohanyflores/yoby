@@ -97,6 +97,8 @@ func TestStepRoundTripJSON(t *testing.T) {
 		WriteBytesStep{Path: "/r/user/profile/bin/hola", Data: []byte{0xff, 0xfe, 0x00, 'a'}, Perm: 0o755},
 		WriteBytesStep{Path: "/r/user/profile/vacio", Data: []byte{}, Perm: 0o644},
 		ImagePullStep{Image: "ghcr.io/yohanyflores/yoby-experience:main"},
+		ContainerRemoveStep{Container: "c0ffee"},
+		ImageRemoveStep{Image: "sha256:4c03"},
 		SymlinkStep{Target: "releases/3", Link: "/r/user/agents/claude/current", Replace: true},
 		AgentInstallStep{
 			Image: "localhost/yoby/experience:dev", UID: 1234, GID: 1234,

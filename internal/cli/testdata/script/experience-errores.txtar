@@ -1,0 +1,34 @@
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+
+exitcode 1 yoby experience upgrade nada --yes --json
+stdout '"code":"target.not_declared"'
+
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby target add remoto --ssh server
+cp local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp remoto.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-remoto.toml
+
+exitcode 1 yoby experience upgrade api-fix nada --json
+stdout '"code":"workspace.not_found"'
+exitcode 1 yoby experience rollback nada --yes --json
+stdout '"code":"workspace.not_found"'
+exitcode 1 yoby experience upgrade api-remoto --yes --json
+stdout '"code":"target.remote_unsupported"'
+exitcode 1 yoby experience rollback api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 2 yoby experience rollback --json
+stdout '"code":"cli.usage"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+-- local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- remoto.toml --
+id = "api-remoto"
+project = "api"
+target = "remoto"
+identity = "cliente"

@@ -1,0 +1,391 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+// ExperienceOptions describe una revisión o aplicación sobre los workspaces
+// nombrados. Sin nombres, upgrade considera los de la máquina actual.
+type ExperienceOptions struct {
+	Workspaces []string
+	Yes        bool
+	Progress   io.Writer
+}
+
+// ExperienceWorkspaceResult describe las imágenes y el contenedor de un
+// workspace durante una actualización o vuelta a la imagen anterior.
+type ExperienceWorkspaceResult struct {
+	Workspace   string                     `json:"workspace"`
+	Status      string                     `json:"status"`
+	Source      *experience.Identity       `json:"source"`
+	Destination *experience.Identity       `json:"destination"`
+	Diff        *experience.Diff           `json:"diff,omitempty"`
+	Conflicts   profileExperienceConflicts `json:"conflicts"`
+	Container   *ExperienceContainer       `json:"container"`
+	Error       *Error                     `json:"error,omitempty"`
+}
+
+// ExperienceContainer describe el contenedor que eliminaría la aplicación.
+type ExperienceContainer struct {
+	ID      string `json:"id"`
+	Running bool   `json:"running"`
+}
+
+// ExperienceResult informa la revisión o el resultado de la aplicación del lote.
+type ExperienceResult struct {
+	Workspaces    []ExperienceWorkspaceResult `json:"workspaces"`
+	DeletedImages []string                    `json:"deleted_images"`
+	Warnings      []string                    `json:"warnings"`
+}
+
+const (
+	experienceUpToDate = "up_to_date"
+	experiencePending  = "pending"
+	experienceUpdated  = "updated"
+	experienceFailed   = "failed"
+)
+
+type experienceContext struct {
+	catalog  catalog.Catalog
+	channel  config.ExperienceChannel
+	target   target.Resolved
+	selected []catalog.ID
+}
+
+func loadExperienceContext(catalogDir, localFile string, names []string) (experienceContext, error) {
+	cat, err := loadValidCatalog(catalogDir)
+	if err != nil {
+		return experienceContext{}, err
+	}
+	cfg, err := config.LoadLocal(localFile)
+	if err != nil {
+		return experienceContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if err := catalog.ValidateLocalRefs(cat, cfg); err != nil {
+		return experienceContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if cfg.ThisTarget == "" {
+		return experienceContext{}, NewError(CategoryGeneral, "target.not_declared",
+			"local.toml no declara this_target; ejecuta `yoby target add <id> --this-machine`")
+	}
+	targetID, _ := catalog.ParseID(cfg.ThisTarget)
+	selected := make(map[catalog.ID]bool)
+	workspaces := cat.Workspaces()
+	if len(names) == 0 {
+		for _, ws := range workspaces {
+			if ws.Target() == targetID {
+				selected[ws.ID()] = true
+			}
+		}
+	}
+	for _, name := range names {
+		id, err := catalog.ParseID(name)
+		if err != nil {
+			return experienceContext{}, unknownExperienceWorkspace(name)
+		}
+		if _, ok := workspaces[id]; !ok {
+			return experienceContext{}, unknownExperienceWorkspace(name)
+		}
+		selected[id] = true
+	}
+	ids := slices.SortedFunc(maps.Keys(selected), func(a, b catalog.ID) int {
+		return strings.Compare(a.String(), b.String())
+	})
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return experienceContext{}, WrapError(CategoryGeneral, "config.paths_error",
+			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
+	}
+	for _, id := range ids {
+		resolved := target.Resolve(cat.Targets()[workspaces[id].Target()], cfg, home)
+		switch resolved.Kind {
+		case target.KindRemote:
+			return experienceContext{}, NewError(CategoryGeneral, "target.remote_unsupported", resolved.Reason)
+		case target.KindUnreachable:
+			return experienceContext{}, NewError(CategoryGeneral, "target.unreachable", resolved.Reason)
+		}
+	}
+	resolved := target.Resolve(cat.Targets()[targetID], cfg, home)
+	root := resolved.RootDir
+	obs, err := workspace.ObserveTarget(root, root)
+	if err != nil {
+		return experienceContext{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if err := workspace.ValidateRootObservation(root, obs.RootExists, obs.RootIsDir, obs.RootPerm); err != nil {
+		code := "workspace.invalid_root"
+		if errors.Is(err, workspace.ErrInsecureRoot) {
+			code = "workspace.insecure_root"
+		}
+		return experienceContext{}, WrapError(CategoryGeneral, code, err.Error(), err)
+	}
+	return experienceContext{catalog: cat, channel: cfg.Experience, target: resolved, selected: ids}, nil
+}
+
+func unknownExperienceWorkspace(name string) error {
+	return NewError(CategoryGeneral, "workspace.not_found", fmt.Sprintf("el workspace %q no existe en el catálogo", name))
+}
+
+func checkExperienceDocker(ctx context.Context, deps openDeps) error {
+	if err := deps.dockerCheck(ctx); err != nil {
+		return mapContainerLookupError(err)
+	}
+	if err := deps.dockerCheckCompose(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerComposeUnavailable) {
+			return WrapError(CategoryGeneral, "docker.compose_unavailable", err.Error(), err)
+		}
+		return mapContainerLookupError(err)
+	}
+	return nil
+}
+
+func experienceImageDeps(deps openDeps, progress io.Writer) imageDeps {
+	return imageDeps{
+		applier: deps.targetApplier, inspect: deps.dockerInspectImage, details: deps.dockerImageDetails,
+		readFile: deps.dockerReadImageFile, published: deps.publishedImage, progress: progress,
+	}
+}
+
+type workspaceExperienceChange struct {
+	dir       string
+	id        catalog.ID
+	project   string
+	stored    experience.Record
+	effective experience.Record
+	observed  *local.ContainerInfo
+	output    ExperienceWorkspaceResult
+}
+
+func (c *workspaceExperienceChange) fail(err error) {
+	c.output.Status = experienceFailed
+	if typed, ok := AsError(err); ok {
+		c.output.Error = typed
+	} else {
+		c.output.Error = WrapError(CategoryGeneral, "experience.apply_failed", err.Error(), err)
+	}
+}
+
+func reviewWorkspaceExperience(ctx context.Context, deps openDeps, work *workspaceExperienceChange) error {
+	stored, err := readWorkspaceExperience(work.dir, work.id)
+	if err != nil {
+		return err
+	}
+	infos, err := observeWorkspaceContainers(ctx, deps, work.project, work.dir, work.id)
+	if err != nil {
+		return err
+	}
+	work.stored = stored
+	work.observed = pickCurrentContainer(infos)
+	var adopted experience.Identity
+	if work.observed != nil {
+		work.output.Container = &ExperienceContainer{ID: work.observed.ID, Running: work.observed.Running}
+		if stored.Current().ID() == "" {
+			observed := work.observed
+			src := experience.Image{Ref: observed.ImageRef, Local: observed.ImageRef == experience.LocalImageRef}
+			info, _ := deps.dockerImageDetails(ctx, observed.ImageID)
+			adopted, err = experience.ResolveIdentity(observed.ImageID, src, info.RepoDigests)
+			if err != nil {
+				return mapImageError(err, src)
+			}
+		}
+	}
+	work.effective = experience.EffectiveRecord(stored, adopted)
+	if current := work.effective.Current(); current.ID() != "" {
+		work.output.Source = &current
+	}
+	return nil
+}
+
+func observeExperienceOrigin(ctx context.Context, deps imageDeps, id string) (experience.Metadata, error) {
+	details, err := deps.details(ctx, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			return experience.Metadata{}, ctx.Err()
+		}
+		return experience.Metadata{}, nil
+	}
+	versions, err := observeExperienceVersions(ctx, deps, id)
+	if !errors.Is(err, local.ErrDockerTemporaryContainerCleanup) && errors.Is(err, local.ErrDockerUnavailable) {
+		return metadataForDiff(details.Labels, nil), nil
+	}
+	if err != nil {
+		return experience.Metadata{}, err
+	}
+	return metadataForDiff(details.Labels, versions), nil
+}
+
+func metadataForDiff(labels map[string]string, versions map[string][]string) experience.Metadata {
+	var tools []string
+	if _, ok := labels[experience.ToolsLabel]; ok {
+		tools = append([]string{}, experience.Tools(labels)...)
+	}
+	return experience.Metadata{Contract: labels[experience.ContractLabel], Tools: tools, Versions: versions}
+}
+
+func describeExperienceChange(ctx context.Context, deps imageDeps, cat catalog.Catalog, change *workspaceExperienceChange, destination experienceImage, rollback bool) error {
+	change.output.Destination = &destination.Identity
+	if !rollback && (change.output.Source == nil || change.output.Source.ID() == destination.Identity.ID()) {
+		change.output.Status = experienceUpToDate
+		return nil
+	}
+	origin, err := observeExperienceOrigin(ctx, deps, change.output.Source.ID())
+	if err != nil {
+		return mapContainerLookupError(err)
+	}
+	diff := experience.Compare(origin, metadataForDiff(destination.Labels, destination.Versions))
+	change.output.Diff = &diff
+	change.output.Conflicts = detectProfileExperienceConflicts(cat.Profile(), destination.Labels)
+	change.output.Status = experiencePending
+	return nil
+}
+
+func experienceOutput(changes []workspaceExperienceChange) ExperienceResult {
+	result := ExperienceResult{
+		Workspaces:    make([]ExperienceWorkspaceResult, 0, len(changes)),
+		DeletedImages: []string{}, Warnings: []string{},
+	}
+	for _, change := range changes {
+		result.Workspaces = append(result.Workspaces, change.output)
+	}
+	return result
+}
+
+// ExperienceUpgrade revisa la experiencia actual de yoby para los workspaces y,
+// con confirmación, la registra.
+func ExperienceUpgrade(ctx context.Context, opts ExperienceOptions) (ExperienceResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return ExperienceResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return experienceChangeAt(ctx, paths.CatalogDir, paths.LocalFile, opts, false, defaultOpenDeps())
+}
+
+// ExperienceRollback revisa o aplica el intercambio con la imagen anterior.
+func ExperienceRollback(ctx context.Context, opts ExperienceOptions) (ExperienceResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return ExperienceResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return experienceChangeAt(ctx, paths.CatalogDir, paths.LocalFile, opts, true, defaultOpenDeps())
+}
+
+func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts ExperienceOptions, rollback bool, deps openDeps) (ExperienceResult, error) {
+	if rollback && len(opts.Workspaces) != 1 {
+		return ExperienceResult{}, NewError(CategoryUsage, "experience.rollback_workspace", "indica un workspace para volver a su experiencia anterior")
+	}
+	scope, err := loadExperienceContext(catalogDir, localFile, opts.Workspaces)
+	if err != nil {
+		return ExperienceResult{}, err
+	}
+	if opts.Yes {
+		release, err := takeExperienceWorkspaceLocks(deps, scope.selected)
+		if err != nil {
+			return ExperienceResult{}, err
+		}
+		defer release()
+	}
+	if err := checkExperienceDocker(ctx, deps); err != nil {
+		return ExperienceResult{}, err
+	}
+	imageIO := experienceImageDeps(deps, opts.Progress)
+	changes, reviewErr := collectExperienceChanges(ctx, scope, deps, opts.Yes)
+	if reviewErr != nil {
+		result := experienceOutput(changes)
+		return result, experienceReviewError(reviewErr, result)
+	}
+	if rollback && changes[0].output.Error != nil {
+		result := experienceOutput(changes)
+		return result, experienceReviewError(changes[0].output.Error, result)
+	}
+	var destination experienceImage
+	if rollback {
+		destination, err = rollbackDestination(ctx, imageIO, &changes[0])
+	} else {
+		destination, err = ensureExperienceImage(ctx, imageIO, scope.channel)
+	}
+	if err != nil {
+		if rollback {
+			changes[0].fail(err)
+		}
+		result := experienceOutput(changes)
+		return result, experienceReviewError(err, result)
+	}
+	for i := range changes {
+		change := &changes[i]
+		if change.output.Error != nil {
+			continue
+		}
+		err := describeExperienceChange(ctx, imageIO, scope.catalog, change, destination, rollback)
+		if err != nil {
+			change.fail(err)
+			result := experienceOutput(changes)
+			return result, experienceReviewError(err, result)
+		}
+	}
+	if !opts.Yes {
+		return experienceOutput(changes), nil
+	}
+	return applyExperienceChanges(ctx, deps, scope, changes, destination.Identity, rollback)
+}
+
+func collectExperienceChanges(ctx context.Context, scope experienceContext, deps openDeps, applying bool) ([]workspaceExperienceChange, error) {
+	changes := make([]workspaceExperienceChange, 0, len(scope.selected))
+	var firstError error
+	for _, id := range scope.selected {
+		change := workspaceExperienceChange{
+			id: id, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.ownerUID, id),
+			output: ExperienceWorkspaceResult{Workspace: id.String(), Status: experiencePending},
+		}
+		if err := reviewWorkspaceExperience(ctx, deps, &change); err != nil {
+			change.fail(err)
+			perWorkspace := applying && (change.output.Error.Code == "workspace.foreign_container" || errors.Is(err, errExperienceManagementDir))
+			if firstError == nil && !perWorkspace {
+				firstError = change.output.Error
+			}
+		}
+		changes = append(changes, change)
+	}
+	return changes, firstError
+}
+
+func experienceReviewError(err error, result ExperienceResult) error {
+	if typed, ok := AsError(err); ok {
+		return WrapError(typed.Category, typed.Code, typed.Message, err).WithDetails(result)
+	}
+	return WrapError(CategoryGeneral, "experience.review_failed", err.Error(), err).WithDetails(result)
+}
+
+func rollbackDestination(ctx context.Context, deps imageDeps, change *workspaceExperienceChange) (experienceImage, error) {
+	previous := change.stored.Previous()
+	if previous.ID() == "" {
+		return experienceImage{}, NewError(CategoryGeneral, "experience.no_previous",
+			fmt.Sprintf("%s no tiene una experiencia anterior", change.id))
+	}
+	change.output.Destination = &previous
+	image, err := loadStoredExperience(ctx, deps, change.id, previous)
+	if typed, ok := AsError(err); ok && typed.Code == "experience.image_incompatible" {
+		return experienceImage{}, WrapError(CategoryGeneral, typed.Code, fmt.Sprintf(
+			"no se puede volver a %s en %s con esta versión de yoby", previous.Ref(), change.id), err)
+	}
+	if err != nil {
+		return experienceImage{}, err
+	}
+	image.Versions, err = observeExperienceVersions(ctx, deps, image.Identity.ID())
+	if err != nil {
+		return experienceImage{}, mapContainerLookupError(err)
+	}
+	return image, nil
+}

@@ -2,7 +2,6 @@ package docker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -98,33 +97,8 @@ func ComposeUp(ctx context.Context, opts ComposeUpOptions) error {
 // o ErrImageMissing si no existe. Cualquier otro fallo conserva su causa (ver
 // imageError). Nunca descarga imágenes.
 func ImageLabels(ctx context.Context, ref string) (map[string]string, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return nil, fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
-	}
-	stdout, stderr, err := runDocker(ctx, "image", "inspect", ref)
-	if err != nil {
-		return nil, imageError(ctx, "docker image inspect", ref, stderr, err)
-	}
-	return parseImageLabels([]byte(stdout))
-}
-
-func parseImageLabels(data []byte) (map[string]string, error) {
-	var raw []struct {
-		Config struct {
-			Labels map[string]string `json:"Labels"`
-		} `json:"Config"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("parsear salida de docker image inspect: %w", err)
-	}
-	if len(raw) != 1 {
-		return nil, fmt.Errorf("docker image inspect devolvió %d imágenes, se esperaba 1", len(raw))
-	}
-	labels := map[string]string{}
-	for k, v := range raw[0].Config.Labels {
-		labels[k] = v
-	}
-	return labels, nil
+	info, err := InspectImage(ctx, ref)
+	return info.Labels, err
 }
 
 // composeEnv quita del entorno las variables COMPOSE_*, que cambiarían el

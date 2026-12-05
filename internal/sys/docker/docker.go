@@ -27,8 +27,10 @@ var (
 
 // ContainerInfo resume los metadatos relevantes de un contenedor observado en Docker.
 type ContainerInfo struct {
-	ID      string
-	ImageID string
+	ID       string
+	ImageID  string
+	ImageRef string
+	Mounts   []ContainerMount
 	// Health es el estado del healthcheck (starting, healthy, unhealthy), o
 	// vacío si el contenedor no tiene healthcheck.
 	Health        string
@@ -36,6 +38,13 @@ type ContainerInfo struct {
 	Running       bool
 	Status        string
 	RestartPolicy string
+}
+
+// ContainerMount es un montaje observado, con su origen y destino reales.
+type ContainerMount struct {
+	Type        string
+	Source      string
+	Destination string
 }
 
 // CheckAvailable verifica que el binario docker exista en el PATH y que el daemon responda.
@@ -222,9 +231,10 @@ func FindContainersByLabels(ctx context.Context, labels map[string]string) ([]Co
 }
 
 type rawContainerInspect struct {
-	ID    string `json:"Id"`
-	Image string `json:"Image"`
-	State struct {
+	ID     string           `json:"Id"`
+	Image  string           `json:"Image"`
+	Mounts []ContainerMount `json:"Mounts"`
+	State  struct {
 		Status  string `json:"Status"`
 		Running bool   `json:"Running"`
 		Health  *struct {
@@ -233,6 +243,7 @@ type rawContainerInspect struct {
 	} `json:"State"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
+		Image  string            `json:"Image"`
 	} `json:"Config"`
 	HostConfig struct {
 		RestartPolicy struct {
@@ -257,6 +268,8 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 		out = append(out, ContainerInfo{
 			ID:            c.ID,
 			ImageID:       c.Image,
+			ImageRef:      c.Config.Image,
+			Mounts:        c.Mounts,
 			Health:        health,
 			Labels:        labels,
 			Running:       c.State.Running,

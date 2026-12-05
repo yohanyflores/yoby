@@ -1,23 +1,44 @@
 # Handoff: experience-upgrade
 
 ## Estado
-- **Tarea:** séptima revisión de la planificación (sin bloqueantes) resuelta; ver «Resolución de la séptima revisión». Planificación cerrada salvo que el usuario pida otra ronda. Ninguna tarea de `tasks.md` empezada.
-- **Agente y fecha:** claude-code:planificador, 2026-12-05
+- **Tarea:** 7.3 completa — verificación en vivo del usuario con `mig` en `laptop`. El rollback pasó de la variante local con `prueba-yoby-73` al digest de `experience-v1`. El siguiente `open` creó el contenedor, avisó «hay otra experiencia disponible para mig» y se conservó «dato de prueba» en `state/`.
+- **Comprobación del implementador:** `experience.json` tiene el digest publicado en `current` y el ID de la variante local en `previous`. El usuario ejecutó la restauración de `local.toml` y de la etiqueta `:dev` sin errores visibles. El canal por defecto quedó restaurado en `local.toml`.
+- **Agente y fecha:** codex:implementador (registra la prueba del usuario), 2026-12-05.
 
 ## Roles
 - **Planificador:** claude-code/claude-opus-5-5
-- **Implementador:** claude-code/claude-opus-5-5, en una sesión nueva (asignado por el usuario el 2026-12-04)
-- **Revisor:** codex (asignado por el usuario el 2026-12-04; revisa también la planificación)
+- **Implementador:** codex, asignado por el usuario en esta sesión el 2026-12-05
+- **Revisor:** codex (planificación, 2026-12-04–2026-12-05); antigravity (código / tarea 7.2, asignado por el usuario el 2026-12-05)
 
 ## Próximo paso
-El usuario decide si se pasa a implementar. El implementador empieza, en una sesión nueva, por la tarea 1.1 (spike).
+Esperar la autorización del usuario para cerrar y archivar `experience-upgrade` según la sección 8 de `tasks.md`.
+
+## Verificación en vivo después de la revisión (7.3, usuario)
+
+1. Ejecutar `yoby open mig` con el canal por defecto. En `/home/yohany/yoby-prueba-9.4/workspaces/mig/.yoby/experience.json`, el campo `current.digest` debe identificar la imagen publicada que figura en `internal/experience/published.go`. Crear un archivo de prueba en `state/` para comprobar su persistencia.
+2. Guardar una copia de `~/.config/yoby/local.toml` y el ID anterior de `localhost/yoby/experience:dev`, si existe. Derivar del digest publicado una imagen que añada un script ejecutable `/usr/local/bin/prueba-yoby-73` y agregue `prueba-yoby-73` a la etiqueta heredada `dev.yoby.experience.tools`. Dar a la variante una etiqueta propia y también `localhost/yoby/experience:dev`. Poner `experience = "local"` al inicio de `local.toml`, antes de las tablas.
+3. Ejecutar `yoby experience upgrade mig`. Debe salir «Entra prueba-yoby-73». Guardar el trabajo de las sesiones de `mig` antes de aplicar. Ejecutar `yoby experience upgrade mig --yes`: el contenedor desaparece. Ejecutar `yoby open mig`: el contenedor nuevo ejecuta `prueba-yoby-73` y conserva el archivo de `state/` y el repositorio en `repositories/`.
+4. Ejecutar `yoby experience rollback mig --yes` y `yoby open mig` con el canal local todavía seleccionado. Debe aparecer «hay otra experiencia disponible para mig» y `current.digest` debe volver al digest publicado. Restaurar la copia de `local.toml` y la etiqueta `:dev` previa, manteniendo la etiqueta propia de la variante que quedó registrada como anterior.
 
 ## Hallazgos
+- Bash no alcanzó a volcar el historial en los 5 s de `livehistoryrecreate` durante la integración con carga. La prueba espera hasta 45 s y sigue verificando que la shell esté viva al recrear. La salida de error se lee tras detener y esperar el proceso. → `internal/cli/open_integration_test.go`.
+- Al reutilizar una instancia del CLI, la confirmación `--yes` se reinicia entre ejecuciones, incluso tras un error de uso. → `internal/cli/cli_test.go`.
+- `go test ./...` puede ejecutar en paralelo el paquete CLI, que mueve `:dev`, y la prueba del adaptador Docker, que la observa. Ambas suites usan ahora el mismo candado antes de consultar o mover la etiqueta. → tests 4.6.
+- La limpieza de 5.2 protege con candado solo al lote. Un `open` de otro workspace de la misma raíz puede confirmar una imagen publicada después del inventario de la limpieza y antes del borrado. Hasta que llegue a Compose, Docker desconoce el registro. La secuencia se reprodujo con una imagen descartable, un registro temporal y `docker image rm --no-prune <id>`: el borrado tuvo éxito después de confirmar el archivo. → resuelto: se acepta sin candado nuevo (ver «Resolución de la carrera de la limpieza»).
+- El sandbox deniega `/var/run/docker.sock`; con autorización se accede a Docker Engine 29.10.0 y Compose 5.8.0.
+- Docker Engine 29.10.0 informó `localhost/yoby/experience@sha256:…` en `RepoDigests` al inspeccionar por ID la construcción local `:dev`. El hash coincide con su ID y el repositorio coincide con el de `LocalImageRef`. → regla de digest recuperable en `design.md`, tarea 4.1.
+- En un daemon desechable (Docker Engine 29.10.1, `overlayfs`), los `pull` de `:main` y de `:experience-v1@sha256:…` de GHCR produjeron un `RepoDigests` por imagen con la forma `ghcr.io/yohanyflores/yoby-experience@sha256:…`. Cada referencia canónica resolvió al mismo ID que la usada en el `pull`. El hash coincidió con el ID también en GHCR, así que esa coincidencia no distingue una imagen publicada de una construcción local. → tarea 4.1.
+- En Docker Engine 29.10.0, al crear un contenedor temporal por el digest de `experience-v1`, su `.Image` coincidió con el ID de la imagen publicada y pudo inspeccionarse por ese ID. → tarea 4.2.
+- `docker create` por ID y `docker cp` permitieron leer `/etc/mise/mise.lock` de `:dev`. Se verificó que el lockfile es TOML válido y que el contenedor seguía en estado `created`; se eliminó al terminar la comprobación. → tarea 3.1.
+- Compose 5.8.0 aceptó `image: sha256:…` con `pull_policy: never`. El contenedor ejecutó el mismo ID, sin etiqueta adicional. → tarea 4.1.
+- `docker rm --force <id>` eliminó el contenedor de prueba, conservó los archivos de `repositories/` y `mise/` y dejó la red del proyecto. El siguiente `compose up --wait --no-recreate` creó otro contenedor conectado al mismo ID de red. → tarea 5.2.
+- `docker image rm --no-prune <id>` devolvió conflicto tanto con un contenedor detenido como con dos etiquetas. La imagen siguió disponible en ambos casos. → tareas 3.1 y 5.2.
 - El mecanismo de actualización del ADR-0005 (`mise dot diff`, `mise upgrade --dry-run`) no aplica desde el ADR-0016: las herramientas vienen en la imagen y `~` se arma desde cero, así que `mise dot diff` sale vacío. → ADR-0018.
 - `dev.yoby.experience.tools` solo trae nombres; las versiones están en `/etc/mise/mise.lock` de la imagen, sin zellij, mise ni las apps de Python. → design.md.
 - El perfil real del usuario (dotfiles de yobydev, en `.home/.yobydev/environments/sources/yohany-dotfiles-*/checkout`) es pesado: LazyVim con unos 35 plugins, yazi con plugins (uno sin versión fijada), un `config.kdl` de zellij completo (594 líneas, que el ADR-0005 no permite reemplazar) y lazygit y starship completos (chocarían con `profile.dotfile_conflict`). → pendiente: trabajo de `experience-v2`, fuera de este cambio.
 
 ## Decisiones menores
+- La comparación conserva todas las versiones fijadas de un nombre en orden estable y normaliza con la misma función que las capas del workspace.
 - Modelo elegido por el usuario: la experiencia sigue atada a yoby y cada workspace recuerda la suya (opción 2 del ADR-0018) — evita consultar el registro; la opción 3 queda para H4.
 - Confirmación en dos etapas (`upgrade` revisa, `--yes` aplica), sin pregunta interactiva — decisión del usuario; sirve igual con `--json` y la TUI.
 - Al aplicar, `--yes` elimina el contenedor (en marcha o detenido) y registra la experiencia nueva; el siguiente `open` lo crea — decisión del usuario del 2026-12-04, que reemplaza la de recrearlo en el acto, para que un fallo no deje estados rotos y `upgrade` no repita el flujo de `open`.
@@ -33,7 +54,7 @@ El usuario decide si se pasa a implementar. El implementador empieza, en una ses
 - Diff del contenido de los dotfiles — caro (dos contenedores) y los choques y versiones cubren lo principal.
 
 ## Preguntas para el usuario
-- Ninguna por ahora.
+- Resuelta la coordinación de la limpieza. El usuario eligió recuperar por digest en la siguiente apertura (ver «Resolución de la carrera de la limpieza»).
 
 ## Revisión de la planificación (codex, 2026-12-04)
 
@@ -256,3 +277,50 @@ Pasaron `mise exec -- openspec validate experience-upgrade --strict` y `go test 
 - **`attach`** → misma búsqueda y comprobación de `Mounts`; con un contenedor ajeno, `workspace.foreign_container` sin conectar. Escenario «Conectarse al contenedor de otra raíz» en la delta de `workspaces`; design; tarea 4.2.
 - **Rechazo en la segunda observación** → `workspace.foreign_container` sin mise ni terminal, conservando el registro confirmado antes de compose; probado con un doble de Docker. design; tarea 4.2 (viñeta propia, separada de la comprobación inicial «sin registrar nada»).
 - **Menor** → el riesgo de dos raíces en design dice ahora que la limitación es el nombre compartido del proyecto, y que el cambio solo evita que una raíz toque el contenedor de la otra.
+
+## Resolución del spike (planificador, 2026-12-05)
+
+- **Digest de una construcción local** → confirmado: solo un digest del repositorio publicado (`ghcr.io/yohanyflores/yoby-experience`) cuenta como recuperable, al resolver cualquier canal y al adoptar la imagen de un contenedor. `localhost/yoby/experience@sha256:…` se ignora y la imagen queda solo por su identificador. Motivo: yoby solo descarga del repositorio publicado; el digest local es la dirección del contenido en el almacén de Docker, sin registro desde donde bajarlo. design «Identidad que se ejecuta»; spec «Canal main» e «Imagen local» (escenario «Construcción local registrada sin digest»); tarea 4.1.
+- **`attach` en el ADR y la propuesta** → el ADR-0018 y la línea de `workspaces` de la propuesta nombran `attach` junto a `open` (coherencia con la resolución de la séptima revisión).
+
+## Resolución de la carrera de la limpieza (planificador, 2026-12-05)
+
+- **`open` concurrente que registra la imagen que la limpieza borra** → se acepta, sin candado nuevo (decisión del usuario, camino 1 de 2). Solo se borran imágenes con digest del repositorio publicado; ese `open` falla sin crear un contenedor con otra experiencia, su registro queda y el siguiente `open` descarga la imagen por su digest. Descartado: un candado de raíz compartido/exclusivo, que haría esperar a `--yes` a cualquier `open` en curso (con descargas de minutos) o saltar la limpieza y dejar la imagen para siempre, por un caso que exige dos procesos en el mismo instante. Análisis: un workspace que ya registraba la imagen queda protegido por el inventario y uno con contenedor por Docker; el hueco real es un `open` con `main` resuelto antes o un `open --recreate` de un workspace sin registro. Spec «Imagen retirada durante otra apertura»; design (riesgo); ADR-0018 (trade-off); tarea 5.2.
+
+## Revisión independiente del código — tarea 7.2 (antigravity:revisor, 2026-12-05)
+
+**Resultado: Aprobada.** Sin hallazgos bloqueantes ni importantes. Se revisaron `git status --short`, `git diff HEAD`, todos los archivos nuevos sin seguimiento y el cotejo contra `tasks.md`, `design.md`, ADR-0018 y las specs (`experiencia`, `workspaces`, `capas`). En esta sesión pasaron sin errores: `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (vacío), `go vet ./...`, `CGO_ENABLED=0 go build ./...`, `go test -count=1 ./...` (incluidos `internal/archtest`) y `mise exec -- openspec validate experience-upgrade --strict`.
+
+### Verificación de los focos críticos
+
+- **Pertenencia de contenedores:** `observeWorkspaceContainers` y `ownsWorkspaceContainer` (`internal/commands/workspace_experience.go:96-130`) consultan por `com.docker.compose.project` y `com.docker.compose.service = workspace` (sin filtrar por `yoby.project`) y exigen un bind mount a `/workspace/repositories` cuyo origen resuelto coincida con `repositories/` de la raíz actual. Se comprueba antes de adoptar, avisar, aplicar capas, recrear, conectar (`open.go:316`, `open.go:426`, `open.go:563`) o eliminar (`experience.go:186`, `experience_apply.go:119`). Si no es propio, falla con `workspace.foreign_container` sin modificar registro ni contenedor; en la segunda observación de `open` (`open.go:426-429`) impide mise y terminal conservando el registro ya confirmado.
+- **Candados:** `defaultOpenDeps` fija `workspaceLockBase` en `/tmp/yoby-<UID>` (`internal/commands/open.go:134`), independiente de `XDG_RUNTIME_DIR` y `TMPDIR`; `acquireWorkspaceLock` valida ambos niveles con `ensureOwnedPrivateDir` (`0700`, no enlace, propietario `UID`) y toma `flock` exclusivo no bloqueante sobre `yoby-<UID>-<ws>.lock` (`open.go:826-835`). `open` lo toma tras los permisos de raíz y antes de leer `experience.json` y consultar Docker (`open.go:273-294`); `--yes` toma todos en orden de ID antes de revisar de nuevo y los libera si alguno da `workspace.busy` (`experience.go:293-299`, `experience_apply.go:20-36`). La revisión sin `--yes` no toma candados. La integración comparte `/tmp/yoby-integration-dev.lock` entre `internal/cli/open_integration_test.go:36,285-339` e `internal/sys/docker/docker_test.go:669-682`, restaurando `:dev` antes de soltarlo.
+- **Fallos parciales y cortes de `--yes`:** cada fase de `applyWorkspaceExperience` (`internal/commands/experience_apply.go:89-132`) corre en su propio `plan.Plan` (creación de `.yoby/`, confirmación del origen, `docker rm --force <id>`, escritura atómica del destino), evitando que el rollback de `Executor.Apply` revierta fases confirmadas. Si `rm` falla, reobserva y solo aborta con `workspace.remove_failed` si el contenedor sigue presente; un fallo de un workspace no detiene a los demás, `retired` solo acumula los `updated`, la limpieza no borra construcciones locales ni ante registros ilegibles, y `experienceBatchError` devuelve `experience.upgrade_failed` con `updated`/`failed` en texto y el `ExperienceResult` completo en `Error.Details` (`experience_apply.go:171-190`, `cli.go:145-157`).
+- **Recuperación por digest tras la carrera de limpieza aceptada:** `open` escribe el registro en su propio plan antes de Compose (`open.go:408-417`). Si la limpieza concurrente borra la imagen publicada antes de `compose up`, `compose up` falla (`pull_policy: never`) sin crear contenedor con otra experiencia y `experience.json` conserva ID y digest del repositorio publicado (`ghcr.io/yohanyflores/yoby-experience@sha256:…`). En el siguiente `open`, `loadStoredExperience` (`internal/commands/workspace_experience.go:151-172`) detecta `ErrDockerImageMissing`, descarga por `stored.Digest()`, valida el contrato y levanta Compose con esa referencia. Reproducido y verificado en `TestExperienceRetiredDuringOpenRecoversOnNextOpen` (`internal/commands/experience_test.go:467-588`).
+
+### Hallazgos
+
+- **Menor — Cobertura de pruebas en rechazo de contenedor ajeno con registro existente y `.yoby/` hacia afuera con JSON válido.**
+  - **Archivo y línea:** `internal/commands/experience_test.go:372-414` (especialmente `L377` y `L381`).
+  - **Escenario afectado:** `specs/experiencia/spec.md` — «Contenedor de otro workspace» (escenario «Dos raíces con el mismo workspace», con registro existente según tarea 5.2) y «Carpeta de gestión inválida» (escenario «Enlace hacia afuera», que pide un `experience.json` legible).
+  - **Evidencia:** El subtest `"contenedor ajeno"` (`L377`) corre solo con registro ausente; y `"enlace hacia afuera"` (`L381`) escribe `"registro ajeno"` en lugar de un `experience.json` JSON válido. El código de producción sí cumple ambos escenarios (`workspaceExperienceDir` en `internal/commands/workspace_experience.go:22-46` rechaza el enlace antes de leer el archivo y `reviewWorkspaceExperience` en `internal/commands/experience.go:181-190` rechaza el contenedor ajeno también cuando existe registro, sin modificarlo).
+- **Menor — Sin prueba unitaria dedicada para registro ilegible dentro del lote en `experience upgrade`.**
+  - **Archivo y línea:** `internal/commands/experience_test.go:322-327` y `L372-414`.
+  - **Escenario afectado:** `specs/experiencia/spec.md` — «Workspace sin experiencia registrada», escenario «Registro ilegible».
+  - **Evidencia:** Las pruebas de `experience_test.go` cubren un `experience.json` corrupto en un workspace fuera del lote (`otro`, `L322-327`, para omitir la limpieza) y enlaces inválidos de `.yoby/` dentro del lote (`L378-393`), pero no un `experience.json` corrupto en un workspace del propio lote verificando `error.code == "workspace.invalid"` de nivel superior sin tocar los demás. En producción, `collectExperienceChanges` (`internal/commands/experience.go:352-358`) distingue `errExperienceManagementDir` de un archivo ilegible y aborta el lote completo con `workspace.invalid` sin modificar nada.
+- **Menor — Cortes de fallo de `rollback --yes` y contenedor presente no cubiertos en unitarias.**
+  - **Archivo y línea:** `internal/commands/experience_test.go:416-465` (`L429`).
+  - **Escenario afectado:** `specs/experiencia/spec.md` — «Volver a la experiencia anterior» y «Fallo al aplicar» (tarea 5.3).
+  - **Evidencia:** `TestExperienceRollbackChecksPreviousAndSwapsBothWays` fija `dockerFindContainers = findSequence(fx.wsDir, nil)` en todos los subcasos, por lo que no ejercita `rollback --yes` con contenedor ni con fallos intermedios en prueba unitaria. En producción, `rollback` reutiliza `applyWorkspaceExperience` (`internal/commands/experience_apply.go:89-132`) y los cuatro cortes quedan cubiertos vía `TestExperienceUpgradePreservesOriginAcrossFailures` (`L175-257`); el `rollback` con contenedor en marcha se verifica en integración (`internal/cli/testdata/integration-open/experience-upgrade.txtar:63-71`).
+- **Menor — `TestOpenExcludesTheSameComposeProjectAcrossTargets` no ejercita `XDG_RUNTIME_DIR` ni `defaultOpenDeps`.**
+  - **Archivo y línea:** `internal/commands/open_test.go:1285-1315` (`L1296`, `L1305`).
+  - **Escenario afectado:** `specs/workspaces/spec.md` — «Aperturas simultáneas», escenario «Dos raíces a la vez» (tarea 4.2).
+  - **Evidencia:** La prueba varía `TMPDIR` e inyecta `workspaceLockBase` compartido para no tocar `/tmp/yoby-<UID>`, sin fijar `XDG_RUNTIME_DIR` ni comprobar `defaultOpenDeps().workspaceLockBase`. Por inspección, `defaultOpenDeps()` (`internal/commands/open.go:134`) usa literalmente `filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid()))` y no lee ninguna de las dos variables.
+- **Menor — `observeExperienceOrigin` trata `ErrDockerUnavailable` como metadatos desconocidos del origen.**
+  - **Archivo y línea:** `internal/commands/experience.go:212-228` (`L213-219`, `L221-223`).
+  - **Escenario afectado:** `specs/experiencia/spec.md` — «Diferencias entre experiencias» y «Comprobaciones antes de actualizar la experiencia».
+  - **Evidencia:** Si `deps.details` falla sin cancelación de contexto o `observeExperienceVersions` devuelve `ErrDockerUnavailable`, `observeExperienceOrigin` devuelve metadatos parciales/vacíos sin error en vez de propagar `docker.unavailable`. Como `checkExperienceDocker` y la inspección del destino ya corrieron justo antes, solo ocurriría si el daemon cayera en medio de la revisión.
+- **Menor — Redacción de la sugerencia de `experience.image_missing` en `rollback`.**
+  - **Archivo y línea:** `internal/commands/workspace_experience.go:182-186` (invocado vía `internal/commands/experience.go:378`).
+  - **Escenario afectado:** `specs/experiencia/spec.md` — «Sin experiencia anterior utilizable».
+  - **Evidencia:** Al faltar en Docker una imagen anterior local durante `experience rollback <ws>`, el comando falla correctamente con código 1, `experience.image_missing` y sin modificar nada, pero hereda de `mapWorkspaceImageError` la sugerencia `ejecuta yoby experience upgrade <ws>`, pensada para `open`.

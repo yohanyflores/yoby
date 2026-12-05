@@ -24,12 +24,13 @@ const (
 
 // App encapsula el comando raíz y los flujos de salida del CLI.
 type App struct {
-	root       *cobra.Command
-	stdout     io.Writer
-	stderr     io.Writer
-	version    string
-	jsonOutput bool
-	ranCommand bool
+	root              *cobra.Command
+	stdout            io.Writer
+	stderr            io.Writer
+	version           string
+	jsonOutput        bool
+	ranCommand        bool
+	confirmExperience bool
 }
 
 // NewApp construye una instancia del CLI lista para ejecutar argumentos.
@@ -63,6 +64,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newOpenCmd(),
 		app.newAttachCmd(),
 		app.newAgentCmd(),
+		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
 	)
 	return app
 }
@@ -87,6 +89,7 @@ func (a *App) Execute(args []string) int {
 func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	a.ranCommand = false
 	a.jsonOutput = false
+	a.confirmExperience = false
 	a.root.SetArgs(args)
 
 	err := a.root.ExecuteContext(ctx)

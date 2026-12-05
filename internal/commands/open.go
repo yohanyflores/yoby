@@ -14,6 +14,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/identity"
+	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/terminal"
@@ -101,13 +102,15 @@ type openDeps struct {
 	dockerCheck          func(ctx context.Context) error
 	dockerCheckCompose   func(ctx context.Context) error
 	dockerInspectImage   func(ctx context.Context, imageRef string) (string, error)
-	dockerImageLabels    func(ctx context.Context, imageRef string) (map[string]string, error)
+	dockerImageDetails   func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	dockerReadImageFile  func(ctx context.Context, imageRef, file string) ([]byte, error)
 	dockerFindContainers func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	agentIsAlive         func(ctx context.Context, socketPath string) bool
 	executable           func() (string, error)
 	ownerUID             int
 	ownerGID             int
 	publishedImage       string
+	workspaceLockBase    string
 }
 
 func defaultOpenDeps() openDeps {
@@ -120,13 +123,15 @@ func defaultOpenDeps() openDeps {
 		dockerCheck:          local.DockerCheckAvailable,
 		dockerCheckCompose:   local.DockerCheckCompose,
 		dockerInspectImage:   local.DockerInspectImageID,
-		dockerImageLabels:    local.DockerImageLabels,
+		dockerImageDetails:   local.DockerInspectImage,
+		dockerReadImageFile:  local.DockerReadImageFile,
 		dockerFindContainers: local.DockerFindContainersByLabels,
 		agentIsAlive:         local.AgentIsAlive,
 		executable:           os.Executable,
 		ownerUID:             os.Getuid(),
 		ownerGID:             os.Getgid(),
 		publishedImage:       experience.PublishedImage,
+		workspaceLockBase:    filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid())),
 	}
 }
 
@@ -264,6 +269,27 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		agentAlive = deps.agentIsAlive(ctx, linkPath)
 	}
 
+	// Tomar el lock exclusivo no bloqueante del workspace en el host antes de modificar nada.
+	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
+	lockFile, err := acquireWorkspaceLock(deps.workspaceLockBase, project, os.Getuid())
+	if err != nil {
+		return OpenResult{}, err
+	}
+	lockReleased := false
+	releaseLock := func() {
+		if !lockReleased && lockFile != nil {
+			lockReleased = true
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}
+	}
+	defer releaseLock()
+
+	stored, err := readWorkspaceExperience(wsDir, wsID)
+	if err != nil {
+		return OpenResult{}, err
+	}
+
 	// 8. Docker responde.
 	if err := deps.dockerCheck(ctx); err != nil {
 		if errors.Is(err, local.ErrDockerUnavailable) {
@@ -286,19 +312,24 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
-	// 10. La imagen de experiencia del canal de local.toml está presente o se
-	// pudo descargar, y 11. cumple el contrato que espera esta versión de yoby.
-	image, err := ensureExperienceImage(ctx, imageDeps{
-		applier:   deps.targetApplier,
-		inspect:   deps.dockerInspectImage,
-		labels:    deps.dockerImageLabels,
-		published: deps.publishedImage,
-		progress:  opts.Progress,
-	}, localCfg.Experience)
+	// Observar antes de adoptar una imagen o permitir que compose use el contenedor.
+	beforeContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
 		return OpenResult{}, err
 	}
-	imageRef, imageID, imageLabels := image.Ref, image.ID, image.Labels
+	existing := pickCurrentContainer(beforeContainers)
+	image, err := workspaceExperienceForOpen(ctx, imageDeps{
+		applier:   deps.targetApplier,
+		inspect:   deps.dockerInspectImage,
+		details:   deps.dockerImageDetails,
+		readFile:  deps.dockerReadImageFile,
+		published: deps.publishedImage,
+		progress:  opts.Progress,
+	}, localCfg.Experience, wsID, stored, existing)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	imageRef, imageID, imageLabels := image.Identity.Ref(), image.Identity.ID(), image.Labels
 
 	// 12. Capas de mise (ADR-0014), antes de modificar nada: el perfil no
 	// redeclara herramientas de la experiencia, los lockfiles están al día y,
@@ -309,34 +340,14 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, err
 	}
 	warnings = append(warnings, layerWarnings...)
+	if (stored.Current().ID() != "" || existing != nil) && anotherExperienceAvailable(ctx, deps, localCfg.Experience, image.Identity) {
+		warnings = append(warnings, fmt.Sprintf(
+			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s` para revisarla", wsID, wsID))
+	}
 	profileCatalog, err := workspace.ObserveTree(filepath.Join(catalogDir, catalog.ProfileDir), workspace.SkipGitkeep)
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
-
-	// Tomar el lock exclusivo no bloqueante del workspace en el host antes de modificar nada.
-	lockFile, err := acquireWorkspaceLock(ws.Target().String(), wsID.String(), deps.ownerUID)
-	if err != nil {
-		return OpenResult{}, err
-	}
-	lockReleased := false
-	releaseLock := func() {
-		if !lockReleased && lockFile != nil {
-			lockReleased = true
-			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-			_ = lockFile.Close()
-		}
-	}
-	defer releaseLock()
-
-	// 13. Contenedores del proyecto de compose del workspace.
-	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
-	containerLabels := workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID)
-	beforeContainers, err := deps.dockerFindContainers(ctx, containerLabels)
-	if err != nil {
-		return OpenResult{}, mapContainerLookupError(err)
-	}
-	existing := pickCurrentContainer(toWorkspaceContainers(beforeContainers))
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 
@@ -346,19 +357,24 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, err
 	}
 
+	legacyRef := ""
+	if existing != nil {
+		legacyRef = existing.ImageRef
+	}
 	planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
-		Workspace:    ws,
-		Project:      proj,
-		Target:       resolvedTarget,
-		Observation:  obs,
-		OwnerUID:     deps.ownerUID,
-		OwnerGID:     deps.ownerGID,
-		ImageRef:     imageRef,
-		AgentAlive:   agentAlive,
-		IdentityKeys: expandedKeys,
-		SSHConfigDir: sshConfigDir,
-		HomeDir:      homeDir,
-		Recreate:     opts.Recreate,
+		Workspace:      ws,
+		Project:        proj,
+		Target:         resolvedTarget,
+		Observation:    obs,
+		OwnerUID:       deps.ownerUID,
+		OwnerGID:       deps.ownerGID,
+		ImageRef:       imageRef,
+		LegacyImageRef: legacyRef,
+		AgentAlive:     agentAlive,
+		IdentityKeys:   expandedKeys,
+		SSHConfigDir:   sshConfigDir,
+		HomeDir:        homeDir,
+		Recreate:       opts.Recreate,
 	})
 	if err != nil {
 		switch {
@@ -373,7 +389,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	// Aviso de contenedor desactualizado: otra imagen de experiencia u otra
 	// configuración generada (ADR-0013).
-	if !opts.Recreate && existing != nil && workspace.IsStale(*existing, imageID, planRes.ConfigHash) {
+	if !opts.Recreate && existing != nil && workspace.IsStale(toWorkspaceContainer(*existing), imageID, planRes.ConfigHash, planRes.LegacyConfigHash) {
 		warnings = append(warnings, fmt.Sprintf(
 			"el contenedor de %s está desactualizado respecto a la imagen o configuración actual; ejecuta `yoby open %s --recreate` para recrearlo",
 			wsID, wsID,
@@ -388,8 +404,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
 	}
 
-	// Aplicar plan del target.
-	if err := deps.targetApplier.Apply(ctx, planRes.Plan); err != nil {
+	start := planRes.Plan
+	if stored.Current().ID() == "" {
+		structure := plan.Plan{Steps: start.Steps[:planRes.StructureSteps]}
+		if err := deps.targetApplier.Apply(ctx, structure); err != nil {
+			return OpenResult{}, mapTargetApplyError(err)
+		}
+		if err := writeWorkspaceExperience(ctx, deps.targetApplier, wsDir, stored.Upgrade(image.Identity)); err != nil {
+			return OpenResult{}, invalidWorkspaceExperience(wsID, err)
+		}
+		start.Steps = start.Steps[planRes.StructureSteps:]
+	}
+	if err := deps.targetApplier.Apply(ctx, start); err != nil {
 		var cleanErr *local.CleanupError
 		if !errors.As(err, &cleanErr) {
 			return OpenResult{}, mapTargetApplyError(err)
@@ -397,16 +423,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		warnings = append(warnings, cleanErr.Error())
 	}
 
-	// Volver a observar y quedarse con el contenedor listo del proyecto: después
-	// de --recreate es el nuevo. Sin él, no se usa ningún otro ni un ID vacío.
-	afterContainers, err := deps.dockerFindContainers(ctx, containerLabels)
+	afterContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
-		code := "docker.error"
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			code = "docker.unavailable"
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, code,
-			fmt.Sprintf("no se pudo observar el contenedor de %s después de levantarlo: %v", wsID, err), err)
+		return OpenResult{}, err
 	}
 	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(afterContainers), project)
 	if !ok {
@@ -539,15 +558,13 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
 	}
 
-	// 6. Contenedor del proyecto en marcha y listo (no uno que todavía ajusta su usuario).
-	containers, err := deps.dockerFindContainers(ctx, workspace.ProjectContainerLabels(wsID, proj.ID(), deps.ownerUID))
+	// 6. Contenedor propio, en marcha y listo.
+	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
+	containers, err := observeWorkspaceContainers(ctx, deps, project, resolvedTarget.WorkspaceDir(wsID), wsID)
 	if err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return AttachResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return AttachResult{}, err
 	}
-	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), workspace.ComposeProjectName(deps.ownerUID, wsID))
+	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), project)
 	if !ok {
 		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
 			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby open %s` primero", wsID, wsID))
@@ -567,24 +584,24 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[string]string) ([]string, error) {
 	profile := cat.Profile().Mise()
 	projectMise := proj.Mise()
+	conflicts := detectProfileExperienceConflicts(cat.Profile(), imageLabels)
 
-	if conflicts := workspace.ProfileExperienceConflicts(profile.Config().Tools(), experience.Tools(imageLabels)); len(conflicts) > 0 {
+	if len(conflicts.Tools) > 0 {
 		remove := "quítala"
-		if len(conflicts) > 1 {
+		if len(conflicts.Tools) > 1 {
 			remove = "quítalas"
 		}
 		return nil, NewError(CategoryGeneral, "profile.experience_tool", fmt.Sprintf(
 			"%s declara %s, que ya fija la experiencia; %s del perfil",
-			profile.ConfigPath(), strings.Join(conflicts, ", "), remove))
+			profile.ConfigPath(), strings.Join(conflicts.Tools, ", "), remove))
 	}
 
 	// Después de las herramientas, los dotfiles (ADR-0016): el perfil no puede
 	// reemplazar por completo un archivo al que la experiencia aplica defaults.
-	experienceDotfiles, _ := experience.Dotfiles(imageLabels)
-	if conflicts := profileDotfileConflicts(cat.Profile().Dotfiles(), experienceDotfiles); len(conflicts) > 0 {
+	if len(conflicts.Dotfiles) > 0 {
 		return nil, NewError(CategoryGeneral, "profile.dotfile_conflict", fmt.Sprintf(
 			"%s reemplaza por completo %s, al que la experiencia aplica defaults; para fijar solo tus claves, decláralo como edición: `\"<archivo>/<id>\" = { source = …, merge = true }`",
-			profile.ConfigPath(), strings.Join(conflicts, ", ")))
+			profile.ConfigPath(), strings.Join(conflicts.Dotfiles, ", ")))
 	}
 
 	var missing []string
@@ -614,6 +631,19 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 			proj.ID(), strings.Join(shared, ", ")))
 	}
 	return warnings, nil
+}
+
+type profileExperienceConflicts struct {
+	Tools    []string `json:"tools,omitempty"`
+	Dotfiles []string `json:"dotfiles,omitempty"`
+}
+
+func detectProfileExperienceConflicts(profile catalog.Profile, labels map[string]string) profileExperienceConflicts {
+	dotfiles, _ := experience.Dotfiles(labels)
+	return profileExperienceConflicts{
+		Tools:    workspace.ProfileExperienceConflicts(profile.Mise().Config().Tools(), experience.Tools(labels)),
+		Dotfiles: profileDotfileConflicts(profile.Dotfiles(), dotfiles),
+	}
 }
 
 // profileDotfileConflicts devuelve, como los escribió el perfil, los archivos
@@ -686,20 +716,18 @@ func mapContainerLookupError(err error) error {
 func toWorkspaceContainers(infos []local.ContainerInfo) []workspace.Container {
 	out := make([]workspace.Container, 0, len(infos))
 	for _, c := range infos {
-		out = append(out, workspace.Container{
-			ID:      c.ID,
-			ImageID: c.ImageID,
-			Labels:  c.Labels,
-			Running: c.Running,
-			Health:  c.Health,
-		})
+		out = append(out, toWorkspaceContainer(c))
 	}
 	return out
 }
 
+func toWorkspaceContainer(c local.ContainerInfo) workspace.Container {
+	return workspace.Container{ID: c.ID, ImageID: c.ImageID, Labels: c.Labels, Running: c.Running, Health: c.Health}
+}
+
 // pickCurrentContainer elige, entre los contenedores del proyecto, uno en
 // marcha o, si no hay, el primero.
-func pickCurrentContainer(containers []workspace.Container) *workspace.Container {
+func pickCurrentContainer(containers []local.ContainerInfo) *local.ContainerInfo {
 	for i := range containers {
 		if containers[i].Running {
 			return &containers[i]
@@ -795,8 +823,15 @@ func syncProfile(ctx context.Context, deps openDeps, targetID, rootDir string, w
 	return nil
 }
 
-func acquireWorkspaceLock(targetID, wsID string, uid int) (*os.File, error) {
-	return acquireLockFile(targetID, wsID, uid, false)
+func acquireWorkspaceLock(baseDir, project string, uid int) (*os.File, error) {
+	if err := ensureOwnedPrivateDir(baseDir, uid); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(baseDir, "locks")
+	if err := ensureOwnedPrivateDir(dir, uid); err != nil {
+		return nil, err
+	}
+	return acquireFlock(filepath.Join(dir, project+".lock"), project, false)
 }
 
 // acquireLockFile toma el lock exclusivo <target>-<name>.lock. Sin wait falla
@@ -817,6 +852,10 @@ func acquireLockFile(targetID, name string, uid int, wait bool) (*os.File, error
 				fmt.Sprintf("no se pudo crear el directorio de locks %s: %v", locksDir, err), err)
 		}
 	}
+	return acquireFlock(lockPath, name, wait)
+}
+
+func acquireFlock(lockPath, name string, wait bool) (*os.File, error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
@@ -835,7 +874,7 @@ func acquireLockFile(targetID, name string, uid int, wait bool) (*os.File, error
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, NewError(CategoryGeneral, "workspace.busy",
-				fmt.Sprintf("el workspace %q ya se está abriendo en otra ejecución", name))
+				fmt.Sprintf("el workspace %q está ocupado por otra ejecución", name))
 		}
 		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
 			fmt.Sprintf("no se pudo tomar el lock %s: %v", lockPath, err), err)

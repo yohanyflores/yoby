@@ -117,25 +117,27 @@ func (r AgentListResult) Text() string {
 // agentDeps centraliza las observaciones y el aplicador de los comandos de
 // agentes, para probarlos sin Docker.
 type agentDeps struct {
-	applier            planApplier
-	dockerCheck        func(ctx context.Context) error
-	dockerInspectImage func(ctx context.Context, imageRef string) (string, error)
-	dockerImageLabels  func(ctx context.Context, imageRef string) (map[string]string, error)
-	ownerUID           int
-	ownerGID           int
-	publishedImage     string
-	progress           io.Writer
+	applier             planApplier
+	dockerCheck         func(ctx context.Context) error
+	dockerInspectImage  func(ctx context.Context, imageRef string) (string, error)
+	dockerImageDetails  func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	dockerReadImageFile func(ctx context.Context, imageRef, file string) ([]byte, error)
+	ownerUID            int
+	ownerGID            int
+	publishedImage      string
+	progress            io.Writer
 }
 
 func defaultAgentDeps() agentDeps {
 	return agentDeps{
-		applier:            local.NewExecutor(),
-		dockerCheck:        local.DockerCheckAvailable,
-		dockerInspectImage: local.DockerInspectImageID,
-		dockerImageLabels:  local.DockerImageLabels,
-		ownerUID:           os.Getuid(),
-		ownerGID:           os.Getgid(),
-		publishedImage:     experience.PublishedImage,
+		applier:             local.NewExecutor(),
+		dockerCheck:         local.DockerCheckAvailable,
+		dockerInspectImage:  local.DockerInspectImageID,
+		dockerImageDetails:  local.DockerInspectImage,
+		dockerReadImageFile: local.DockerReadImageFile,
+		ownerUID:            os.Getuid(),
+		ownerGID:            os.Getgid(),
+		publishedImage:      experience.PublishedImage,
 	}
 }
 
@@ -324,7 +326,8 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile string, names []s
 	image, err := ensureExperienceImage(ctx, imageDeps{
 		applier:   deps.applier,
 		inspect:   deps.dockerInspectImage,
-		labels:    deps.dockerImageLabels,
+		details:   deps.dockerImageDetails,
+		readFile:  deps.dockerReadImageFile,
 		published: deps.publishedImage,
 		progress:  deps.progress,
 	}, ac.localCfg.Experience)
@@ -345,7 +348,7 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile string, names []s
 		_ = lockFile.Close()
 	}()
 
-	runner := agent.Runner{Image: image.Ref, UID: deps.ownerUID, GID: deps.ownerGID}
+	runner := agent.Runner{Image: image.Identity.Ref(), UID: deps.ownerUID, GID: deps.ownerGID}
 
 	// Otro proceso pudo instalar o actualizar un agente mientras se esperaba
 	// el candado: se vuelve a observar, para numerar la versión nueva después

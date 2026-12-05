@@ -51,27 +51,29 @@ func (r LockResult) Text() string {
 // lockDeps centraliza las observaciones y el aplicador de los comandos de
 // lockfile, para probarlos sin Docker.
 type lockDeps struct {
-	applier            planApplier
-	dockerCheck        func(ctx context.Context) error
-	dockerInspectImage func(ctx context.Context, imageRef string) (string, error)
-	dockerImageLabels  func(ctx context.Context, imageRef string) (map[string]string, error)
-	tempDir            func() string
-	ownerUID           int
-	ownerGID           int
-	publishedImage     string
-	progress           io.Writer
+	applier             planApplier
+	dockerCheck         func(ctx context.Context) error
+	dockerInspectImage  func(ctx context.Context, imageRef string) (string, error)
+	dockerImageDetails  func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	dockerReadImageFile func(ctx context.Context, imageRef, file string) ([]byte, error)
+	tempDir             func() string
+	ownerUID            int
+	ownerGID            int
+	publishedImage      string
+	progress            io.Writer
 }
 
 func defaultLockDeps() lockDeps {
 	return lockDeps{
-		applier:            local.NewExecutor(),
-		dockerCheck:        local.DockerCheckAvailable,
-		dockerInspectImage: local.DockerInspectImageID,
-		dockerImageLabels:  local.DockerImageLabels,
-		tempDir:            os.TempDir,
-		ownerUID:           os.Getuid(),
-		ownerGID:           os.Getgid(),
-		publishedImage:     experience.PublishedImage,
+		applier:             local.NewExecutor(),
+		dockerCheck:         local.DockerCheckAvailable,
+		dockerInspectImage:  local.DockerInspectImageID,
+		dockerImageDetails:  local.DockerInspectImage,
+		dockerReadImageFile: local.DockerReadImageFile,
+		tempDir:             os.TempDir,
+		ownerUID:            os.Getuid(),
+		ownerGID:            os.Getgid(),
+		publishedImage:      experience.PublishedImage,
 	}
 }
 
@@ -175,14 +177,15 @@ func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.Ex
 	image, err := ensureExperienceImage(ctx, imageDeps{
 		applier:   deps.applier,
 		inspect:   deps.dockerInspectImage,
-		labels:    deps.dockerImageLabels,
+		details:   deps.dockerImageDetails,
+		readFile:  deps.dockerReadImageFile,
 		published: deps.publishedImage,
 		progress:  deps.progress,
 	}, channel)
 	if err != nil {
 		return nil, err
 	}
-	imageRef := image.Ref
+	imageRef := image.Identity.Ref()
 
 	// commands elige solo el nombre; el plan crea la carpeta, y el plan de
 	// limpieza la borra siempre, después de leer el lockfile.

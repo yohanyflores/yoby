@@ -1,0 +1,202 @@
+package commands
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+var errExperienceManagementDir = errors.New("carpeta .yoby inválida")
+
+func workspaceExperienceDir(dir string) (string, error) {
+	metaDir := filepath.Join(dir, ".yoby")
+	if _, err := os.Lstat(metaDir); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	meta, err := filepath.EvalSymlinks(metaDir)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(meta)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, meta)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || !info.IsDir() {
+		return "", fmt.Errorf("%s debe ser una carpeta dentro del workspace", metaDir)
+	}
+	return meta, nil
+}
+
+func readWorkspaceExperience(dir string, id catalog.ID) (experience.Record, error) {
+	meta, err := workspaceExperienceDir(dir)
+	if err != nil {
+		return experience.Record{}, invalidWorkspaceExperience(id, fmt.Errorf("%w: %w", errExperienceManagementDir, err))
+	}
+	if meta == "" {
+		return experience.Record{}, nil
+	}
+	path := filepath.Join(meta, "experience.json")
+	file, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return experience.Record{}, nil
+	}
+	if err != nil {
+		return experience.Record{}, invalidWorkspaceExperience(id, err)
+	}
+	if !file.Mode().IsRegular() {
+		return experience.Record{}, invalidWorkspaceExperience(id, fmt.Errorf("%s no es un archivo regular", path))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return experience.Record{}, invalidWorkspaceExperience(id, err)
+	}
+	record, err := experience.ParseRecord(data)
+	if err != nil {
+		return experience.Record{}, invalidWorkspaceExperience(id, err)
+	}
+	return record, nil
+}
+
+func experienceRecordPath(dir string) string {
+	return filepath.Join(dir, ".yoby", "experience.json")
+}
+
+func invalidWorkspaceExperience(id catalog.ID, err error) error {
+	return WrapError(CategoryGeneral, "workspace.invalid", fmt.Sprintf("experiencia de %s: %v", id, err), err)
+}
+
+func writeWorkspaceExperience(ctx context.Context, applier planApplier, dir string, record experience.Record) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	var p plan.Plan
+	p.Add(plan.WriteFileStep{Path: experienceRecordPath(dir), Content: string(data) + "\n", Perm: 0o600, Atomic: true})
+	return applier.Apply(ctx, p)
+}
+
+func observeWorkspaceContainers(ctx context.Context, deps openDeps, project, dir string, id catalog.ID) ([]local.ContainerInfo, error) {
+	infos, err := deps.dockerFindContainers(ctx, map[string]string{
+		workspace.LabelComposeProject: project,
+		workspace.LabelComposeService: workspace.ComposeService,
+	})
+	if err != nil {
+		return nil, mapContainerLookupError(err)
+	}
+	expected := filepath.Join(dir, "repositories")
+	for _, info := range infos {
+		if !ownsWorkspaceContainer(info, expected) {
+			return nil, NewError(CategoryGeneral, "workspace.foreign_container",
+				fmt.Sprintf("el contenedor %s del proyecto %s pertenece a otra raíz del workspace %s", info.ID, project, id))
+		}
+	}
+	return infos, nil
+}
+
+func ownsWorkspaceContainer(container local.ContainerInfo, repositories string) bool {
+	for _, mount := range container.Mounts {
+		if mount.Type == "bind" && mount.Destination == workspace.ContainerRepositoriesDir {
+			want, wantErr := filepath.EvalSymlinks(repositories)
+			source, sourceErr := filepath.EvalSymlinks(mount.Source)
+			if wantErr == nil && sourceErr == nil {
+				return source == want
+			}
+			// El usuario puede haber borrado la carpeta después de crear el
+			// contenedor. Si falta, se acepta solo el mismo origen literal.
+			_, statErr := os.Lstat(repositories)
+			return errors.Is(wantErr, os.ErrNotExist) && errors.Is(sourceErr, os.ErrNotExist) &&
+				errors.Is(statErr, os.ErrNotExist) && filepath.Clean(mount.Source) == filepath.Clean(repositories)
+		}
+	}
+	return false
+}
+
+func workspaceExperienceForOpen(ctx context.Context, deps imageDeps, channel config.ExperienceChannel, wsID catalog.ID, stored experience.Record, existing *local.ContainerInfo) (experienceImage, error) {
+	if stored.Current().ID() != "" {
+		return loadStoredExperience(ctx, deps, wsID, stored.Current())
+	}
+	if existing == nil {
+		return ensureExperienceImage(ctx, deps, channel)
+	}
+	src := experience.Image{Ref: existing.ImageRef, Local: existing.ImageRef == experience.LocalImageRef}
+	details, err := deps.details(ctx, existing.ImageID)
+	if err != nil {
+		return experienceImage{}, mapWorkspaceImageError(wsID, existing.ImageID, err)
+	}
+	adopted, err := experience.ResolveIdentity(existing.ImageID, src, details.RepoDigests)
+	if err != nil {
+		return experienceImage{}, mapImageError(err, src)
+	}
+	return validateWorkspaceExperience(wsID, adopted, details.Labels)
+}
+
+func loadStoredExperience(ctx context.Context, deps imageDeps, wsID catalog.ID, stored experience.Identity) (experienceImage, error) {
+	id := stored.ID()
+	details, err := deps.details(ctx, id)
+	if errors.Is(err, local.ErrDockerImageMissing) && stored.Digest() != "" {
+		published := experience.Image{Ref: stored.Digest()}
+		if err := pullExperienceImage(ctx, deps, published); err != nil {
+			return experienceImage{}, err
+		}
+		id, err = deps.inspect(ctx, stored.Digest())
+		if err == nil {
+			details, err = deps.details(ctx, id)
+		}
+	}
+	if err != nil {
+		return experienceImage{}, mapWorkspaceImageError(wsID, stored.Ref(), err)
+	}
+	identity, err := experience.ParseIdentity(id, stored.Digest())
+	if err != nil {
+		return experienceImage{}, mapImageError(err, experience.Image{Ref: stored.Ref()})
+	}
+	return validateWorkspaceExperience(wsID, identity, details.Labels)
+}
+
+func validateWorkspaceExperience(wsID catalog.ID, identity experience.Identity, labels map[string]string) (experienceImage, error) {
+	if err := checkImageContract(experience.Image{Ref: identity.Ref()}, labels); err != nil {
+		return experienceImage{}, WrapError(CategoryGeneral, "experience.image_incompatible",
+			fmt.Sprintf("la experiencia %s de %s es incompatible; ejecuta `yoby experience upgrade %s`", identity.Ref(), wsID, wsID), err)
+	}
+	return experienceImage{Identity: identity, Labels: labels}, nil
+}
+
+func mapWorkspaceImageError(wsID catalog.ID, reference string, err error) error {
+	if errors.Is(err, local.ErrDockerImageMissing) {
+		return WrapError(CategoryGeneral, "experience.image_missing",
+			fmt.Sprintf("falta la experiencia %s de %s; ejecuta `yoby experience upgrade %s`", reference, wsID, wsID), err)
+	}
+	return mapImageError(err, experience.Image{Ref: reference})
+}
+
+// anotherExperienceAvailable solo usa el pin de yoby y el almacén local.
+func anotherExperienceAvailable(ctx context.Context, deps openDeps, channel config.ExperienceChannel, current experience.Identity) bool {
+	image, err := experience.Resolve(experience.Channel(channel), deps.publishedImage)
+	if err != nil {
+		return false
+	}
+	if image.Pull == experience.PullIfMissing {
+		target, err := experience.ResolveIdentity(current.ID(), image, nil)
+		return err == nil && target.Digest() != "" && target.Digest() != current.Digest()
+	}
+	id, err := deps.dockerInspectImage(ctx, image.Ref)
+	return err == nil && id != current.ID()
+}

@@ -17,9 +17,10 @@ import (
 // imageDeps son las observaciones y el aplicador que necesitan los comandos que
 // usan la imagen de experiencia (ADR-0016), para probarlos sin Docker.
 type imageDeps struct {
-	applier planApplier
-	inspect func(ctx context.Context, imageRef string) (string, error)
-	labels  func(ctx context.Context, imageRef string) (map[string]string, error)
+	applier  planApplier
+	inspect  func(ctx context.Context, imageRef string) (string, error)
+	details  func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	readFile func(ctx context.Context, imageRef, file string) ([]byte, error)
 	// published es la imagen que esta versión de yoby trae fijada
 	// (experience.PublishedImage); los tests la cambian.
 	published string
@@ -31,10 +32,12 @@ type imageDeps struct {
 // experienceImage es la imagen de experiencia lista para usar: presente en el
 // Docker del target y compatible con esta versión de yoby.
 type experienceImage struct {
-	experience.Image
-	ID     string
-	Labels map[string]string
+	Identity experience.Identity
+	Labels   map[string]string
+	Versions map[string][]string
 }
+
+const experienceLockfile = "/etc/mise/mise.lock"
 
 // ensureExperienceImage resuelve la imagen del canal de local.toml, la descarga
 // si su política lo pide y comprueba que cumple el contrato (spec experiencia).
@@ -63,26 +66,61 @@ func ensureExperienceImage(ctx context.Context, deps imageDeps, channel config.E
 		}
 	}
 	if pull {
-		if deps.progress != nil {
-			_, _ = fmt.Fprintf(deps.progress, "Descargando la imagen de la experiencia %s…\n", img.Ref)
-		}
-		var p plan.Plan
-		p.Add(plan.ImagePullStep{Image: img.Ref})
-		if err := deps.applier.Apply(ctx, p); err != nil {
-			return experienceImage{}, mapPullError(err, img)
+		if err := pullExperienceImage(ctx, deps, img); err != nil {
+			return experienceImage{}, err
 		}
 		if id, err = deps.inspect(ctx, img.Ref); err != nil {
 			return experienceImage{}, mapImageError(err, img)
 		}
 	}
-	labels, err := deps.labels(ctx, img.Ref)
+	details, err := deps.details(ctx, id)
 	if err != nil {
 		return experienceImage{}, mapImageError(err, img)
 	}
-	if err := checkImageContract(img, labels); err != nil {
+	if err := checkImageContract(img, details.Labels); err != nil {
 		return experienceImage{}, err
 	}
-	return experienceImage{Image: img, ID: id, Labels: labels}, nil
+	identity, err := experience.ResolveIdentity(id, img, details.RepoDigests)
+	if err != nil {
+		return experienceImage{}, mapImageError(err, img)
+	}
+	if !img.Local && identity.Digest() == "" && deps.progress != nil {
+		_, _ = fmt.Fprintf(deps.progress, "Aviso: la imagen de experiencia %s solo se puede usar por su ID %s y no se podrá volver a descargar.\n", img.Ref, id)
+	}
+	versions, err := observeExperienceVersions(ctx, deps, id)
+	if err != nil {
+		return experienceImage{}, mapImageError(err, img)
+	}
+	return experienceImage{Identity: identity, Labels: details.Labels, Versions: versions}, nil
+}
+
+func pullExperienceImage(ctx context.Context, deps imageDeps, image experience.Image) error {
+	if deps.progress != nil {
+		_, _ = fmt.Fprintf(deps.progress, "Descargando la imagen de la experiencia %s…\n", image.Ref)
+	}
+	var p plan.Plan
+	p.Add(plan.ImagePullStep{Image: image.Ref})
+	if err := deps.applier.Apply(ctx, p); err != nil {
+		return mapPullError(err, image)
+	}
+	return nil
+}
+
+// observeExperienceVersions trata un lockfile ausente o ilegible como versiones
+// desconocidas. Una cancelación o un fallo de limpieza sí se propaga.
+func observeExperienceVersions(ctx context.Context, deps imageDeps, id string) (map[string][]string, error) {
+	data, err := deps.readFile(ctx, id, experienceLockfile)
+	switch {
+	case err == nil:
+		versions, _ := experience.ParseToolVersions(data)
+		return versions, nil
+	case errors.Is(err, local.ErrDockerTemporaryContainerCleanup), errors.Is(err, local.ErrDockerUnavailable):
+		return nil, err
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	default:
+		return nil, nil
+	}
 }
 
 // checkImageContract comprueba que la imagen declara la versión del contrato

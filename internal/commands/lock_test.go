@@ -91,14 +91,15 @@ func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
 		}},
 		dockerCheck: func(ctx context.Context) error { fx.docker++; return nil },
 		dockerInspectImage: func(ctx context.Context, imageRef string) (string, error) {
-			return "sha256:img", nil
+			return testExperienceID, nil
 		},
-		dockerImageLabels: func(ctx context.Context, imageRef string) (map[string]string, error) {
-			return map[string]string{experience.ContractLabel: experience.ContractVersion, experience.ToolsLabel: "git,mise,zellij", experience.DotfilesLabel: ""}, nil
+		dockerImageDetails: func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: experience.ContractVersion, experience.ToolsLabel: "git,mise,zellij", experience.DotfilesLabel: ""}}, nil
 		},
-		tempDir:  func() string { return fx.tmpBase },
-		ownerUID: 1000,
-		ownerGID: 1000,
+		dockerReadImageFile: testReadExperienceLockfile,
+		tempDir:             func() string { return fx.tmpBase },
+		ownerUID:            1000,
+		ownerGID:            1000,
 	}
 	return fx
 }
@@ -157,7 +158,7 @@ func TestProjectLock(t *testing.T) {
 			t.Fatalf("se esperaba un mise lock, hubo %d", len(fx.lockSteps))
 		}
 		ls := fx.lockSteps[0]
-		if ls.UID != 1000 || ls.GID != 1000 || ls.Image != experience.LocalImageRef ||
+		if ls.UID != 1000 || ls.GID != 1000 || ls.Image != testExperienceID ||
 			!strings.HasPrefix(ls.Dir, fx.tmpBase+"/yoby-lock-") || strings.Join(ls.PassEnv, ",") != "GITHUB_TOKEN,MISE_GITHUB_TOKEN" {
 			t.Errorf("MiseLockStep = %+v", ls)
 		}
@@ -304,8 +305,8 @@ func TestLockPreflight(t *testing.T) {
 
 	t.Run("imagen con otro contrato: experience.image_incompatible", func(t *testing.T) {
 		fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
-		fx.deps.dockerImageLabels = func(ctx context.Context, imageRef string) (map[string]string, error) {
-			return map[string]string{experience.ContractLabel: "1"}, nil
+		fx.deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: "1"}}, nil
 		}
 		_, err := lockAt(context.Background(), fx.catalogDir, fx.localFile, "api", true, fx.deps)
 		requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
@@ -462,8 +463,8 @@ func TestLockExperienceChannel(t *testing.T) {
 		if len(fx.pulls) != 1 || fx.pulls[0] != experience.MainImageRef {
 			t.Errorf("esperaba descargar %s, descargó %v", experience.MainImageRef, fx.pulls)
 		}
-		if len(fx.lockSteps) != 1 || fx.lockSteps[0].Image != experience.MainImageRef {
-			t.Errorf("mise lock debía usar %s: %+v", experience.MainImageRef, fx.lockSteps)
+		if len(fx.lockSteps) != 1 || fx.lockSteps[0].Image != testExperienceID {
+			t.Errorf("mise lock debía usar %s: %+v", testExperienceID, fx.lockSteps)
 		}
 	})
 	t.Run("imagen local ausente: experience.image_missing sin descargar", func(t *testing.T) {

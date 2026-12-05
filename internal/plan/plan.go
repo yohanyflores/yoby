@@ -38,6 +38,10 @@ const (
 	// Pasos de los agentes de código (ADR-0015).
 	KindAgentInstall StepKind = "agent_install"
 	KindAgentVersion StepKind = "agent_version"
+
+	// Actualización de la experiencia del workspace (ADR-0018).
+	KindContainerRemove StepKind = "container_remove"
+	KindImageRemove     StepKind = "image_remove"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -310,6 +314,26 @@ func (s ImagePullStep) Kind() StepKind   { return KindImagePull }
 func (s ImagePullStep) Describe() string { return fmt.Sprintf("image_pull %s", s.Image) }
 func (s ImagePullStep) isStep()          {}
 
+// ContainerRemoveStep elimina por ID el contenedor observado. No tiene deshacer.
+type ContainerRemoveStep struct {
+	Container string `json:"container"`
+}
+
+func (s ContainerRemoveStep) Kind() StepKind { return KindContainerRemove }
+func (s ContainerRemoveStep) Describe() string {
+	return fmt.Sprintf("container_remove %s", s.Container)
+}
+func (s ContainerRemoveStep) isStep() {}
+
+// ImageRemoveStep elimina por ID una imagen retirada, sin forzar ni podar.
+type ImageRemoveStep struct {
+	Image string `json:"image"`
+}
+
+func (s ImageRemoveStep) Kind() StepKind   { return KindImageRemove }
+func (s ImageRemoveStep) Describe() string { return fmt.Sprintf("image_remove %s", s.Image) }
+func (s ImageRemoveStep) isStep()          {}
+
 // Mount es un montaje de una carpeta del host en un contenedor efímero.
 type Mount struct {
 	Source   string `json:"source"`
@@ -563,6 +587,10 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindWriteBytes, Path: s.Path, Data: s.Data, Perm: s.Perm}, nil
 	case ImagePullStep:
 		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
+	case ContainerRemoveStep:
+		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
+	case ImageRemoveStep:
+		return stepEnvelope{Kind: KindImageRemove, Image: s.Image}, nil
 	case AgentInstallStep:
 		uid, gid := s.UID, s.GID
 		return stepEnvelope{Kind: KindAgentInstall, Image: s.Image, UID: &uid, GID: &gid, Dir: s.Dir,
@@ -650,6 +678,10 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return WriteBytesStep{Path: env.Path, Data: data, Perm: env.Perm}, nil
 	case KindImagePull:
 		return ImagePullStep{Image: env.Image}, nil
+	case KindContainerRemove:
+		return ContainerRemoveStep{Container: env.Container}, nil
+	case KindImageRemove:
+		return ImageRemoveStep{Image: env.Image}, nil
 	case KindAgentInstall, KindAgentVersion:
 		if env.UID == nil || env.GID == nil {
 			return nil, fmt.Errorf("el paso %s necesita uid y gid", env.Kind)

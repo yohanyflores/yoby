@@ -469,19 +469,49 @@ func TestIsStale(t *testing.T) {
 	}
 	c := Container{ID: "x", ImageID: testImageID1, Labels: map[string]string{LabelConfig: hash}}
 
-	if IsStale(c, testImageID1, hash) {
+	if IsStale(c, testImageID1, hash, "") {
 		t.Errorf("con la misma imagen y configuración no está desactualizado, aunque el UID no sea el de la imagen")
 	}
-	if !IsStale(c, testImageID2, hash) {
+	if !IsStale(c, testImageID2, hash, "") {
 		t.Errorf("con otra imagen de experiencia está desactualizado")
 	}
 	in.OwnerGID = 1000
 	_, other, _ := RenderComposeJSON(in)
-	if !IsStale(c, testImageID1, other) {
+	if !IsStale(c, testImageID1, other, "") {
 		t.Errorf("con otra configuración está desactualizado")
 	}
-	if !IsStale(Container{ImageID: testImageID1}, testImageID1, hash) {
+	if !IsStale(Container{ImageID: testImageID1}, testImageID1, hash, "") {
 		t.Errorf("sin la etiqueta yoby.config está desactualizado")
+	}
+}
+
+func TestLegacyComposeHashUsesContainerImageReference(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projectID, _ := catalog.ParseID("api")
+	in := ComposeConfigInput{
+		WorkspaceID: wsID, Project: cat.Projects()[projectID],
+		WorkspaceDir: "/tmp/yb/workspaces/api-fix", AgentDir: "/tmp/yb/user/identities/cliente/agent",
+		ImageRef: "localhost/yoby/experience:dev", OwnerUID: 1234, OwnerGID: 1234,
+	}
+	_, originalHash, legacy, err := renderComposeJSON(in, in.ImageRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRef := in.ImageRef
+	in.ImageRef = testImageID1
+	_, newHash, legacyForContainer, err := renderComposeJSON(in, oldRef)
+	if err != nil || newHash != originalHash || legacyForContainer != legacy || legacy == newHash {
+		t.Fatalf("hash actual = %q, anterior = %q, error = %v", newHash, legacyForContainer, err)
+	}
+	container := Container{ImageID: testImageID1, Labels: map[string]string{LabelConfig: legacy}}
+	if IsStale(container, testImageID1, newHash, legacyForContainer) {
+		t.Fatal("la adopción de la misma imagen no cambia la configuración")
+	}
+	in.OwnerGID++
+	_, updatedHash, updatedLegacy, err := renderComposeJSON(in, oldRef)
+	if err != nil || !IsStale(container, testImageID1, updatedHash, updatedLegacy) {
+		t.Fatalf("el cambio real debe notarse; error = %v", err)
 	}
 }
 

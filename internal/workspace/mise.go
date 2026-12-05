@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
 )
 
@@ -36,28 +37,10 @@ const (
 	LayersApplyStep   = 1
 )
 
-// ToolName lleva una clave de [tools] a su nombre (ADR-0014): sin las opciones
-// entre corchetes y, de lo que queda, lo que hay después del último `:` y de la
-// última `/`, en minúsculas. Con los backends de plugins (asdf:, vfox:) es el
-// nombre del plugin.
-func ToolName(key string) string {
-	name := key
-	if i := strings.IndexByte(name, '['); i >= 0 {
-		name = name[:i]
-	}
-	if i := strings.LastIndexByte(name, ':'); i >= 0 {
-		name = name[i+1:]
-	}
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		name = name[i+1:]
-	}
-	return strings.ToLower(strings.TrimSpace(name))
-}
-
 func toolNameSet(keys []string) map[string]bool {
 	set := make(map[string]bool, len(keys))
 	for _, k := range keys {
-		set[ToolName(k)] = true
+		set[experience.ToolName(k)] = true
 	}
 	return set
 }
@@ -69,7 +52,7 @@ func sharedNames(as, bs []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, k := range as {
-		n := ToolName(k)
+		n := experience.ToolName(k)
 		if other[n] && !seen[n] {
 			seen[n] = true
 			out = append(out, n)
@@ -101,7 +84,7 @@ func MissingFromLock(layer catalog.MiseLayer) []string {
 	locked := toolNameSet(layer.Lock().Tools())
 	var missing []string
 	for _, k := range tools {
-		if !locked[ToolName(k)] {
+		if !locked[experience.ToolName(k)] {
 			missing = append(missing, k)
 		}
 	}

@@ -77,6 +77,35 @@ stdout '"state":"created"'
 dexec $IT_WS_EXP bash -ic 'atuin search --cmd-only MARCA_ATUIN_42'
 stdout 'echo MARCA_ATUIN_42'
 
+# Un contenedor anterior al registro se adopta sin aviso de desactualización.
+legacyworkspace $IT_WS_EXP
+savecid $IT_WS_EXP legacy.txt
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_EXP/.yoby/experience.json
+exec yoby open $IT_WS_EXP --json
+stdout '"state":"running"'
+! stdout 'desactualizado|--recreate'
+checkcid $IT_WS_EXP legacy.txt
+checkworkspaceimage $IT_WS_EXP localhost/yoby/experience:dev
+cp $YOBY_TEST_ROOT/workspaces/$IT_WS_EXP/.yoby/experience.json registrado.json
+grep '"current":\{"id":"sha256:[0-9a-f]{64}"\}' registrado.json
+
+# Reconstruir :dev muestra la otra experiencia y permite recrear con la propia.
+rebuildchangedimage
+exec yoby open $IT_WS_EXP --json
+stdout 'otra experiencia disponible'
+! stdout 'desactualizado|--recreate|capas de mise no se aplicaron'
+checkcid $IT_WS_EXP legacy.txt
+! checkworkspaceimage $IT_WS_EXP localhost/yoby/experience:dev
+exec yoby open $IT_WS_EXP --recreate --json
+stdout '"state":"created"'
+stdout 'otra experiencia disponible'
+! stdout 'capas de mise no se aplicaron'
+! checkcid $IT_WS_EXP legacy.txt
+! checkworkspaceimage $IT_WS_EXP localhost/yoby/experience:dev
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_EXP/.yoby/experience.json registrado.json
+dexec $IT_WS_EXP cat /home/yoby/.config/lazygit/config.yml
+stdout 'name: perfil'
+
 -- readme.txt --
 api
 -- profile-config.toml --

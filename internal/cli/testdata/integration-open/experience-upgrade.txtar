@@ -1,0 +1,89 @@
+trackws $IT_WS_UPGRADE
+trackws $IT_WS_STAY
+
+exec mkdir -p $WORK/repos/api
+cp readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m inicial
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_UPGRADE --project $IT_PROJ
+exec yoby workspace create $IT_WS_STAY --project $IT_PROJ
+
+faketerm kitty $WORK/kitty.log
+experiencevariant herramienta-a a.txt
+exec yoby open $IT_WS_UPGRADE --json
+exec yoby open $IT_WS_STAY --json
+savecid $IT_WS_UPGRADE original.txt
+savecid $IT_WS_STAY intacto.txt
+cp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/.yoby/experience.json registro-a.json
+cp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-intacto.json
+cp dato.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/inbox/dato.txt
+cp dato.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/sandbox/dato.txt
+cp dato.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/state/dato.txt
+cp dato.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/mise/dato.txt
+
+experiencevariant herramienta-b b.txt
+exec yoby experience upgrade $IT_WS_UPGRADE
+stdout 'pasaría de sha256:'
+stdout 'Entra herramienta-b'
+stdout 'Sale herramienta-a'
+stdout 'cerrará sus sesiones'
+exec yoby experience upgrade $IT_WS_UPGRADE --json
+stdout '"status":"pending"'
+stdout '"added":\[\{"name":"herramienta-b"\}\]'
+stdout '"removed":\[\{"name":"herramienta-a"\}\]'
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/.yoby/experience.json registro-a.json
+checkcid $IT_WS_UPGRADE original.txt
+
+exec yoby experience upgrade $IT_WS_UPGRADE --yes --json
+stdout '"status":"updated"'
+exec docker ps -a -q --filter label=yoby.workspace=$IT_WS_UPGRADE
+! stdout '[0-9a-f]'
+checkcid $IT_WS_STAY intacto.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-intacto.json
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/inbox/dato.txt dato.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/sandbox/dato.txt dato.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/state/dato.txt dato.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/mise/dato.txt dato.txt
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_UPGRADE/repositories/api/README.md
+
+exec yoby open $IT_WS_UPGRADE --json
+stdout '"state":"created"'
+! checkcid $IT_WS_UPGRADE original.txt
+dexec $IT_WS_UPGRADE herramienta-b
+stdout '^herramienta-b$'
+dexec $IT_WS_STAY herramienta-a
+stdout '^herramienta-a$'
+
+exec yoby experience rollback $IT_WS_UPGRADE --json
+stdout '"status":"pending"'
+exec yoby experience rollback $IT_WS_UPGRADE --yes --json
+stdout '"status":"updated"'
+stdout '"deleted_images":\[\]'
+exec yoby open $IT_WS_UPGRADE --json
+stdout 'otra experiencia disponible'
+dexec $IT_WS_UPGRADE herramienta-a
+stdout '^herramienta-a$'
+
+# B sale de previous. Se conserva aunque ya no tenga etiqueta ni contenedor.
+experiencevariant herramienta-c c.txt
+exec yoby experience upgrade $IT_WS_UPGRADE --yes --json
+stdout '"status":"updated"'
+stdout '"deleted_images":\[\]'
+exec sh -c 'docker image inspect --format "{{json .RepoTags}}" "$(cat b.txt)"'
+stdout '^(null|\[\])$'
+exec yoby open $IT_WS_UPGRADE --json
+dexec $IT_WS_UPGRADE herramienta-c
+stdout '^herramienta-c$'
+checkcid $IT_WS_STAY intacto.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-intacto.json
+
+-- readme.txt --
+api
+-- dato.txt --
+conservar

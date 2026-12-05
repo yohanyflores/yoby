@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -117,6 +118,91 @@ func TestOutputTextAndJSON(t *testing.T) {
 			t.Fatalf("stdout contiene más de un documento JSON: extra=%v", extra)
 		}
 	})
+}
+
+func TestExperienceCLIPassesConfirmationAndReportsPartialFailure(t *testing.T) {
+	for _, mode := range []string{"texto", "JSON"} {
+		t.Run(mode, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := NewApp(&stdout, &stderr, "dev")
+			original, _, err := app.root.Find([]string{"experience"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			app.root.RemoveCommand(original)
+			upgrade := func(_ context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error) {
+				if !opts.Yes || strings.Join(opts.Workspaces, ",") != "api-fix,web" {
+					t.Fatalf("opciones de upgrade = %+v", opts)
+				}
+				if (opts.Progress == nil) != (mode == "JSON") {
+					t.Fatalf("progreso para %s = %v", mode, opts.Progress)
+				}
+				result := commands.ExperienceResult{Workspaces: []commands.ExperienceWorkspaceResult{
+					{Workspace: "api-fix", Status: "updated"},
+					{Workspace: "web", Status: "failed"},
+				}}
+				return result, commands.NewError(commands.CategoryGeneral, "experience.upgrade_failed",
+					"Workspaces actualizados [api-fix]. Workspaces fallidos [web]").WithDetails(result)
+			}
+			app.root.AddCommand(app.newExperienceCmd(upgrade, commands.ExperienceRollback))
+			args := []string{"experience", "upgrade", "api-fix", "web", "--yes"}
+			if mode == "JSON" {
+				args = append(args, "--json")
+			}
+			if code := app.Execute(args); code != ExitError {
+				t.Fatalf("código = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+			if mode == "texto" {
+				if stdout.Len() != 0 || !strings.Contains(stderr.String(), "actualizados [api-fix]") ||
+					!strings.Contains(stderr.String(), "fallidos [web]") {
+					t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+				}
+				return
+			}
+			var wire struct {
+				Error struct {
+					Code    string                    `json:"code"`
+					Details commands.ExperienceResult `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &wire); err != nil || stderr.Len() != 0 ||
+				wire.Error.Code != "experience.upgrade_failed" || len(wire.Error.Details.Workspaces) != 2 ||
+				wire.Error.Details.Workspaces[0].Status != "updated" || wire.Error.Details.Workspaces[1].Status != "failed" {
+				t.Fatalf("stdout = %q, stderr = %q, decode = %v", stdout.String(), stderr.String(), err)
+			}
+		})
+	}
+}
+
+func TestExperienceCLIConfirmationAppliesOnlyToTheCurrentInvocation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	original, _, err := app.root.Find([]string{"experience"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.root.RemoveCommand(original)
+	var confirmations []bool
+	execute := func(_ context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error) {
+		confirmations = append(confirmations, opts.Yes)
+		return commands.ExperienceResult{}, nil
+	}
+	app.root.AddCommand(app.newExperienceCmd(execute, execute))
+	if code := app.Execute([]string{"experience", "rollback", "--yes"}); code != ExitUsage {
+		t.Fatalf("rollback sin workspace = %d", code)
+	}
+	if code := app.Execute([]string{"experience", "upgrade", "api-fix"}); code != ExitOK {
+		t.Fatalf("revisión = %d, %s", code, stderr.String())
+	}
+	if code := app.Execute([]string{"experience", "rollback", "api-fix", "--yes"}); code != ExitOK {
+		t.Fatalf("rollback confirmado = %d, %s", code, stderr.String())
+	}
+	if code := app.Execute([]string{"experience", "rollback", "api-fix"}); code != ExitOK {
+		t.Fatalf("revisión del rollback = %d, %s", code, stderr.String())
+	}
+	if len(confirmations) != 3 || confirmations[0] || !confirmations[1] || confirmations[2] {
+		t.Fatalf("confirmaciones por invocación = %v", confirmations)
+	}
 }
 
 func TestExitCodesAndErrorFormatting(t *testing.T) {
