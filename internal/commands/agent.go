@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -26,12 +27,16 @@ const agentsLockName = "_agentes"
 // AgentInstallOptions agrupa los parámetros de `yoby agent install <agente>...`.
 type AgentInstallOptions struct {
 	Agents []string
+	// Progress recibe el aviso de la descarga de la imagen; nil lo calla (--json).
+	Progress io.Writer
 }
 
 // AgentUpgradeOptions agrupa los parámetros de `yoby agent upgrade [agente...]`.
 // Sin agentes, actualiza todos los instalados.
 type AgentUpgradeOptions struct {
 	Agents []string
+	// Progress recibe el aviso de la descarga de la imagen; nil lo calla (--json).
+	Progress io.Writer
 }
 
 // AgentOutcome es el resultado de un agente (o de Node) en `agent install` y
@@ -119,6 +124,7 @@ type agentDeps struct {
 	ownerUID           int
 	ownerGID           int
 	publishedImage     string
+	progress           io.Writer
 }
 
 func defaultAgentDeps() agentDeps {
@@ -139,7 +145,9 @@ func AgentInstall(ctx context.Context, opts AgentInstallOptions) (AgentResult, e
 	if err != nil {
 		return AgentResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, false, defaultAgentDeps())
+	deps := defaultAgentDeps()
+	deps.progress = opts.Progress
+	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, false, deps)
 }
 
 // AgentUpgrade actualiza los agentes instalados (o los indicados) a su última
@@ -149,7 +157,9 @@ func AgentUpgrade(ctx context.Context, opts AgentUpgradeOptions) (AgentResult, e
 	if err != nil {
 		return AgentResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, true, defaultAgentDeps())
+	deps := defaultAgentDeps()
+	deps.progress = opts.Progress
+	return agentInstallAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Agents, true, deps)
 }
 
 // AgentList lista los agentes definidos y su versión en la máquina actual, sin Docker.
@@ -316,6 +326,7 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile string, names []s
 		inspect:   deps.dockerInspectImage,
 		labels:    deps.dockerImageLabels,
 		published: deps.publishedImage,
+		progress:  deps.progress,
 	}, ac.localCfg.Experience)
 	if err != nil {
 		return AgentResult{}, err

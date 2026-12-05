@@ -31,6 +31,28 @@ import (
 
 const integrationExperienceRef = "localhost/yoby/experience:dev"
 
+// integrationMinTempBytes es el espacio libre que pide la suite en TMPDIR: los
+// cinco agentes, su Node, el Node 18 de un proyecto, una actualización y la
+// instalación con otro UID ocupan unos 4 GB.
+const integrationMinTempBytes = 5 << 30
+
+// requireIntegrationTempSpace falla antes de construir nada si TMPDIR no tiene
+// espacio para la suite. Un /tmp en tmpfs de 8 GB se llena a mitad de
+// agentes.txtar con "No space left on device"; se corre con TMPDIR=/var/tmp,
+// una ruta corta en disco (los sockets necesitan rutas de 108 bytes o menos).
+func requireIntegrationTempSpace(t *testing.T) {
+	t.Helper()
+	dir := os.TempDir()
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatalf("no se pudo medir el espacio libre de %s: %v", dir, err)
+	}
+	if free := uint64(st.Bavail) * uint64(st.Bsize); free < integrationMinTempBytes {
+		t.Fatalf("%s tiene %.1f GB libres y la integración necesita unos %d GB; córrela con TMPDIR=/var/tmp u otra carpeta corta en disco",
+			dir, float64(free)/(1<<30), integrationMinTempBytes>>30)
+	}
+}
+
 // TestIntegrationOpen prueba de punta a punta `yoby open` y `yoby attach` contra
 // Docker real.
 //
@@ -52,6 +74,8 @@ func TestIntegrationOpen(t *testing.T) {
 	}
 
 	t.Log("nota: TestIntegrationOpen reconstruye y reetiqueta la imagen local " + integrationExperienceRef)
+
+	requireIntegrationTempSpace(t)
 
 	runPrefix := randomRunPrefix()
 	projName := runPrefix + "-api"

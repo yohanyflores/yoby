@@ -38,7 +38,7 @@ flowchart LR
 | **H2b · Open local** | Runtime fijado (Node y CLI de devcontainer), imagen de experiencia mínima construida localmente (`experience/build.sh`), `yoby open` (`--here`, `--recreate`) y `yoby attach` con kitty o ghostty y zellij | 0003, 0004, 0012 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-11-29-open-local/)) |
 | **H2c · Motor con Docker Compose** | Sale el CLI de devcontainer: cada workspace es un proyecto de `docker compose` (aunque su único servicio sea el contenedor de la experiencia), el ajuste de UID pasa al *entrypoint* de la imagen (sin imágenes derivadas `-uid`), se elimina el runtime de Node y yoby avisa cuando un contenedor está desactualizado | 0003, 0004, 0013 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-02-motor-docker/)) |
 | **H3a · Capas de mise** | mise en la imagen, capas del perfil, del proyecto y del workspace aplicadas en cada `open`, validación del perfil y lockfiles (`project lock`, `profile lock`) | 0005, 0014 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-03-capas-mise/)) |
-| **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005, 0015, 0016 | En curso ([cambio](../openspec/changes/experiencia-completa/)) |
+| **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005, 0015, 0016 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-04-experiencia-completa/)) |
 | **H3c · `experience upgrade`** | Actualizar la experiencia con un diff de lo que cambia | 0005 | Pendiente |
 | **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014 | Pendiente |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
@@ -52,13 +52,17 @@ flowchart LR
 
 ### Notas para hitos concretos
 
-- **H3b:** la base de la imagen va fijada por digest (reproducibilidad, principio 2 del ADR-0001, y un aviso de desactualizado estable). Un bot (Renovate o Dependabot) avisa cuando sale una base nueva.
 - **H3d:** antes de proponerlo, un spike de `task_config.includes`, para ver si las tareas como scripts se pueden referenciar sin cargar el entorno del repositorio.
 - **H4:** revisar la compatibilidad con Docker rootless y Podman, o cómo detectarlos, que H2c no cubrió.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
 
 ### Pendiente sin hito asignado
+
+- **Próxima versión de la experiencia (`experience-v2`):**
+  - CLI de Rundeck (`rd`), pedido por el usuario: no está en el registro de mise y necesita Java 17 o superior (sus clases son de la versión 61), que la imagen no trae. Hay que elegir cómo fijar un JRE y el `.jar` con checksum.
+  - Harlequin avisa `System Locale Not Set` porque la imagen usa `LANG=C.UTF-8`; se puede apagar con un default de la experiencia (opción `locale` de su configuración).
+  - Un bot (Renovate o Dependabot) que avise cuando sale una base nueva; la base ya va fijada por digest desde H3b.
 
 - **Detener y borrar workspaces** (`workspace stop` / `workspace delete`, con `docker compose stop` / `down` desde H2c), respetando la regla del ADR-0004: por defecto solo los contenedores; borrar `repositories/`, `state/` o `services/` con acción explícita por separado.
 

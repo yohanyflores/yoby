@@ -19,7 +19,7 @@ func (a *App) newAgentCmd() *cobra.Command {
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.AgentInstall(cmd.Context(), commands.AgentInstallOptions{Agents: args})
+				return commands.AgentInstall(cmd.Context(), commands.AgentInstallOptions{Agents: args, Progress: a.progress()})
 			})
 		},
 	}
@@ -29,7 +29,7 @@ func (a *App) newAgentCmd() *cobra.Command {
 		Short: "Actualiza los agentes instalados (o los indicados) a su última versión oficial",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.AgentUpgrade(cmd.Context(), commands.AgentUpgradeOptions{Agents: args})
+				return commands.AgentUpgrade(cmd.Context(), commands.AgentUpgradeOptions{Agents: args, Progress: a.progress()})
 			})
 		},
 	}

@@ -1,6 +1,6 @@
 # ADR-0015: Agentes de código en el target
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-03
 
 ## Contexto
@@ -54,3 +54,4 @@ Elegimos la **opción 3**.
   - Cada definición incorporada depende de cómo instala, actualiza y configura su agente, y hay que revisarla cuando el proveedor lo cambia.
   - Las versiones de los agentes pueden diferir entre máquinas.
   - Ocupan espacio por usuario y por target: unos 2 GB los cinco incorporados, más Node.
+  - El sandbox propio de un agente puede no funcionar dentro del contenedor: el de Codex usa bubblewrap, y el seccomp por defecto de Docker no le deja crear user namespaces. El contenedor es el aislamiento, y el usuario lo indica en la configuración del agente en su perfil; para Codex, `sandbox_mode = "danger-full-access"` al principio de `/persistent/identities/<perfil>/codex/config.toml`, con el que sigue pidiendo aprobación (verificado en vivo el 2026-12-04).

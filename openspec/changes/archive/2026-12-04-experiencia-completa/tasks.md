@@ -170,16 +170,19 @@
   - crear la etiqueta `experience-v1`, comprobar la imagen de las dos arquitecturas con `gh attestation verify` y revisar el PR que fija su digest.
 
   El implementador deja los pasos en `handoff.md` y en el chat, y se detiene hasta que el usuario lo confirme.
+- [x] 8.4 Correcciones pedidas por el usuario tras la 8.3 (2026-12-04), sin cambio de requisitos: `profile.experience_tool` dice «quítala» con una herramienta y «quítalas» con varias, y `open`, `agent install|upgrade` y `project|profile lock` avisan «Descargando la imagen de la experiencia <ref>…» en la salida de error estándar antes de descargarla (no con `--json`).
+- [x] Tests: internal/commands/open_test.go
+- [x] 8.5 Revisión independiente de 8.4, en una sesión nueva, por el revisor asignado.
 
 ## 9. Cierre
 
-- [ ] 9.1 Estados de los ADRs al archivar (solo con la autorización del usuario):
+- [x] 9.1 Estados de los ADRs al archivar (solo con la autorización del usuario):
   - ADR-0015 y ADR-0016 → `Aceptado`;
   - ADR-0005 → `Aceptado · Reemplazado en parte por ADR-0014 y ADR-0016`;
   - ADR-0013 sin cambio de estado, porque el contrato `3` lo amplía el ADR-0016.
 
   Quitar "(propuesto)" en `docs/ARCHITECTURE.md` §6 y en `AGENTS.md` §1.
-- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

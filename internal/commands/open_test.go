@@ -1096,7 +1096,15 @@ func TestOpenMiseLayerChecks(t *testing.T) {
 				"profile/config.toml": "[tools]\n\"aqua:zellij-org/zellij\" = \"0.40.0\"\n",
 			},
 			code:     "profile.experience_tool",
-			contains: []string{"zellij", "profile/config.toml"},
+			contains: []string{"zellij", "profile/config.toml", "; quítala del perfil"},
+		},
+		{
+			name: "perfil que redeclara dos herramientas de la experiencia: el mensaje va en plural",
+			files: map[string]string{
+				"profile/config.toml": "[tools]\ngit = \"2.47.0\"\nzellij = \"0.40.0\"\n",
+			},
+			code:     "profile.experience_tool",
+			contains: []string{"git, zellij", "; quítalas del perfil"},
 		},
 		{
 			name: "Perfil que reemplaza la configuración de lazygit: profile.dotfile_conflict",
@@ -1430,7 +1438,8 @@ func TestOpenExperienceChannels(t *testing.T) {
 	}
 
 	// La imagen se inspecciona una vez si está presente, y una vez después de
-	// descargarla; el canal main no la inspecciona antes de descargarla.
+	// descargarla; el canal main no la inspecciona antes de descargarla. Antes
+	// de cada descarga, y solo entonces, open avisa en Progress con la imagen.
 	t.Run("inspecciones de la imagen", func(t *testing.T) {
 		for _, c := range []struct {
 			name, localTOML string
@@ -1438,8 +1447,8 @@ func TestOpenExperienceChannels(t *testing.T) {
 			want            []string
 		}{
 			{"fijada y presente", "this_target = \"laptop\"\n", true, []string{"inspect"}},
-			{"fijada y ausente", "this_target = \"laptop\"\n", false, []string{"inspect", "pull", "inspect"}},
-			{"canal main", "this_target = \"laptop\"\nexperience = \"main\"\n", true, []string{"pull", "inspect"}},
+			{"fijada y ausente", "this_target = \"laptop\"\n", false, []string{"inspect", "aviso", "pull", "inspect"}},
+			{"canal main", "this_target = \"laptop\"\nexperience = \"main\"\n", true, []string{"aviso", "pull", "inspect"}},
 			{"canal local", "this_target = \"laptop\"\nexperience = \"local\"\n", true, []string{"inspect"}},
 		} {
 			t.Run(c.name, func(t *testing.T) {
@@ -1459,8 +1468,26 @@ func TestOpenExperienceChannels(t *testing.T) {
 					calls = append(calls, "inspect")
 					return inspect(ctx, ref)
 				}
-				if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+				var notices []string
+				progress := writerFunc(func(b []byte) (int, error) {
+					if line := string(b); strings.HasPrefix(line, "Descargando la imagen de la experiencia ") {
+						calls = append(calls, "aviso")
+						notices = append(notices, line)
+					}
+					return len(b), nil
+				})
+				if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Progress: progress}, deps); err != nil {
 					t.Fatalf("openAt: %v", err)
+				}
+				for _, n := range notices {
+					pulled := pulledImages(applier.plans)
+					if len(pulled) == 0 {
+						t.Errorf("avisó %q sin descargar ninguna imagen", n)
+						continue
+					}
+					if want := fmt.Sprintf("Descargando la imagen de la experiencia %s…\n", pulled[0]); n != want {
+						t.Errorf("aviso = %q, se esperaba %q", n, want)
+					}
 				}
 				if !slices.Equal(calls, c.want) {
 					t.Errorf("llamadas = %v, se esperaba %v", calls, c.want)
@@ -1606,3 +1633,9 @@ func TestOpenProfileDotfileMerge(t *testing.T) {
 		t.Fatalf("openAt: %v", err)
 	}
 }
+
+// writerFunc adapta una función a io.Writer, para observar lo que un comando
+// escribe en Progress.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

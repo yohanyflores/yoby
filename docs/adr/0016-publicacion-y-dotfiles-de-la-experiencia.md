@@ -1,6 +1,6 @@
 # ADR-0016: Publicación, herramientas y dotfiles de la experiencia
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-03
 
 ## Contexto

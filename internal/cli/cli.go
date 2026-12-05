@@ -100,6 +100,15 @@ func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	return exitCodeFor(cmdErr)
 }
 
+// progress es donde los comandos escriben sus avisos de progreso: la salida de
+// error estándar, salvo con --json, que los calla.
+func (a *App) progress() io.Writer {
+	if a.jsonOutput {
+		return nil
+	}
+	return a.stderr
+}
+
 // runResult ejecuta un caso de uso de internal/commands y escribe su resultado.
 func (a *App) runResult(fn func() (commands.Result, error)) error {
 	a.ranCommand = true

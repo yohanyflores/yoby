@@ -41,12 +41,12 @@ Sin `--identity`, `yoby workspace create` SHALL usar la única identidad que per
 - **THEN** el comando falla con código 1, indica la ruta, y su contenido no cambia
 
 ### Requirement: Estructura del workspace
-`yoby workspace create` SHALL crear, con el usuario del target, la raíz de yoby, `user/mise/`, `user/profile/` y `user/identities/<perfil>/agent/` con permisos `700` si no existen, y `workspaces/<id>/` con `.yoby/`, `repositories/`, `inbox/`, `sandbox/`, `state/`, `mise/` y `services/`. Si la raíz ya existe y otros usuarios pueden acceder a ella (siguiendo un enlace simbólico, si lo es), MUST fallar sin modificar nada.
+`yoby workspace create` SHALL crear, con el usuario del target, la raíz de yoby, `user/mise/`, `user/profile/`, `user/agents/` y `user/identities/<perfil>/agent/` con permisos `700` si no existen, y `workspaces/<id>/` con `.yoby/`, `repositories/`, `inbox/`, `sandbox/`, `state/`, `mise/` y `services/`. Si la raíz ya existe y otros usuarios pueden acceder a ella (siguiendo un enlace simbólico, si lo es), MUST fallar sin modificar nada.
 
 #### Scenario: Primera vez en la máquina
 - **WHEN** la raíz de yoby no existe y el usuario crea un workspace
 - **THEN** la raíz existe con permisos `700` y el workspace tiene sus siete carpetas
-- **AND** existen `user/mise/` y `user/profile/`
+- **AND** existen `user/mise/`, `user/profile/` y `user/agents/`
 
 #### Scenario: Raíz accesible por otros
 - **WHEN** la raíz de yoby existe con permisos `755`
@@ -102,7 +102,7 @@ Al terminar bien, `yoby workspace create` SHALL informar el workspace, el target
 - **THEN** el comando falla con código 1 y `error.code` vale `workspace.not_found`
 
 ### Requirement: Comprobaciones antes de abrir
-`yoby open` MUST comprobar, antes de modificar nada y en este orden: catálogo y `local.toml` válidos, que el workspace existe, que su target es la máquina actual, la terminal (la gráfica, o una terminal interactiva con `--here`), los permisos de la raíz, el largo de la ruta del socket del agente, las llaves del perfil si faltan repositorios, que Docker responde y que existe la imagen de experiencia. Sin Docker, MUST fallar con código 1 y `docker.unavailable`.
+`yoby open` MUST comprobar, antes de modificar nada y en este orden: catálogo y `local.toml` válidos, que el workspace existe, que su target es la máquina actual, la terminal (la gráfica, o una terminal interactiva con `--here`), los permisos de la raíz, el largo de la ruta del socket del agente, las llaves del perfil si faltan repositorios, que Docker responde y que la imagen de experiencia está presente o se pudo descargar. Sin Docker, MUST fallar con código 1 y `docker.unavailable`.
 
 #### Scenario: Docker no disponible
 - **WHEN** hay una terminal utilizable, `docker` no está en el `PATH` o su daemon no responde, y el usuario ejecuta `yoby open api-fix`
@@ -163,11 +163,11 @@ Si falla el clonado de un repositorio durante `yoby open`, SHALL eliminar solo e
 - **THEN** el proyecto de compose del workspace no tiene el servicio `db` y no se crea ningún contenedor para él
 
 ### Requirement: Montajes del workspace
-El contenedor SHALL montar `repositories/` en `/workspace/repositories`, `inbox/` en `/workspace/inbox`, `sandbox/` en `/workspace/sandbox`, `state/` en `/persistent/state`, `user/identities/<perfil>/agent/` en `/run/yoby/agent`, con `SSH_AUTH_SOCK=/run/yoby/agent/agent.sock`, y los montajes de las capas de mise. MUST NOT montar nada más: ni el home del host, ni `~/.ssh`, ni el socket de Docker, ni `.yoby/`, ni carpetas de otros workspaces.
+El contenedor SHALL montar `repositories/` en `/workspace/repositories`, `inbox/` en `/workspace/inbox`, `sandbox/` en `/workspace/sandbox`, `state/` en `/persistent/state`, `user/identities/<perfil>/agent/` en `/run/yoby/agent`, con `SSH_AUTH_SOCK=/run/yoby/agent/agent.sock`, los montajes de las capas de mise y los de los agentes. MUST NOT montar nada más: ni el home del host, ni `~/.ssh`, ni el socket de Docker, ni `.yoby/`, ni carpetas de otros workspaces, ni identidades de otros perfiles.
 
 #### Scenario: Montajes exactos
 - **WHEN** el contenedor de `api-fix` está en marcha
-- **THEN** sus montajes son exactamente esos cinco y los tres de las capas de mise, y `SSH_AUTH_SOCK` vale `/run/yoby/agent/agent.sock`
+- **THEN** sus montajes son exactamente esos cinco, los tres de las capas de mise y los dos de los agentes, y `SSH_AUTH_SOCK` vale `/run/yoby/agent/agent.sock`
 
 ### Requirement: Historial de la shell persistente
 La shell del workspace SHALL guardar cada comando en su historial, en `/persistent/state/`, en cuanto se ejecuta, para que sobreviva a recrear el contenedor aunque la shell no haya terminado.
@@ -287,7 +287,7 @@ El contenedor de cada workspace SHALL pertenecer a un proyecto de `docker compos
 `yoby open` MUST NOT crear imágenes de Docker. El contenedor del workspace SHALL usar la imagen de experiencia tal cual, también cuando el UID o el GID del usuario del target no coinciden con los de la imagen.
 
 #### Scenario: Imágenes después de abrir
-- **WHEN** el usuario ejecuta `yoby open api-fix` por primera vez
+- **WHEN** la imagen de experiencia ya está en el Docker del target y el usuario ejecuta `yoby open api-fix` por primera vez
 - **THEN** la lista de imágenes de Docker es la misma que antes del comando
 - **AND** el contenedor de `api-fix` usa la imagen de experiencia
 
@@ -297,3 +297,10 @@ El contenedor SHALL montar `user/mise/` del target en `~/.local/share/mise`, y e
 #### Scenario: Capas montadas
 - **WHEN** el contenedor de `api-fix` está en marcha
 - **THEN** `/workspace/.mise` y `~/.config/mise` son montajes de solo lectura, y `~/.local/share/mise` es un montaje escribible de `user/mise/`
+
+### Requirement: Montajes de los agentes
+El contenedor SHALL montar en solo lectura `user/agents/` del target en `~/.local/share/yoby/agents`, la misma ruta en la que se instalan, y `user/identities/<perfil>/` del perfil del workspace en `/persistent/identities/<perfil>`, con escritura.
+
+#### Scenario: Agentes y sesión montados
+- **WHEN** el contenedor de `api-fix`, cuyo perfil es `cliente`, está en marcha
+- **THEN** `~/.local/share/yoby/agents` es un montaje de solo lectura de `user/agents/` y `/persistent/identities/cliente` es un montaje escribible de `user/identities/cliente/`

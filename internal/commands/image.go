@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -22,6 +23,9 @@ type imageDeps struct {
 	// published es la imagen que esta versión de yoby trae fijada
 	// (experience.PublishedImage); los tests la cambian.
 	published string
+	// progress recibe el aviso de la descarga, que puede tardar minutos; nil
+	// lo calla (con --json).
+	progress io.Writer
 }
 
 // experienceImage es la imagen de experiencia lista para usar: presente en el
@@ -59,6 +63,9 @@ func ensureExperienceImage(ctx context.Context, deps imageDeps, channel config.E
 		}
 	}
 	if pull {
+		if deps.progress != nil {
+			_, _ = fmt.Fprintf(deps.progress, "Descargando la imagen de la experiencia %s…\n", img.Ref)
+		}
 		var p plan.Plan
 		p.Add(plan.ImagePullStep{Image: img.Ref})
 		if err := deps.applier.Apply(ctx, p); err != nil {

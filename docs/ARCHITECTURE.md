@@ -155,5 +155,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0012](adr/0012-runtime-del-target.md) | Runtime del target fijado por yoby (reemplazado por el 0013) |
 | [0013](adr/0013-motor-con-docker-compose.md) | Motor con Docker Compose: un proyecto por workspace, ajuste de UID en el *entrypoint* de la imagen |
 | [0014](adr/0014-aplicacion-de-las-capas-de-mise.md) | Aplicación de las capas de mise en cada `open`, configuración de los repositorios ignorada y lockfiles generados en un contenedor efímero |
-| [0015](adr/0015-agentes-de-codigo-en-el-target.md) | Agentes de código con su instalador oficial en `user/agents/`, montados en solo lectura, sin autoactualización y con sesión por perfil (propuesto) |
-| [0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) | Publicación de la experiencia en GHCR con canales, herramientas con lockfile y dotfiles sin choques (propuesto) |
+| [0015](adr/0015-agentes-de-codigo-en-el-target.md) | Agentes de código con su instalador oficial en `user/agents/`, montados en solo lectura, sin autoactualización y con sesión por perfil |
+| [0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) | Publicación de la experiencia en GHCR con canales, herramientas con lockfile y dotfiles sin choques |

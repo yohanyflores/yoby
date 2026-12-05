@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"io"
-
 	"github.com/spf13/cobra"
 
 	"github.com/yohanyflores/yoby/internal/commands"
@@ -23,15 +21,11 @@ func (a *App) newOpenCmd() *cobra.Command {
 					return nil, commands.NewError(commands.CategoryUsage, "cli.usage",
 						"la opción --here es interactiva y no se puede combinar con --json")
 				}
-				var progress io.Writer
-				if !a.jsonOutput {
-					progress = a.stderr
-				}
 				return commands.Open(cmd.Context(), commands.OpenOptions{
 					Workspace: args[0],
 					Here:      here,
 					Recreate:  recreate,
-					Progress:  progress,
+					Progress:  a.progress(),
 				})
 			})
 		},

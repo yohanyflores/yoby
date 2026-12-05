@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -17,6 +18,14 @@ import (
 // ProjectLockOptions agrupa los parámetros de `yoby project lock <proyecto>`.
 type ProjectLockOptions struct {
 	Project string
+	// Progress recibe el aviso de la descarga de la imagen; nil lo calla (--json).
+	Progress io.Writer
+}
+
+// ProfileLockOptions agrupa los parámetros de `yoby profile lock`.
+type ProfileLockOptions struct {
+	// Progress recibe el aviso de la descarga de la imagen; nil lo calla (--json).
+	Progress io.Writer
 }
 
 // LockResult describe el resultado de `yoby project lock` y `yoby profile lock`.
@@ -50,6 +59,7 @@ type lockDeps struct {
 	ownerUID           int
 	ownerGID           int
 	publishedImage     string
+	progress           io.Writer
 }
 
 func defaultLockDeps() lockDeps {
@@ -71,16 +81,20 @@ func ProjectLock(ctx context.Context, opts ProjectLockOptions) (LockResult, erro
 	if err != nil {
 		return LockResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Project, true, defaultLockDeps())
+	deps := defaultLockDeps()
+	deps.progress = opts.Progress
+	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Project, true, deps)
 }
 
 // ProfileLock fija las herramientas del perfil en profile/mise.lock.
-func ProfileLock(ctx context.Context) (LockResult, error) {
+func ProfileLock(ctx context.Context, opts ProfileLockOptions) (LockResult, error) {
 	paths, err := config.DefaultPaths()
 	if err != nil {
 		return LockResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
-	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, "", false, defaultLockDeps())
+	deps := defaultLockDeps()
+	deps.progress = opts.Progress
+	return lockAt(ctx, paths.CatalogDir, paths.LocalFile, "", false, deps)
 }
 
 // lockAt implementa los dos comandos (spec capas, "Comprobaciones antes de
@@ -163,6 +177,7 @@ func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.Ex
 		inspect:   deps.dockerInspectImage,
 		labels:    deps.dockerImageLabels,
 		published: deps.publishedImage,
+		progress:  deps.progress,
 	}, channel)
 	if err != nil {
 		return nil, err

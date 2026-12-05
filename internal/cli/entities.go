@@ -99,7 +99,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.ProjectLock(cmd.Context(), commands.ProjectLockOptions{Project: args[0]})
+				return commands.ProjectLock(cmd.Context(), commands.ProjectLockOptions{Project: args[0], Progress: a.progress()})
 			})
 		},
 	}
@@ -119,7 +119,7 @@ func (a *App) newProfileCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.ProfileLock(cmd.Context())
+				return commands.ProfileLock(cmd.Context(), commands.ProfileLockOptions{Progress: a.progress()})
 			})
 		},
 	}

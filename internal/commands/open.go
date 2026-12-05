@@ -293,6 +293,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		inspect:   deps.dockerInspectImage,
 		labels:    deps.dockerImageLabels,
 		published: deps.publishedImage,
+		progress:  opts.Progress,
 	}, localCfg.Experience)
 	if err != nil {
 		return OpenResult{}, err
@@ -568,9 +569,13 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 	projectMise := proj.Mise()
 
 	if conflicts := workspace.ProfileExperienceConflicts(profile.Config().Tools(), experience.Tools(imageLabels)); len(conflicts) > 0 {
+		remove := "quítala"
+		if len(conflicts) > 1 {
+			remove = "quítalas"
+		}
 		return nil, NewError(CategoryGeneral, "profile.experience_tool", fmt.Sprintf(
-			"%s declara %s, que ya fija la experiencia; quítalas del perfil",
-			profile.ConfigPath(), strings.Join(conflicts, ", ")))
+			"%s declara %s, que ya fija la experiencia; %s del perfil",
+			profile.ConfigPath(), strings.Join(conflicts, ", "), remove))
 	}
 
 	// Después de las herramientas, los dotfiles (ADR-0016): el perfil no puede
