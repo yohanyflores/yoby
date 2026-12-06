@@ -1,6 +1,6 @@
 # ADR-0013: Motor de ejecución con Docker Compose
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0018](./0018-experiencia-de-cada-workspace.md)
 - **Fecha:** 2026-11-30
 
 ## Contexto

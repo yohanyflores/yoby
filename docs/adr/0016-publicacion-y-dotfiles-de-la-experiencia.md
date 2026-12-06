@@ -1,6 +1,6 @@
 # ADR-0016: Publicación, herramientas y dotfiles de la experiencia
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0018](./0018-experiencia-de-cada-workspace.md)
 - **Fecha:** 2026-12-03
 
 ## Contexto

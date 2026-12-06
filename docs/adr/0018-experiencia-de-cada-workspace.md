@@ -1,6 +1,6 @@
 # ADR-0018: Experiencia de cada workspace y su actualización
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-04
 
 ## Contexto

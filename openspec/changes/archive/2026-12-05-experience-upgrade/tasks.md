@@ -108,7 +108,7 @@
 
 ## 8. Cierre
 
-- [ ] 8.1 Estados de los ADRs al archivar (solo con la autorización del usuario):
+- [x] 8.1 Estados de los ADRs al archivar (solo con la autorización del usuario):
   - ADR-0018 → `Aceptado`;
   - ADR-0005 → `Aceptado · Reemplazado en parte por ADR-0014, ADR-0016 y ADR-0018`;
   - ADR-0016 → `Aceptado · Reemplazado en parte por ADR-0018`;
@@ -116,7 +116,7 @@
   - ADR-0013 → `Aceptado · Reemplazado en parte por ADR-0018`, si su estado no lo dice ya.
 
   Quitar "(propuesto)" en `docs/ARCHITECTURE.md` §6 y en `AGENTS.md` §1.
-- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

@@ -66,16 +66,16 @@ La imagen SHALL traer una configuración de zellij completa y válida, con copia
 - **THEN** el resultado es `1234`
 
 ### Requirement: Imagen compatible con el motor
-Después de tener la imagen de experiencia, y antes de modificar nada, los comandos que la usan MUST comprobar que declara la versión del contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, indicando la imagen y sugiriendo `experience/build.sh` con el canal `local`, o actualizar yoby o quitar el canal de `local.toml` con los demás.
+Antes de modificar nada, cada comando MUST comprobar que la imagen que ejecutaría (la del workspace en `open`, el destino en `experience upgrade|rollback`, la actual de yoby en los demás) declara el contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, nombrando la imagen. El origen de una actualización no se valida.
 
 #### Scenario: Imagen sin la versión del contrato
-- **WHEN** `local.toml` declara `experience = "local"`, la imagen local no declara la versión del contrato, el contenedor de `api-fix` existe, y el usuario ejecuta `yoby open api-fix --recreate`
+- **WHEN** `local.toml` declara `experience = "local"`, la imagen local no declara la versión del contrato, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
 - **THEN** el comando falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere `experience/build.sh`
-- **AND** el contenedor sigue existiendo y no se modificó ninguna carpeta
+- **AND** no se creó ningún contenedor ni se modificó ninguna carpeta
 
 #### Scenario: Canal main con otro contrato
 - **WHEN** `local.toml` declara `experience = "main"` y la imagen de ese canal declara un contrato distinto del que espera yoby
-- **THEN** `yoby open api-fix` falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere actualizar yoby o quitar `experience` de `local.toml`
+- **THEN** `yoby experience upgrade api-fix` falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere actualizar yoby o quitar `experience` de `local.toml`
 
 ### Requirement: Herramientas declaradas por la experiencia
 La imagen de experiencia SHALL declarar qué herramientas fija, de forma que yoby lo lea sin arrancar un contenedor. La lista MUST incluir `git`, `zellij`, `mise` y todas las herramientas de la experiencia, también las de Python, con el nombre con que el perfil las declararía en mise.
@@ -85,14 +85,14 @@ La imagen de experiencia SHALL declarar qué herramientas fija, de forma que yob
 - **THEN** la lista de herramientas de la experiencia incluye `git`, `zellij`, `mise`, `ripgrep`, `fish`, `lazygit` y `posting`
 
 ### Requirement: Imagen de experiencia de cada versión
-Por defecto, yoby SHALL usar la imagen de experiencia publicada que corresponde a su versión, referenciada por su digest, nunca por una etiqueta que pueda moverse. Los comandos que usan la imagen (`yoby open`, `yoby project lock`, `yoby profile lock`, `yoby agent install` y `yoby agent upgrade`) SHALL usar la misma.
+Por defecto, la experiencia actual de yoby SHALL ser la imagen de experiencia publicada que corresponde a su versión, referenciada por su digest, nunca por una etiqueta que pueda moverse. `yoby project lock`, `yoby profile lock`, `yoby agent install`, `yoby agent upgrade` y `yoby experience upgrade` SHALL usar la experiencia actual de yoby; `yoby open` usa la del workspace.
 
 #### Scenario: Imagen del contenedor
-- **WHEN** `local.toml` no elige un canal y el usuario ejecuta `yoby open api-fix`
+- **WHEN** `local.toml` no elige un canal, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
 - **THEN** el contenedor de `api-fix` usa la imagen cuyo digest trae fijado esa versión de yoby
 
 ### Requirement: Descarga de la imagen
-Si la imagen que corresponde no está en el Docker del target, esos comandos SHALL descargarla antes de modificar nada. Si la descarga falla, MUST fallar con código 1 y `experience.pull_failed`, indicando la imagen, sin crear ningún contenedor ni carpeta. Una imagen fijada por digest que ya está presente MUST NOT volver a descargarse.
+Si la imagen que corresponde (la experiencia actual de yoby, o la del workspace en `yoby open`) no está en el Docker del target y tiene con qué descargarse, los comandos que la usan SHALL descargarla antes de modificar nada. Si la descarga falla, MUST fallar con código 1 y `experience.pull_failed`, indicando la imagen, sin crear ningún contenedor ni carpeta. Una imagen fijada por digest que ya está presente MUST NOT volver a descargarse.
 
 #### Scenario: Primera apertura
 - **WHEN** la imagen no está en el Docker del target y el usuario ejecuta `yoby open api-fix`
@@ -102,19 +102,35 @@ Si la imagen que corresponde no está en el Docker del target, esos comandos SHA
 - **WHEN** la imagen no está en el Docker del target, no hay acceso a la red, y el usuario ejecuta `yoby open api-fix`
 - **THEN** el comando falla con código 1, `error.code` vale `experience.pull_failed` y no se crea ningún contenedor ni carpeta
 
+#### Scenario: Imagen del workspace borrada a mano
+- **WHEN** la experiencia de `api-fix` es una imagen publicada con digest, el usuario la borró de Docker, y ejecuta `yoby open api-fix`
+- **THEN** yoby descarga esa misma imagen por su digest, y el contenedor de `api-fix` la usa
+
 ### Requirement: Canal main
-Con `experience = "main"` en `local.toml`, los comandos que usan la imagen SHALL usar la última imagen publicada en el canal `main`, descargándola en cada uso si cambió. El aviso de contenedor desactualizado SHALL compararla con la imagen del contenedor.
+Con `experience = "main"` en `local.toml`, la experiencia actual de yoby SHALL ser la última imagen publicada en el canal `main`. Los comandos que usan la experiencia actual de yoby SHALL descargarla en cada uso si cambió, y la experiencia que queda registrada en un workspace SHALL guardar su digest del repositorio publicado, si Docker lo informa.
 
 #### Scenario: Canal main actualizado
-- **WHEN** `local.toml` declara `experience = "main"`, el contenedor de `api-fix` está en marcha, se publica una imagen nueva en `main` y el usuario ejecuta `yoby open api-fix`
-- **THEN** yoby descarga la imagen nueva, usa el mismo contenedor y avisa que está desactualizado, sugiriendo `--recreate`
+- **WHEN** `local.toml` declara `experience = "main"`, `api-fix` tiene la imagen anterior de `main`, se publica una imagen nueva en `main` y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** yoby descarga la imagen nueva y `api-fix` queda con ella, registrada por su digest
+
+#### Scenario: Abrir con el canal main
+- **WHEN** `local.toml` declara `experience = "main"`, la experiencia registrada de `api-fix` está en Docker, se publica una imagen nueva en `main`, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el contenedor sigue con la experiencia registrada de `api-fix` y no se descarga ninguna imagen
 
 ### Requirement: Imagen local
-Con `experience = "local"` en `local.toml`, los comandos que usan la imagen SHALL usar la imagen construida con `experience/build.sh` y MUST NOT descargar ninguna. Si no existe, MUST fallar con código 1 y `experience.image_missing`, antes de crear ningún contenedor, sugiriendo `experience/build.sh`.
+Con `experience = "local"` en `local.toml`, la experiencia actual de yoby SHALL ser la imagen construida con `experience/build.sh`, y los comandos que la usan MUST NOT descargar ninguna. Si no existe, MUST fallar con código 1 y `experience.image_missing`, antes de crear ningún contenedor, sugiriendo `experience/build.sh`. Una construcción local SHALL registrarse solo por su identificador, aunque Docker le informe un digest de otro repositorio.
+
+#### Scenario: Construcción local registrada sin digest
+- **WHEN** `local.toml` declara `experience = "local"`, Docker informa un digest `localhost/yoby/experience@sha256:…` para la imagen local, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
+- **THEN** la experiencia registrada de `api-fix` tiene el identificador de la imagen local y ningún digest
 
 #### Scenario: Imagen local ausente
-- **WHEN** `local.toml` declara `experience = "local"`, la imagen local no existe y el usuario ejecuta `yoby open api-fix`
+- **WHEN** `local.toml` declara `experience = "local"`, la imagen local no existe, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
 - **THEN** el comando falla con código 1, `error.code` vale `experience.image_missing`, el mensaje sugiere `experience/build.sh`, y no se descarga ninguna imagen
+
+#### Scenario: Imagen local reconstruida
+- **WHEN** `local.toml` declara `experience = "local"`, el contenedor de `api-fix` usa una construcción local, el usuario reconstruye la imagen con `experience/build.sh` y ejecuta `yoby open api-fix --recreate`
+- **THEN** el contenedor nuevo usa la construcción con la que estaba `api-fix`, y el resultado sugiere `yoby experience upgrade api-fix`
 
 ### Requirement: Publicación de la experiencia
 Cada cambio en `experience/` integrado en `main` SHALL publicar la imagen en el canal `main` y con la etiqueta de su commit; cada etiqueta `experience-vN` del repositorio SHALL publicar esa versión. Toda imagen publicada SHALL ser pública, cubrir `linux/amd64` y `linux/arm64`, y llevar la procedencia de su construcción.
@@ -161,3 +177,281 @@ La imagen SHALL declarar los archivos del home del usuario a los que aplica defa
 #### Scenario: Lista de dotfiles
 - **WHEN** yoby lee la imagen de experiencia
 - **THEN** obtiene la lista de archivos del home a los que la experiencia aplica defaults, y la lista incluye la configuración de lazygit
+
+
+### Requirement: Experiencia de cada workspace
+Cada workspace SHALL recordar, en su target, su experiencia actual y la anterior, si la tiene. `yoby open`, con o sin `--recreate`, SHALL usar la experiencia actual del workspace, y MUST NOT cambiarla. Solo `yoby experience upgrade` y `yoby experience rollback` la cambian.
+
+#### Scenario: yoby actualizado
+- **WHEN** el contenedor de `api-fix` está en marcha con la experiencia `v1`, el usuario pasa a una versión de yoby que trae fijada la `v2`, compatible, y ejecuta `yoby open api-fix --recreate`
+- **THEN** el contenedor nuevo de `api-fix` usa la experiencia `v1`
+
+#### Scenario: Workspace nuevo
+- **WHEN** `api-fix` no tiene contenedor ni experiencia registrada y el usuario ejecuta `yoby open api-fix`
+- **THEN** el contenedor usa la experiencia actual de yoby, que queda registrada como la de `api-fix`
+
+### Requirement: Workspace sin experiencia registrada
+Un workspace con contenedor y sin experiencia registrada SHALL tomar como actual la imagen de su contenedor, sin anterior. `yoby open` SHALL registrarla, como a la de un workspace nuevo, antes de crear o arrancar el contenedor; si después falla, el registro se conserva. `yoby experience upgrade` y `rollback` la usan como origen sin registrarla, salvo al aplicar. Un registro ilegible en el lote MUST hacerlos fallar con código 1 y `workspace.invalid`, sin modificar nada.
+
+#### Scenario: Workspace creado antes de este cambio
+- **WHEN** el contenedor de `api-fix` usa la experiencia `v1`, `api-fix` no tiene experiencia registrada, yoby trae fijada la `v2` y el usuario ejecuta `yoby open api-fix`
+- **THEN** el contenedor sigue siendo el mismo y la experiencia registrada de `api-fix` es la `v1`
+
+#### Scenario: Primera apertura que falla después de registrar
+- **WHEN** `api-fix` no tiene contenedor ni experiencia registrada, yoby trae fijada la `v1`, el usuario ejecuta `yoby open api-fix` y falla la aplicación de las capas
+- **THEN** la experiencia registrada de `api-fix` es la `v1`, y el siguiente `yoby open api-fix` usa la `v1` aunque yoby ya traiga fijada otra
+
+#### Scenario: Actualizar un workspace anterior a este cambio
+- **WHEN** el contenedor de `api-fix` usa la `v1`, `api-fix` no tiene experiencia registrada, yoby trae fijada la `v2` y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** la experiencia registrada de `api-fix` es la `v2` y su anterior es la `v1`
+
+#### Scenario: Registro ilegible
+- **WHEN** el registro de la experiencia de `api-fix` no se puede leer y el usuario ejecuta `yoby experience upgrade`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.invalid`, nombra `api-fix`, y ningún workspace ni contenedor cambia
+
+### Requirement: Experiencia del workspace incompatible
+Si la experiencia actual del workspace no cumple el contrato que espera esta versión de yoby, `yoby open` MUST fallar con código 1 y `experience.image_incompatible` antes de modificar nada, sugiriendo `yoby experience upgrade <ws>`.
+
+#### Scenario: Contrato nuevo
+- **WHEN** la experiencia de `api-fix` declara el contrato `3`, esta versión de yoby espera el `4`, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando falla con código 1, `error.code` vale `experience.image_incompatible` y el mensaje sugiere `yoby experience upgrade api-fix`
+
+#### Scenario: Actualizar desde una experiencia incompatible
+- **WHEN** la experiencia de `api-fix` declara el contrato `3`, esta versión de yoby espera el `4` y trae fijada una experiencia que lo cumple, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el comando termina con código 0 y `api-fix` queda con la experiencia que trae yoby
+
+### Requirement: Experiencia del workspace ausente
+Si falta en Docker la experiencia actual del workspace y no tiene digest con que descargarla, como una construcción local borrada, `yoby open` MUST fallar con código 1 y `experience.image_missing` antes de modificar nada, sugiriendo pasar el workspace a la experiencia actual de yoby con `yoby experience upgrade <ws>`.
+
+#### Scenario: Construcción local borrada
+- **WHEN** la experiencia de `api-fix` es una construcción local que ya no está en Docker y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando falla con código 1, `error.code` vale `experience.image_missing` y el mensaje sugiere `yoby experience upgrade api-fix`
+
+### Requirement: Otra experiencia disponible
+Si la experiencia actual del workspace no es la experiencia actual de yoby, `yoby open` SHALL incluir un aviso que lo dice y sugiere `yoby experience upgrade <ws>`. Para saberlo, MUST NOT descargar ni consultar ningún registro: compara con el digest que trae fijado yoby o, con los canales `main` y `local`, con la imagen de ese canal que ya está en Docker. Si esa imagen no está, no avisa.
+
+#### Scenario: Versión nueva de yoby
+- **WHEN** la experiencia de `api-fix` es la `v1`, compatible, yoby trae fijada la `v2` y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando termina con código 0 y el resultado incluye un aviso que sugiere `yoby experience upgrade api-fix`
+- **AND** no se descarga la `v2`
+
+#### Scenario: Canal main sin la imagen del canal
+- **WHEN** `local.toml` declara `experience = "main"`, la imagen del canal `main` no está en Docker, la experiencia de `api-fix` sí, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando termina con código 0, no descarga ninguna imagen y no incluye el aviso de otra experiencia disponible
+
+### Requirement: Revisar la actualización de la experiencia
+`yoby experience upgrade [ws…]` sin `--yes` SHALL informar, por cada workspace de la máquina actual (o solo de los nombrados), su experiencia de origen y la de destino, y MUST NOT modificar ningún workspace ni su contenedor. Puede descargar la experiencia actual de yoby. Un workspace sin contenedor ni experiencia registrada está al día: recibirá la actual en su primer `yoby open`.
+
+#### Scenario: Revisión sin cambios
+- **WHEN** `api-fix` tiene la experiencia `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade api-fix`
+- **THEN** el comando termina con código 0, informa que `api-fix` pasaría de la `v1` a la `v2`, y ni la experiencia registrada ni el contenedor de `api-fix` cambian
+
+#### Scenario: Workspace al día
+- **WHEN** la experiencia de `api-fix` ya es la actual de yoby y el usuario ejecuta `yoby experience upgrade api-fix`
+- **THEN** el comando termina con código 0 e informa que `api-fix` está al día
+
+### Requirement: Contenedores temporales de la revisión
+Para leer archivos de las imágenes, la revisión MAY crear contenedores temporales sin arrancarlos, fuera de los proyectos de compose de los workspaces. MUST eliminarlos antes de terminar, también si la lectura falla.
+
+#### Scenario: Lectura que falla
+- **WHEN** no se puede leer el lockfile de la experiencia de destino y el usuario ejecuta `yoby experience upgrade api-fix`
+- **THEN** no queda ningún contenedor temporal de la revisión en Docker
+
+### Requirement: Experiencia de destino fija en cada ejecución
+En cada ejecución, `yoby experience upgrade` SHALL resolver una sola vez la experiencia de destino a una identidad que no cambia (su identificador y, si lo tiene, su digest), y usar esa misma para las diferencias, el registro y el contenedor, e informarla en el resultado. Con los canales `main` y `local`, un `--yes` aplica la imagen del canal en ese momento, aunque haya cambiado desde la revisión anterior, y su resultado informa sus diferencias.
+
+#### Scenario: Canal local reconstruido entre la revisión y la aplicación
+- **WHEN** `local.toml` declara `experience = "local"`, el usuario revisa con `yoby experience upgrade api-fix`, reconstruye la imagen con `experience/build.sh` y ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` queda registrado con el identificador de la imagen reconstruida, y el resultado informa ese identificador y las diferencias con esa imagen
+
+### Requirement: Misma imagen validada y ejecutada
+`yoby project lock`, `yoby profile lock`, `yoby agent install` y `yoby agent upgrade` SHALL ejecutar la misma imagen, por su identificador o su digest, que validaron, aunque la etiqueta de su canal cambie mientras corren.
+
+#### Scenario: Canal local reconstruido durante un lock
+- **WHEN** `local.toml` declara `experience = "local"`, `yoby project lock api` validó la imagen local, y el usuario la reconstruye mientras el comando corre
+- **THEN** el comando ejecuta mise con la imagen que validó
+
+### Requirement: Diferencias entre experiencias
+La revisión SHALL informar, por cada workspace que cambiaría, si cambia la versión del contrato y qué herramientas de la experiencia entran, cuáles salen y cuáles cambian de versión, con la versión anterior y la nueva. Las versiones se informan cuando la experiencia las fija en su lockfile de mise. Lo que no se pueda leer de la experiencia de origen (su imagen, sus etiquetas o su lockfile) SHALL informarse como desconocido, sin impedir la actualización.
+
+#### Scenario: Herramientas que cambian
+- **WHEN** la `v1` trae `neovim` 0.12.7 y `jq`, la `v2` trae `neovim` 0.13.0, no trae `jq` y agrega `rd`, y el usuario ejecuta `yoby experience upgrade api-fix --json`
+- **THEN** el JSON indica que entra `rd`, que sale `jq` y que `neovim` cambia de 0.12.7 a 0.13.0
+
+#### Scenario: Origen que ya no está
+- **WHEN** la experiencia de `api-fix` es una construcción local que ya no está en Docker y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el resultado informa como desconocidas las herramientas del origen, y `api-fix` queda con la experiencia actual de yoby
+
+### Requirement: Choques con el perfil antes de actualizar
+La revisión SHALL informar todos los choques entre el perfil y la experiencia de destino que harían fallar `yoby open`: cada herramienta que declaran los dos (`profile.experience_tool`) y cada archivo al que la experiencia de destino aplica defaults y que el perfil reemplaza por completo (`profile.dotfile_conflict`).
+
+#### Scenario: Herramienta nueva que el perfil ya instala
+- **WHEN** el perfil declara `lazydocker`, la `v2` lo agrega a la experiencia, y el usuario ejecuta `yoby experience upgrade api-fix`
+- **THEN** el comando termina con código 0 e informa el choque con `lazydocker`, sugiriendo quitarlo del perfil
+
+#### Scenario: Choques de los dos tipos
+- **WHEN** el perfil declara `lazydocker` y reemplaza por completo `~/.config/yazi/yazi.toml`, la `v2` agrega `lazydocker` y aplica defaults a ese archivo, y el usuario ejecuta `yoby experience upgrade api-fix --json`
+- **THEN** el JSON informa los dos choques
+
+### Requirement: Contenedores que se eliminarán
+La revisión SHALL indicar, por cada workspace que cambiaría, si tiene contenedor y si está en marcha, y que aplicar la actualización eliminará ese contenedor y cerrará sus sesiones.
+
+#### Scenario: Contenedor en marcha
+- **WHEN** el contenedor de `api-fix` está en marcha y el usuario ejecuta `yoby experience upgrade api-fix`
+- **THEN** el resultado indica que el contenedor de `api-fix` está en marcha y que al aplicar se eliminará y se cerrarán sus sesiones
+
+### Requirement: Aplicar la actualización de la experiencia
+Con `--yes`, `yoby experience upgrade` SHALL, por cada workspace que cambiaría: registrar y confirmar su origen si no estaba registrado, eliminar el contenedor observado, si existe, y registrar el destino como actual y el origen como anterior. El siguiente `yoby open` crea el contenedor. Fuera de su registro, que nunca queda a medias, y de `.yoby/` si falta, MUST NOT modificar ninguna carpeta, archivo ni otro contenedor.
+
+#### Scenario: Actualizar un workspace en marcha
+- **WHEN** el contenedor de `api-fix` está en marcha con la `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` no tiene contenedor, su experiencia es la `v2` y su anterior es la `v1`, y el contenido de `repositories/`, `inbox/`, `sandbox/`, `state/` y `mise/` no cambió
+- **AND** el siguiente `yoby open api-fix` crea un contenedor con la `v2`
+
+#### Scenario: Actualizar solo un workspace
+- **WHEN** `api-fix` y `web` tienen la `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` queda con la `v2` y `web` sigue con la `v1` y con el mismo contenedor
+
+### Requirement: Carpeta de gestión inválida
+Si `.yoby/` del workspace existe y no es una carpeta dentro del workspace, como un enlace hacia afuera o colgante, `yoby experience upgrade --yes` y `yoby experience rollback --yes` MUST fallar para ese workspace con `workspace.invalid` antes de leer su registro, sin tocar su registro ni su contenedor.
+
+#### Scenario: Enlace hacia afuera
+- **WHEN** `.yoby/` de `api-fix` es un enlace a una carpeta fuera del workspace que contiene un `experience.json` legible, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el comando falla con código 1, `api-fix` queda `failed` con `workspace.invalid`, y su contenedor y ese archivo no cambian
+
+### Requirement: Fallo al aplicar
+Un fallo o una interrupción de `--yes` en cualquier punto SHALL dejar cada workspace en uno de estos estados, nunca con un contenedor de una experiencia distinta de la registrada: sin cambios; origen registrado y contenedor intacto; origen registrado y sin contenedor; o destino registrado, origen como anterior y sin contenedor. Repetir `yoby experience upgrade --yes` SHALL completarlo, o informar al día si el destino ya es el registrado.
+
+#### Scenario: Eliminación que falla
+- **WHEN** `api-fix` tiene la `v1`, yoby trae fijada la `v2`, no se puede eliminar su contenedor, que sigue existiendo, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` sigue con la `v1` registrada y con su contenedor
+
+#### Scenario: Registro que falla en un workspace anterior a este cambio
+- **WHEN** el contenedor de `api-fix` usa la `v1`, `api-fix` no tiene experiencia registrada, yoby trae fijada la `v2`, el usuario ejecuta `yoby experience upgrade api-fix --yes`, y falla el registro después de eliminar el contenedor
+- **THEN** `api-fix` no tiene contenedor y su experiencia registrada es la `v1`
+- **AND** repetir `yoby experience upgrade api-fix --yes` la deja con la `v2` y la `v1` como anterior
+
+#### Scenario: Respuesta perdida después de registrar
+- **WHEN** `yoby experience upgrade api-fix --yes` registró la `v2` y se interrumpió antes de informar, y el usuario lo repite mientras la experiencia actual de yoby sigue siendo la `v2`
+- **THEN** el comando termina con código 0 e informa `api-fix` al día
+
+### Requirement: Fallos en un lote
+Si un workspace del lote falla, los demás SHALL procesarse igual, y el comando MUST fallar con código 1 y `experience.upgrade_failed`, con el estado de cada uno en el detalle.
+
+#### Scenario: Falla un workspace del lote
+- **WHEN** `api-fix` y `web` tienen la `v1`, yoby trae fijada la `v2`, no se puede eliminar el contenedor de `web`, y el usuario ejecuta `yoby experience upgrade --yes --json`
+- **THEN** el comando falla con código 1, `error.code` vale `experience.upgrade_failed`, el detalle informa `api-fix` como `updated` y `web` como `failed`, y `web` sigue con la `v1` y con su contenedor
+
+### Requirement: Actualización con choques
+Si la revisión encuentra choques con el perfil, `yoby experience upgrade --yes` MUST fallar con código 1, sin modificar ningún workspace ni contenedor, con `profile.experience_tool` si hay un choque de herramientas o, si no, `profile.dotfile_conflict`, y el mensaje MUST nombrar todos los choques.
+
+#### Scenario: Aplicar con un choque
+- **WHEN** el perfil declara `lazydocker`, la `v2` lo agrega, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el comando falla con código 1, `error.code` vale `profile.experience_tool`, y `api-fix` sigue con la `v1` y con el mismo contenedor
+
+### Requirement: Contenedor de otro workspace
+yoby SHALL observar todo contenedor del servicio `workspace` del proyecto de compose del workspace, sea cual sea su proyecto del catálogo, y considerarlo suyo solo si monta en `/workspace/repositories` la carpeta `repositories/` de ese workspace en la raíz actual. Antes de usarlo, adoptarlo, recrearlo o eliminarlo, `yoby open` y `yoby experience upgrade|rollback --yes` MUST comprobarlo; si no es suyo, MUST NOT tocarlo ni cambiar el registro, y fallan con `workspace.foreign_container`.
+
+#### Scenario: Dos raíces con el mismo workspace
+- **WHEN** otra raíz de yoby del mismo usuario tiene en marcha el contenedor de un workspace `api-fix`, la raíz actual también define `api-fix`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el comando falla con código 1, el detalle informa `api-fix` como `failed` con `workspace.foreign_container`, ese contenedor sigue en marcha y el registro de `api-fix` no cambió
+
+#### Scenario: Abrir con el contenedor de otra raíz
+- **WHEN** otra raíz de yoby del mismo usuario tiene en marcha el contenedor de un workspace `api-fix`, `api-fix` de la raíz actual no tiene experiencia registrada, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.foreign_container`, no se registra ninguna experiencia y ese contenedor sigue en marcha
+
+#### Scenario: Otra raíz con otro proyecto del catálogo
+- **WHEN** otra raíz de yoby del mismo usuario tiene en marcha el contenedor de un workspace `api-fix` de su proyecto `web`, `api-fix` de la raíz actual pertenece al proyecto `api`, y el usuario ejecuta `yoby open api-fix --recreate`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.foreign_container`, y ese contenedor sigue en marcha con el mismo identificador
+
+#### Scenario: Contenedor propio anterior a este cambio
+- **WHEN** el contenedor de `api-fix` se creó antes de este cambio desde la raíz actual y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el contenedor se reconoce como de `api-fix` y se elimina
+
+### Requirement: Comprobaciones antes de actualizar la experiencia
+`yoby experience upgrade` y `rollback` MUST comprobar, antes de modificar nada y en este orden: catálogo y `local.toml` válidos, la máquina actual declarada (`target.not_declared`), que cada workspace nombrado existe (`workspace.not_found`) y su target es la máquina actual (los mismos errores que `yoby open`), los permisos de la raíz, que Docker y su plugin de compose responden, y que el destino está presente o se pudo descargar, y es compatible.
+
+#### Scenario: Workspace inexistente
+- **WHEN** no existe `workspaces/nada.toml` y el usuario ejecuta `yoby experience upgrade nada`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.not_found` y no se descarga ninguna imagen
+
+### Requirement: Workspace nombrado dos veces
+Un workspace nombrado más de una vez en `yoby experience upgrade` SHALL contarse una sola vez.
+
+#### Scenario: Nombre repetido
+- **WHEN** `api-fix` tiene la `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade api-fix api-fix --yes`
+- **THEN** el comando termina con código 0 y `api-fix` queda con la `v2`
+
+### Requirement: Actualizaciones simultáneas
+Con `--yes`, `yoby experience upgrade` y `yoby experience rollback` SHALL tomar el candado de cada workspace del lote antes de revisarlo, y revisar y aplicar con todos tomados. Si alguno está ocupado por otro de esos comandos o por un `yoby open`, MUST fallar con código 1 y `workspace.busy` sin modificar nada. `yoby open` SHALL tomar el candado antes de leer la experiencia del workspace y resolver su imagen, y fallar igual si está tomado. La revisión sin `--yes` no toma candados.
+
+#### Scenario: Actualizar mientras se abre
+- **WHEN** un `yoby open api-fix` está en curso y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** el segundo falla con código 1, `error.code` vale `workspace.busy`, y nada cambió
+
+#### Scenario: Abrir mientras se actualiza
+- **WHEN** un `yoby experience upgrade api-fix --yes` está en curso y el usuario ejecuta `yoby open api-fix`
+- **THEN** el segundo falla con código 1 y `error.code` vale `workspace.busy`
+
+### Requirement: Volver a la experiencia anterior
+`yoby experience rollback <ws>` SHALL revisar y, con `--yes`, aplicar el paso del workspace a su experiencia anterior, con la misma revisión y el mismo tratamiento del contenedor, de los choques y de los fallos que `yoby experience upgrade`. Al aplicar, la actual y la anterior MUST intercambiarse. Como es un intercambio, repetirlo vuelve a intercambiarlas: la revisión sin `--yes` muestra cuál quedaría.
+
+#### Scenario: Volver atrás
+- **WHEN** `api-fix` tiene la `v2` y su anterior es la `v1`, compatible, y el usuario ejecuta `yoby experience rollback api-fix --yes`
+- **THEN** `api-fix` queda con la `v1`, su anterior es la `v2`, y el siguiente `yoby open api-fix` crea un contenedor con la `v1`
+
+### Requirement: Sin experiencia anterior utilizable
+`yoby experience rollback` MUST fallar con código 1 sin modificar nada si el workspace no tiene experiencia anterior (`experience.no_previous`), si la anterior no cumple el contrato que espera esta versión de yoby (`experience.image_incompatible`, indicando que no se puede volver a ella con esta versión de yoby), o si falta en Docker y no tiene digest con que descargarla (`experience.image_missing`).
+
+#### Scenario: Sin anterior
+- **WHEN** `api-fix` nunca se actualizó y el usuario ejecuta `yoby experience rollback api-fix`
+- **THEN** el comando falla con código 1 y `error.code` vale `experience.no_previous`
+
+#### Scenario: Anterior de otro contrato
+- **WHEN** la experiencia anterior de `api-fix` declara el contrato `3` y esta versión de yoby espera el `4`
+- **THEN** `yoby experience rollback api-fix` falla con código 1, `error.code` vale `experience.image_incompatible`, el mensaje indica que no se puede volver a ella con esta versión de yoby, y nada cambió
+
+### Requirement: Imagen retirada al actualizar
+Después de aplicar `yoby experience upgrade`, por cada workspace actualizado, yoby SHALL borrar del Docker del target la imagen que dejó de ser su anterior, si tiene digest con que volver a descargarla, ningún workspace de la raíz de yoby actual la registra, no es la experiencia actual de yoby y ningún contenedor la usa. Las construcciones locales MUST NOT borrarse. El resultado lista solo las borradas.
+
+#### Scenario: Dos actualizaciones
+- **WHEN** `api-fix` es el único workspace, tiene la `v2` y su anterior es la `v1`, yoby trae fijada la `v3`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` queda con la `v3` y su anterior es la `v2`, la imagen de la `v1` ya no está en Docker y el resultado la lista como borrada
+
+#### Scenario: Imagen que otro workspace todavía usa
+- **WHEN** `api-fix` tiene la `v2` con la `v1` como anterior, `web` tiene la `v1`, yoby trae fijada la `v3`, y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** la imagen de la `v1` sigue en Docker y el resultado no la lista como borrada
+
+#### Scenario: Imagen retirada durante otra apertura
+- **WHEN** `yoby experience upgrade api-fix --yes` borra la imagen de la `v1` justo cuando un `yoby open web` en curso acaba de registrar la `v1` como experiencia de `web` y todavía no creó su contenedor
+- **THEN** ese `yoby open web` falla con código 1 sin crear un contenedor con otra experiencia, la experiencia registrada de `web` sigue siendo la `v1`, y el siguiente `yoby open web` descarga la `v1` por su digest
+
+#### Scenario: Imagen que otra raíz tiene como anterior
+- **WHEN** otra raíz de yoby registra la `v1` como anterior de uno de sus workspaces, `api-fix` tiene la `v2` con la `v1` como anterior, ningún otro workspace de la raíz actual registra la `v1`, y el usuario actualiza `api-fix` a la `v3`
+- **THEN** la imagen de la `v1` se borra, y esa otra raíz la vuelve a descargar por su digest si vuelve a ella
+
+#### Scenario: Construcción local
+- **WHEN** `local.toml` declara `experience = "local"`, la anterior de `api-fix` es una construcción local que ningún otro workspace usa, y el usuario aplica una actualización de `api-fix`
+- **THEN** esa imagen sigue en Docker
+
+#### Scenario: Borrado que falla
+- **WHEN** la imagen que sale de la anterior de `api-fix` no se puede borrar
+- **THEN** la actualización termina igual, el resultado incluye un aviso que la nombra y no la lista como borrada
+
+### Requirement: Limpieza que no se puede completar
+Si algún registro de experiencia de los workspaces de la raíz actual no se puede leer, yoby MUST NOT borrar ninguna imagen y SHALL avisarlo. Un fallo al borrar una imagen SHALL ser un aviso, sin hacer fallar la actualización.
+
+#### Scenario: Registro ilegible de otro workspace
+- **WHEN** el registro de `web` no se puede leer y el usuario ejecuta `yoby experience upgrade api-fix --yes`
+- **THEN** `api-fix` se actualiza, ninguna imagen se borra y el resultado incluye un aviso que nombra `web`
+
+### Requirement: Resultado de la actualización de la experiencia
+`yoby experience upgrade` y `yoby experience rollback` SHALL informar, por cada workspace, su experiencia de origen y de destino, si quedó `up_to_date`, `pending` (revisión sin `--yes`), `updated` o `failed`, las diferencias, los choques y su contenedor, además de las imágenes borradas y los avisos. Con `--json`, en la forma estructurada de la interfaz de comandos; ante un error, en el detalle del error.
+
+#### Scenario: Revisión en JSON
+- **WHEN** `api-fix` está al día, `web` tiene la `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade --json`
+- **THEN** el JSON informa `api-fix` como `up_to_date` y `web` como `pending`, con sus diferencias
+
+#### Scenario: Fallo parcial en texto
+- **WHEN** el usuario ejecuta `yoby experience upgrade --yes` sin `--json` y falla un workspace del lote
+- **THEN** la salida de error nombra los workspaces que quedaron `updated` y los que quedaron `failed`

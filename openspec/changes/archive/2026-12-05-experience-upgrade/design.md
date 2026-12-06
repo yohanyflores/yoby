@@ -2,9 +2,9 @@
 
 ## Context
 
-Las decisiones durables (experiencia de cada workspace, actualizar y volver atrás en dos etapas, orden de aplicación, retención) están en el [ADR-0018](../../../docs/adr/0018-experiencia-de-cada-workspace.md). Aquí solo van las decisiones de implementación de este cambio.
+Las decisiones durables (experiencia de cada workspace, actualizar y volver atrás en dos etapas, orden de aplicación, retención) están en el [ADR-0018](../../../../docs/adr/0018-experiencia-de-cada-workspace.md). Aquí solo van las decisiones de implementación de este cambio.
 
-Hoy `ensureExperienceImage` (`internal/commands/image.go`) resuelve la imagen del canal, la descarga, y lee su identificador y sus etiquetas por separado con la referencia del canal. `openAt` (`internal/commands/open.go`) usa esa imagen para el contenedor, para el aviso de desactualizado (`workspace.IsStale`, que compara el identificador de la imagen y el hash `yoby.config` de la configuración de compose, que incluye `image:`) y para decidir si aplica las capas. `.yoby/` del workspace, que no se monta, guarda la configuración de compose ([ADR-0013](../../../docs/adr/0013-motor-con-docker-compose.md)).
+Hoy `ensureExperienceImage` (`internal/commands/image.go`) resuelve la imagen del canal, la descarga, y lee su identificador y sus etiquetas por separado con la referencia del canal. `openAt` (`internal/commands/open.go`) usa esa imagen para el contenedor, para el aviso de desactualizado (`workspace.IsStale`, que compara el identificador de la imagen y el hash `yoby.config` de la configuración de compose, que incluye `image:`) y para decidir si aplica las capas. `.yoby/` del workspace, que no se monta, guarda la configuración de compose ([ADR-0013](../../../../docs/adr/0013-motor-con-docker-compose.md)).
 
 ## Goals / Non-Goals
 
