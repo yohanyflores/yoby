@@ -514,3 +514,144 @@ func TestCatalogValidateLocalTomlErrorCLI(t *testing.T) {
 		t.Errorf("error.message = %q, debe indicar local.toml y this_targt", errEnv.Error.Message)
 	}
 }
+
+// `yoby project import-mise`: combinaciones inválidas (código 2) y el detalle
+// de un error de aplicación, que lleva la revisión completa.
+func TestProjectImportMiseCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	root := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr, "dev")
+		return code, stdout.String(), stderr.String()
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"target", "add", "laptop", "--root", root, "--this-machine"},
+		{"identity", "add", "cliente"},
+		{"project", "create", "api", "--identity", "cliente", "--repo", "git@example.com:org/api.git"},
+	} {
+		if code, _, stderr := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s", args, code, stderr)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+	checkout := filepath.Join(root, "workspaces", "api-fix", "repositories", "api")
+	for path, content := range map[string]string{
+		filepath.Join(cat, "workspaces", "api-fix.toml"):   "project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+		filepath.Join(cat, "projects", "api", "mise.toml"): "[tasks.test]\nrun = \"make test\"\n",
+		filepath.Join(checkout, "mise.toml"):               "[tools]\nnode = \"22\"\n\n[tasks.test]\nrun = \"npm test\"\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	invalid := [][]string{
+		{"project", "import-mise", "api"},
+		{"project", "import-mise", "api", "--clear", "--from", "api-fix"},
+		{"project", "import-mise", "api", "--clear", "--tool", "node"},
+		{"project", "import-mise", "api", "--clear", "--task", "test", "--yes"},
+		{"project", "import-mise", "api", "--tool", "node"},
+		{"project", "import-mise", "--from", "api-fix"},
+		{"project", "import-mise", "api", "--from", ""},
+		{"project", "import-mise", "api", "--clear", "--from="},
+		{"project", "import-mise", "api", "--clear", "--from=", "--yes"},
+	}
+	for _, args := range invalid {
+		code, stdout, _ := run(append(args, "--json")...)
+		if code != ExitUsage || !strings.Contains(stdout, `"code":"cli.usage"`) {
+			t.Errorf("%v: código %d, salida %s", args, code, stdout)
+		}
+	}
+
+	code, stdout, _ := run("project", "import-mise", "api", "--from", "api-fix", "--yes", "--json")
+	if code != ExitError {
+		t.Fatalf("conflicto: código %d: %s", code, stdout)
+	}
+	var env struct {
+		Error struct {
+			Code    string                    `json:"code"`
+			Details commands.MiseImportResult `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("JSON inválido: %v: %s", err, stdout)
+	}
+	if env.Error.Code != "mise.import_conflict" || len(env.Error.Details.Conflicts) != 1 ||
+		env.Error.Details.Conflicts[0].Name != "test" || env.Error.Details.Conflicts[0].Manual != "test" {
+		t.Errorf("error = %+v", env.Error)
+	}
+	if _, err := os.Stat(filepath.Join(cat, "projects", "api", "mise-imports.toml")); !os.IsNotExist(err) {
+		t.Error("no debe escribirse el registro")
+	}
+	code, _, stderr := run("project", "import-mise", "api", "--from", "api-fix", "--yes")
+	if code != ExitError || !strings.Contains(stderr, "tarea test") || !strings.Contains(stderr, "projects/api/mise.toml") {
+		t.Errorf("texto: código %d: %s", code, stderr)
+	}
+}
+
+// Los flags no pasan de una ejecución a la siguiente en la misma App: una
+// revisión después de un --yes no aplica nada (revisión de la
+// implementación, hallazgo 6).
+func TestImportMiseFlagsResetBetweenExecutions(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	root := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"target", "add", "laptop", "--root", root, "--this-machine"},
+		{"identity", "add", "cliente"},
+		{"project", "create", "api", "--identity", "cliente", "--repo", "git@example.com:org/api.git"},
+	} {
+		if code, out := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s", args, code, out)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+	checkout := filepath.Join(root, "workspaces", "api-fix", "repositories", "api")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(cat, "workspaces", "api-fix.toml"), "project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n")
+	write(filepath.Join(checkout, "mise.toml"), "[tools]\nnode = \"22\"\njq = \"1.7\"\n")
+
+	if code, out := run("project", "import-mise", "api", "--from", "api-fix", "--tool", "node", "--yes", "--json"); code != ExitOK || !strings.Contains(out, `"status":"created"`) {
+		t.Fatalf("aplicar: %d %s", code, out)
+	}
+	record := filepath.Join(cat, "projects", "api", "mise-imports.toml")
+	before, _ := os.ReadFile(record)
+
+	write(filepath.Join(checkout, "mise.toml"), "[tools]\nnode = \"24\"\njq = \"1.7\"\n")
+	code, out := run("project", "import-mise", "api", "--from", "api-fix", "--json")
+	if code != ExitOK || !strings.Contains(out, `"status":"review"`) || !strings.Contains(out, `"explicit_selection":false`) {
+		t.Fatalf("la revisión no debe heredar --yes ni --tool: %d %s", code, out)
+	}
+	if after, _ := os.ReadFile(record); string(after) != string(before) {
+		t.Errorf("la revisión modificó el registro:\n%s", after)
+	}
+	if code, out := run("project", "import-mise", "api", "--clear"); code != ExitOK || !strings.Contains(out, "--clear --yes") {
+		t.Errorf("--clear sin --yes solo revisa: %d %s", code, out)
+	}
+	if _, err := os.Stat(record); err != nil {
+		t.Error("el registro debe seguir")
+	}
+}

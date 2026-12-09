@@ -61,6 +61,9 @@ type lockDeps struct {
 	ownerGID            int
 	publishedImage      string
 	progress            io.Writer
+	// afterResolve corre entre la resolución y el candado del proyecto
+	// (pruebas de cambios concurrentes).
+	afterResolve func()
 }
 
 func defaultLockDeps() lockDeps {
@@ -117,6 +120,7 @@ func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isPro
 	}
 
 	var layer catalog.MiseLayer
+	var projectID catalog.ID
 	result := LockResult{}
 	fix := "yoby profile lock"
 	if isProject {
@@ -126,7 +130,14 @@ func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isPro
 			return LockResult{}, NewError(CategoryGeneral, "project.not_found",
 				fmt.Sprintf("el proyecto %q no existe en el catálogo", projectArg))
 		}
-		layer = proj.Mise()
+		// La capa efectiva: el TOML manual más la importación aprobada, la
+		// misma que publica `open` (ADR-0019). No necesita el checkout.
+		effective, err := effectiveProjectMise(proj, nil)
+		if err != nil {
+			return LockResult{}, err
+		}
+		layer = effective.Layer()
+		projectID = id
 		result.Project = id.String()
 		fix = "yoby project lock " + id.String()
 	} else {
@@ -134,7 +145,10 @@ func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isPro
 	}
 	result.Path = layer.LockPath()
 
-	if !layer.Config().Exists() {
+	// Sin configuración no hay nada que fijar, salvo retirar el lockfile
+	// huérfano de un proyecto cuya importación se retiró.
+	orphan := isProject && !layer.Config().Exists() && layer.Lock().Exists()
+	if !layer.Config().Exists() && !orphan {
 		return LockResult{}, NewError(CategoryGeneral, "mise.no_config",
 			fmt.Sprintf("no existe %s: declara ahí las herramientas antes de ejecutar `%s`", layer.ConfigPath(), fix))
 	}
@@ -151,6 +165,29 @@ func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isPro
 		}
 	}
 
+	if isProject {
+		// Con el candado del proyecto que toma la confirmación de una
+		// importación, se relee la capa efectiva: si sus herramientas
+		// cambiaron mientras se resolvía, el lockfile no corresponde.
+		if deps.afterResolve != nil {
+			deps.afterResolve()
+		}
+		release, err := acquireProjectLock(projectID, os.Getuid())
+		if err != nil {
+			return LockResult{}, err
+		}
+		defer release()
+		current, err := currentProjectMise(catalogDir, projectID)
+		if err != nil {
+			return LockResult{}, err
+		}
+		if !catalog.SameToolRequests(layer, current) {
+			return LockResult{}, NewError(CategoryGeneral, "mise.lock_stale", fmt.Sprintf(
+				"las herramientas de %s cambiaron mientras se fijaban; vuelve a ejecutar `%s`", projectID, fix))
+		}
+		layer = current
+	}
+
 	storePlan, status, err := catalog.PlanMiseLockStore(catalogDir, layer, newLock)
 	if err != nil {
 		return LockResult{}, WrapError(CategoryGeneral, "catalog.write_failed", err.Error(), err)
@@ -162,6 +199,25 @@ func lockAt(ctx context.Context, catalogDir, localFile, projectArg string, isPro
 	}
 	result.Status = status
 	return result, nil
+}
+
+// currentProjectMise relee el catálogo y devuelve la capa efectiva actual del
+// proyecto.
+func currentProjectMise(catalogDir string, id catalog.ID) (catalog.MiseLayer, error) {
+	cat, err := loadValidCatalog(catalogDir)
+	if err != nil {
+		return catalog.MiseLayer{}, err
+	}
+	proj, ok := cat.Projects()[id]
+	if !ok {
+		return catalog.MiseLayer{}, NewError(CategoryGeneral, "project.not_found",
+			fmt.Sprintf("el proyecto %q no existe en el catálogo", id))
+	}
+	effective, err := effectiveProjectMise(proj, nil)
+	if err != nil {
+		return catalog.MiseLayer{}, err
+	}
+	return effective.Layer(), nil
 }
 
 // resolveLock comprueba Docker y la imagen, y ejecuta `mise lock` en un

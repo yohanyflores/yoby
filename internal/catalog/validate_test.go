@@ -1040,3 +1040,189 @@ node = ">=22.19"
 		}
 	})
 }
+
+const sampleSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// miseImportRecord arma un registro válido de projects/api con el cuerpo dado
+// (herramientas y tareas) y la procedencia del repositorio api.
+func miseImportRecord(body string) string {
+	return "format = 1\n\n[source]\nrepository = \"api\"\nurl_sha256 = \"" +
+		URLFingerprint("git@example.com:org/api.git") + "\"\nfile = \"mise.toml\"\n\n" + body
+}
+
+func TestValidateMiseImport(t *testing.T) {
+	t.Run("catálogo previo sin registro", func(t *testing.T) {
+		root := t.TempDir()
+		writeCatalogFiles(t, root, miseBaseCatalog())
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		imp := cat.Projects()[mustID(t, "api")].MiseImport()
+		if imp.Exists() || imp.Path() != "projects/api/mise-imports.toml" {
+			t.Errorf("se esperaba un proyecto sin registro: %+v", imp)
+		}
+	})
+
+	t.Run("registro válido de un workspace que no existe en esta máquina", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/mise-imports.toml"] = miseImportRecord(`[tools]
+node = "22"
+jq = ["1.7.1", "1.6"]
+
+[tasks.build]
+run = ["npm ci", "npm run build"]
+
+[tasks."test:unit"]
+description = "Pruebas"
+file = "scripts/test.sh"
+file_sha256 = "` + sampleSHA + `"
+dir = "packages/web"
+depends = ["build", "manual"]
+`)
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		imp := cat.Projects()[mustID(t, "api")].MiseImport()
+		if !imp.Exists() || imp.Source().Repository() != "api" || imp.Source().File() != "mise.toml" {
+			t.Fatalf("registro = %+v", imp)
+		}
+		if got := len(imp.Tools()); got != 2 {
+			t.Fatalf("Tools() = %d", got)
+		}
+		jq, _ := imp.Tool("jq")
+		if !slices.Equal(jq.Versions(), []string{"1.7.1", "1.6"}) {
+			t.Errorf("jq = %v", jq.Versions())
+		}
+		task, ok := imp.Task("test:unit")
+		if !ok || task.File() != "scripts/test.sh" || task.FileSHA256() != sampleSHA || task.Dir() != "packages/web" ||
+			!slices.Equal(task.Depends(), []string{"build", "manual"}) || task.Description() != "Pruebas" {
+			t.Errorf("tarea = %+v", task)
+		}
+		build, _ := imp.Task("build")
+		if !slices.Equal(build.Run(), []string{"npm ci", "npm run build"}) {
+			t.Errorf("build = %+v", build)
+		}
+		if !imp.Source().Matches(cat.Projects()[mustID(t, "api")].Repositories()[0]) {
+			t.Error("la procedencia debe coincidir con el repositorio principal")
+		}
+		// El formato escrito se vuelve a leer igual.
+		again, probs := parseMiseImport(imp.Path(), []byte(imp.Format()))
+		if len(probs) > 0 || !again.Equal(imp) {
+			t.Errorf("Format() no se relee igual: %v\n%s", probs, imp.Format())
+		}
+	})
+
+	t.Run("el repo principal cambió de URL", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/project.toml"] = "identities = [\"dev\"]\nrepositories = [{ url = \"git@example.com:otra/api.git\" }]\n"
+		files["projects/api/mise-imports.toml"] = miseImportRecord("[tools]\nnode = \"22\"\n")
+		writeCatalogFiles(t, root, files)
+		cat, err := Load(root)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		proj := cat.Projects()[mustID(t, "api")]
+		if proj.MiseImport().Source().Matches(proj.Repositories()[0]) {
+			t.Error("la procedencia no debe coincidir con la URL nueva")
+		}
+	})
+
+	invalid := []struct{ name, content, want string }{
+		{"versión de formato desconocida", "format = 2\n[tools]\nnode = \"22\"\n", "formato 2"},
+		{"sin versión de formato", "[tools]\nnode = \"22\"\n", "format"},
+		{"TOML mal formado", "format = 1\n[tools\n", "projects/api/mise-imports.toml:2"},
+		{"campo desconocido", miseImportRecord("extra = 1\n[tools]\nnode = \"22\"\n"), "extra"},
+		{"sin procedencia", "format = 1\n[tools]\nnode = \"22\"\n", "source"},
+		{"sin entradas", miseImportRecord(""), "no tiene herramientas ni tareas"},
+		{"run y file", miseImportRecord("[tasks.t]\nrun = [\"x\"]\nfile = \"a.sh\"\nfile_sha256 = \"" + sampleSHA + "\"\n"), "combina run y file"},
+		{"sin run ni file", miseImportRecord("[tasks.t]\ndescription = \"x\"\n"), "no declara run ni file"},
+		{"interpolación de mise", miseImportRecord("[tasks.t]\nrun = [\"echo {{arg(name='x')}}\"]\n"), "plantilla"},
+		{"shebang inline", miseImportRecord("[tasks.t]\nrun = [\"#!/usr/bin/env python\\nprint(1)\"]\n"), "shebang"},
+		{"huella ausente", miseImportRecord("[tasks.t]\nfile = \"a.sh\"\n"), "file_sha256"},
+		{"huella inválida", miseImportRecord("[tasks.t]\nfile = \"a.sh\"\nfile_sha256 = \"XYZ\"\n"), "file_sha256"},
+		{"huella sin file", miseImportRecord("[tasks.t]\nrun = [\"x\"]\nfile_sha256 = \"" + sampleSHA + "\"\n"), "file_sha256"},
+		{"script absoluto", miseImportRecord("[tasks.t]\nfile = \"/etc/a.sh\"\nfile_sha256 = \"" + sampleSHA + "\"\n"), "relativa"},
+		{"script que escapa", miseImportRecord("[tasks.t]\nfile = \"../a.sh\"\nfile_sha256 = \"" + sampleSHA + "\"\n"), "escapa"},
+		{"ruta sin normalizar", miseImportRecord("[tasks.t]\nrun = [\"x\"]\ndir = \"./a/b\"\n"), "normalizada"},
+		{"dir con .. intermedio", miseImportRecord("[tasks.t]\nrun = [\"x\"]\ndir = \"ausente/../b\"\n"), "componentes `..`"},
+		{"file con .. intermedio", miseImportRecord("[tasks.t]\nfile = \"ausente/../a.sh\"\nfile_sha256 = \"" + sampleSHA + "\"\n"), "componentes `..`"},
+		{"dir que escapa", miseImportRecord("[tasks.t]\nrun = [\"x\"]\ndir = \"../otro\"\n"), "escapa"},
+		{"ciclo", miseImportRecord("[tasks.a]\nrun = [\"x\"]\ndepends = [\"b\"]\n[tasks.b]\nrun = [\"y\"]\ndepends = [\"a\"]\n"), "ciclo de dependencias entre a, b"},
+		{"dependencia de sí misma", miseImportRecord("[tasks.a]\nrun = [\"x\"]\ndepends = [\"a\"]\n"), "sí misma"},
+		{"dependencia con argumentos", miseImportRecord("[tasks.a]\nrun = [\"x\"]\ndepends = [\"b --release\"]\n"), "literal"},
+		{"herramienta duplicada por nombre", miseImportRecord("[tools]\nnode = \"22\"\nNode = \"24\"\n"), "repite el nombre"},
+		{"herramienta con backend", miseImportRecord("[tools]\n\"aqua:jqlang/jq\" = \"1.7\"\n"), "clave simple"},
+		{"solicitud dependiente del checkout", miseImportRecord("[tools]\nnode = \"path:./tools/node\"\n"), "versión numérica"},
+		{"herramienta con opciones", miseImportRecord("[tools]\nnode = { version = \"22\" }\n"), "cadena o una lista"},
+		{"repositorio inválido", strings.Replace(miseImportRecord("[tools]\nnode = \"22\"\n"), `repository = "api"`, `repository = ".api"`, 1), "source.repository"},
+		{"huella de URL inválida", strings.Replace(miseImportRecord("[tools]\nnode = \"22\"\n"), URLFingerprint("git@example.com:org/api.git"), "abc", 1), "source.url_sha256"},
+		{"archivo fuente que escapa", strings.Replace(miseImportRecord("[tools]\nnode = \"22\"\n"), `file = "mise.toml"`, `file = "../mise.toml"`, 1), "source.file"},
+		{"run vacío", miseImportRecord("[tasks.t]\nrun = []\n"), "lista vacía"},
+		{"run y file vacío", miseImportRecord("[tasks.t]\nrun = [\"x\"]\nfile = \"\"\n"), "combina run y file"},
+		{"file vacío", miseImportRecord("[tasks.t]\nfile = \"\"\nfile_sha256 = \"" + sampleSHA + "\"\n"), "file no puede estar vacío"},
+	}
+	for _, c := range invalid {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := miseBaseCatalog()
+			files["projects/api/mise-imports.toml"] = c.content
+			writeCatalogFiles(t, root, files)
+			_, err := Load(root)
+			ve := requireValidationError(t, err)
+			for _, p := range ve.Problems {
+				if p.File != "projects/api/mise-imports.toml" {
+					t.Errorf("problema fuera del registro: %+v", p)
+				}
+			}
+			if !strings.Contains(ve.Error(), c.want) {
+				t.Errorf("el error %q debe mencionar %q", ve.Error(), c.want)
+			}
+		})
+	}
+}
+
+func TestNewImportedTaskFromSource(t *testing.T) {
+	ok := []struct {
+		name  string
+		value any
+		check func(ImportedTask) bool
+	}{
+		{"abreviada", "npm test", func(t ImportedTask) bool { return slices.Equal(t.Run(), []string{"npm test"}) }},
+		{"lista abreviada", []any{"a", "b"}, func(t ImportedTask) bool { return slices.Equal(t.Run(), []string{"a", "b"}) }},
+		{"tabla con file y dir raíz", map[string]any{"file": "./scripts/t.sh", "dir": "."}, func(t ImportedTask) bool { return t.File() == "scripts/t.sh" && t.Dir() == "" }},
+		{"dependencia como cadena", map[string]any{"run": "x", "depends": "build"}, func(t ImportedTask) bool { return slices.Equal(t.Depends(), []string{"build"}) }},
+	}
+	for _, c := range ok {
+		task, err := NewImportedTaskFromSource("t", c.value)
+		if err != nil || !c.check(task) {
+			t.Errorf("%s: tarea = %+v, err = %v", c.name, task, err)
+		}
+	}
+	bad := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"entorno propio", map[string]any{"run": "x", "env": map[string]any{"A": "1"}}, "env"},
+		{"intérprete propio", map[string]any{"run": "x", "shell": "bash -c"}, "shell"},
+		{"alias", map[string]any{"run": "x", "alias": "t2"}, "alias"},
+		{"run y file", map[string]any{"run": "x", "file": "a.sh"}, "combina"},
+		{"run y file vacío", map[string]any{"run": "x", "file": ""}, "combina"},
+		{"file vacío", map[string]any{"file": ""}, "vacío"},
+		{"entrada de run que no es comando", map[string]any{"run": []any{map[string]any{"task": "b"}}}, "cadenas"},
+		{"file fuera del repo", map[string]any{"file": "../a.sh"}, "escapa"},
+		{"dir con plantilla", map[string]any{"run": "x", "dir": "{{cwd}}"}, "plantilla"},
+		{"file con .. intermedio", map[string]any{"file": "ausente/../script.sh"}, "componentes `..`"},
+		{"dir con .. intermedio", map[string]any{"run": "x", "dir": "ausente/../web"}, "componentes `..`"},
+	}
+	for _, c := range bad {
+		if _, err := NewImportedTaskFromSource("t", c.value); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, se esperaba %q", c.name, err, c.want)
+		}
+	}
+}

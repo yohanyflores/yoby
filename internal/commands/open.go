@@ -223,6 +223,20 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 
 	// 5. Permisos de la raíz y observación de repositorios faltantes (solo lectura).
+	// Primero los permisos de la raíz, que no dependen de lo que haya dentro.
+	if info, statErr := os.Stat(resolvedTarget.RootDir); statErr == nil && info.IsDir() {
+		if err := workspace.ValidateRootObservation(resolvedTarget.RootDir, true, true, info.Mode().Perm()); err != nil {
+			return OpenResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+		}
+	}
+	// Antes de observar los repositorios, las carpetas del workspace no pueden ser enlaces ni archivos: la preparación, el
+	// clonado y .yoby/ escriben por ruta (ADR-0019; anclarlas es H3e).
+	if err := workspace.CheckWorkspacePaths(resolvedTarget.RootDir, wsID); err != nil {
+		if errors.Is(err, workspace.ErrWorkspaceLink) {
+			return OpenResult{}, WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
+		}
+		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
 	obs, err := workspace.ObserveForOpen(resolvedTarget.RootDir, wsDir, proj)
 	if err != nil {
@@ -404,23 +418,49 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
 	}
 
-	start := planRes.Plan
+	// Primera fase: estructura (y el registro de la experiencia, si faltaba) y
+	// clonado de los repositorios que faltan. Si un clon falla, no se publica
+	// la capa nueva ni se levanta compose.
+	prepare := plan.Plan{Steps: planRes.Plan.Steps[:planRes.PrepareSteps], AlwaysSteps: planRes.Plan.AlwaysSteps}
 	if stored.Current().ID() == "" {
-		structure := plan.Plan{Steps: start.Steps[:planRes.StructureSteps]}
+		structure := plan.Plan{Steps: prepare.Steps[:planRes.StructureSteps]}
 		if err := deps.targetApplier.Apply(ctx, structure); err != nil {
 			return OpenResult{}, mapTargetApplyError(err)
 		}
 		if err := writeWorkspaceExperience(ctx, deps.targetApplier, wsDir, stored.Upgrade(image.Identity)); err != nil {
 			return OpenResult{}, invalidWorkspaceExperience(wsID, err)
 		}
-		start.Steps = start.Steps[planRes.StructureSteps:]
+		prepare.Steps = prepare.Steps[planRes.StructureSteps:]
 	}
-	if err := deps.targetApplier.Apply(ctx, start); err != nil {
-		var cleanErr *local.CleanupError
-		if !errors.As(err, &cleanErr) {
-			return OpenResult{}, mapTargetApplyError(err)
+	if len(prepare.Steps) > 0 || len(prepare.AlwaysSteps) > 0 {
+		if err := applyTargetPlan(ctx, deps, prepare, &warnings); err != nil {
+			return OpenResult{}, err
 		}
-		warnings = append(warnings, cleanErr.Error())
+	}
+
+	// Segunda fase: con el checkout ya clonado, se observa la importación de
+	// mise y se publican las capas y compose.
+	projectMise, importWarnings, err := openProjectMise(resolvedTarget.RootDir, wsID, proj)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	warnings = append(warnings, importWarnings...)
+	publish, err := workspace.PlanOpenPublish(workspace.OpenPlanInput{
+		Workspace:      ws,
+		Project:        proj,
+		Target:         resolvedTarget,
+		OwnerUID:       deps.ownerUID,
+		OwnerGID:       deps.ownerGID,
+		ImageRef:       imageRef,
+		LegacyImageRef: legacyRef,
+		Recreate:       opts.Recreate,
+		Mise:           &projectMise,
+	})
+	if err != nil {
+		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+	}
+	if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+		return OpenResult{}, err
 	}
 
 	afterContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
@@ -466,6 +506,12 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	// Plan del host: conectarse en la terminal actual (--here) o abrir ventana nueva.
 	if opts.Here {
+		// Los avisos de la importación de mise, antes de la sesión interactiva.
+		if opts.Progress != nil {
+			for _, w := range importWarnings {
+				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
+			}
+		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
 		hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)
@@ -583,7 +629,11 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 // Devuelve el aviso de las herramientas que comparten el perfil y el proyecto.
 func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[string]string) ([]string, error) {
 	profile := cat.Profile().Mise()
-	projectMise := proj.Mise()
+	effective, err := effectiveProjectMise(proj, nil)
+	if err != nil {
+		return nil, err
+	}
+	projectMise := effective.Layer()
 	conflicts := detectProfileExperienceConflicts(cat.Profile(), imageLabels)
 
 	if len(conflicts.Tools) > 0 {
@@ -605,19 +655,19 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 	}
 
 	var missing []string
-	describe := func(layer catalog.MiseLayer, tools []string, fix string) string {
+	describe := func(layer catalog.MiseLayer, source string, tools []string, fix string) string {
 		if !layer.Lock().Exists() {
 			return fmt.Sprintf("%s declara %s y no existe %s; ejecuta `%s`",
-				layer.ConfigPath(), strings.Join(tools, ", "), layer.LockPath(), fix)
+				source, strings.Join(tools, ", "), layer.LockPath(), fix)
 		}
 		return fmt.Sprintf("%s no tiene %s, que declara %s; ejecuta `%s`",
-			layer.LockPath(), strings.Join(tools, ", "), layer.ConfigPath(), fix)
+			layer.LockPath(), strings.Join(tools, ", "), source, fix)
 	}
 	if tools := workspace.MissingFromLock(projectMise); len(tools) > 0 {
-		missing = append(missing, describe(projectMise, tools, "yoby project lock "+proj.ID().String()))
+		missing = append(missing, describe(projectMise, projectMiseSource(proj, effective, tools), tools, "yoby project lock "+proj.ID().String()))
 	}
 	if tools := workspace.MissingFromLock(profile); len(tools) > 0 {
-		missing = append(missing, describe(profile, tools, "yoby profile lock"))
+		missing = append(missing, describe(profile, profile.ConfigPath(), tools, "yoby profile lock"))
 	}
 	if len(missing) > 0 {
 		return nil, NewError(CategoryGeneral, "mise.lock_missing",
@@ -631,6 +681,66 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 			proj.ID(), strings.Join(shared, ", ")))
 	}
 	return warnings, nil
+}
+
+// effectiveProjectMise compone la capa efectiva del proyecto (ADR-0019) con
+// las tareas importadas renderizadas para el contenedor. unavailable son las
+// tareas que no se pueden activar; `project lock` y las comprobaciones pasan
+// nil porque solo miran las herramientas.
+func effectiveProjectMise(proj catalog.Project, unavailable map[string]bool) (catalog.EffectiveProjectMise, error) {
+	repo := proj.MiseImport().Source().Repository()
+	eff, err := catalog.ComposeProjectMise(proj, unavailable, workspace.RenderImportedTask(repo))
+	if err != nil {
+		return catalog.EffectiveProjectMise{}, WrapError(CategoryGeneral, "mise.config_invalid", err.Error(), err)
+	}
+	return eff, nil
+}
+
+// projectMiseSource nombra de dónde vienen las herramientas: el TOML manual,
+// el registro de la importación, o ambos.
+func projectMiseSource(proj catalog.Project, eff catalog.EffectiveProjectMise, tools []string) string {
+	imported := map[string]bool{}
+	for _, t := range eff.Tools() {
+		imported[t.Key()] = true
+	}
+	fromImport, fromManual := false, false
+	for _, k := range tools {
+		if imported[k] {
+			fromImport = true
+		} else {
+			fromManual = true
+		}
+	}
+	switch {
+	case fromImport && fromManual:
+		return proj.Mise().ConfigPath() + " con " + proj.MiseImport().Path()
+	case fromImport:
+		return proj.MiseImport().Path()
+	}
+	return proj.Mise().ConfigPath()
+}
+
+// openProjectMise observa el checkout del workspace, ya preparado y clonado, y
+// arma la capa efectiva que publica `open`, con los archivos de imported/ y
+// los avisos de la importación. Nunca modifica lo aprobado.
+func openProjectMise(rootDir string, wsID catalog.ID, proj catalog.Project) (workspace.ProjectMise, []string, error) {
+	obs := workspace.ObserveImport(rootDir, wsID, proj)
+	assessment := workspace.AssessImport(wsID, proj, obs)
+	eff, err := effectiveProjectMise(proj, assessment.Unavailable)
+	if err != nil {
+		return workspace.ProjectMise{}, nil, err
+	}
+	existing, err := workspace.ObserveImportedDir(rootDir, wsID)
+	if err != nil {
+		return workspace.ProjectMise{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	repo := proj.MiseImport().Source().Repository()
+	warnings := append(assessment.Warnings, workspace.ImportLayerWarnings(proj, eff)...)
+	return workspace.ProjectMise{
+		Layer:     eff.Layer(),
+		Artifacts: workspace.ImportedArtifacts(repo, eff.Tasks(), assessment.Scripts),
+		Existing:  existing,
+	}, warnings, nil
 }
 
 type profileExperienceConflicts struct {
@@ -691,6 +801,19 @@ func mapLayersError(err error, wsID catalog.ID, proj catalog.Project) error {
 		"no se pudieron instalar las herramientas de las capas de mise en %s:\n%s\n"+
 			"Si a un lockfile le falta una herramienta, ejecuta `yoby project lock %s` o `yoby profile lock`.",
 		wsID, diagnostic, proj.ID()), err)
+}
+
+// applyTargetPlan aplica un plan del target de `open`: un fallo de la
+// limpieza posterior (CleanupError) no lo hace fallar y queda como aviso.
+func applyTargetPlan(ctx context.Context, deps openDeps, p plan.Plan, warnings *[]string) error {
+	if err := deps.targetApplier.Apply(ctx, p); err != nil {
+		var cleanErr *local.CleanupError
+		if !errors.As(err, &cleanErr) {
+			return mapTargetApplyError(err)
+		}
+		*warnings = append(*warnings, cleanErr.Error())
+	}
+	return nil
 }
 
 func mapTargetApplyError(err error) error {

@@ -94,7 +94,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsUpgrade := runPrefix + "-upgrade"
 	wsStay := runPrefix + "-stay"
 	wsAgentes := runPrefix + "-agentes"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes}
+	wsImport := runPrefix + "-import"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -235,6 +236,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_UPGRADE="+wsUpgrade,
 					"IT_WS_STAY="+wsStay,
 					"IT_WS_AGENTES="+wsAgentes,
+					"IT_WS_IMPORT="+wsImport,
 				)
 				env.Vars = filtered
 				return nil

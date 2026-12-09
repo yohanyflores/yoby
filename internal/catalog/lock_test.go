@@ -230,3 +230,98 @@ func TestPlanMiseLockStore(t *testing.T) {
 		}
 	})
 }
+
+// importRecordFor arma un registro de importación del repo api con el cuerpo dado.
+func importRecordFor(body string) string {
+	return "format = 1\n\n[source]\nrepository = \"api\"\nurl_sha256 = \"" +
+		catalog.URLFingerprint("git@example.com:org/api.git") + "\"\nfile = \"mise.toml\"\n\n" + body
+}
+
+func effectiveMise(t *testing.T, dir string) catalog.MiseLayer {
+	t.Helper()
+	cat, err := catalog.Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for id, p := range cat.Projects() {
+		if id.String() == "api" {
+			eff, err := catalog.ComposeProjectMise(p, nil, func(task catalog.ImportedTask) map[string]any {
+				return map[string]any{"file": "/no/existe/" + task.Name()}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return eff.Layer()
+		}
+	}
+	t.Fatal("no está el proyecto api")
+	return catalog.MiseLayer{}
+}
+
+// "Fijar las herramientas de un proyecto": la primera fase recibe la capa
+// efectiva, con las herramientas importadas aunque falte el TOML manual.
+func TestPlanMiseLockResolveEffective(t *testing.T) {
+	dir := lockCatalog(t, map[string]string{
+		"projects/api/project.toml":      "identities = [\"dev\"]\nrepositories = [{ url = \"git@example.com:org/api.git\" }]\n",
+		"projects/api/mise-imports.toml": importRecordFor("[tools]\nnode = \"22\"\n\n[tasks.test]\nfile = \"scripts/test.sh\"\nfile_sha256 = \"" + strings.Repeat("a", 64) + "\"\n"),
+	})
+	layer := effectiveMise(t, dir)
+	if !layer.DeclaresTools() || layer.ConfigPath() != "projects/api/mise.toml" {
+		t.Fatalf("capa = %+v", layer)
+	}
+	p, err := catalog.PlanMiseLockResolve("/tmp/yoby-lock-x", layer, "img", 1000, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := p.Steps[2].(plan.WriteFileStep)
+	if !strings.Contains(cfg.Content, `node = '22'`) && !strings.Contains(cfg.Content, `node = "22"`) {
+		t.Errorf("la configuración copiada debe incluir la herramienta importada:\n%s", cfg.Content)
+	}
+	if !strings.Contains(cfg.Content, "/no/existe/test") {
+		t.Errorf("la configuración copiada es la misma capa efectiva, con sus tareas:\n%s", cfg.Content)
+	}
+}
+
+func TestSameToolRequests(t *testing.T) {
+	base := map[string]string{
+		"projects/api/project.toml": "identities = [\"dev\"]\nrepositories = [{ url = \"git@example.com:org/api.git\" }]\n",
+	}
+	layerWith := func(extra map[string]string) catalog.MiseLayer {
+		files := map[string]string{}
+		for k, v := range base {
+			files[k] = v
+		}
+		for k, v := range extra {
+			files[k] = v
+		}
+		return effectiveMise(t, lockCatalog(t, files))
+	}
+	a := layerWith(map[string]string{"projects/api/mise-imports.toml": importRecordFor("[tools]\nnode = \"22\"\n\n[tasks.t]\nrun = [\"x\"]\n")})
+	sameTools := layerWith(map[string]string{"projects/api/mise-imports.toml": importRecordFor("[tools]\nnode = \"22\"\n\n[tasks.t]\nrun = [\"y\"]\n")})
+	otherVersion := layerWith(map[string]string{"projects/api/mise-imports.toml": importRecordFor("[tools]\nnode = \"24\"\n")})
+	manualOnly := layerWith(map[string]string{"projects/api/mise.toml": "[tools]\nnode = \"22\"\n"})
+	none := layerWith(nil)
+	if !catalog.SameToolRequests(a, sameTools) {
+		t.Error("las tareas no cuentan")
+	}
+	if catalog.SameToolRequests(a, otherVersion) {
+		t.Error("otra versión cambia las solicitudes")
+	}
+	if !catalog.SameToolRequests(a, manualOnly) {
+		t.Error("misma herramienta y solicitud, venga de donde venga")
+	}
+	withNaN := layerWith(map[string]string{"projects/api/mise.toml": "[tools]\njq = { version = \"1.7\", option = nan }\n"})
+	if !catalog.SameToolRequests(withNaN, layerWith(map[string]string{"projects/api/mise.toml": "[tools]\njq = { version = \"1.7\", option = nan }\n"})) {
+		t.Error("dos solicitudes idénticas con NaN son iguales")
+	}
+	// Una solicitud con plantilla depende de [vars]: cambiar la variable cambia
+	// lo que se fija (cuarta revisión, hallazgo 3).
+	vars1 := layerWith(map[string]string{"projects/api/mise.toml": "[vars]\nrequested = \"1.7\"\n[tools]\njq = \"{{vars.requested}}\"\n"})
+	vars2 := layerWith(map[string]string{"projects/api/mise.toml": "[vars]\nrequested = \"1.6\"\n[tools]\njq = \"{{vars.requested}}\"\n"})
+	if catalog.SameToolRequests(vars1, vars2) {
+		t.Error("un cambio en [vars] cambia lo que se fija")
+	}
+	if catalog.SameToolRequests(a, none) || !catalog.SameToolRequests(none, layerWith(map[string]string{"projects/api/mise.toml": "[tasks.t]\nrun = \"x\"\n"})) {
+		t.Error("sin herramientas, las solicitudes son vacías")
+	}
+}

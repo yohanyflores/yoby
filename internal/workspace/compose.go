@@ -275,12 +275,18 @@ type OpenPlanInput struct {
 	SSHConfigDir   string
 	HomeDir        string
 	Recreate       bool
+	// Mise es la capa efectiva del proyecto que se publica; nil publica el
+	// TOML manual tal cual (ManualProjectMise).
+	Mise *ProjectMise
 }
 
 // OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
 type OpenPlanResult struct {
-	Plan             plan.Plan
-	StructureSteps   int
+	Plan           plan.Plan
+	StructureSteps int
+	// PrepareSteps es cuántos pasos del plan son de preparación (estructura y
+	// clonado); los demás publican las capas y levantan compose (PlanOpenPublish).
+	PrepareSteps     int
 	WorkspaceDir     string
 	ComposePath      string
 	EnvPath          string
@@ -347,27 +353,16 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		return OpenPlanResult{}, err
 	}
 
-	addProjectLayers(&p, wsDir, wsID, in.Project)
+	prepareSteps := len(p.Steps)
+	addOpenPublish(&p, in, wsDir, cfgContent)
 
 	composePath := ComposeFilePath(wsDir)
 	envPath := ComposeEnvPath(wsDir)
-	p.Add(
-		plan.WriteFileStep{Path: composePath, Content: cfgContent, Perm: 0o644, Atomic: true},
-		plan.WriteFileStep{Path: envPath, Content: "", Perm: 0o644, Atomic: true},
-	)
-
 	project := ComposeProjectName(in.OwnerUID, wsID)
-	p.Add(plan.ComposeUpStep{
-		Project:    project,
-		File:       composePath,
-		EnvFile:    envPath,
-		ProjectDir: filepath.Dir(composePath),
-		Recreate:   in.Recreate,
-	})
-
 	return OpenPlanResult{
 		Plan:             p,
 		StructureSteps:   structureSteps,
+		PrepareSteps:     prepareSteps,
 		WorkspaceDir:     wsDir,
 		ComposePath:      composePath,
 		EnvPath:          envPath,
@@ -377,6 +372,54 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		IDLabels:         ContainerIDLabels(wsID, in.Project.ID(), in.OwnerUID),
 		ClonedRepos:      cloned,
 	}, nil
+}
+
+// addOpenPublish agrega la publicación de las capas de mise y de la
+// configuración de compose, y `docker compose up`.
+func addOpenPublish(p *plan.Plan, in OpenPlanInput, wsDir, cfgContent string) {
+	mise := ManualProjectMise(in.Project)
+	if in.Mise != nil {
+		mise = *in.Mise
+	}
+	addProjectLayers(p, in.Target.RootDir, in.Workspace.ID(), in.Project.ID(), mise)
+
+	composePath := ComposeFilePath(wsDir)
+	envPath := ComposeEnvPath(wsDir)
+	p.Add(
+		plan.WriteFileStep{Path: composePath, Content: cfgContent, Perm: 0o644, Atomic: true},
+		plan.WriteFileStep{Path: envPath, Content: "", Perm: 0o644, Atomic: true},
+		plan.ComposeUpStep{
+			Project:    ComposeProjectName(in.OwnerUID, in.Workspace.ID()),
+			File:       composePath,
+			EnvFile:    envPath,
+			ProjectDir: filepath.Dir(composePath),
+			Recreate:   in.Recreate,
+		},
+	)
+}
+
+// PlanOpenPublish arma la segunda parte del plan de `yoby open`, después de
+// preparar la estructura, clonar y observar el checkout: publica las capas de
+// mise (in.Mise) y la configuración de compose, y levanta el contenedor.
+func PlanOpenPublish(in OpenPlanInput) (plan.Plan, error) {
+	wsID := in.Workspace.ID()
+	wsDir := in.Target.WorkspaceDir(wsID)
+	cfgContent, _, _, err := renderComposeJSON(ComposeConfigInput{
+		WorkspaceID:  wsID,
+		Project:      in.Project,
+		RootDir:      in.Target.RootDir,
+		WorkspaceDir: wsDir,
+		AgentDir:     in.Target.IdentityAgentDir(in.Workspace.Identity()),
+		ImageRef:     in.ImageRef,
+		OwnerUID:     in.OwnerUID,
+		OwnerGID:     in.OwnerGID,
+	}, in.LegacyImageRef)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	var p plan.Plan
+	addOpenPublish(&p, in, wsDir, cfgContent)
+	return p, nil
 }
 
 // PlanAttach construye el plan de un solo paso para conectar la terminal

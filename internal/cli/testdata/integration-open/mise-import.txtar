@@ -1,0 +1,251 @@
+# Integración de la importación de mise con Docker real (ADR-0019, spec capas:
+# "Revisar una importación de mise", "Ejecución de tareas de mise importadas",
+# "Aviso de desincronización de mise" y "Aplicar o retirar una importación").
+# Necesita red: `mise lock` consulta GitHub y la apertura descarga actionlint.
+trackws $IT_WS_IMPORT
+
+# Repositorio con su mise.toml: entorno propio, herramienta, tareas que se
+# adoptan, una que no y una tarea de archivo en mise-tasks/ que nunca se ofrece.
+exec mkdir -p $WORK/repos/api/scripts $WORK/repos/api/web $WORK/repos/api/otro $WORK/repos/api/mise-tasks
+cp repo-mise.toml $WORK/repos/api/mise.toml
+cp repo-args.sh $WORK/repos/api/scripts/args.sh
+cp repo-build.sh $WORK/repos/api/mise-tasks/build
+chmod 0755 $WORK/repos/api/mise-tasks/build
+cp keep $WORK/repos/api/web/.keep
+cp keep $WORK/repos/api/otro/.keep
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add -A
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+faketerm kitty $WORK/kitty.log
+exec yoby workspace create $IT_WS_IMPORT --project $IT_PROJ
+
+# Primera apertura, sin importación (workspace create ya clonó el principal).
+exec yoby open $IT_WS_IMPORT --json
+stdout '"state":"created"'
+savecid $IT_WS_IMPORT cid.txt
+
+# Revisión: no cambia el catálogo; informa la tarea con plantilla y el entorno.
+exec yoby project import-mise $IT_PROJ --from $IT_WS_IMPORT --json
+stdout '"status":"review"'
+stdout '"name":"plantilla","reason":"run usa una plantilla de mise"'
+stdout '"ignored_sections":\["env","hooks","settings"\]'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise-imports.toml
+
+# Confirmación de una selección explícita y fijación sin el checkout en /lock:
+# la tarea `args` es de archivo y su script no existe en la carpeta temporal.
+exec yoby project import-mise $IT_PROJ --from $IT_WS_IMPORT --tool actionlint --task lista --task corta --task args --task sub --task entorno --yes --json
+stdout '"status":"created"'
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --name-only --format= HEAD
+stdout '^projects/.*/mise-imports.toml$'
+exitcode 1 yoby open $IT_WS_IMPORT --json
+stdout '"code":"mise.lock_missing"'
+stdout 'mise-imports.toml'
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"created"'
+grep 'actionlint' $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+
+# El siguiente open aplica la importación sobre el mismo contenedor.
+exec yoby open $IT_WS_IMPORT --json
+stdout '"state":"running"'
+! stdout 'importad'
+checkcid $IT_WS_IMPORT cid.txt
+dexecw $IT_WS_IMPORT /workspace/repositories/api bash -ic 'actionlint --version'
+stdout '^1\.7\.4$'
+
+# Las tareas adoptadas están; ni las no adoptadas, ni mise-tasks/, ni los
+# archivos de imported/ se ofrecen.
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise tasks ls
+stdout 'lista'
+stdout 'args'
+stdout 'entorno'
+! stdout 'no-adoptada'
+! stdout 'build'
+! stdout 'guard-'
+! stdout 'script-'
+! stdout 'task-'
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise env
+! stdout DEL_REPO
+# El hook del repositorio no corre al entrar en él desde una shell interactiva.
+dexecw $IT_WS_IMPORT /workspace bash -ic 'cd /workspace/repositories/api && cd web && cd .. && true'
+dexec $IT_WS_IMPORT sh -c 'test ! -e /tmp/yoby-hook-del-repo'
+
+# Una lista conserva el orden y los argumentos llegan al último comando.
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise run lista -- arg1 'arg 2'
+stdout '^uno\ndos arg1 arg 2$'
+# Una lista corta al primer fallo.
+! dexecw $IT_WS_IMPORT /workspace/repositories/api mise run corta
+! stdout 'nunca'
+# La tarea de archivo recibe argumentos separados y corre en su directorio.
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise run args -- arg1 'arg 2'
+stdout '^cwd=/workspace/repositories/api/web\n\[arg1\]\n\[arg 2\]$'
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise run sub
+stdout '^/workspace/repositories/api/web$'
+# El entorno y los ajustes del repositorio no se aplican.
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise run entorno
+stdout '^R=no$'
+
+# La copia verificada y la capa son de solo lectura.
+! dexec $IT_WS_IMPORT sh -c 'for f in /workspace/.mise/imported/*; do echo x >> "$f"; done'
+! dexec $IT_WS_IMPORT sh -c 'echo x > /workspace/.mise/imported/nuevo'
+
+# El script del checkout cambia después de abrir: se ejecuta la copia aprobada.
+cp repo-args-2.sh $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/scripts/args.sh
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise run args -- x
+stdout '^\[x\]$'
+! stdout 'cambiado'
+
+# El siguiente open avisa y deja de ofrecer la tarea hasta revisarla.
+exec yoby open $IT_WS_IMPORT --json
+stdout 'scripts/args.sh cambió'
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise tasks ls
+! stdout 'args'
+stdout 'lista'
+cp repo-args.sh $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/scripts/args.sh
+exec yoby open $IT_WS_IMPORT --json
+! stdout 'cambió'
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise tasks ls
+stdout 'args'
+
+# Redirección del directorio de trabajo después de abrir: `run` y `file`
+# fallan con un diagnóstico antes de ejecutar sus comandos.
+exec mv $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web-real
+symlink $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web -> otro
+! dexecw $IT_WS_IMPORT /workspace/repositories/api mise run sub
+stderr 'la tarea importada debe ejecutarse en /workspace/repositories/api/web'
+! stdout 'otro'
+! dexecw $IT_WS_IMPORT /workspace/repositories/api mise run args -- x
+stderr 'la tarea importada debe ejecutarse'
+! stdout '\[x\]'
+rm $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web
+exec mv $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web-real $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/web
+
+# Una ruta física que solo difiere en un salto de línea final tampoco pasa el
+# guard, ni en `run` ni en `file` (se crea desde el contenedor, que tiene ln).
+dexec $IT_WS_IMPORT sh -c 'cd /workspace/repositories/api && n=$(printf "web\nx") && mv web web-real && mkdir "${n%x}" && ln -s "${n%x}" web'
+! dexecw $IT_WS_IMPORT /workspace/repositories/api mise run sub
+stderr 'la tarea importada debe ejecutarse en /workspace/repositories/api/web'
+! stdout 'repositories'
+! dexecw $IT_WS_IMPORT /workspace/repositories/api mise run args -- x
+stderr 'la tarea importada debe ejecutarse'
+! stdout '\[x\]'
+dexec $IT_WS_IMPORT sh -c 'cd /workspace/repositories/api && n=$(printf "web\nx") && rm web && rmdir "${n%x}" && mv web-real web'
+
+# Otra versión en el checkout: aviso y se mantiene lo aprobado.
+cp repo-mise-2.toml $YOBY_TEST_ROOT/workspaces/$IT_WS_IMPORT/repositories/api/mise.toml
+exec yoby open $IT_WS_IMPORT --json
+stdout 'actionlint pide 1.7.5 y lo aprobado es 1.7.4'
+dexecw $IT_WS_IMPORT /workspace/repositories/api bash -ic 'actionlint --version'
+stdout '^1\.7\.4$'
+
+# Escenario: Una versión importada cambió. Se aprueba la 1.7.5 sin fijarla:
+# la aplicación de capas falla y guía a `project lock`.
+exec yoby project import-mise $IT_PROJ --from $IT_WS_IMPORT --tool actionlint --task lista --task corta --task args --task sub --task entorno --yes --json
+stdout '"status":"updated"'
+exitcode 1 yoby open $IT_WS_IMPORT --json
+stdout '"code":"mise.install_failed"'
+stdout 'yoby project lock'
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"updated"'
+exec yoby open $IT_WS_IMPORT --json
+stdout '"state":"running"'
+dexecw $IT_WS_IMPORT /workspace/repositories/api bash -ic 'actionlint --version'
+stdout '^1\.7\.5$'
+
+# Escenario: Lockfile huérfano después de retirar la importación. Antes de
+# `project lock`, la capa del workspace queda vacía y sin lockfile, y el
+# catálogo lo conserva.
+exec yoby project import-mise $IT_PROJ --clear --yes --json
+stdout '"status":"removed"'
+exec yoby open $IT_WS_IMPORT --json
+stdout '"state":"running"'
+checkcid $IT_WS_IMPORT cid.txt
+exists $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+dexec $IT_WS_IMPORT sh -c 'test ! -s /workspace/.mise/config.toml && test ! -e /workspace/.mise/mise.lock'
+dexecw $IT_WS_IMPORT /workspace/repositories/api mise tasks ls
+! stdout 'lista'
+! stdout 'args'
+dexec $IT_WS_IMPORT sh -c 'test -d /workspace/.mise/imported && test -z "$(ls -A /workspace/.mise/imported)"'
+
+# `project lock` retira el lockfile huérfano y el siguiente open sigue igual.
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"removed"'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+exec yoby open $IT_WS_IMPORT --json
+stdout '"state":"running"'
+checkcid $IT_WS_IMPORT cid.txt
+
+-- keep --
+-- repo-mise.toml --
+[env]
+DEL_REPO = "1"
+
+[hooks]
+enter = "touch /tmp/yoby-hook-del-repo"
+
+[settings]
+experimental = true
+
+[tools]
+actionlint = "1.7.4"
+
+[tasks.lista]
+run = ["echo uno", "echo dos"]
+
+[tasks.corta]
+run = ["false", "echo nunca"]
+
+[tasks.args]
+file = "scripts/args.sh"
+dir = "web"
+
+[tasks.sub]
+run = "pwd"
+dir = "web"
+
+[tasks.entorno]
+run = 'echo "R=${DEL_REPO:-no}"'
+
+[tasks.no-adoptada]
+run = "echo no"
+
+[tasks.plantilla]
+run = "echo {{env.HOME}}"
+-- repo-mise-2.toml --
+[tasks.sub]
+run = "pwd"
+dir = "web"
+
+[tools]
+actionlint = "1.7.5"
+
+[tasks.lista]
+run = ["echo uno", "echo dos"]
+
+[tasks.corta]
+run = ["false", "echo nunca"]
+
+[tasks.args]
+file = "scripts/args.sh"
+dir = "web"
+
+[tasks.entorno]
+run = 'echo "R=${DEL_REPO:-no}"'
+-- repo-args.sh --
+#!/bin/sh
+case "$1" in
+arg1) echo "cwd=$(pwd)" ;;
+esac
+for a in "$@"; do echo "[$a]"; done
+-- repo-args-2.sh --
+#!/bin/sh
+echo cambiado
+-- repo-build.sh --
+#!/bin/sh
+echo repo-build

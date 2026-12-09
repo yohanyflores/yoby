@@ -104,7 +104,41 @@ func (a *App) newProjectCmd() *cobra.Command {
 		},
 	}
 
-	projectCmd.AddCommand(createCmd, lockCmd)
+	var (
+		importFrom  string
+		importTools []string
+		importTasks []string
+		importClear bool
+		importYes   bool
+	)
+	importCmd := &cobra.Command{
+		Use:   "import-mise <proyecto> (--from <workspace> [--tool <nombre>]... [--task <nombre>]... | --clear) [--yes]",
+		Short: "Revisa o aplica la importación de herramientas y tareas del mise.toml del repositorio principal",
+		Long: "Revisa las herramientas y tareas del mise.toml del repositorio principal en el checkout de un workspace\n" +
+			"local del proyecto, o el retiro de la importación aprobada con --clear. Solo con --yes guarda el\n" +
+			"registro projects/<proyecto>/mise-imports.toml en un commit local.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.ProjectImportMise(cmd.Context(), commands.ProjectImportMiseOptions{
+					Project: args[0],
+					From:    importFrom,
+					FromSet: cmd.Flags().Changed("from"),
+					Tools:   importTools,
+					Tasks:   importTasks,
+					Clear:   importClear,
+					Yes:     importYes,
+				})
+			})
+		},
+	}
+	importCmd.Flags().StringVar(&importFrom, "from", "", "Workspace local del proyecto cuyo checkout se revisa")
+	importCmd.Flags().StringArrayVar(&importTools, "tool", nil, "Herramienta que se importa (repetible; sin --tool ni --task, todo lo compatible)")
+	importCmd.Flags().StringArrayVar(&importTasks, "task", nil, "Tarea que se importa (repetible)")
+	importCmd.Flags().BoolVar(&importClear, "clear", false, "Revisar el retiro de la importación aprobada")
+	importCmd.Flags().BoolVar(&importYes, "yes", false, "Aplicar lo revisado y registrarlo en un commit local")
+
+	projectCmd.AddCommand(createCmd, lockCmd, importCmd)
 	return projectCmd
 }
 

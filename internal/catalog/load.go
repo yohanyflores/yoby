@@ -60,6 +60,7 @@ type parsedProject struct {
 	identities    []string
 	repositories  []rawRepository
 	mise          MiseLayer
+	miseImport    MiseImport
 	syntaxInvalid bool
 }
 
@@ -204,7 +205,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 		}
 
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, mise: rp.mise}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, mise: rp.mise, miseImport: rp.miseImport}
 		}
 	}
 
@@ -544,6 +545,8 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 		// Archivos de mise del proyecto (opcionales, formato libre de mise).
 		miseLayer, miseProbs := loadMiseLayer(root, emptyProjectMise(relDir))
 		problems = append(problems, miseProbs...)
+		miseImport, importProbs := loadMiseImport(root, relDir)
+		problems = append(problems, importProbs...)
 
 		if len(probs) == 0 || id.String() != "" {
 			projects = append(projects, parsedProject{
@@ -552,6 +555,7 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 				identities:    raw.Identities,
 				repositories:  raw.Repositories,
 				mise:          miseLayer,
+				miseImport:    miseImport,
 				syntaxInvalid: hasTOMLSyntaxError(probs),
 			})
 		}

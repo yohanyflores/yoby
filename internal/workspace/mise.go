@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
-	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/misetools"
 	"github.com/yohanyflores/yoby/internal/plan"
 )
 
@@ -40,7 +40,7 @@ const (
 func toolNameSet(keys []string) map[string]bool {
 	set := make(map[string]bool, len(keys))
 	for _, k := range keys {
-		set[experience.ToolName(k)] = true
+		set[misetools.Name(k)] = true
 	}
 	return set
 }
@@ -52,7 +52,7 @@ func sharedNames(as, bs []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, k := range as {
-		n := experience.ToolName(k)
+		n := misetools.Name(k)
 		if other[n] && !seen[n] {
 			seen[n] = true
 			out = append(out, n)
@@ -84,7 +84,7 @@ func MissingFromLock(layer catalog.MiseLayer) []string {
 	locked := toolNameSet(layer.Lock().Tools())
 	var missing []string
 	for _, k := range tools {
-		if !locked[experience.ToolName(k)] {
+		if !locked[misetools.Name(k)] {
 			missing = append(missing, k)
 		}
 	}
@@ -108,30 +108,6 @@ func RenderWorkspaceLayer(wsID, projID catalog.ID) []byte {
 YOBY_WORKSPACE = %q
 YOBY_PROJECT = %q
 `, wsID.String(), projID.String()))
-}
-
-// addProjectLayers agrega la escritura atómica de las capas del proyecto y del
-// workspace en workspaces/<ws>/mise/. Sin mise.toml, la capa del proyecto
-// queda vacía y sin lockfile; sin mise.lock, se borra el que haya quedado.
-func addProjectLayers(p *plan.Plan, wsDir string, wsID catalog.ID, project catalog.Project) {
-	dir := ProjectMiseDir(wsDir)
-	layer := project.Mise()
-	config := []byte{}
-	if layer.Config().Exists() {
-		config = layer.Config().Content()
-	}
-	p.Add(plan.WriteBytesStep{Path: filepath.Join(dir, "config.toml"), Data: config, Perm: 0o644})
-	lockPath := filepath.Join(dir, catalog.MiseLockFile)
-	if layer.Config().Exists() && layer.Lock().Exists() {
-		p.Add(plan.WriteBytesStep{Path: lockPath, Data: layer.Lock().Content(), Perm: 0o644})
-	} else {
-		p.Add(plan.RemoveStep{Path: lockPath})
-	}
-	p.Add(plan.WriteBytesStep{
-		Path: filepath.Join(dir, "config.local.toml"),
-		Data: RenderWorkspaceLayer(wsID, project.ID()),
-		Perm: 0o644,
-	})
 }
 
 // EntryKind es el tipo de una entrada observada en un árbol de archivos.

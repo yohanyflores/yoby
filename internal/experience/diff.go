@@ -4,22 +4,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/pelletier/go-toml/v2"
-)
 
-// ToolName lleva una clave de [tools] a su nombre según el ADR-0014.
-func ToolName(key string) string {
-	name, _, _ := strings.Cut(key, "[")
-	if i := strings.LastIndexByte(name, ':'); i >= 0 {
-		name = name[i+1:]
-	}
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		name = name[i+1:]
-	}
-	return strings.ToLower(strings.TrimSpace(name))
-}
+	"github.com/yohanyflores/yoby/internal/misetools"
+)
 
 // ParseToolVersions lee las versiones fijadas, por nombre de herramienta.
 // Pueden existir varias entradas para una misma herramienta.
@@ -34,7 +23,7 @@ func ParseToolVersions(data []byte) (map[string][]string, error) {
 	}
 	versions := make(map[string][]string, len(lock.Tools))
 	for key, entries := range lock.Tools {
-		name := ToolName(key)
+		name := misetools.Name(key)
 		for _, entry := range entries {
 			if entry.Version == "" {
 				return nil, fmt.Errorf("falta la versión de %q en el lockfile de la experiencia", key)
@@ -117,7 +106,7 @@ func Compare(before, after Metadata) Diff {
 func toolNames(keys []string) map[string]bool {
 	names := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		if name := ToolName(key); name != "" {
+		if name := misetools.Name(key); name != "" {
 			names[name] = true
 		}
 	}

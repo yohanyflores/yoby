@@ -29,6 +29,7 @@ type lockFixture struct {
 	lockOutput string
 	lockErr    error
 	lockSteps  []plan.MiseLockStep
+	configs    []string
 	pulls      []string
 	docker     int
 }
@@ -36,6 +37,7 @@ type lockFixture struct {
 func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
 	t.Helper()
 	xdg := setupIsolatedEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
 	catDir := filepath.Join(xdg, "yoby", "catalog")
 	base := map[string]string{
 		"yoby.toml":                 "format = 1\n",
@@ -73,6 +75,9 @@ func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
 				if pull, ok := s.(plan.ImagePullStep); ok {
 					fx.pulls = append(fx.pulls, pull.Image)
 					continue
+				}
+				if w, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(w.Path, "/.mise/config.toml") {
+					fx.configs = append(fx.configs, w.Content)
 				}
 				rest.Add(s)
 			}
@@ -476,5 +481,194 @@ func TestLockExperienceChannel(t *testing.T) {
 		if !strings.Contains(cmdErr.Message, "experience/build.sh") || len(fx.pulls) != 0 {
 			t.Errorf("mensaje %q, descargas %v", cmdErr.Message, fx.pulls)
 		}
+	})
+}
+
+const lockImportProject = "identities = [\"cliente\"]\nrepositories = [{ url = \"git@example.com:org/api.git\" }]\n"
+
+func lockImportRecord(body string) string {
+	return "format = 1\n\n[source]\nrepository = \"api\"\nurl_sha256 = \"" +
+		catalog.URLFingerprint("git@example.com:org/api.git") + "\"\nfile = \"mise.toml\"\n\n" + body
+}
+
+func (fx *lockFixture) write(t *testing.T, rel, content string) {
+	t.Helper()
+	full := filepath.Join(fx.catalogDir, filepath.FromSlash(rel))
+	if content == "" {
+		if err := os.Remove(full); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// "Fijar las herramientas de un proyecto" y "Cambio de importación durante
+// project lock" con una importación aprobada (ADR-0019).
+func TestProjectLockWithImport(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("herramientas solo importadas, sin TOML manual ni checkout", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\njq = \"1.7.1\"\n\n[tasks.test]\nfile = \"scripts/test.sh\"\nfile_sha256 = \"" + strings.Repeat("b", 64) + "\"\n"),
+		})
+		res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		if err != nil {
+			t.Fatalf("lockAt: %v", err)
+		}
+		if res.Status != catalog.LockCreated || len(fx.configs) != 1 {
+			t.Fatalf("resultado = %+v, configuraciones = %d", res, len(fx.configs))
+		}
+		cfg := fx.configs[0]
+		if !strings.Contains(cfg, "jq") || !strings.Contains(cfg, "/workspace/.mise/imported/task-") {
+			t.Errorf("mise lock debe recibir la capa efectiva, con la tarea de archivo:\n%s", cfg)
+		}
+		if _, err := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); err != nil {
+			t.Errorf("el lockfile debía crearse: %v", err)
+		}
+	})
+
+	t.Run("la herramienta manual desplaza a la importada", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise.toml":         "[tools]\nJQ = \"1.6\"\n",
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\njq = \"1.7.1\"\n"),
+		})
+		if _, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := fx.configs[0]; !strings.Contains(cfg, "1.6") || strings.Contains(cfg, "1.7.1") {
+			t.Errorf("solo debe pedirse la versión manual:\n%s", cfg)
+		}
+	})
+
+	t.Run("la importación cambia antes de publicar el lockfile", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\njq = \"1.7.1\"\n"),
+		})
+		before := fx.head(t)
+		fx.deps.afterResolve = func() {
+			fx.write(t, "projects/api/mise-imports.toml", lockImportRecord("[tools]\njq = \"1.8\"\n"))
+		}
+		_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		cmdErr := requireCode(t, err, "mise.lock_stale", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby project lock api") {
+			t.Errorf("mensaje = %q", cmdErr.Message)
+		}
+		if _, err := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); !os.IsNotExist(err) {
+			t.Error("no debe escribirse el lockfile")
+		}
+		if fx.head(t) != before {
+			t.Error("no debe haber commit")
+		}
+		fx.assertTmpClean(t)
+
+		// Reintentar con la importación nueva fija la versión nueva.
+		fx.deps.afterResolve = nil
+		if _, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil {
+			t.Fatalf("reintento: %v", err)
+		}
+	})
+
+	t.Run("una reimportación que solo cambia tareas no invalida el lockfile", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\njq = \"1.7.1\"\n"),
+		})
+		fx.deps.afterResolve = func() {
+			fx.write(t, "projects/api/mise-imports.toml", lockImportRecord("[tools]\njq = \"1.7.1\"\n\n[tasks.t]\nrun = [\"x\"]\n"))
+		}
+		if res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil || res.Status != catalog.LockCreated {
+			t.Fatalf("%+v, %v", res, err)
+		}
+	})
+
+	t.Run("retirar el lockfile huérfano de un proyecto que solo tenía herramientas importadas", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml": lockImportProject,
+			"projects/api/mise.lock":    resolvedLockJQ,
+		})
+		before := fx.head(t)
+		res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockRemoved {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		if fx.docker != 0 || len(fx.lockSteps) != 0 {
+			t.Error("retirar el lockfile no ejecuta Docker")
+		}
+		if fx.head(t) == before {
+			t.Fatal("se esperaba un commit")
+		}
+		if files := runGit(t, fx.catalogDir, "show", "--name-only", "--format=", "HEAD"); files != "projects/api/mise.lock" {
+			t.Errorf("el commit debe incluir solo el lockfile: %q", files)
+		}
+	})
+
+	t.Run("una importación nueva durante el retiro del lockfile", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml": lockImportProject,
+			"projects/api/mise.lock":    resolvedLockJQ,
+		})
+		fx.deps.afterResolve = func() {
+			fx.write(t, "projects/api/mise-imports.toml", lockImportRecord("[tools]\njq = \"1.7.1\"\n"))
+		}
+		_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		requireCode(t, err, "mise.lock_stale", CategoryGeneral)
+		if _, err := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); err != nil {
+			t.Error("el lockfile debe conservarse")
+		}
+	})
+
+	t.Run("se retira la última herramienta importada y queda el TOML manual con tareas", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise.toml":         "[tasks.saludo]\nrun = \"echo hola\"\n",
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\njq = \"1.7.1\"\n"),
+		})
+		if _, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil {
+			t.Fatal(err)
+		}
+		fx.write(t, "projects/api/mise-imports.toml", "")
+		runGit(t, fx.catalogDir, "commit", "-qam", "retirar la importación")
+		res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		if err != nil || res.Status != catalog.LockRemoved {
+			t.Fatalf("%+v, %v", res, err)
+		}
+	})
+
+	t.Run("cambia una variable que usa una solicitud con plantilla", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml": lockImportProject,
+			"projects/api/mise.toml":    "[vars]\nrequested = \"1.7.1\"\n[tools]\njq = \"{{vars.requested}}\"\n",
+		})
+		fx.deps.afterResolve = func() {
+			fx.write(t, "projects/api/mise.toml", "[vars]\nrequested = \"1.6\"\n[tools]\njq = \"{{vars.requested}}\"\n")
+		}
+		_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		requireCode(t, err, "mise.lock_stale", CategoryGeneral)
+		if _, err := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")); !os.IsNotExist(err) {
+			t.Error("no debe escribirse el lockfile")
+		}
+	})
+
+	t.Run("una opción NaN idéntica antes y después no es un cambio", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{
+			"projects/api/project.toml":      lockImportProject,
+			"projects/api/mise.toml":         "[tools]\njq = { version = \"1.7.1\", option = nan }\n",
+			"projects/api/mise-imports.toml": lockImportRecord("[tools]\nnode = \"22\"\n"),
+		})
+		if res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil || res.Status != catalog.LockCreated {
+			t.Fatalf("%+v, %v", res, err)
+		}
+	})
+
+	t.Run("sin TOML manual, importación ni lockfile", func(t *testing.T) {
+		fx := newLockFixture(t, map[string]string{"projects/api/project.toml": lockImportProject})
+		_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		requireCode(t, err, "mise.no_config", CategoryGeneral)
 	})
 }

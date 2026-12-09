@@ -185,6 +185,12 @@ type runState struct {
 	hasTTY        bool
 	startedAgents map[string]int
 	undo          []undoAction
+	// release libera, al terminar Apply, lo que las acciones de deshacer
+	// mantienen abierto (los descriptores de los pasos anclados).
+	release []func()
+	// anchored es el estado compartido de los pasos anclados: un descriptor
+	// por carpeta y la identidad que cada archivo debe tener al deshacer.
+	anchored anchoredState
 }
 
 // Executor aplica los pasos de un plan directamente en la máquina local.
@@ -218,6 +224,11 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 		hasTTY:        hasTTYFn(),
 		startedAgents: map[string]int{},
 	}
+	defer func() {
+		for _, fn := range state.release {
+			fn()
+		}
+	}()
 
 	for i, step := range p.Steps {
 		err := ctx.Err()
@@ -579,6 +590,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		}
 		return nil
 
+	case plan.AnchoredMkdirStep, plan.AnchoredWriteStep, plan.AnchoredRemoveStep:
+		return e.applyAnchored(step, state, recordUndo)
+
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
 	}
@@ -728,6 +742,12 @@ func stepPath(step plan.Step) string {
 		return s.SocketPath
 	case plan.GitCloneStep:
 		return s.Dir
+	case plan.AnchoredMkdirStep:
+		return s.Root + "/" + s.Rel
+	case plan.AnchoredWriteStep:
+		return s.Root + "/" + s.Rel
+	case plan.AnchoredRemoveStep:
+		return s.Root + "/" + s.Rel
 	default:
 		return ""
 	}

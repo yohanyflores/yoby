@@ -2,7 +2,7 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, `yoby open` y `yoby attach` en local con el motor de compose, capas de mise con sus lockfiles, imagen completa de la experiencia publicada en GHCR con canales y agentes de código (`yoby agent`), implementados (ADR-0001 a ADR-0011 y ADR-0013 a ADR-0016); targets remotos, interacción y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, `yoby open` y `yoby attach` en local con el motor de compose, capas de mise con sus lockfiles e importación de herramientas y tareas desde el repositorio principal, imagen completa de la experiencia publicada en GHCR con canales y agentes de código (`yoby agent`), implementados (ADR-0001 a ADR-0011, ADR-0013 a ADR-0016, ADR-0018 y ADR-0019); targets remotos, interacción y TUI pendientes.
 
 ## 1. Visión del Sistema
 
@@ -63,16 +63,17 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
 | `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes; resuelve, descarga y comprueba la imagen de experiencia | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
-| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil, sus dotfiles y los agentes propios), refs de `local.toml` y planes del catálogo, incluidos los del lockfile | `internal/config`, `internal/plan` |
-| `internal/experience` | Slice | Núcleo puro de canales, identidades de imagen, registro y transiciones de cada workspace, diferencias, retención y contrato de la imagen | — |
+| `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil, sus dotfiles, la importación de mise y los agentes propios), refs de `local.toml`, capa efectiva del proyecto, revisión pura de una importación y planes del catálogo, incluidos los del lockfile y del registro | `internal/config`, `internal/misetools`, `internal/plan` |
+| `internal/experience` | Slice | Núcleo puro de canales, identidades de imagen, registro y transiciones de cada workspace, diferencias, retención y contrato de la imagen | `internal/misetools` |
 | `internal/agent` | Slice | Borde de solo lectura (versiones instaladas) y núcleo puro de los agentes: definiciones incorporadas y del catálogo, planes de instalación, activación y Node, y el envoltorio | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/target` | Slice | Núcleo puro: resuelve targets y sus rutas | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/identity` | Slice | Núcleo puro: validaciones del perfil, plan del `ssh-agent` y config SSH generado (`ssh -F`) | `internal/catalog`, `internal/config`, `internal/plan` |
 | `internal/terminal` | Slice | Núcleo puro: elección de terminal (`kitty`/`ghostty`), identidad de ventana y plan de lanzamiento | `internal/catalog`, `internal/config`, `internal/plan` |
-| `internal/workspace` | Slice | Borde (`os.Stat`, lectura de árboles) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, capas de mise, montajes de los agentes, sincronización del perfil y plan) y `attach` (elección del contenedor listo) | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/target` |
+| `internal/workspace` | Slice | Borde (`os.Stat`, lectura de árboles y del checkout sin enlaces simbólicos) y núcleo puro de `workspace create`, `open` (`compose.json`, etiquetas, capas de mise con las tareas importadas y sus copias verificadas, avisos de la importación, montajes de los agentes, sincronización del perfil y plan en dos fases) y `attach` (elección del contenedor listo) | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/misetools`, `internal/plan`, `internal/target` |
+| `internal/misetools` | Base compartida | Gramática de mise: nombre normalizado de una herramienta y subconjunto importable de claves y solicitudes | — |
 | `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, `experience`, identidades) y edición atómica de `local.toml` | — |
-| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, attach, terminal, `exec` en el contenedor, `mise lock` efímero, `docker pull`, instalación y versión de agentes en contenedores efímeros, enlaces atómicos y escritura de bytes) y `AlwaysSteps` | — |
-| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
+| `internal/plan` | Base compartida | Pasos de plan (incluidos puntos de control, `compose up`, attach, terminal, `exec` en el contenedor, `mise lock` efímero, `docker pull`, instalación y versión de agentes en contenedores efímeros, enlaces atómicos, escritura de bytes y escritura, carpeta y borrado anclados a una raíz) y `AlwaysSteps` | — |
+| `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, pasos anclados (`openat` sin seguir enlaces), detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/sshagent`, `internal/sys/terminal` |
 | `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`, `pull`, búsqueda por etiqueta, `exec` interactivo con manejo de señales, `exec` no interactivo y `run --rm` con la salida capturada); clasifica sus errores | — |
 | `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `ls-files`, `commit --only`) por `os/exec` | — |
@@ -86,10 +87,10 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 - **Aislamiento SSH por perfil:** toda conexión en nombre de un perfil usa un config temporal con `ssh -F` (`IdentityFile none`, `IdentityAgent` del perfil y `UserKnownHostsFile` absoluto), ignorando `~/.ssh/config` y las llaves por defecto ([ADR-0011](adr/0011-configuracion-ssh-generada-por-perfil.md)).
 - **Fuente de verdad:** el catálogo guarda lo deseado. El estado de Docker se consulta en el target. yoby mantiene la elección de experiencia del workspace en su registro del target.
 - **Código:** la TUI no tiene lógica propia; solo `internal/sys` usa `os/exec`; solo `internal/commands` aplica planes; se usan los binarios del sistema, no sus SDKs ([ADR-0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
-- **Ejecución:** compose corre donde está Docker, con un proyecto por workspace, y yoby nunca lee la configuración de compose, de devcontainer ni de mise de los repositorios. Los procesos del usuario solo corren en un contenedor listo, con `docker exec --user yoby`, y nunca se construye una imagen por workspace ([ADR-0013](adr/0013-motor-con-docker-compose.md)).
+- **Ejecución:** compose corre donde está Docker, con un proyecto por workspace, y yoby nunca lee la configuración de compose ni de devcontainer de los repositorios. Del `mise.toml` del repositorio principal solo lee, sin seguir enlaces simbólicos, lo que revisa una importación explícita y lo que `open` compara con lo aprobado. Los procesos del usuario solo corren en un contenedor listo, con `docker exec --user yoby`, y nunca se construye una imagen por workspace ([ADR-0013](adr/0013-motor-con-docker-compose.md)).
 - **Agentes de código:** se instalan solo con su instalador oficial, en un contenedor efímero con el UID del usuario y escritura únicamente en la carpeta de la versión nueva; en el workspace, `user/agents/` va en solo lectura y su versión solo cambia con `yoby agent upgrade`, que conserva la anterior inmediata ([ADR-0015](adr/0015-agentes-de-codigo-en-el-target.md)).
 - **Imagen de experiencia:** el canal resuelve la imagen actual de yoby. Cada workspace conserva su imagen actual y anterior en `.yoby/experience.json` y `open` usa su imagen registrada. La experiencia local se registra por ID. Las imágenes publicadas incluyen el digest de GHCR con el que yoby las puede recuperar antes de Compose. [ADR-0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) · [ADR-0018](adr/0018-experiencia-de-cada-workspace.md).
-- **Capas de mise:** dentro del contenedor, mise ignora la configuración y las tareas de los repositorios y de las lanes, y nunca instala por su cuenta; las capas del perfil, del proyecto y del workspace se montan en solo lectura. Las versiones solo cambian con `yoby project lock` o `yoby profile lock` ([ADR-0014](adr/0014-aplicacion-de-las-capas-de-mise.md)).
+- **Capas de mise:** dentro del contenedor, mise ignora la configuración y las tareas de los repositorios y de las lanes, y nunca instala por su cuenta; las capas del perfil, del proyecto y del workspace se montan en solo lectura. La capa del proyecto es un solo TOML efectivo: el manual, que tiene prioridad, más lo aprobado en `mise-imports.toml`; `open` y `project lock` usan la misma. Una tarea importada de archivo (`file`) ejecuta una copia verificada por su huella, y toda tarea importada comprueba su directorio al invocarse. `open` publica `mise/` con pasos anclados a la raíz del target y lee el checkout de la misma forma: ningún componente sigue un enlace simbólico. La preparación, el clonado y `.yoby/` todavía escriben por ruta: `open` rechaza antes de empezar una carpeta del workspace que sea un enlace (anclarlas es H3e). Las versiones solo cambian con `yoby project lock` o `yoby profile lock`, y lo aprobado solo con `yoby project import-mise --yes` ([ADR-0014](adr/0014-aplicacion-de-las-capas-de-mise.md) · [ADR-0019](adr/0019-importacion-mise-al-catalogo.md)).
 - **Contenedor desechable:** lo durable vive en carpetas del target ([ADR-0004](adr/0004-persistencia-y-montaje.md)).
 - **Secretos:** nunca en el catálogo ni en la imagen; cada workspace accede solo a las identidades que su proyecto permite; nunca se montan el home del host, `~/.ssh` ni el socket de Docker.
 - **Un solo dueño por cosa** y **nada se actualiza solo** ([ADR-0001](adr/0001-proposito-y-alcance.md)).
@@ -117,7 +118,8 @@ sequenceDiagram
     opt primera vez o faltan repos
         T->>T: git clone en repositories/ con el agente del perfil
     end
-    L->>T: genera mise/ (capas del proyecto y del workspace) y .yoby/ (compose.json, compose.env)
+    L->>T: observa el checkout principal (importación de mise: avisos, scripts y directorios)
+    L->>T: genera mise/ (capa efectiva, copias verificadas en imported/ y capa del workspace) y .yoby/ (compose.json, compose.env)
     T->>D: docker compose up --wait (proyecto yoby-UID-ws)
     D->>W: crea o arranca el contenedor con los bind mounts
     W->>W: el entrypoint ajusta el UID y marca el contenedor listo
@@ -134,7 +136,11 @@ La revisión compara el origen con la experiencia actual de yoby o con la anteri
 
 ### Fijar herramientas (`yoby project lock` / `yoby profile lock`)
 
-Con el catálogo válido, la configuración y la identidad de git comprobadas, yoby copia la configuración a una carpeta temporal y ejecuta `mise lock` en un contenedor efímero de la imagen de experiencia (`docker run --rm`, con el UID del usuario). Después lee el `mise.lock` resultante y, si cambió, lo escribe en el catálogo con un commit local que solo lo incluye a él. Sin herramientas declaradas no se ejecuta Docker, y un lockfile que sobra se borra.
+Con el catálogo válido, la configuración y la identidad de git comprobadas, yoby copia la configuración (en un proyecto, la capa efectiva, sin necesitar el checkout) a una carpeta temporal y ejecuta `mise lock` en un contenedor efímero de la imagen de experiencia (`docker run --rm`, con el UID del usuario). En `project lock`, después toma el candado del proyecto y relee la capa efectiva (`mise.lock_stale` si cambiaron sus herramientas). Luego yoby lee el `mise.lock` resultante y, si cambió, lo escribe en el catálogo con un commit local que solo lo incluye a él. Sin herramientas declaradas no se ejecuta Docker, y un lockfile que sobra se borra.
+
+### Importar mise (`yoby project import-mise`)
+
+La revisión lee el `mise.toml` del repositorio principal en el checkout de un workspace local del proyecto y lo compara con lo aprobado y con el TOML manual: altas, cambios, bajas, conflictos y entradas fuera del subconjunto importable. No escribe nada. Con `--yes`, bajo el candado del proyecto, relee el origen y el catálogo y registra `projects/<id>/mise-imports.toml` (o su retiro con `--clear`) en un commit local que solo lo incluye a él. [ADR-0019](adr/0019-importacion-mise-al-catalogo.md).
 
 ### Instalar o actualizar agentes (`yoby agent install` / `yoby agent upgrade`)
 
@@ -163,3 +169,4 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0015](adr/0015-agentes-de-codigo-en-el-target.md) | Agentes de código con su instalador oficial en `user/agents/`, montados en solo lectura, sin autoactualización y con sesión por perfil |
 | [0016](adr/0016-publicacion-y-dotfiles-de-la-experiencia.md) | Publicación de la experiencia en GHCR con canales, herramientas con lockfile y dotfiles sin choques |
 | [0018](adr/0018-experiencia-de-cada-workspace.md) | Experiencia por workspace, actualización con revisión previa y vuelta a la imagen anterior |
+| [0019](adr/0019-importacion-mise-al-catalogo.md) | Importación de herramientas y tareas de mise al catálogo como un registro aparte y un TOML efectivo |

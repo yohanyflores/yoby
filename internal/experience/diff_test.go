@@ -5,30 +5,6 @@ import (
 	"testing"
 )
 
-func TestToolName(t *testing.T) {
-	cases := map[string]string{
-		"jq":                                "jq",
-		"JQ":                                "jq",
-		"aqua:zellij-org/zellij":            "zellij",
-		"ubi:zellij-org/zellij[exe=zellij]": "zellij",
-		"ubi:BurntSushi/ripgrep[exe=rg,matching=musl]": "ripgrep",
-		"npm:@scope/Herramienta":                       "herramienta",
-		"npm:prettier":                                 "prettier",
-		"cargo:ripgrep":                                "ripgrep",
-		"go:github.com/org/repo/cmd/tool":              "tool",
-		"asdf:zellij":                                  "zellij",
-		"asdf:mise-plugins/mise-zellij":                "mise-zellij",
-		"vfox:version-fox/vfox-nodejs":                 "vfox-nodejs",
-		"core:node":                                    "node",
-		" git ":                                        "git",
-	}
-	for key, want := range cases {
-		if got := ToolName(key); got != want {
-			t.Errorf("ToolName(%q) = %q, se esperaba %q", key, got, want)
-		}
-	}
-}
-
 func TestCompareExperiences(t *testing.T) {
 	oldVersions, err := ParseToolVersions([]byte(`
 [[tools."aqua:neovim/neovim"]]

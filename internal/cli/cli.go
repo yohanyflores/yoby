@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/yohanyflores/yoby/internal/commands"
 )
@@ -90,6 +91,7 @@ func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	a.ranCommand = false
 	a.jsonOutput = false
 	a.confirmExperience = false
+	resetFlags(a.root)
 	a.root.SetArgs(args)
 
 	err := a.root.ExecuteContext(ctx)
@@ -101,6 +103,26 @@ func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	cmdErr := a.normalizeError(err)
 	a.writeError(cmdErr, useJSON)
 	return exitCodeFor(cmdErr)
+}
+
+// resetFlags devuelve todos los flags del árbol de comandos a su valor por
+// defecto: cobra solo asigna los que aparecen en los argumentos, así que sin
+// esto una ejecución heredaría, por ejemplo, el --yes de la anterior en la
+// misma App.
+func resetFlags(cmd *cobra.Command) {
+	reset := func(f *pflag.Flag) {
+		if sv, ok := f.Value.(pflag.SliceValue); ok {
+			_ = sv.Replace([]string{})
+		} else {
+			_ = f.Value.Set(f.DefValue)
+		}
+		f.Changed = false
+	}
+	cmd.Flags().VisitAll(reset)
+	cmd.PersistentFlags().VisitAll(reset)
+	for _, sub := range cmd.Commands() {
+		resetFlags(sub)
+	}
 }
 
 // progress es donde los comandos escriben sus avisos de progreso: la salida de

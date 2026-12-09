@@ -15,6 +15,7 @@ flowchart LR
     H3a --> H3b["H3b · Imagen completa y GHCR"]
     H3b --> H3c["H3c · experience upgrade"]
     H3a --> H3d["H3d · Importación desde los repositorios"]
+    H3d --> H3e["H3e · Escrituras ancladas del workspace"]
     H2c --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
     H2c --> H5
@@ -40,7 +41,8 @@ flowchart LR
 | **H3a · Capas de mise** | mise en la imagen, capas del perfil, del proyecto y del workspace aplicadas en cada `open`, validación del perfil y lockfiles (`project lock`, `profile lock`) | 0005, 0014 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-03-capas-mise/)) |
 | **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005, 0015, 0016 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-04-experiencia-completa/)) |
 | **H3c · `experience upgrade`** | Actualizar la experiencia con un diff de lo que cambia | 0005, [0018](adr/0018-experiencia-de-cada-workspace.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-05-experience-upgrade/)) |
-| **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014 | Pendiente |
+| **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014, [0019](adr/0019-importacion-mise-al-catalogo.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-09-mise-repo-import/)) |
+| **H3e · Escrituras ancladas del workspace** | La preparación de `open`, el clonado, `.yoby/` (`experience.json`, `compose.json`, `compose.env`) y `experience upgrade`/`rollback` escriben con pasos anclados a la raíz del target, sin seguir enlaces, como ya lo hace la capa `mise/` desde H3d. Decidir cómo entregar la configuración a Compose, que la lee por ruta | Por escribir | Pendiente |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
@@ -52,7 +54,7 @@ flowchart LR
 
 ### Notas para hitos concretos
 
-- **H3d:** antes de proponerlo, un spike de `task_config.includes`, para ver si las tareas como scripts se pueden referenciar sin cargar el entorno del repositorio.
+- **H3d:** el spike de `task_config.includes` se hizo en la planificación: se descartaron los includes y `conf.d`, y las tareas de archivo ejecutan una copia verificada del script ([ADR-0019](adr/0019-importacion-mise-al-catalogo.md)).
 - **H4:** revisar la compatibilidad con Docker rootless y Podman, o cómo detectarlos, que H2c no cubrió.
 - **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
@@ -63,6 +65,13 @@ flowchart LR
   - CLI de Rundeck (`rd`), pedido por el usuario: no está en el registro de mise y necesita Java 17 o superior (sus clases son de la versión 61), que la imagen no trae. Hay que elegir cómo fijar un JRE y el `.jar` con checksum.
   - Harlequin avisa `System Locale Not Set` porque la imagen usa `LANG=C.UTF-8`; se puede apagar con un default de la experiencia (opción `locale` de su configuración).
   - Un bot (Renovate o Dependabot) que avise cuando sale una base nueva; la base ya va fijada por digest desde H3b.
+
+- **Audio para los agentes (idea, sin evaluar):** algunos agentes de código (Claude Code, Agy, Codex y quizás otros) aceptan entrada de voz, pero dentro del contenedor no hay dispositivo de audio, y en un target remoto el micrófono está en otra máquina, del otro lado de SSH. Falta investigar:
+  - qué agentes la soportan y cómo capturan el audio;
+  - si basta con exponer al contenedor el audio del host (por ejemplo, el socket de PipeWire o PulseAudio) en local, y reenviarlo por SSH en remoto, como el agente SSH del [ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md);
+  - qué riesgos tiene dar acceso al micrófono a un workspace.
+
+  Encaja con H6 (interacción).
 
 - **Detener y borrar workspaces** (`workspace stop` / `workspace delete`, con `docker compose stop` / `down` desde H2c), respetando la regla del ADR-0004: por defecto solo los contenedores; borrar `repositories/`, `state/` o `services/` con acción explícita por separado.
 

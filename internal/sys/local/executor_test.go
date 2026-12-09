@@ -4,12 +4,14 @@ import (
 	"archive/tar"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1133,5 +1135,346 @@ func TestExecutorSymlinkReplace(t *testing.T) {
 	}
 	if err := apply(plan.SymlinkStep{Target: "releases/1", Link: link, Replace: true}); err == nil {
 		t.Error("un archivo regular en el lugar del enlace no se reemplaza")
+	}
+}
+
+// Pasos anclados (ADR-0019): todo el recorrido sale de un descriptor de la
+// raíz y ningún componente sigue un enlace.
+func TestAnchoredSteps(t *testing.T) {
+	ctx := context.Background()
+	failing := plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")}
+	read := func(t *testing.T, p string) string {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	t.Run("crea carpetas y escribe con el permiso pedido", func(t *testing.T) {
+		root := t.TempDir()
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "ws/mise/imported", Perm: 0o755},
+			plan.AnchoredWriteStep{Root: root, Rel: "ws/mise/imported/guard", Data: []byte("g"), Perm: 0o755},
+			plan.AnchoredWriteStep{Root: root, Rel: "ws/mise/config.toml", Data: []byte("c"), Perm: 0o644},
+		)
+		if err := NewExecutor().Apply(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(root, "ws/mise/imported/guard"))
+		if err != nil || info.Mode().Perm() != 0o755 || read(t, filepath.Join(root, "ws/mise/config.toml")) != "c" {
+			t.Errorf("resultado: %v %v", info, err)
+		}
+	})
+
+	t.Run("un componente enlazado se rechaza sin tocar su destino", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "config.toml"), []byte("ajeno"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "ws"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "ws", "mise")); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []plan.Step{
+			plan.AnchoredMkdirStep{Root: root, Rel: "ws/mise/imported"},
+			plan.AnchoredWriteStep{Root: root, Rel: "ws/mise/config.toml", Data: []byte("x")},
+			plan.AnchoredRemoveStep{Root: root, Rel: "ws/mise/config.toml"},
+		} {
+			var p plan.Plan
+			p.Add(step)
+			if err := NewExecutor().Apply(ctx, p); err == nil {
+				t.Errorf("%s debía fallar", step.Describe())
+			}
+		}
+		if read(t, filepath.Join(outside, "config.toml")) != "ajeno" {
+			t.Error("el destino del enlace cambió")
+		}
+		if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+			t.Errorf("se escribió fuera de la raíz: %v", entries)
+		}
+	})
+
+	t.Run("no reemplaza ni borra un enlace en el destino", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "victima")
+		if err := os.WriteFile(outside, []byte("ajeno"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "enlace")); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []plan.Step{
+			plan.AnchoredWriteStep{Root: root, Rel: "enlace", Data: []byte("x")},
+			plan.AnchoredRemoveStep{Root: root, Rel: "enlace"},
+		} {
+			var p plan.Plan
+			p.Add(step)
+			if err := NewExecutor().Apply(ctx, p); err == nil {
+				t.Errorf("%s debía fallar", step.Describe())
+			}
+		}
+		if target, err := os.Readlink(filepath.Join(root, "enlace")); err != nil || target != outside || read(t, outside) != "ajeno" {
+			t.Error("el enlace o su destino cambiaron")
+		}
+	})
+
+	t.Run("al revertir, repone lo escrito y lo borrado", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "d"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "d", "viejo"), []byte("v"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "d", "copia"), []byte("aprobado"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredWriteStep{Root: root, Rel: "d/viejo", Data: []byte("nuevo"), Perm: 0o644},
+			plan.AnchoredWriteStep{Root: root, Rel: "d/nuevo", Data: []byte("n"), Perm: 0o644},
+			plan.AnchoredRemoveStep{Root: root, Rel: "d/copia"},
+			plan.AnchoredRemoveStep{Root: root, Rel: "d/no-existe"},
+			failing,
+		)
+		if err := NewExecutor().Apply(ctx, p); err == nil {
+			t.Fatal("el plan debía fallar")
+		}
+		if info, _ := os.Stat(filepath.Join(root, "d", "viejo")); read(t, filepath.Join(root, "d", "viejo")) != "v" || info.Mode().Perm() != 0o750 {
+			t.Error("el archivo reemplazado debía volver con su permiso")
+		}
+		if _, err := os.Stat(filepath.Join(root, "d", "nuevo")); !os.IsNotExist(err) {
+			t.Error("el archivo nuevo debía borrarse")
+		}
+		if info, _ := os.Stat(filepath.Join(root, "d", "copia")); read(t, filepath.Join(root, "d", "copia")) != "aprobado" || info.Mode().Perm() != 0o755 {
+			t.Error("el archivo borrado debía reponerse")
+		}
+		entries, _ := os.ReadDir(filepath.Join(root, "d"))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".yoby-atomic-") {
+				t.Errorf("quedó un temporal: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("rutas que escapan o sin normalizar", func(t *testing.T) {
+		root := t.TempDir()
+		for _, rel := range []string{"../x", "/abs", "a/../b", "", "a//b"} {
+			var p plan.Plan
+			p.Add(plan.AnchoredWriteStep{Root: root, Rel: rel, Data: []byte("x")})
+			if err := NewExecutor().Apply(ctx, p); err == nil {
+				t.Errorf("%q debía fallar", rel)
+			}
+		}
+	})
+}
+
+// Si otro proceso sustituye la carpeta entre el paso y el deshacer, la
+// reversión ocurre en la carpeta original y nunca toca la sustituta (tercera
+// revisión, hallazgo 2).
+func TestAnchoredRollbackKeepsParentIdentity(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("anterior"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "copia"), []byte("aprobado"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	anchoredStepHook = func(step plan.Step) {
+		if _, ok := step.(plan.AnchoredRemoveStep); !ok || swapped {
+			return
+		}
+		swapped = true
+		if err := os.Rename(dir, dir+"-original"); err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(name, content string) {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile("config.toml", "sustituto")
+		writeFile("copia", "sustituta")
+	}
+	t.Cleanup(func() { anchoredStepHook = nil })
+
+	var p plan.Plan
+	p.Add(
+		plan.AnchoredWriteStep{Root: root, Rel: "d/config.toml", Data: []byte("nuevo"), Perm: 0o644},
+		plan.AnchoredRemoveStep{Root: root, Rel: "d/copia"},
+		plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")},
+	)
+	if err := NewExecutor().Apply(context.Background(), p); err == nil {
+		t.Fatal("el plan debía fallar")
+	}
+	if !swapped {
+		t.Fatal("la sustitución no ocurrió")
+	}
+	for name, want := range map[string]string{"config.toml": "sustituto", "copia": "sustituta"} {
+		if data, _ := os.ReadFile(filepath.Join(dir, name)); string(data) != want {
+			t.Errorf("la carpeta sustituta cambió: %s = %q", name, data)
+		}
+	}
+	for name, want := range map[string]string{"config.toml": "anterior", "copia": "aprobado"} {
+		if data, _ := os.ReadFile(filepath.Join(dir+"-original", name)); string(data) != want {
+			t.Errorf("la carpeta original debía revertirse: %s = %q", name, data)
+		}
+	}
+}
+
+// Si el archivo escrito cambió antes de deshacer, la reversión no lo pisa.
+func TestAnchoredRollbackSkipsChangedEntry(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	anchoredStepHook = func(step plan.Step) {
+		if err := os.WriteFile(filepath.Join(root, "d", "f.tmp"), []byte("ajeno"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(root, "d", "f.tmp"), filepath.Join(root, "d", "f")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { anchoredStepHook = nil })
+	var p plan.Plan
+	p.Add(
+		plan.AnchoredWriteStep{Root: root, Rel: "d/f", Data: []byte("nuevo")},
+		plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")},
+	)
+	err := NewExecutor().Apply(context.Background(), p)
+	var rb *RollbackError
+	if !errors.As(err, &rb) || !strings.Contains(rb.Error(), "cambió después de escribirlo") {
+		t.Fatalf("err = %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(root, "d", "f")); string(data) != "ajeno" {
+		t.Errorf("la reversión no debe pisar lo ajeno: %q", data)
+	}
+}
+
+// Varios pasos sobre el mismo archivo se revierten en cadena hasta el estado
+// original (cuarta revisión, hallazgo 1).
+func TestAnchoredRollbackSameFileTwice(t *testing.T) {
+	failing := plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")}
+	cases := map[string][]plan.Step{
+		"escribir, escribir": {
+			plan.AnchoredWriteStep{Root: "", Rel: "d/f", Data: []byte("uno"), Perm: 0o644},
+			plan.AnchoredWriteStep{Root: "", Rel: "d/f", Data: []byte("dos"), Perm: 0o600},
+		},
+		"escribir, borrar": {
+			plan.AnchoredWriteStep{Root: "", Rel: "d/f", Data: []byte("uno"), Perm: 0o644},
+			plan.AnchoredRemoveStep{Root: "", Rel: "d/f"},
+		},
+		"borrar, escribir": {
+			plan.AnchoredRemoveStep{Root: "", Rel: "d/f"},
+			plan.AnchoredWriteStep{Root: "", Rel: "d/f", Data: []byte("uno"), Perm: 0o644},
+		},
+	}
+	for name, steps := range cases {
+		for _, existed := range []bool{true, false} {
+			if !existed && name == "borrar, escribir" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s (existía: %v)", name, existed), func(t *testing.T) {
+				root := t.TempDir()
+				f := filepath.Join(root, "d", "f")
+				if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if existed {
+					if err := os.WriteFile(f, []byte("original"), 0o640); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var p plan.Plan
+				for _, s := range steps {
+					switch st := s.(type) {
+					case plan.AnchoredWriteStep:
+						st.Root = root
+						p.Add(st)
+					case plan.AnchoredRemoveStep:
+						st.Root = root
+						p.Add(st)
+					}
+				}
+				p.Add(failing)
+				err := NewExecutor().Apply(context.Background(), p)
+				var rb *RollbackError
+				if err == nil || errors.As(err, &rb) {
+					t.Fatalf("el plan debía fallar y revertirse sin errores: %v", err)
+				}
+				data, statErr := os.ReadFile(f)
+				if existed {
+					info, _ := os.Stat(f)
+					if statErr != nil || string(data) != "original" || info.Mode().Perm() != 0o640 {
+						t.Errorf("debía quedar el original: %q, %v", data, statErr)
+					}
+				} else if !os.IsNotExist(statErr) {
+					t.Errorf("no debía quedar el archivo: %q", data)
+				}
+			})
+		}
+	}
+}
+
+// Muchos pasos en la misma carpeta comparten un descriptor (cuarta revisión,
+// hallazgo 2).
+func TestAnchoredStepsShareDirDescriptor(t *testing.T) {
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatal(err)
+	}
+	limited := old
+	limited.Cur = 64
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limited); err != nil {
+		t.Skipf("no se pudo bajar el límite de descriptores: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old) })
+	root := t.TempDir()
+	var p plan.Plan
+	p.Add(plan.AnchoredMkdirStep{Root: root, Rel: "ws/mise/imported"})
+	for i := 0; i < 200; i++ {
+		p.Add(plan.AnchoredWriteStep{Root: root, Rel: fmt.Sprintf("ws/mise/imported/a-%03d", i), Data: []byte("x")})
+		p.Add(plan.AnchoredRemoveStep{Root: root, Rel: fmt.Sprintf("ws/mise/imported/a-%03d", i)})
+	}
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("200 escrituras en una carpeta con 64 descriptores: %v", err)
+	}
+}
+
+// statAnchored comprueba tipo e inodo también en el descriptor que lee.
+func TestStatAnchoredDetectsSwapBeforeRead(t *testing.T) {
+	root := t.TempDir()
+	f := filepath.Join(root, "f")
+	if err := os.WriteFile(f, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statAnchoredHook = func(name string) {
+		if err := os.WriteFile(f+".nuevo", []byte("otro"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(f+".nuevo", f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { statAnchoredHook = nil })
+	var p plan.Plan
+	p.Add(plan.AnchoredWriteStep{Root: root, Rel: "f", Data: []byte("x")})
+	if err := NewExecutor().Apply(context.Background(), p); err == nil || !strings.Contains(err.Error(), "cambió mientras se leía") {
+		t.Errorf("err = %v", err)
 	}
 }

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pelletier/go-toml/v2"
+
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
@@ -1956,3 +1958,553 @@ func TestOpenProfileDotfileMerge(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// --- Importación de mise en `open` (ADR-0019).
+
+const openImportURL = "git@github.com:org/api.git"
+
+const openImportScript = "#!/bin/sh\necho prueba \"$@\"\n"
+
+func openImportRecord(body string) string {
+	return "format = 1\n\n[source]\nrepository = \"api\"\nurl_sha256 = \"" +
+		catalog.URLFingerprint(openImportURL) + "\"\nfile = \"mise.toml\"\n\n" + body
+}
+
+// openImportBody aprueba node, la tarea test (script en web/) y la tarea ci,
+// que depende de test y de la tarea manual lint.
+var openImportBody = `[tools]
+node = "22"
+
+[tasks.test]
+file = "scripts/test.sh"
+file_sha256 = "` + catalog.SHA256Hex([]byte(openImportScript)) + `"
+dir = "web"
+
+[tasks.ci]
+run = ["npm ci", "npm test"]
+depends = ["test", "lint"]
+`
+
+const openImportSource = `[tools]
+node = "22"
+
+[tasks.test]
+file = "scripts/test.sh"
+dir = "web"
+
+[tasks.ci]
+run = ["npm ci", "npm test"]
+depends = ["test", "lint"]
+`
+
+func openImportCheckout() map[string]string {
+	return map[string]string{
+		"mise.toml":       openImportSource,
+		"scripts/test.sh": openImportScript,
+		"web/.keep":       "",
+	}
+}
+
+// importOpenFixture es api-fix con el repositorio clonado (con los archivos
+// del checkout dados), el TOML manual con la tarea lint y la importación
+// aprobada, con node en el lockfile.
+func importOpenFixture(t *testing.T, manual string, checkout map[string]string) openFixture {
+	t.Helper()
+	fx := readyFixture(t)
+	if manual == "" {
+		manual = "[tasks.lint]\nrun = \"make lint\"\n"
+	}
+	writeCatalog(t, fx, map[string]string{
+		"projects/api/mise.toml":         manual,
+		"projects/api/mise.lock":         "[[tools.node]]\nversion = \"22.1.0\"\n",
+		"projects/api/mise-imports.toml": openImportRecord(openImportBody),
+	})
+	repo := filepath.Join(fx.wsDir, "repositories", "api")
+	for rel, content := range checkout {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fx
+}
+
+// publishedMise devuelve, del plan que levanta compose, el config.toml del
+// proyecto y los archivos escritos en imported/.
+func publishedMise(t *testing.T, fx openFixture, plans []plan.Plan) (string, map[string]string, []string) {
+	t.Helper()
+	for _, p := range plans {
+		if !hasStep(p, plan.KindComposeUp) {
+			continue
+		}
+		config := ""
+		artifacts := map[string]string{}
+		var removed []string
+		imported := workspace.ImportedDir(fx.wsDir) + "/"
+		full := func(root, rel string) string { return filepath.Join(root, filepath.FromSlash(rel)) }
+		for _, s := range p.Steps {
+			switch st := s.(type) {
+			case plan.AnchoredWriteStep:
+				path := full(st.Root, st.Rel)
+				if path == filepath.Join(fx.wsDir, "mise", "config.toml") {
+					config = string(st.Data)
+				}
+				if strings.HasPrefix(path, imported) {
+					artifacts[strings.TrimPrefix(path, imported)] = string(st.Data)
+				}
+			case plan.AnchoredRemoveStep:
+				if path := full(st.Root, st.Rel); strings.HasPrefix(path, imported) {
+					removed = append(removed, strings.TrimPrefix(path, imported))
+				}
+			case plan.WriteBytesStep, plan.RemoveStep:
+				if strings.Contains(fmt.Sprint(st), "/mise/") {
+					t.Errorf("la capa se publica solo con pasos anclados: %#v", st)
+				}
+			}
+		}
+		return config, artifacts, removed
+	}
+	t.Fatal("no se aplicó el plan que levanta compose")
+	return "", nil, nil
+}
+
+func taskNames(t *testing.T, config string) []string {
+	t.Helper()
+	var doc struct {
+		Tasks map[string]any `toml:"tasks"`
+	}
+	if err := toml.Unmarshal([]byte(config), &doc); err != nil {
+		t.Fatalf("config.toml no es TOML: %v\n%s", err, config)
+	}
+	return slices.Sorted(maps.Keys(doc.Tasks))
+}
+
+func catalogSnapshot(t *testing.T, fx openFixture) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, name := range []string{"mise.toml", "mise.lock", "mise-imports.toml"} {
+		data, err := os.ReadFile(filepath.Join(fx.catalogDir, "projects", "api", name))
+		if err == nil {
+			out[name] = string(data)
+		}
+	}
+	return out
+}
+
+func runImportOpen(t *testing.T, fx openFixture, opts OpenOptions) (OpenResult, *openRecordingApplier, *openRecordingApplier, error) {
+	t.Helper()
+	targetApp := &openRecordingApplier{}
+	hostApp := &openRecordingApplier{}
+	deps := makeTestDeps(fx, targetApp, hostApp)
+	opts.Workspace = "api-fix"
+	before := catalogSnapshot(t, fx)
+	res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, opts, deps)
+	if after := catalogSnapshot(t, fx); !maps.Equal(before, after) {
+		t.Errorf("open no debe alterar lo aprobado:\nantes %v\ndespués %v", before, after)
+	}
+	return res, targetApp, hostApp, err
+}
+
+func warningsWith(warnings []string, frag string) int {
+	n := 0
+	for _, w := range warnings {
+		if strings.Contains(w, frag) {
+			n++
+		}
+	}
+	return n
+}
+
+// "Aviso de desincronización de mise", "Presentación de avisos de
+// importación", "Prioridad de la configuración manual de mise",
+// "Disponibilidad de las tareas de mise importadas" y "Rutas de una
+// importación de mise".
+func TestOpenWithMiseImport(t *testing.T) {
+	t.Run("checkout al día: capa efectiva con las copias verificadas y sin avisos", func(t *testing.T) {
+		fx := importOpenFixture(t, "", openImportCheckout())
+		if err := os.MkdirAll(workspace.ImportedDir(fx.wsDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"script-0123456789abcdef", "notas.txt"} {
+			if err := os.WriteFile(filepath.Join(workspace.ImportedDir(fx.wsDir), name), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if warningsWith(res.Warnings, "import") != 0 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		config, artifacts, removed := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"ci", "lint", "test"}) {
+			t.Errorf("tareas = %v\n%s", got, config)
+		}
+		if !strings.Contains(config, "node") || !strings.Contains(config, "/workspace/repositories/api/web") {
+			t.Errorf("config.toml = %s", config)
+		}
+		copyName := "script-" + catalog.SHA256Hex([]byte(openImportScript))[:16]
+		if artifacts[copyName] != openImportScript || len(artifacts) != 3 {
+			t.Errorf("artefactos = %v", slices.Sorted(maps.Keys(artifacts)))
+		}
+		if !slices.Equal(removed, []string{"script-0123456789abcdef"}) {
+			t.Errorf("solo se limpian los artefactos de yoby que sobran: %v", removed)
+		}
+	})
+
+	t.Run("el principal se clona en la misma apertura", func(t *testing.T) {
+		keyFile := filepath.Join(t.TempDir(), "fake_key")
+		if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+keyFile+"\"]\n", "", "")
+		if err := os.MkdirAll(fx.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeCatalog(t, fx, map[string]string{
+			"projects/api/mise.toml":         "[tasks.lint]\nrun = \"make lint\"\n",
+			"projects/api/mise.lock":         "[[tools.node]]\nversion = \"22.1.0\"\n",
+			"projects/api/mise-imports.toml": openImportRecord(openImportBody),
+		})
+		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			for _, s := range p.Steps {
+				if clone, ok := s.(plan.GitCloneStep); ok {
+					for rel, content := range openImportCheckout() {
+						full := filepath.Join(clone.Dir, filepath.FromSlash(rel))
+						if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+							return err
+						}
+						if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		}}
+		hostApp := &openRecordingApplier{}
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, hostApp))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if !slices.Equal(res.ClonedRepos, []string{"api"}) || warningsWith(res.Warnings, "import") != 0 {
+			t.Errorf("resultado = %+v", res)
+		}
+		config, artifacts, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"ci", "lint", "test"}) || len(artifacts) != 3 {
+			t.Errorf("tareas = %v, artefactos = %d", got, len(artifacts))
+		}
+	})
+
+	t.Run("un fallo de clonado no publica la capa ni levanta compose", func(t *testing.T) {
+		keyFile := filepath.Join(t.TempDir(), "fake_key")
+		if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+keyFile+"\"]\n", "", "")
+		if err := os.MkdirAll(fx.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeCatalog(t, fx, map[string]string{"projects/api/mise-imports.toml": openImportRecord("[tasks.t]\nrun = [\"x\"]\n")})
+		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindGitClone) {
+				return &local.StepError{Index: 0, Step: p.Steps[0], Err: errors.New("clone falló")}
+			}
+			return nil
+		}}
+		hostApp := &openRecordingApplier{}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, hostApp))
+		requireCode(t, err, "workspace.open_failed", CategoryGeneral)
+		for _, p := range targetApp.plans {
+			if hasStep(p, plan.KindComposeUp) {
+				t.Error("no debe levantarse compose")
+			}
+			for _, s := range p.Steps {
+				if s.Kind() == plan.KindAnchoredWrite || s.Kind() == plan.KindAnchoredMkdir {
+					t.Errorf("no debe publicarse la capa: %s", s.Describe())
+				}
+			}
+		}
+		if len(hostApp.plans) != 0 {
+			t.Error("no debe abrirse una terminal")
+		}
+	})
+
+	t.Run("otra rama cambia una versión aprobada", func(t *testing.T) {
+		checkout := openImportCheckout()
+		checkout["mise.toml"] = strings.Replace(openImportSource, `node = "22"`, `node = "24"`, 1)
+		fx := importOpenFixture(t, "", checkout)
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warningsWith(res.Warnings, "node pide 24 y lo aprobado es 22") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		config, _, _ := publishedMise(t, fx, targetApp.plans)
+		if !strings.Contains(config, "'22'") && !strings.Contains(config, `"22"`) {
+			t.Errorf("se mantiene la solicitud aprobada:\n%s", config)
+		}
+	})
+
+	t.Run("el script cambia: la tarea y sus dependientes quedan fuera", func(t *testing.T) {
+		checkout := openImportCheckout()
+		checkout["scripts/test.sh"] = "echo otro\n"
+		fx := importOpenFixture(t, "", checkout)
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warningsWith(res.Warnings, "scripts/test.sh cambió") != 1 || warningsWith(res.Warnings, "ci (necesita test)") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		config, artifacts, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"lint"}) || len(artifacts) != 0 {
+			t.Errorf("tareas = %v, artefactos = %v", got, slices.Sorted(maps.Keys(artifacts)))
+		}
+		data, _ := json.Marshal(res)
+		if !strings.Contains(string(data), `scripts/test.sh cambió`) {
+			t.Errorf("el aviso debe estar en el JSON: %s", data)
+		}
+	})
+
+	t.Run("script y directorio ausentes o con escape", func(t *testing.T) {
+		checkout := openImportCheckout()
+		delete(checkout, "scripts/test.sh")
+		fx := importOpenFixture(t, "", checkout)
+		res, _, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil || warningsWith(res.Warnings, "scripts/test.sh no existe") != 1 {
+			t.Fatalf("script ausente: %v, %v", res.Warnings, err)
+		}
+
+		checkout = openImportCheckout()
+		delete(checkout, "web/.keep")
+		checkout["fuera/.keep"] = ""
+		fx = importOpenFixture(t, "", checkout)
+		if err := os.Symlink("fuera", filepath.Join(fx.wsDir, "repositories", "api", "web")); err != nil {
+			t.Fatal(err)
+		}
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil || warningsWith(res.Warnings, "enlace simbólico") != 1 {
+			t.Fatalf("directorio redirigido: %v, %v", res.Warnings, err)
+		}
+		config, _, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"lint"}) {
+			t.Errorf("tareas = %v", got)
+		}
+	})
+
+	t.Run("origen no verificable y solo cambios de formato", func(t *testing.T) {
+		checkout := openImportCheckout()
+		delete(checkout, "mise.toml")
+		fx := importOpenFixture(t, "", checkout)
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil || warningsWith(res.Warnings, "no se puede verificar el origen") != 1 ||
+			warningsWith(res.Warnings, "sin contrastar las herramientas node y las tareas ci, test") != 1 {
+			t.Fatalf("origen no verificable: %v, %v", res.Warnings, err)
+		}
+		config, artifacts, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"ci", "lint", "test"}) || len(artifacts) != 3 {
+			t.Errorf("se siguen usando las entradas verificables: %v", got)
+		}
+
+		checkout = openImportCheckout()
+		checkout["mise.toml"] = "# reordenado\n[tasks.nueva]\nrun = \"x\"\n\n[tasks.ci]\ndepends = [\"test\", \"lint\"]\nrun = [\"npm ci\", \"npm test\"]\n\n[tasks.test]\ndir = \"web/\"\nfile = \"./scripts/test.sh\"\n\n[tools]\nnode = [\"22\"]\n"
+		fx = importOpenFixture(t, "", checkout)
+		res, _, _, err = runImportOpen(t, fx, OpenOptions{})
+		if err != nil || warningsWith(res.Warnings, "import") != 0 || warningsWith(res.Warnings, "difiere") != 0 {
+			t.Fatalf("formato: %v, %v", res.Warnings, err)
+		}
+	})
+
+	t.Run("origen reemplazado: la tarea no ejecuta contenido del repositorio nuevo", func(t *testing.T) {
+		fx := importOpenFixture(t, "", openImportCheckout())
+		writeCatalog(t, fx, map[string]string{
+			"projects/api/project.toml": "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:otra/api.git\"\n",
+		})
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warningsWith(res.Warnings, "ya no es el principal") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		config, artifacts, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"lint"}) || len(artifacts) != 0 || !strings.Contains(config, "node") {
+			t.Errorf("tareas = %v, artefactos = %d\n%s", got, len(artifacts), config)
+		}
+	})
+
+	t.Run("una tarea manual desplaza a la importada por alias y una dependencia manual borrada", func(t *testing.T) {
+		fx := importOpenFixture(t, "[tasks.pruebas]\nrun = \"make test\"\nalias = [\"t\", \"test\"]\n", openImportCheckout())
+		res, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warningsWith(res.Warnings, "la tarea test (por pruebas (alias test))") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		// ci depende de test (resuelta por el alias manual) y de lint, que ya no existe.
+		if warningsWith(res.Warnings, "ci (necesita lint)") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+		config, _, _ := publishedMise(t, fx, targetApp.plans)
+		if got := taskNames(t, config); !slices.Equal(got, []string{"pruebas"}) {
+			t.Errorf("tareas = %v", got)
+		}
+	})
+
+	t.Run("herramienta importada sin lockfile", func(t *testing.T) {
+		fx := importOpenFixture(t, "", openImportCheckout())
+		writeCatalog(t, fx, map[string]string{"projects/api/mise.lock": lockJQ})
+		_, targetApp, _, err := runImportOpen(t, fx, OpenOptions{})
+		cmdErr := requireCode(t, err, "mise.lock_missing", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "node") || !strings.Contains(cmdErr.Message, "yoby project lock api") ||
+			!strings.Contains(cmdErr.Message, "projects/api/mise-imports.toml") {
+			t.Errorf("mensaje = %q", cmdErr.Message)
+		}
+		if len(targetApp.plans) != 0 {
+			t.Error("no debe modificarse nada")
+		}
+	})
+
+	t.Run("el perfil declara una herramienta importada", func(t *testing.T) {
+		fx := importOpenFixture(t, "", openImportCheckout())
+		writeCatalog(t, fx, map[string]string{
+			"profile/config.toml": "[tools]\nnode = \"20\"\n",
+			"profile/mise.lock":   "[[tools.node]]\nversion = \"20.1.0\"\n",
+		})
+		res, _, _, err := runImportOpen(t, fx, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warningsWith(res.Warnings, "el perfil y el proyecto api declaran node") != 1 {
+			t.Errorf("avisos = %v", res.Warnings)
+		}
+	})
+
+	t.Run("con --here, los avisos salen por stderr antes de conectar", func(t *testing.T) {
+		checkout := openImportCheckout()
+		checkout["scripts/test.sh"] = "echo otro\n"
+		fx := importOpenFixture(t, "[tasks.ci]\nrun = \"make ci\"\n", checkout)
+		var stderr strings.Builder
+		targetApp := &openRecordingApplier{}
+		seenBeforeAttach := ""
+		hostApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			seenBeforeAttach = stderr.String()
+			return nil
+		}}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile,
+			OpenOptions{Workspace: "api-fix", Here: true, Progress: &stderr}, makeTestDeps(fx, targetApp, hostApp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"scripts/test.sh cambió", "desplaza entradas importadas: la tarea ci"} {
+			if !strings.Contains(seenBeforeAttach, "Aviso: ") || !strings.Contains(seenBeforeAttach, want) {
+				t.Errorf("stderr antes de conectar debe incluir %q:\n%s", want, seenBeforeAttach)
+			}
+		}
+	})
+}
+
+// Con --here, el aviso de origen reemplazado sale por stderr antes de conectar.
+func TestOpenHereReplacedOriginWarning(t *testing.T) {
+	fx := importOpenFixture(t, "", openImportCheckout())
+	writeCatalog(t, fx, map[string]string{
+		"projects/api/project.toml": "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:otra/api.git\"\n",
+	})
+	var stderr strings.Builder
+	seen := ""
+	hostApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		seen = stderr.String()
+		return nil
+	}}
+	_, err := openAt(context.Background(), fx.catalogDir, fx.localFile,
+		OpenOptions{Workspace: "api-fix", Here: true, Progress: &stderr}, makeTestDeps(fx, &openRecordingApplier{}, hostApp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seen, "Aviso: ") || !strings.Contains(seen, "ya no es el principal") {
+		t.Errorf("stderr antes de conectar:\n%s", seen)
+	}
+}
+
+// Una carpeta del workspace enlazada hace fallar `open` antes de preparar,
+// clonar o escribir .yoby/ (tercera revisión, hallazgo 1).
+func TestOpenRejectsLinkedWorkspaceDir(t *testing.T) {
+	fx := setupOpenFixture(t, "", "", "")
+	if err := os.MkdirAll(filepath.Join(fx.rootDir, "workspaces"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, fx.wsDir); err != nil {
+		t.Fatal(err)
+	}
+	targetApp := &openRecordingApplier{}
+	hostApp := &openRecordingApplier{}
+	_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, hostApp))
+	cmdErr := requireCode(t, err, "workspace.symlink", CategoryGeneral)
+	if !strings.Contains(cmdErr.Message, fx.wsDir) {
+		t.Errorf("mensaje = %q", cmdErr.Message)
+	}
+	if len(targetApp.plans)+len(hostApp.plans) != 0 {
+		t.Error("no debe aplicarse ningún plan")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Errorf("no debe escribirse nada en el destino del enlace: %v", entries)
+	}
+}
+
+// Un workspaces/, workspaces/<ws> o repositories/ que es un archivo da el
+// mismo error antes de observar (cuarta revisión, hallazgo 5).
+func TestOpenRejectsFileInWorkspacePath(t *testing.T) {
+	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/repositories"} {
+		t.Run(rel, func(t *testing.T) {
+			fx := setupOpenFixture(t, "", "", "")
+			full := filepath.Join(fx.rootDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			targetApp := &openRecordingApplier{}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+			cmdErr := requireCode(t, err, "workspace.symlink", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, full) || len(targetApp.plans) != 0 {
+				t.Errorf("mensaje = %q, planes = %d", cmdErr.Message, len(targetApp.plans))
+			}
+		})
+	}
+}
+
+// Con la raíz insegura y una carpeta del workspace enlazada, gana el error de
+// la raíz (quinta revisión).
+func TestOpenInsecureRootBeforeWorkspacePaths(t *testing.T) {
+	fx := setupOpenFixture(t, "", "", "")
+	if err := os.MkdirAll(filepath.Join(fx.rootDir, "workspaces"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fx.rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), fx.wsDir); err != nil {
+		t.Fatal(err)
+	}
+	targetApp := &openRecordingApplier{}
+	_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+	requireCode(t, err, "workspace.insecure_root", CategoryGeneral)
+	if len(targetApp.plans) != 0 {
+		t.Error("no debe aplicarse ningún plan")
+	}
+}

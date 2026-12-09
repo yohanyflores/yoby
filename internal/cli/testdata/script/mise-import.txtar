@@ -1,0 +1,75 @@
+# `yoby project import-mise` (spec capas, "Revisar una importación de mise",
+# "Uso del comando de importación" y "Aplicar o retirar una importación de mise").
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+exec yoby identity add cliente
+exec yoby project create api --identity cliente --repo git@example.com:org/api.git
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+mkdir $YOBY_TEST_ROOT/workspaces/api-fix/repositories/api
+cp origen.toml $YOBY_TEST_ROOT/workspaces/api-fix/repositories/api/mise.toml
+
+# Usos inválidos: código 2 y cli.usage, sin modificar nada.
+exitcode 2 yoby project import-mise api --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby project import-mise api --clear --from api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby project import-mise api --clear --tool node
+stderr '--clear no admite'
+exitcode 2 yoby project import-mise api --clear --task test --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby project import-mise --from api-fix
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise-imports.toml
+
+# Revisión en texto: no cambia el catálogo.
+exec yoby project import-mise api --from api-fix
+stdout 'desde el workspace api-fix \(repositorio api, mise.toml\)'
+stdout '\+ herramienta node: 22'
+stdout '\+ tarea test: run \["npm test"\]'
+stdout 'secciones omitidas .*: env'
+stdout 'Repite el comando con --yes'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise-imports.toml
+
+# Revisión en JSON.
+exec yoby project import-mise api --from api-fix --json
+stdout '"status":"review"'
+stdout '"added":\[\{"kind":"tool","name":"node","versions":\["22"\]\}'
+stdout '"ignored_sections":\["env"\]'
+
+# Selector inexistente: código 1 con el detalle de los nombres ausentes.
+exitcode 1 yoby project import-mise api --from api-fix --task nada --yes --json
+stdout '"code":"mise.import_selection_invalid"'
+stdout '"details":\{"tasks":\["nada"\],"tools":\[\]\}'
+
+# Aplicar con --yes: un commit con el registro.
+exec yoby project import-mise api --from api-fix --yes
+stdout 'Importación guardada en projects/api/mise-imports.toml'
+exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise-imports.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --name-only --format= HEAD
+stdout '^projects/api/mise-imports.toml$'
+exec yoby catalog validate
+
+# Repetida: al día.
+exec yoby project import-mise api --from api-fix --yes --json
+stdout '"status":"unchanged"'
+
+# Retiro: revisión y aplicación.
+exec yoby project import-mise api --clear
+stdout '- herramienta node: 22'
+stdout 'yoby project import-mise api --clear --yes'
+exec yoby project import-mise api --clear --yes --json
+stdout '"status":"removed"'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise-imports.toml
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- origen.toml --
+[env]
+DEL_REPO = "1"
+
+[tools]
+node = "22"
+
+[tasks.test]
+run = "npm test"

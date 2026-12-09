@@ -81,6 +81,44 @@ func ObserveForOpen(rootDir, workspaceDir string, project catalog.Project) (Open
 	return obs, nil
 }
 
+// ErrWorkspaceLink indica que una carpeta que yoby administra dentro de la
+// raíz es un enlace simbólico (o algo que no es una carpeta).
+var ErrWorkspaceLink = errors.New("carpeta del workspace que no es una carpeta real")
+
+// CheckWorkspacePaths comprueba, sin seguir enlaces, que workspaces/, la
+// carpeta del workspace y sus subcarpetas (ADR-0004), si existen, sean
+// carpetas reales. `open` la usa antes de modificar nada: la preparación, el
+// clonado y .yoby/ todavía escriben por ruta, y así no escriben a través de
+// un enlace que ya estaba. Queda una ventana entre esta comprobación y la
+// escritura; anclar esas escrituras es un cambio aparte (ROADMAP, H3e).
+func CheckWorkspacePaths(rootDir string, wsID catalog.ID) error {
+	// Una raíz ausente o que no es carpeta la informa ValidateRootObservation.
+	if info, err := os.Stat(rootDir); err != nil || !info.IsDir() {
+		return nil
+	}
+	wsDir := filepath.Join(rootDir, "workspaces", wsID.String())
+	paths := []string{filepath.Join(rootDir, "workspaces"), wsDir}
+	for _, sub := range WorkspaceSubdirs {
+		paths = append(paths, filepath.Join(wsDir, sub))
+	}
+	for _, p := range paths {
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("no se pudo inspeccionar %s: %w", p, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s es un enlace simbólico; yoby no escribe a través de enlaces bajo su raíz, reemplázalo por una carpeta", ErrWorkspaceLink, p)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: %s no es una carpeta", ErrWorkspaceLink, p)
+		}
+	}
+	return nil
+}
+
 // ValidateRootObservation comprueba si la raíz observada tiene permisos válidos (0700).
 func ValidateRootObservation(rootDir string, rootExists, rootIsDir bool, rootPerm fs.FileMode) error {
 	if !rootExists {

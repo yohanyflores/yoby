@@ -119,6 +119,18 @@ type Project struct {
 	identities   []ID
 	repositories []Repository
 	mise         MiseLayer
+	miseImport   MiseImport
+}
+
+// MiseImport devuelve la importación de mise aprobada del proyecto
+// (projects/<id>/mise-imports.toml); su Exists es false si no hay registro.
+func (p Project) MiseImport() MiseImport { return p.miseImport }
+
+// WithMiseImport devuelve el proyecto con otra importación aprobada, para
+// comprobar la capa que quedaría antes de registrarla.
+func (p Project) WithMiseImport(m MiseImport) Project {
+	p.miseImport = m
+	return p
 }
 
 // Mise devuelve la capa de mise del proyecto (projects/<id>/mise.toml y su mise.lock).

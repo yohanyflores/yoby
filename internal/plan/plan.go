@@ -42,6 +42,11 @@ const (
 	// Actualización de la experiencia del workspace (ADR-0018).
 	KindContainerRemove StepKind = "container_remove"
 	KindImageRemove     StepKind = "image_remove"
+
+	// Publicación anclada de la capa de gestión del workspace (ADR-0019).
+	KindAnchoredMkdir  StepKind = "anchored_mkdir"
+	KindAnchoredWrite  StepKind = "anchored_write"
+	KindAnchoredRemove StepKind = "anchored_remove"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -303,6 +308,55 @@ func (s WriteBytesStep) Kind() StepKind   { return KindWriteBytes }
 func (s WriteBytesStep) Describe() string { return fmt.Sprintf("write_bytes %s", s.Path) }
 func (s WriteBytesStep) isStep()          {}
 
+// AnchoredMkdirStep crea la carpeta Root/Rel, y las que falten entre Root y
+// ella, recorriendo Rel desde un descriptor de Root sin seguir enlaces
+// simbólicos: si un componente existe y no es una carpeta real, falla. Root
+// se resuelve como ruta. No tiene deshacer: una carpeta vacía de más no
+// cambia lo que se publica.
+type AnchoredMkdirStep struct {
+	Root string      `json:"root"`
+	Rel  string      `json:"rel"`
+	Perm fs.FileMode `json:"perm"`
+}
+
+func (s AnchoredMkdirStep) Kind() StepKind { return KindAnchoredMkdir }
+func (s AnchoredMkdirStep) Describe() string {
+	return fmt.Sprintf("anchored_mkdir %s/%s", s.Root, s.Rel)
+}
+func (s AnchoredMkdirStep) isStep() {}
+
+// AnchoredWriteStep escribe Data en Root/Rel de forma atómica y con Perm,
+// recorriendo Rel desde un descriptor de Root sin seguir enlaces: las carpetas
+// deben existir y ser reales, y el destino, si existe, debe ser un archivo
+// regular. Al deshacer, repone el archivo anterior o lo borra, por el mismo
+// recorrido anclado.
+type AnchoredWriteStep struct {
+	Root string      `json:"root"`
+	Rel  string      `json:"rel"`
+	Data []byte      `json:"data"`
+	Perm fs.FileMode `json:"perm"`
+}
+
+func (s AnchoredWriteStep) Kind() StepKind { return KindAnchoredWrite }
+func (s AnchoredWriteStep) Describe() string {
+	return fmt.Sprintf("anchored_write %s/%s", s.Root, s.Rel)
+}
+func (s AnchoredWriteStep) isStep() {}
+
+// AnchoredRemoveStep borra el archivo regular Root/Rel por el mismo recorrido
+// anclado. Si no existe, no hace nada; si es otra cosa (un enlace, una
+// carpeta), falla sin tocarlo. Al deshacer, lo repone con sus bytes y permiso.
+type AnchoredRemoveStep struct {
+	Root string `json:"root"`
+	Rel  string `json:"rel"`
+}
+
+func (s AnchoredRemoveStep) Kind() StepKind { return KindAnchoredRemove }
+func (s AnchoredRemoveStep) Describe() string {
+	return fmt.Sprintf("anchored_remove %s/%s", s.Root, s.Rel)
+}
+func (s AnchoredRemoveStep) isStep() {}
+
 // ImagePullStep descarga Image con `docker pull` (ADR-0016). Si la imagen no
 // cambió en el registro, no transfiere nada. No tiene deshacer: una imagen
 // descargada no es un cambio que haya que revertir.
@@ -385,6 +439,8 @@ func (s AgentVersionStep) isStep()          {}
 type stepEnvelope struct {
 	Kind            StepKind          `json:"kind"`
 	Path            string            `json:"path,omitempty"`
+	Root            string            `json:"root,omitempty"`
+	Rel             string            `json:"rel,omitempty"`
 	Content         string            `json:"content,omitempty"`
 	Perm            fs.FileMode       `json:"perm,omitempty"`
 	Atomic          bool              `json:"atomic,omitempty"`
@@ -585,6 +641,12 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		}, nil
 	case WriteBytesStep:
 		return stepEnvelope{Kind: KindWriteBytes, Path: s.Path, Data: s.Data, Perm: s.Perm}, nil
+	case AnchoredMkdirStep:
+		return stepEnvelope{Kind: KindAnchoredMkdir, Root: s.Root, Rel: s.Rel, Perm: s.Perm}, nil
+	case AnchoredWriteStep:
+		return stepEnvelope{Kind: KindAnchoredWrite, Root: s.Root, Rel: s.Rel, Data: s.Data, Perm: s.Perm}, nil
+	case AnchoredRemoveStep:
+		return stepEnvelope{Kind: KindAnchoredRemove, Root: s.Root, Rel: s.Rel}, nil
 	case ImagePullStep:
 		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
 	case ContainerRemoveStep:
@@ -676,6 +738,16 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			data = []byte{}
 		}
 		return WriteBytesStep{Path: env.Path, Data: data, Perm: env.Perm}, nil
+	case KindAnchoredMkdir:
+		return AnchoredMkdirStep{Root: env.Root, Rel: env.Rel, Perm: env.Perm}, nil
+	case KindAnchoredWrite:
+		data := env.Data
+		if data == nil {
+			data = []byte{}
+		}
+		return AnchoredWriteStep{Root: env.Root, Rel: env.Rel, Data: data, Perm: env.Perm}, nil
+	case KindAnchoredRemove:
+		return AnchoredRemoveStep{Root: env.Root, Rel: env.Rel}, nil
 	case KindImagePull:
 		return ImagePullStep{Image: env.Image}, nil
 	case KindContainerRemove:

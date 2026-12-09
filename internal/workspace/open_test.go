@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -567,10 +568,12 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 			t.Errorf("el plan de open no debe tocar el contenido de user/profile/: %#v", s)
 		}
 		switch st := s.(type) {
-		case plan.RemoveStep:
-			got = append(got, "remove "+st.Path)
-		case plan.WriteBytesStep:
-			got = append(got, "write "+st.Path)
+		case plan.AnchoredRemoveStep:
+			got = append(got, "remove "+st.Root+"/"+st.Rel)
+		case plan.AnchoredWriteStep:
+			got = append(got, "write "+st.Root+"/"+st.Rel)
+		case plan.AnchoredMkdirStep:
+			got = append(got, "mkdir "+st.Root+"/"+st.Rel)
 		case plan.CheckpointStep:
 			got = append(got, "checkpoint "+st.Label)
 		case plan.ComposeUpStep:
@@ -579,6 +582,7 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 	}
 	want := []string{
 		"checkpoint estructura",
+		"mkdir " + wsDir + "/mise",
 		"write " + wsDir + "/mise/config.toml",
 		"remove " + wsDir + "/mise/mise.lock",
 		"write " + wsDir + "/mise/config.local.toml",
@@ -587,4 +591,104 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("pasos de las capas:\n got  %q\n want %q", got, want)
 	}
+}
+
+// `open` se aplica en dos fases: la preparación (estructura y clonado) y,
+// después de observar el checkout, la publicación de las capas y compose.
+func TestPlanOpenPrepareAndPublish(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	mise := ProjectMise{Layer: proj.Mise(), Artifacts: map[string][]byte{"guard-x": []byte("g")}}
+	in := OpenPlanInput{
+		Workspace:    ws,
+		Project:      proj,
+		Target:       resolved,
+		Observation:  OpenObservation{ExistingRepos: map[string]bool{"api": false, "shared": true}},
+		OwnerUID:     1000,
+		OwnerGID:     1000,
+		ImageRef:     "img",
+		IdentityKeys: []string{"/home/ana/.ssh/id"},
+		SSHConfigDir: "/tmp/ssh-cfg",
+		HomeDir:      "/home/ana",
+		Mise:         &mise,
+	}
+	res, err := PlanOpen(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := res.Plan.Steps[:res.PrepareSteps]
+	if res.PrepareSteps <= res.StructureSteps {
+		t.Fatalf("la preparación debe incluir el clonado: %d <= %d", res.PrepareSteps, res.StructureSteps)
+	}
+	for _, s := range prepare {
+		if s.Kind() == plan.KindComposeUp {
+			t.Fatal("la preparación no levanta compose")
+		}
+		if w, ok := s.(plan.WriteBytesStep); ok && strings.Contains(w.Path, "/mise/") {
+			t.Fatalf("la preparación no publica capas: %#v", w)
+		}
+	}
+	if last := prepare[len(prepare)-1]; last.Kind() != plan.KindAgentStop {
+		t.Errorf("la preparación termina deteniendo el agente temporal: %#v", last)
+	}
+	publish, err := PlanOpenPublish(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(publish.Steps, res.Plan.Steps[res.PrepareSteps:]) {
+		t.Errorf("PlanOpenPublish debe dar la segunda parte del plan:\n got  %#v\n want %#v", publish.Steps, res.Plan.Steps[res.PrepareSteps:])
+	}
+	if w, ok := publish.Steps[2].(plan.AnchoredWriteStep); !ok || w.Root != resolved.RootDir || w.Rel != "workspaces/api-fix/mise/imported/guard-x" {
+		t.Errorf("la publicación empieza por imported/, anclada a la raíz: %#v", publish.Steps[:3])
+	}
+	if len(publish.AlwaysSteps) != 0 {
+		t.Error("la publicación no lleva pasos de limpieza del agente")
+	}
+}
+
+// `open` rechaza, antes de modificar nada, carpetas del workspace que sean
+// enlaces (tercera revisión, hallazgo 1).
+func TestCheckWorkspacePaths(t *testing.T) {
+	ws, _ := catalog.ParseID("api-fix")
+	t.Run("nada creado o carpetas reales", func(t *testing.T) {
+		root := t.TempDir()
+		if err := CheckWorkspacePaths(root, ws); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range WorkspaceSubdirs {
+			if err := os.MkdirAll(filepath.Join(root, "workspaces", "api-fix", sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := CheckWorkspacePaths(root, ws); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/.yoby", "workspaces/api-fix/repositories", "workspaces/api-fix/mise"} {
+		t.Run("enlace: "+rel, func(t *testing.T) {
+			root := t.TempDir()
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), full); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckWorkspacePaths(root, ws); !errors.Is(err, ErrWorkspaceLink) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+	t.Run("archivo en lugar de carpeta", func(t *testing.T) {
+		root := t.TempDir()
+		full := filepath.Join(root, "workspaces", "api-fix", "state")
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckWorkspacePaths(root, ws); !errors.Is(err, ErrWorkspaceLink) {
+			t.Errorf("err = %v", err)
+		}
+	})
 }
