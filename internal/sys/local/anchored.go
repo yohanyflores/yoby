@@ -12,13 +12,30 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 )
 
 // oPath es O_PATH de Linux (igual en amd64 y arm64): abre una carpeta solo
 // para recorrerla, con permiso de búsqueda y sin permiso de lectura.
-const oPath = 0x200000
+// atRemovedir es AT_REMOVEDIR de Linux para unlinkat sobre directorios vacíos.
+const (
+	oPath       = 0x200000
+	atRemovedir = 0x200
+)
+
+func unlinkDirAt(dirfd int, name string) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(atRemovedir))
+	if errno == 0 || errno == syscall.ENOENT {
+		return nil
+	}
+	return errno
+}
 
 // anchoredParts valida la ruta relativa de un paso anclado.
 func anchoredParts(rel string) ([]string, error) {
@@ -37,8 +54,13 @@ func anchoredParts(rel string) ([]string, error) {
 
 // anchoredDir abre root y recorre dirs desde su descriptor, una carpeta
 // relativa a la anterior y sin seguir enlaces. Con create, crea las que
-// faltan con perm. Devuelve un descriptor O_PATH de la última carpeta.
+// faltan con perm y, si recordUndo está activo, registra su borrado anclado.
+// Devuelve un descriptor O_PATH de la última carpeta.
 func anchoredDir(root string, dirs []string, create bool, perm fs.FileMode) (int, error) {
+	return anchoredDirWithUndo(root, dirs, create, perm, nil, false)
+}
+
+func anchoredDirWithUndo(root string, dirs []string, create bool, perm fs.FileMode, state *runState, recordUndo bool) (int, error) {
 	fd, err := syscall.Open(root, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, fmt.Errorf("no se pudo abrir la raíz %s: %w", root, err)
@@ -46,9 +68,26 @@ func anchoredDir(root string, dirs []string, create bool, perm fs.FileMode) (int
 	for i, name := range dirs {
 		next, err := syscall.Openat(fd, name, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if errors.Is(err, syscall.ENOENT) && create {
-			if mkErr := syscall.Mkdirat(fd, name, uint32(perm.Perm())); mkErr != nil && !errors.Is(mkErr, syscall.EEXIST) {
+			mkErr := syscall.Mkdirat(fd, name, uint32(perm.Perm()))
+			if mkErr != nil && !errors.Is(mkErr, syscall.EEXIST) {
 				syscall.Close(fd)
 				return -1, fmt.Errorf("no se pudo crear %s: %w", path.Join(dirs[:i+1]...), mkErr)
+			}
+			if mkErr == nil && recordUndo && state != nil {
+				kept, _, keepErr := keepDir(state, fd)
+				if keepErr != nil {
+					_ = unlinkDirAt(fd, name)
+					syscall.Close(fd)
+					return -1, keepErr
+				}
+				entryName := name
+				display := path.Join(append([]string{root}, dirs[:i+1]...)...)
+				state.undo = append(state.undo, undoAction{
+					path: display,
+					fn: func() error {
+						return unlinkDirAt(kept, entryName)
+					},
+				})
 			}
 			next, err = syscall.Openat(fd, name, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		}
@@ -310,7 +349,7 @@ func (e *Executor) applyAnchoredStep(step plan.Step, state *runState, recordUndo
 		if perm == 0 {
 			perm = defaultDirPerm
 		}
-		fd, err := anchoredDir(s.Root, parts, true, perm)
+		fd, err := anchoredDirWithUndo(s.Root, parts, true, perm, state, recordUndo)
 		if err != nil {
 			return err
 		}
@@ -377,6 +416,30 @@ func (e *Executor) applyAnchoredStep(step plan.Step, state *runState, recordUndo
 		}
 		if recordUndo {
 			recordAnchoredUndo(state, kept, key, name, path.Join(s.Root, s.Rel), prev, entryID{})
+		}
+		return nil
+
+	case plan.AnchoredRmdirStep:
+		dirfd, name, err := openAnchoredParent(s.Root, s.Rel)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return nil
+			}
+			return err
+		}
+		defer syscall.Close(dirfd)
+		exists, st, err := identityAt(dirfd, name)
+		if err != nil || !exists {
+			return err
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			return fmt.Errorf("%s en %s no es una carpeta real; no se borra", s.Rel, s.Root)
+		}
+		if err := unlinkDirAt(dirfd, name); err != nil {
+			if s.IgnoreNotEmpty && (errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)) {
+				return nil
+			}
+			return err
 		}
 		return nil
 	}

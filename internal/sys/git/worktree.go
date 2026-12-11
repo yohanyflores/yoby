@@ -1,0 +1,504 @@
+package git
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var (
+	// ErrIncompatible indica que Git en el target es anterior a 2.48 o rechazó
+	// un repositorio con `extensions.relativeWorktrees` (ADR-0017).
+	ErrIncompatible = errors.New("git no admite worktrees relativos")
+
+	// ErrRevisionNotFound indica que una revisión no resuelve a un commit válido.
+	ErrRevisionNotFound = errors.New("la revisión no resuelve a un commit válido")
+)
+
+// GitVersion representa la versión del binario `git` instalado en el target.
+type GitVersion struct {
+	Raw   string
+	Major int
+	Minor int
+	Patch int
+}
+
+// SupportsRelativeWorktrees informa si la versión de Git admite
+// `worktree.useRelativePaths` y `extensions.relativeWorktrees` (>= 2.48).
+func (v GitVersion) SupportsRelativeWorktrees() bool {
+	return v.Major > 2 || (v.Major == 2 && v.Minor >= 48)
+}
+
+var gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)(?:\.(\d+))?`)
+
+// Version consulta `git --version` y parsea los números de versión.
+func Version(ctx context.Context) (GitVersion, error) {
+	out, err := runGit(ctx, "", "--version")
+	if err != nil {
+		return GitVersion{}, fmt.Errorf("git --version: %w", err)
+	}
+	raw := strings.TrimSpace(out)
+	v, err := ParseVersion(raw)
+	if err != nil {
+		return GitVersion{}, err
+	}
+	return v, nil
+}
+
+// ParseVersion extrae la versión desde la salida de `git --version`.
+func ParseVersion(raw string) (GitVersion, error) {
+	m := gitVersionPattern.FindStringSubmatch(raw)
+	if m == nil {
+		return GitVersion{}, fmt.Errorf("no se pudo interpretar la versión de git %q", raw)
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	patch := 0
+	if m[3] != "" {
+		patch, _ = strconv.Atoi(m[3])
+	}
+	return GitVersion{Raw: strings.TrimSpace(raw), Major: major, Minor: minor, Patch: patch}, nil
+}
+
+// CheckRelativeWorktreesSupport verifica que el binario `git` del target sea
+// 2.48 o posterior.
+func CheckRelativeWorktreesSupport(ctx context.Context) (GitVersion, error) {
+	v, err := Version(ctx)
+	if err != nil {
+		return GitVersion{}, err
+	}
+	if !v.SupportsRelativeWorktrees() {
+		return v, fmt.Errorf("%w: %s (se requiere Git 2.48 o posterior)", ErrIncompatible, v.Raw)
+	}
+	return v, nil
+}
+
+// WorktreeEntry describe un worktree devuelto por `git worktree list --porcelain -z`.
+type WorktreeEntry struct {
+	Path           string
+	HEAD           string
+	Branch         string // ref completa, p. ej. refs/heads/lane/fix-login; vacío si detached/bare
+	Detached       bool
+	Bare           bool
+	Locked         bool
+	LockedReason   string
+	Prunable       bool
+	PrunableReason string
+}
+
+// ShortBranch devuelve el nombre corto de la rama si Branch empieza por refs/heads/.
+func (e WorktreeEntry) ShortBranch() string {
+	return strings.TrimPrefix(e.Branch, "refs/heads/")
+}
+
+// runGitSafe invoca git sobre un checkout del target anulando callbacks y
+// hooks controlados por la configuración del repositorio (ADR-0017).
+func runGitSafe(ctx context.Context, dir string, args ...string) (string, error) {
+	safe := make([]string, 0, 14+len(args))
+	safe = append(safe,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.sshCommand=false",
+		"-c", "core.pager=cat",
+		"-c", "core.editor=false",
+		"-c", "diff.external=",
+		"-c", "protocol.ext.allow=never",
+	)
+	safe = append(safe, args...)
+	return runGit(ctx, dir, safe...)
+}
+
+// ListWorktrees ejecuta `git worktree list --porcelain -z` en repoDir.
+func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeEntry, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		return nil, errors.New("git worktree list: el directorio no puede estar vacío")
+	}
+	out, err := runGitSafe(ctx, repoDir, "--no-optional-locks", "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, classifyGitError("git worktree list", err)
+	}
+	return parseWorktreePorcelainZ(out), nil
+}
+
+func parseWorktreePorcelainZ(out string) []WorktreeEntry {
+	var entries []WorktreeEntry
+	var cur *WorktreeEntry
+	flush := func() {
+		if cur != nil {
+			entries = append(entries, *cur)
+			cur = nil
+		}
+	}
+	tokens := strings.Split(out, "\x00")
+	for _, tok := range tokens {
+		if tok == "" {
+			flush()
+			continue
+		}
+		if p, ok := strings.CutPrefix(tok, "worktree "); ok {
+			flush()
+			cur = &WorktreeEntry{Path: p}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(tok, "HEAD "):
+			cur.HEAD = strings.TrimPrefix(tok, "HEAD ")
+		case strings.HasPrefix(tok, "branch "):
+			cur.Branch = strings.TrimPrefix(tok, "branch ")
+		case tok == "detached":
+			cur.Detached = true
+		case tok == "bare":
+			cur.Bare = true
+		case tok == "locked":
+			cur.Locked = true
+		case strings.HasPrefix(tok, "locked "):
+			cur.Locked = true
+			cur.LockedReason = strings.TrimPrefix(tok, "locked ")
+		case tok == "prunable":
+			cur.Prunable = true
+		case strings.HasPrefix(tok, "prunable "):
+			cur.Prunable = true
+			cur.PrunableReason = strings.TrimPrefix(tok, "prunable ")
+		}
+	}
+	flush()
+	return entries
+}
+
+// ResolveCommit resuelve rev a un OID de commit mediante
+// `git rev-parse --verify --end-of-options <rev>^{commit}`.
+func ResolveCommit(ctx context.Context, repoDir, rev string) (string, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		return "", errors.New("git rev-parse: el directorio no puede estar vacío")
+	}
+	if strings.TrimSpace(rev) == "" {
+		return "", fmt.Errorf("%w: revisión vacía", ErrRevisionNotFound)
+	}
+	out, err := runGitSafe(ctx, repoDir, "--no-optional-locks", "rev-parse", "--verify", "--end-of-options", rev+"^{commit}")
+	if err != nil {
+		classified := classifyGitError("git rev-parse", err)
+		if errors.Is(classified, ErrIncompatible) || ctx.Err() != nil {
+			return "", classified
+		}
+		return "", fmt.Errorf("%w: %s (%v)", ErrRevisionNotFound, rev, err)
+	}
+	oid := strings.TrimSpace(out)
+	if oid == "" {
+		return "", fmt.Errorf("%w: %s", ErrRevisionNotFound, rev)
+	}
+	return oid, nil
+}
+
+// LookupRef consulta la existencia exacta de una referencia completa (p. ej.
+// `refs/heads/lane/fix-login` o `refs/heads/lane`) sin ambigüedad entre ausencia
+// y fallo del repositorio.
+func LookupRef(ctx context.Context, repoDir, fullRef string) (oid string, exists bool, err error) {
+	if strings.TrimSpace(repoDir) == "" {
+		return "", false, errors.New("git for-each-ref: el directorio no puede estar vacío")
+	}
+	out, err := runGitSafe(ctx, repoDir, "--no-optional-locks", "for-each-ref", "--format=%(objectname)%00%(refname)", "--", fullRef)
+	if err != nil {
+		return "", false, classifyGitError("git for-each-ref", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		id, name, ok := strings.Cut(line, "\x00")
+		if ok && name == fullRef {
+			return id, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// WorktreeStatus resume el estado de seguridad de un worktree antes de retirarlo.
+type WorktreeStatus struct {
+	DirtyFiles     []string
+	IgnoredFiles   []string
+	IndexFlagFiles []string
+	InProgressOps  []string
+}
+
+// Clean informa si el worktree está completamente limpio, sin archivos
+// ignorados, sin marcas de índice que oculten cambios y sin operaciones Git en curso.
+func (s WorktreeStatus) Clean() bool {
+	return len(s.DirtyFiles) == 0 && len(s.IgnoredFiles) == 0 &&
+		len(s.IndexFlagFiles) == 0 && len(s.InProgressOps) == 0
+}
+
+// InspectWorktreeStatus observa el worktree sin operaciones opcionales de
+// escritura, anulando la configuración que oculte archivos sin rastrear,
+// ignorados o submódulos, y comprueba marcas de índice y operaciones en curso.
+func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeStatus, error) {
+	if strings.TrimSpace(worktreeDir) == "" {
+		return WorktreeStatus{}, errors.New("git status: el directorio no puede estar vacío")
+	}
+
+	statusOut, err := runGitSafe(ctx, worktreeDir,
+		"-c", "core.filemode=true",
+		"-c", "core.symlinks=true",
+		"--no-optional-locks",
+		"status", "--porcelain=v1", "-z",
+		"--untracked-files=all",
+		"--ignored=matching",
+		"--ignore-submodules=none",
+	)
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("git status", err)
+	}
+	st := parseStatusPorcelainV1Z(statusOut)
+
+	// Comprobar marcas del índice (`assume-unchanged`, `skip-worktree`) que
+	// pueden ocultar cambios del árbol de trabajo a `git status`.
+	lsOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "ls-files", "-v", "-z")
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("git ls-files -v", err)
+	}
+	st.IndexFlagFiles = parseIndexFlagFilesZ(lsOut)
+
+	// Comprobar operaciones de Git en curso (merge, rebase, bisect, cherry-pick, revert).
+	gitDirOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "rev-parse", "--git-dir")
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("git rev-parse --git-dir", err)
+	}
+	gitDir := strings.TrimSpace(gitDirOut)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreeDir, gitDir)
+	}
+	st.InProgressOps = detectInProgressOps(gitDir)
+	return st, nil
+}
+
+func parseStatusPorcelainV1Z(out string) WorktreeStatus {
+	var st WorktreeStatus
+	tokens := strings.Split(out, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 3 {
+			continue
+		}
+		xy := tok[:2]
+		filePath := tok[3:]
+		// En porcelain v1 con -z, las entradas de rename/copy llevan un segundo
+		// token NUL con la ruta de origen.
+		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
+			i++
+		}
+		if xy == "!!" {
+			st.IgnoredFiles = append(st.IgnoredFiles, filePath)
+		} else {
+			st.DirtyFiles = append(st.DirtyFiles, filePath)
+		}
+	}
+	return st
+}
+
+func parseIndexFlagFilesZ(out string) []string {
+	var flagged []string
+	for _, tok := range strings.Split(out, "\x00") {
+		if len(tok) < 3 || tok[1] != ' ' {
+			continue
+		}
+		tag := tok[0]
+		// Letras minúsculas indican assume-unchanged; 'S' indica skip-worktree.
+		if (tag >= 'a' && tag <= 'z') || tag == 'S' {
+			flagged = append(flagged, tok[2:])
+		}
+	}
+	return flagged
+}
+
+func detectInProgressOps(gitDir string) []string {
+	var ops []string
+	exists := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(gitDir, name))
+		return err == nil
+	}
+	if exists("MERGE_HEAD") {
+		ops = append(ops, "merge")
+	}
+	if exists("rebase-merge") || exists("rebase-apply") {
+		ops = append(ops, "rebase")
+	}
+	if exists("BISECT_LOG") || exists("BISECT_START") {
+		ops = append(ops, "bisect")
+	}
+	hasCherryOrRevert := false
+	if exists("CHERRY_PICK_HEAD") {
+		ops = append(ops, "cherry-pick")
+		hasCherryOrRevert = true
+	}
+	if exists("REVERT_HEAD") {
+		ops = append(ops, "revert")
+		hasCherryOrRevert = true
+	}
+	if !hasCherryOrRevert && (exists("sequencer/todo") || exists("sequencer/head") || exists("sequencer/opts") || exists("sequencer")) {
+		ops = append(ops, "sequencer")
+	}
+	return ops
+}
+
+// WorktreeAddOptions describe los parámetros para crear o reabrir un worktree.
+type WorktreeAddOptions struct {
+	RepoDir      string
+	WorktreeDir  string
+	Branch       string
+	CreateBranch bool
+	StartCommit  string
+}
+
+// WorktreeAdd habilita `worktree.useRelativePaths=true` en RepoDir y agrega el
+// worktree en WorktreeDir con rutas relativas y sin seguimiento remoto.
+func WorktreeAdd(ctx context.Context, opts WorktreeAddOptions) error {
+	if strings.TrimSpace(opts.RepoDir) == "" || strings.TrimSpace(opts.WorktreeDir) == "" {
+		return errors.New("git worktree add: repo_dir y worktree_dir son obligatorios")
+	}
+	if strings.TrimSpace(opts.Branch) == "" {
+		return errors.New("git worktree add: la rama es obligatoria")
+	}
+	if _, err := runGitSafe(ctx, opts.RepoDir, "config", "worktree.useRelativePaths", "true"); err != nil {
+		return classifyGitError("git config worktree.useRelativePaths", err)
+	}
+	var args []string
+	if opts.CreateBranch {
+		if strings.TrimSpace(opts.StartCommit) == "" {
+			return errors.New("git worktree add: falta el commit inicial para crear la rama")
+		}
+		args = []string{"worktree", "add", "--no-track", "--relative-paths", "-b", opts.Branch, "--", opts.WorktreeDir, opts.StartCommit}
+	} else {
+		args = []string{"worktree", "add", "--relative-paths", "--", opts.WorktreeDir, opts.Branch}
+	}
+	if _, err := runGitSafe(ctx, opts.RepoDir, args...); err != nil {
+		return classifyGitError("git worktree add", err)
+	}
+	return nil
+}
+
+// WorktreeRemove retira worktreeDir sin forzar (`git worktree remove`).
+func WorktreeRemove(ctx context.Context, repoDir, worktreeDir string) error {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(worktreeDir) == "" {
+		return errors.New("git worktree remove: repo_dir y worktree_dir son obligatorios")
+	}
+	if _, err := runGitSafe(ctx, repoDir, "worktree", "remove", "--", worktreeDir); err != nil {
+		return classifyGitError("git worktree remove", err)
+	}
+	return nil
+}
+
+// DeleteBranchIfAtOID borra `refs/heads/<branch>` solo si sigue apuntando a
+// expectedOID mediante `git update-ref -d`.
+func DeleteBranchIfAtOID(ctx context.Context, repoDir, branch, expectedOID string) error {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(branch) == "" || strings.TrimSpace(expectedOID) == "" {
+		return errors.New("git update-ref: repo_dir, rama y OID esperado son obligatorios")
+	}
+	if _, err := runGitSafe(ctx, repoDir, "update-ref", "-d", "refs/heads/"+branch, expectedOID); err != nil {
+		return classifyGitError("git update-ref -d", err)
+	}
+	return nil
+}
+
+// CreateBranchIfMissing crea `refs/heads/<branch>` en oid únicamente si la
+// referencia no existe (`git update-ref refs/heads/<branch> <oid> ""`).
+func CreateBranchIfMissing(ctx context.Context, repoDir, branch, oid string) error {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(branch) == "" || strings.TrimSpace(oid) == "" {
+		return errors.New("git update-ref: repo_dir, rama y OID son obligatorios")
+	}
+	if _, err := runGitSafe(ctx, repoDir, "update-ref", "refs/heads/"+branch, oid, ""); err != nil {
+		return classifyGitError("git update-ref", err)
+	}
+	return nil
+}
+
+// WorktreeGitPaths reúne las rutas absolutas resueltas por Git al abrir un checkout.
+type WorktreeGitPaths struct {
+	GitDir    string
+	CommonDir string
+	TopLevel  string
+}
+
+// InspectWorktreeGitPaths consulta a Git en modo de solo lectura las rutas
+// efectivas (`--git-dir`, `--git-common-dir`, `--show-toplevel`) de worktreeDir.
+func InspectWorktreeGitPaths(ctx context.Context, worktreeDir string) (WorktreeGitPaths, error) {
+	if strings.TrimSpace(worktreeDir) == "" {
+		return WorktreeGitPaths{}, errors.New("git rev-parse: el directorio no puede estar vacío")
+	}
+	out, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+	if err != nil {
+		return WorktreeGitPaths{}, classifyGitError("git rev-parse", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 3 || lines[0] == "" || lines[1] == "" || lines[2] == "" {
+		return WorktreeGitPaths{}, fmt.Errorf("git rev-parse: salida inesperada %q", out)
+	}
+	return WorktreeGitPaths{
+		GitDir:    strings.TrimSuffix(lines[0], "\r"),
+		CommonDir: strings.TrimSuffix(lines[1], "\r"),
+		TopLevel:  strings.TrimSuffix(lines[2], "\r"),
+	}, nil
+}
+
+// TrackedEntry representa una entrada del índice devuelta por `git ls-files -s -z`.
+type TrackedEntry struct {
+	Mode  string
+	OID   string
+	Stage string
+	Path  string
+}
+
+// ListTrackedFiles devuelve todas las entradas rastreadas del índice de worktreeDir.
+func ListTrackedFiles(ctx context.Context, worktreeDir string) ([]TrackedEntry, error) {
+	if strings.TrimSpace(worktreeDir) == "" {
+		return nil, errors.New("git ls-files: el directorio no puede estar vacío")
+	}
+	out, err := runGitSafe(ctx, worktreeDir, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, classifyGitError("git ls-files", err)
+	}
+	if out == "" {
+		return nil, nil
+	}
+	records := strings.Split(out, "\x00")
+	entries := make([]TrackedEntry, 0, len(records))
+	for _, rec := range records {
+		if rec == "" {
+			continue
+		}
+		meta, path, ok := strings.Cut(rec, "\t")
+		if !ok || path == "" {
+			return nil, fmt.Errorf("git ls-files: entrada inesperada %q", rec)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("git ls-files: metadatos inesperados %q", meta)
+		}
+		entries = append(entries, TrackedEntry{
+			Mode:  fields[0],
+			OID:   fields[1],
+			Stage: fields[2],
+			Path:  path,
+		})
+	}
+	return entries, nil
+}
+
+// classifyGitError reconoce errores de Git antiguo al observar un repositorio
+// que usa `extensions.relativeWorktrees` y los envuelve en ErrIncompatible.
+func classifyGitError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "unknown repository extension") && strings.Contains(lower, "relativeworktrees") {
+		return fmt.Errorf("%w: %s: %v", ErrIncompatible, op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}

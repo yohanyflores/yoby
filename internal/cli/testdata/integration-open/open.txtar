@@ -58,8 +58,8 @@ checkcid $IT_WS_OPEN cid1.txt
 exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
 ! stdout .
 
-# Escenario: Montajes exactos y SSH_AUTH_SOCK, con los diez montajes: los
-# cinco del workspace, los tres de las capas de mise y los dos de los agentes.
+# Escenario: Montajes exactos y SSH_AUTH_SOCK, con los once montajes: los
+# seis del workspace, los tres de las capas de mise y los dos de los agentes.
 checkmounts $IT_WS_OPEN
 dexec $IT_WS_OPEN sh -c 'test "$SSH_AUTH_SOCK" = "/run/yoby/agent/agent.sock"'
 

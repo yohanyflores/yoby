@@ -146,6 +146,18 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 	if switchCount != 1 {
 		t.Errorf("esperaba 1 GitSwitchBranchStep (solo principal), obtuvo %d", switchCount)
 	}
+
+	// lanes/ debe crearse anclada a la raíz del target con permisos 0755.
+	var hasAnchoredLanes bool
+	for _, s := range res.Plan.Steps {
+		if am, ok := s.(plan.AnchoredMkdirStep); ok &&
+			am.Root == resolved.RootDir && am.Rel == "workspaces/api-fix/lanes" && am.Perm == 0o755 {
+			hasAnchoredLanes = true
+		}
+	}
+	if !hasAnchoredLanes {
+		t.Errorf("el plan de creación debe crear workspaces/api-fix/lanes con AnchoredMkdirStep(0755)")
+	}
 }
 
 func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {

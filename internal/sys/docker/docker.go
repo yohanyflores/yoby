@@ -40,11 +40,13 @@ type ContainerInfo struct {
 	RestartPolicy string
 }
 
-// ContainerMount es un montaje observado, con su origen y destino reales.
+// ContainerMount es un montaje observado, con su origen, destino y modo de
+// escritura reales.
 type ContainerMount struct {
-	Type        string
-	Source      string
-	Destination string
+	Type        string `json:"Type"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	RW          bool   `json:"RW"`
 }
 
 // CheckAvailable verifica que el binario docker exista en el PATH y que el daemon responda.

@@ -24,6 +24,14 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/lanes",
+          "target": "/workspace/lanes",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/yb/workspaces/vacio-dev/inbox",
           "target": "/workspace/inbox",
           "bind": {
@@ -99,7 +107,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "e8a9ae5e50048f8352e30bd1763d931fb972968133c03e366eb1cd5ee7bb4b38",
+        "yoby.config": "630ec563038da21c8cc4d84b6b6f1aa7c0f20bda8b48ff3d301f627bfe3cc0df",
         "yoby.owner": "1000",
         "yoby.project": "vacio",
         "yoby.workspace": "vacio-dev"

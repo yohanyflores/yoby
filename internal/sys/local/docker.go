@@ -67,6 +67,18 @@ func DockerFindContainersByLabels(ctx context.Context, labels map[string]string)
 	return docker.FindContainersByLabels(ctx, labels)
 }
 
+// DockerExec ejecuta un comando no interactivo de observación en un contenedor
+// en marcha y devuelve su salida.
+func DockerExec(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error) {
+	return docker.Exec(ctx, docker.RunOptions{
+		Container: container,
+		User:      user,
+		WorkDir:   workDir,
+		Env:       env,
+		Args:      args,
+	})
+}
+
 func runComposeUpStep(ctx context.Context, s plan.ComposeUpStep) error {
 	return docker.ComposeUp(ctx, docker.ComposeUpOptions{
 		Project:    s.Project,
@@ -77,13 +89,20 @@ func runComposeUpStep(ctx context.Context, s plan.ComposeUpStep) error {
 	})
 }
 
-// runAttachStep conecta la terminal a zellij con `docker exec`.
+// runAttachStep conecta la terminal a zellij con `docker exec`. Con LiveOnly
+// usa `zellij attach --index 0` sin `--create` ni nombre para conectarse solo
+// a la sesión viva de esa instancia de socket (ADR-0017).
 func runAttachStep(s plan.AttachStep) error {
+	cmd := []string{"zellij", "attach", "--create", s.SessionName}
+	if s.LiveOnly {
+		cmd = []string{"zellij", "attach", "--index", "0"}
+	}
 	return docker.Attach(docker.ExecOptions{
 		Container: s.Container,
 		User:      s.User,
 		WorkDir:   s.WorkDir,
-		Command:   []string{"zellij", "attach", "--create", s.SessionName},
+		Env:       s.Env,
+		Command:   cmd,
 	})
 }
 

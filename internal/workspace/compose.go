@@ -27,6 +27,7 @@ const (
 	// ComposeService es el servicio de la experiencia en el proyecto de compose.
 	ComposeService           = "workspace"
 	ContainerRepositoriesDir = "/workspace/repositories"
+	ContainerLanesDir        = "/workspace/lanes"
 
 	// HealthHealthy es el estado del healthcheck de un contenedor listo.
 	HealthHealthy = "healthy"
@@ -166,6 +167,7 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 		},
 		Volumes: []composeVolume{
 			bind(filepath.Join(in.WorkspaceDir, "repositories"), ContainerRepositoriesDir),
+			bind(filepath.Join(in.WorkspaceDir, "lanes"), ContainerLanesDir),
 			bind(filepath.Join(in.WorkspaceDir, "inbox"), "/workspace/inbox"),
 			bind(filepath.Join(in.WorkspaceDir, "sandbox"), "/workspace/sandbox"),
 			bind(filepath.Join(in.WorkspaceDir, "state"), "/persistent/state"),
@@ -336,7 +338,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	}
 
 	var p plan.Plan
-	addWorkspaceStructure(&p, rootDir, agentDir, wsDir)
+	addWorkspaceStructure(&p, rootDir, agentDir, wsDir, wsID)
 	structureSteps := len(p.Steps)
 	cloned, err := addMissingClones(&p, cloneInput{
 		Workspace:    in.Workspace,

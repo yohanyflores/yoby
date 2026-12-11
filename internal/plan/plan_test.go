@@ -213,6 +213,21 @@ func TestMiseStepsJSONLiterals(t *testing.T) {
 			WriteBytesStep{Path: "/r/user/profile/bin/hola", Data: []byte{0xff, 0xfe, 0x00, 'a'}, Perm: 0o755},
 			`{"kind":"write_bytes","path":"/r/user/profile/bin/hola","perm":493,"data":"//4AYQ=="}`,
 		},
+		{
+			"git_worktree_add nueva rama",
+			GitWorktreeAddStep{RepoDir: "/r/ws/repositories/api", WorktreeDir: "/r/ws/lanes/fix/api", Branch: "lane/fix", CreateBranch: true, StartCommit: "abcdef123456"},
+			`{"kind":"git_worktree_add","branch":"lane/fix","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api","create_branch":true,"start_commit":"abcdef123456"}`,
+		},
+		{
+			"git_worktree_remove",
+			GitWorktreeRemoveStep{RepoDir: "/r/ws/repositories/api", WorktreeDir: "/r/ws/lanes/fix/api"},
+			`{"kind":"git_worktree_remove","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api"}`,
+		},
+		{
+			"anchored_rmdir",
+			AnchoredRmdirStep{Root: "/r", Rel: "workspaces/ws/lanes/fix", IgnoreNotEmpty: true},
+			`{"kind":"anchored_rmdir","root":"/r","rel":"workspaces/ws/lanes/fix","ignore_not_empty":true}`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -74,6 +74,10 @@ func TestIntegrationExperienceUID(t *testing.T) {
 	t.Run("reintento-tras-corte", func(t *testing.T) {
 		runExperienceInterruptedCase(t, image, label, run+"-corte")
 	})
+
+	t.Run("worktrees-relativos", func(t *testing.T) {
+		runExperienceRelativeWorktreesCase(t, image, label, run+"-lanes")
+	})
 }
 
 // runExperienceInterruptedCase corta el primer arranque a mitad del ajuste (un
@@ -120,7 +124,7 @@ func runExperienceInterruptedCase(t *testing.T, image, label, name string) {
 	if got := dockerExec(t, name, "yoby", `printf '%s:%s' "$(id -u)" "$(id -g)"`); got != want {
 		t.Errorf("id de yoby = %s, se esperaba %s", got, want)
 	}
-	out2 := dockerExec(t, name, "root", `stat -c '%u:%g %n' "$@"`, "/home/yoby", "/home/yoby/.bashrc", "/workspace", "/persistent/state", "/run/yoby/agent")
+	out2 := dockerExec(t, name, "root", `stat -c '%u:%g %n' "$@"`, "/home/yoby", "/home/yoby/.bashrc", "/workspace", "/workspace/lanes", "/persistent/state", "/run/yoby/agent")
 	for _, line := range strings.Split(out2, "\n") {
 		if owner, path, _ := strings.Cut(line, " "); owner != want {
 			t.Errorf("tras el reintento, dueño de %s = %s, se esperaba %s", path, owner, want)
@@ -187,7 +191,7 @@ func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int,
 	owned := []string{
 		"/home/yoby", "/home/yoby/.bashrc", "/home/yoby/.local", "/home/yoby/.local/share",
 		"/home/yoby/.local/share/yoby/agents", "/home/yoby/.config/mise",
-		"/workspace", "/workspace/.mise", "/workspace/repositories",
+		"/workspace", "/workspace/.mise", "/workspace/repositories", "/workspace/lanes",
 		"/persistent", "/persistent/state", "/persistent/identities",
 		"/run/yoby", "/run/yoby/agent", "/opt/yoby", "/opt/yoby/bin",
 	}
@@ -218,6 +222,43 @@ func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int,
 	}
 	if got := fmt.Sprintf("%d:%d", st.Uid, st.Gid); got != want {
 		t.Errorf("dueño en el target del archivo creado = %s, se esperaba %s", got, want)
+	}
+}
+
+func runExperienceRelativeWorktreesCase(t *testing.T, image, label, name string) {
+	// Comprueba la etiqueta declarada sin arrancar la imagen.
+	out, err := exec.Command("docker", "image", "inspect", "--format",
+		`{{index .Config.Labels "dev.yoby.experience.relative-worktrees"}}`, image).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker image inspect falló: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "true" {
+		t.Fatalf("etiqueta dev.yoby.experience.relative-worktrees = %q, se esperaba \"true\"", got)
+	}
+
+	// Verifica /workspace/lanes, git >= 2.48 y el alta/lectura de un worktree relativo.
+	script := `set -euo pipefail
+test -d /workspace/lanes
+ver=$(git --version)
+[[ "$ver" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]]
+major="${BASH_REMATCH[1]}"
+minor="${BASH_REMATCH[2]}"
+(( major > 2 || (major == 2 && minor >= 48) ))
+git init -q /workspace/repositories/demo
+git -C /workspace/repositories/demo -c user.name=yoby -c user.email=yoby@example.test commit --allow-empty -q -m init
+git -C /workspace/repositories/demo config worktree.useRelativePaths true
+mkdir -p /workspace/lanes/fix-demo
+git -C /workspace/repositories/demo worktree add -q -b lane/fix-demo /workspace/lanes/fix-demo/demo
+test "$(git -C /workspace/repositories/demo config --get extensions.relativeWorktrees)" = "true"
+gitdir=$(cat /workspace/lanes/fix-demo/demo/.git)
+[[ "$gitdir" == "gitdir: ../../../repositories/demo/.git/worktrees/demo" ]]
+test "$(git -C /workspace/lanes/fix-demo/demo rev-parse --is-inside-work-tree)" = "true"
+git -C /workspace/repositories/demo worktree list --porcelain | grep -q "^worktree /workspace/lanes/fix-demo/demo$"
+`
+	runOut, err := exec.Command("docker", "run", "--rm", "--name", name, "--label", label,
+		"--user", "yoby", "--entrypoint", "bash", image, "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("verificación de worktrees relativos en la imagen falló: %v\n%s", err, runOut)
 	}
 }
 

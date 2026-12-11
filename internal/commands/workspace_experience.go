@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -127,6 +128,170 @@ func ownsWorkspaceContainer(container local.ContainerInfo, repositories string) 
 		}
 	}
 	return false
+}
+
+// hasValidLanesMount comprueba que el contenedor monte `/workspace/lanes`
+// como bind escribible cuyo origen real coincide con `lanes/` de workspaceDir.
+func hasValidLanesMount(container local.ContainerInfo, workspaceDir string) bool {
+	lanesDir := filepath.Join(workspaceDir, "lanes")
+	for _, mount := range container.Mounts {
+		if mount.Type == "bind" && mount.Destination == workspace.ContainerLanesDir {
+			if !mount.RW {
+				return false
+			}
+			want, wantErr := filepath.EvalSymlinks(lanesDir)
+			source, sourceErr := filepath.EvalSymlinks(mount.Source)
+			if wantErr == nil && sourceErr == nil {
+				return source == want
+			}
+			_, statErr := os.Lstat(lanesDir)
+			return errors.Is(wantErr, os.ErrNotExist) && errors.Is(sourceErr, os.ErrNotExist) &&
+				errors.Is(statErr, os.ErrNotExist) && filepath.Clean(mount.Source) == filepath.Clean(lanesDir)
+		}
+	}
+	return false
+}
+
+// checkLanesMount comprueba el bind mount `/workspace/lanes` tanto en los
+// metadatos de Docker como, si el contenedor está en marcha, comparando la
+// identidad (`dev:ino`) de la carpeta en el host y dentro del contenedor para
+// detectar montajes obsoletos tras reemplazar `lanes/` en el host.
+func checkLanesMount(ctx context.Context, deps openDeps, container local.ContainerInfo, workspaceDir string, wsID catalog.ID) error {
+	lanesDir := filepath.Join(workspaceDir, "lanes")
+	if !hasValidLanesMount(container, workspaceDir) {
+		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
+			"el contenedor de %s no monta %s de forma escribible desde %s; ejecuta `yoby open %s --recreate`",
+			wsID, workspace.ContainerLanesDir, lanesDir, wsID))
+	}
+	if !container.Running {
+		return nil
+	}
+	info, err := os.Stat(lanesDir)
+	if err != nil || !info.IsDir() {
+		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
+			"el montaje %s del contenedor de %s apunta a un directorio inexistente u obsoleto de %s; ejecuta `yoby open %s --recreate`",
+			workspace.ContainerLanesDir, wsID, lanesDir, wsID))
+	}
+	if deps.dockerExec == nil {
+		return nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	wantID := fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	gotOut, execErr := deps.dockerExec(ctx, container.ID, workspace.ContainerRemoteUser, "", nil,
+		"stat", "-c", "%d:%i", workspace.ContainerLanesDir)
+	if execErr != nil {
+		if errors.Is(execErr, local.ErrDockerUnavailable) {
+			return WrapError(CategoryGeneral, "docker.unavailable", execErr.Error(), execErr)
+		}
+		return WrapError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
+			"no se pudo verificar el montaje activo %s en el contenedor de %s; ejecuta `yoby open %s --recreate`",
+			workspace.ContainerLanesDir, wsID, wsID), execErr)
+	}
+	if strings.TrimSpace(gotOut) != wantID {
+		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
+			"el montaje %s del contenedor de %s apunta a un directorio obsoleto de %s; ejecuta `yoby open %s --recreate`",
+			workspace.ContainerLanesDir, wsID, lanesDir, wsID))
+	}
+	return nil
+}
+
+func observeWorkspaceReposFormat(rootDir string, wsID catalog.ID) (workspace.WorkspaceReposFormat, error) {
+	format, err := workspace.ObserveWorkspaceReposFormat(rootDir, wsID)
+	if err != nil {
+		if errors.Is(err, workspace.ErrCheckoutSymlink) {
+			return workspace.WorkspaceReposFormat{}, WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
+		}
+		return workspace.WorkspaceReposFormat{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	return format, nil
+}
+
+func inspectContainerImageLabels(ctx context.Context, deps openDeps, imageID string, cached experienceImage) (map[string]string, error) {
+	if cached.Identity.ID() != "" && imageID == cached.Identity.ID() {
+		return cached.Labels, nil
+	}
+	details, err := deps.dockerImageDetails(ctx, imageID)
+	if err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return nil, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		if errors.Is(err, local.ErrDockerImageMissing) {
+			return nil, nil
+		}
+		return nil, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+	return details.Labels, nil
+}
+
+func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, wsID catalog.ID, wsDir string, format workspace.WorkspaceReposFormat, selected experienceImage, existing *local.ContainerInfo, recreate bool) error {
+	if format.UsesRelativeWorktrees {
+		if !experience.SupportsRelativeWorktrees(selected.Labels) {
+			return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+				"la experiencia %s de %s no admite worktrees relativos usados por %s; ejecuta `yoby experience upgrade %s`",
+				selected.Identity.Ref(), wsID, strings.Join(format.RelativeRepos, ", "), wsID))
+		}
+		if !recreate && existing != nil {
+			existingLabels, err := inspectContainerImageLabels(ctx, deps, existing.ImageID, selected)
+			if err != nil {
+				return err
+			}
+			if !experience.SupportsRelativeWorktrees(existingLabels) {
+				return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+					"el contenedor actual de %s usa una experiencia (%s) incompatible con los worktrees relativos de %s; ejecuta `yoby open %s --recreate`",
+					wsID, existing.ImageID, strings.Join(format.RelativeRepos, ", "), wsID))
+			}
+		}
+	}
+	if format.HasRegisteredLanes && !recreate && existing != nil {
+		if err := checkLanesMount(ctx, deps, *existing, wsDir, wsID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, wsDir string, wsID catalog.ID, ready local.ContainerInfo) error {
+	if err := workspace.CheckWorkspacePaths(rootDir, wsID); err != nil {
+		if errors.Is(err, workspace.ErrWorkspaceLink) {
+			return WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
+		}
+		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	format, err := observeWorkspaceReposFormat(rootDir, wsID)
+	if err != nil {
+		return err
+	}
+	if format.UsesRelativeWorktrees {
+		readyLabels, err := inspectContainerImageLabels(ctx, deps, ready.ImageID, experienceImage{})
+		if err != nil {
+			return err
+		}
+		if !experience.SupportsRelativeWorktrees(readyLabels) {
+			fix := fmt.Sprintf("ejecuta `yoby experience upgrade %s`", wsID)
+			if stored, readErr := readWorkspaceExperience(wsDir, wsID); readErr == nil &&
+				stored.Current().ID() != "" && stored.Current().ID() != ready.ImageID {
+				storedLabels, storedErr := inspectContainerImageLabels(ctx, deps, stored.Current().ID(), experienceImage{})
+				if storedErr != nil {
+					return storedErr
+				}
+				if experience.SupportsRelativeWorktrees(storedLabels) {
+					fix = fmt.Sprintf("ejecuta `yoby open %s --recreate`", wsID)
+				}
+			}
+			return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+				"el contenedor actual de %s usa una experiencia (%s) incompatible con los worktrees relativos de %s; %s",
+				wsID, ready.ImageID, strings.Join(format.RelativeRepos, ", "), fix))
+		}
+	}
+	if format.HasRegisteredLanes {
+		if err := checkLanesMount(ctx, deps, ready, wsDir, wsID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func workspaceExperienceForOpen(ctx context.Context, deps imageDeps, channel config.ExperienceChannel, wsID catalog.ID, stored experience.Record, existing *local.ContainerInfo) (experienceImage, error) {

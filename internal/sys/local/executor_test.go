@@ -1478,3 +1478,844 @@ func TestStatAnchoredDetectsSwapBeforeRead(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestExecutorGitWorktreeAddUndoAndRemove(t *testing.T) {
+	ctx := context.Background()
+	if _, err := GitCheckRelativeWorktreesSupport(ctx); err != nil {
+		t.Skipf("Git del entorno no admite worktrees relativos: %v", err)
+	}
+
+	initRepo := func(t *testing.T, dir string) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) string {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=t@example.test",
+				"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=t@example.test",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		run("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", ".")
+		run("commit", "-m", "init")
+		return run("rev-parse", "HEAD")
+	}
+
+	t.Run("creación fallida revierte worktree nuevo y borra rama nueva", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1 := initRepo(t, repo)
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "fix", "api")
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/fix", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo, WorktreeDir: wt1, Branch: "lane/fix", CreateBranch: true, StartCommit: c1},
+			// Segundo paso falla a propósito (repo inexistente).
+			plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/fix", CreateBranch: true, StartCommit: c1},
+		)
+		err := NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || errors.As(err, &rb) {
+			t.Fatalf("debía fallar y revertirse limpio: %v", err)
+		}
+		if _, statErr := os.Stat(wt1); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("el worktree nuevo debió revertirse: %v", statErr)
+		}
+		if _, exists, err := GitLookupRef(ctx, repo, "refs/heads/lane/fix"); err != nil || exists {
+			t.Errorf("la rama nueva debió borrarse: exists=%v err=%v", exists, err)
+		}
+		if entries, err := os.ReadDir(filepath.Dir(wt1)); err == nil {
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".yoby-undo-") {
+					t.Errorf("quedó carpeta temporal de cuarentena sin limpiar: %s", e.Name())
+				}
+			}
+		}
+	})
+
+	t.Run("reapertura fallida revierte checkout nuevo pero conserva la rama", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1 := initRepo(t, repo)
+		// Crear rama conservada previamente.
+		if out, err := exec.Command("git", "-C", repo, "branch", "lane/saved", c1).CombinedOutput(); err != nil {
+			t.Fatalf("git branch: %v\n%s", err, out)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "saved", "api")
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/saved", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo, WorktreeDir: wt1, Branch: "lane/saved", CreateBranch: false},
+			plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/saved", CreateBranch: false},
+		)
+		err := NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || errors.As(err, &rb) {
+			t.Fatalf("debía fallar y revertirse limpio: %v", err)
+		}
+		if _, statErr := os.Stat(wt1); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("el checkout reabierto debió revertirse: %v", statErr)
+		}
+		if oid, exists, err := GitLookupRef(ctx, repo, "refs/heads/lane/saved"); err != nil || !exists || oid != c1 {
+			t.Errorf("la rama conservada debe seguir en %s: exists=%v oid=%q err=%v", c1, exists, oid, err)
+		}
+	})
+
+	t.Run("hook post-checkout del repositorio no se ejecuta en el target (Codex A3)", func(t *testing.T) {
+		root := t.TempDir()
+		repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		repo2 := filepath.Join(root, "workspaces", "ws", "repositories", "shared")
+		c1 := initRepo(t, repo1)
+		c2 := initRepo(t, repo2)
+		marker := filepath.Join(t.TempDir(), "hook-ran")
+		hookPath := filepath.Join(repo2, ".git", "hooks", "post-checkout")
+		if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho RAN > '"+marker+"'\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "nohook", "api")
+		wt2 := filepath.Join(root, "workspaces", "ws", "lanes", "nohook", "shared")
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/nohook", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/nohook", CreateBranch: true, StartCommit: c1},
+			plan.GitWorktreeAddStep{RepoDir: repo2, WorktreeDir: wt2, Branch: "lane/nohook", CreateBranch: true, StartCommit: c2},
+		)
+		if err := NewExecutor().Apply(ctx, p); err != nil {
+			t.Fatalf("Apply debía ignorar post-checkout del repo y triunfar: %v", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("post-checkout se ejecutó en el host: %v", statErr)
+		}
+	})
+
+	t.Run("carrera concurrente al alta conserva rama, worktree o archivo ajeno e informa lo pendiente (R4/A1/A2)", func(t *testing.T) {
+		for _, mode := range []string{"solo-rama", "rama-y-worktree", "archivo-ajeno"} {
+			t.Run(mode, func(t *testing.T) {
+				root := t.TempDir()
+				repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+				repo2 := filepath.Join(root, "workspaces", "ws", "repositories", "shared")
+				c1 := initRepo(t, repo1)
+				c2 := initRepo(t, repo2)
+
+				realGit, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				raceBin := t.TempDir()
+				trigger := filepath.Join(raceBin, "race.once")
+				if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "race", "api")
+				wt2 := filepath.Join(root, "workspaces", "ws", "lanes", "race", "shared")
+
+				var concurrentCmd string
+				switch mode {
+				case "solo-rama":
+					concurrentCmd = fmt.Sprintf("%q branch lane/race %q", realGit, c2)
+				case "rama-y-worktree":
+					concurrentCmd = fmt.Sprintf("%q worktree add --relative-paths -b lane/race -- %q %q", realGit, wt2, c2)
+				case "archivo-ajeno":
+					concurrentCmd = fmt.Sprintf("printf 'datos ajenos\\n' > %q", wt2)
+				}
+
+				shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" worktree add "*)
+      rm -f %q
+      %s
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(repo2), trigger, concurrentCmd, realGit)
+				if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				var p plan.Plan
+				p.Add(
+					plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/race", Perm: 0o755},
+					plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/race", CreateBranch: true, StartCommit: c1},
+					plan.GitWorktreeAddStep{RepoDir: repo2, WorktreeDir: wt2, Branch: "lane/race", CreateBranch: true, StartCommit: c2},
+				)
+				err = NewExecutor().Apply(ctx, p)
+				var rb *RollbackError
+				if err == nil || !errors.As(err, &rb) {
+					t.Fatalf("esperaba error con RollbackError informando el estado conservado: %v", err)
+				}
+				if _, statErr := os.Stat(trigger); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("el shim no inyectó el escenario concurrente")
+				}
+				// api sí fue creado por esta ejecución -> worktree y rama revertidos.
+				if _, statErr := os.Stat(wt1); !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("el worktree nuevo de api debía revertirse: %v", statErr)
+				}
+				if _, ex1, _ := GitLookupRef(ctx, repo1, "refs/heads/lane/race"); ex1 {
+					t.Errorf("la rama nueva de api debía borrarse")
+				}
+				// Lo creado por el otro proceso en shared DEBE conservarse intacto.
+				switch mode {
+				case "solo-rama":
+					if oid2, ex2, err := GitLookupRef(ctx, repo2, "refs/heads/lane/race"); err != nil || !ex2 || oid2 != c2 {
+						t.Fatalf("la rama ajena debía conservarse en %s: exists=%v oid=%q err=%v", c2, ex2, oid2, err)
+					}
+					if !strings.Contains(err.Error(), "branch -D lane/race") {
+						t.Errorf("el error debía sugerir el comando de recuperación: %v", err)
+					}
+				case "rama-y-worktree":
+					if oid2, ex2, err := GitLookupRef(ctx, repo2, "refs/heads/lane/race"); err != nil || !ex2 || oid2 != c2 {
+						t.Fatalf("la rama ajena debía conservarse en %s: exists=%v oid=%q err=%v", c2, ex2, oid2, err)
+					}
+					if info, statErr := os.Stat(wt2); statErr != nil || !info.IsDir() {
+						t.Fatalf("el worktree ajeno debía conservarse en %s: %v", wt2, statErr)
+					}
+				case "archivo-ajeno":
+					data, readErr := os.ReadFile(wt2)
+					if readErr != nil || string(data) != "datos ajenos\n" {
+						t.Fatalf("el archivo ajeno debía conservarse intacto en %s: data=%q err=%v", wt2, string(data), readErr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("reemplazo ajeno de un paso anterior exitoso en misma ruta/rama/OID se conserva e informa (Alta Codex/Pi)", func(t *testing.T) {
+		root := t.TempDir()
+		repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		repo2 := filepath.Join(root, "workspaces", "ws", "repositories", "shared")
+		c1 := initRepo(t, repo1)
+		c2 := initRepo(t, repo2)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raceBin := t.TempDir()
+		trigger := filepath.Join(raceBin, "replace-step1.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "replaced", "api")
+		wt2 := filepath.Join(root, "workspaces", "ws", "lanes", "replaced", "shared")
+
+		// Al intentar `git worktree add` en repo2 (paso 2), otro proceso retira el
+		// worktree y la rama de api (paso 1), los recrea en la misma ruta/rama/OID
+		// y hace fallar el paso 2 antes de tocar repo2.
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" worktree add "*)
+      rm -f %q
+      %q -C %q worktree remove -- %q || exit 91
+      %q -C %q branch -D lane/replaced || exit 92
+      %q -C %q worktree add --relative-paths -b lane/replaced -- %q %q || exit 93
+      echo "fallo simulado en paso 2" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(repo2), trigger, realGit, repo1, wt1, realGit, repo1, realGit, repo1, wt1, c1, realGit)
+		if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/replaced", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/replaced", CreateBranch: true, StartCommit: c1},
+			plan.GitWorktreeAddStep{RepoDir: repo2, WorktreeDir: wt2, Branch: "lane/replaced", CreateBranch: true, StartCommit: c2},
+		)
+		err = NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || !errors.As(err, &rb) {
+			t.Fatalf("esperaba error con RollbackError informando el reemplazo de api: %v", err)
+		}
+		if _, statErr := os.Stat(trigger); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("el shim no reemplazó el worktree del paso 1")
+		}
+		if info, statErr := os.Stat(wt1); statErr != nil || !info.IsDir() {
+			t.Fatalf("el worktree reemplazado por otro proceso en %s debía conservarse: %v", wt1, statErr)
+		}
+		if oid1, ex1, err := GitLookupRef(ctx, repo1, "refs/heads/lane/replaced"); err != nil || !ex1 || oid1 != c1 {
+			t.Fatalf("la rama reemplazada por otro proceso debía conservarse en %s: exists=%v oid=%q err=%v", c1, ex1, oid1, err)
+		}
+	})
+
+	t.Run("reemplazo durante la ventana TOCTOU del rollback (tras git worktree list) se conserva intacto (H1)", func(t *testing.T) {
+		root := t.TempDir()
+		repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1 := initRepo(t, repo1)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raceBin := t.TempDir()
+		trigger := filepath.Join(raceBin, "toctou.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "h1", "api")
+
+		// Cuando undoGitWorktreeAdd consulta `worktree list` (después de pasar el
+		// primer matchesInode), el shim devuelve la salida original pero reemplaza
+		// wt1 por un checkout nuevo con un archivo draft.txt justo antes del rename
+		// de cuarentena. La verificación post-cuarentena debe restaurarlo intacto.
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" worktree list "*)
+      rm -f %q
+      tmp_out=$(mktemp)
+      %q "$@" > "$tmp_out"
+      rc=$?
+      %q -C %q worktree remove -- %q >/dev/null 2>&1 || exit 91
+      %q -C %q branch -D lane/h1 >/dev/null 2>&1 || exit 92
+      %q -C %q worktree add --relative-paths -b lane/h1 -- %q %q >/dev/null 2>&1 || exit 93
+      printf 'borrador importante\n' > %q
+      cat "$tmp_out"
+      rm -f "$tmp_out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(repo1), trigger, realGit, realGit, repo1, wt1, realGit, repo1, realGit, repo1, wt1, c1, filepath.Join(wt1, "draft.txt"), realGit)
+		if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/h1", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/h1", CreateBranch: true, StartCommit: c1},
+			plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/h1", CreateBranch: true, StartCommit: c1},
+		)
+		err = NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || !errors.As(err, &rb) {
+			t.Fatalf("esperaba error con RollbackError tras el reemplazo TOCTOU: %v", err)
+		}
+		if _, statErr := os.Stat(trigger); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("el shim no ejecutó la carrera TOCTOU")
+		}
+		gotDraft, readErr := os.ReadFile(filepath.Join(wt1, "draft.txt"))
+		if readErr != nil || string(gotDraft) != "borrador importante\n" {
+			t.Fatalf("el checkout reemplazado y draft.txt debían conservarse restaurados en %s: data=%q err=%v", wt1, string(gotDraft), readErr)
+		}
+		if oid1, ex1, err := GitLookupRef(ctx, repo1, "refs/heads/lane/h1"); err != nil || !ex1 || oid1 != c1 {
+			t.Fatalf("la rama reemplazada debía conservarse en %s: exists=%v oid=%q err=%v", c1, ex1, oid1, err)
+		}
+		for _, dir := range []string{filepath.Dir(wt1), filepath.Join(repo1, ".git", "worktrees")} {
+			entries, readDirErr := os.ReadDir(dir)
+			if readDirErr != nil {
+				continue
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".yoby-undo-") {
+					t.Errorf("quedó carpeta temporal %s en %s", e.Name(), dir)
+				}
+			}
+		}
+	})
+
+	t.Run("borrador escrito por proceso con cwd abierto tras comprobar estado limpio se conserva íntegro (R6 H1)", func(t *testing.T) {
+		root := t.TempDir()
+		repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		repo2 := filepath.Join(root, "workspaces", "ws", "repositories", "shared")
+		c1 := initRepo(t, repo1)
+		c2 := initRepo(t, repo2)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raceBin := t.TempDir()
+		startHolder := filepath.Join(raceBin, "start-holder.once")
+		writeNow := filepath.Join(raceBin, "write-now")
+		wroteDraft := filepath.Join(raceBin, "wrote-draft")
+		if err := os.WriteFile(startHolder, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "r6-draft", "api")
+		wt2 := filepath.Join(root, "workspaces", "ws", "lanes", "r6-draft", "shared")
+
+		// Al iniciar el paso 2, un subproceso entra en wt1 (fijando su cwd al inodo
+		// de wt1 ANTES del rename de cuarentena) y espera write-now; cuando el
+		// rollback ejecuta `rev-parse` (después de pasar `git status` limpio), el
+		// subproceso escribe `draft.txt` en su cwd (que ya es qWT).
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" worktree add "*)
+      rm -f %q
+      (
+        cd %q || exit 1
+        i=0
+        while [ ! -f %q ] && [ "$i" -lt 200 ]; do
+          sleep 0.01
+          i=$((i + 1))
+        done
+        if [ -f %q ]; then
+          printf 'borrador tardio\n' > draft.txt
+          : > %q
+        fi
+      ) >/dev/null 2>&1 &
+      sleep 0.05
+      echo "fallo simulado en paso 2" >&2
+      exit 1
+      ;;
+  esac
+fi
+case " $* " in
+  *" rev-parse --verify --end-of-options HEAD^{commit} "*)
+    if [ ! -f %q ] && [ ! -f %q ]; then
+      : > %q
+      i=0
+      while [ ! -f %q ] && [ "$i" -lt 200 ]; do
+        sleep 0.01
+        i=$((i + 1))
+      done
+    fi
+    ;;
+esac
+exec %q "$@"
+`, startHolder, canonicalPath(repo2), startHolder, wt1, writeNow, writeNow, wroteDraft, writeNow, wroteDraft, writeNow, wroteDraft, realGit)
+		if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/r6-draft", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/r6-draft", CreateBranch: true, StartCommit: c1},
+			plan.GitWorktreeAddStep{RepoDir: repo2, WorktreeDir: wt2, Branch: "lane/r6-draft", CreateBranch: true, StartCommit: c2},
+		)
+		err = NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || !errors.As(err, &rb) {
+			t.Fatalf("esperaba RollbackError al detectar borrador concurrente: %v", err)
+		}
+		if _, statErr := os.Stat(wroteDraft); statErr != nil {
+			t.Fatalf("el subproceso concurrente no escribió draft.txt: %v", statErr)
+		}
+		gotDraft, readErr := os.ReadFile(filepath.Join(wt1, "draft.txt"))
+		if readErr != nil || string(gotDraft) != "borrador tardio\n" {
+			t.Fatalf("draft.txt debía conservarse en %s: data=%q err=%v", wt1, string(gotDraft), readErr)
+		}
+		gotTracked, readErr := os.ReadFile(filepath.Join(wt1, "f.txt"))
+		if readErr != nil || string(gotTracked) != "1\n" {
+			t.Fatalf("el archivo rastreado f.txt debía restaurarse en %s: data=%q err=%v", wt1, string(gotTracked), readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(wt1, ".git")); statErr != nil {
+			t.Fatalf("el puntero .git debía restaurarse en %s: %v", wt1, statErr)
+		}
+		if oid1, ex1, err := GitLookupRef(ctx, repo1, "refs/heads/lane/r6-draft"); err != nil || !ex1 || oid1 != c1 {
+			t.Fatalf("la rama debía conservarse en %s: exists=%v oid=%q err=%v", c1, ex1, oid1, err)
+		}
+		// El bloqueo temporal del registro administrativo debe haberse limpiado.
+		wts, err := GitListWorktrees(ctx, repo1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range wts {
+			if canonicalPath(w.Path) == canonicalPath(wt1) && w.Locked {
+				t.Errorf("el worktree restaurado no debía quedar bloqueado tras abortar el rollback: %+v", w)
+			}
+		}
+		for _, dir := range []string{filepath.Dir(wt1), filepath.Join(repo1, ".git", "worktrees")} {
+			entries, readDirErr := os.ReadDir(dir)
+			if readDirErr != nil {
+				continue
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".yoby-undo-") {
+					t.Errorf("quedó carpeta temporal %s en %s", e.Name(), dir)
+				}
+			}
+		}
+	})
+
+	t.Run("rama no puede ser tomada durante el rollback ni borrada si otro worktree ya la usa (R6 H1/2)", func(t *testing.T) {
+		t.Run("registro bloqueado impide que otro proceso tome la rama antes de update-ref", func(t *testing.T) {
+			root := t.TempDir()
+			repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+			c1 := initRepo(t, repo1)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raceBin := t.TempDir()
+			manualWT := filepath.Join(root, "manual-steal")
+			attemptLog := filepath.Join(raceBin, "steal-rc")
+			wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "r6-lock", "api")
+
+			// Justo antes de `update-ref -d`, otro proceso intenta `worktree prune` y
+			// `worktree add` sobre la rama; ambos deben ser rechazados por el registro
+			// bloqueado que aún retiene la rama.
+			shim := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" update-ref -d refs/heads/lane/r6-lock "*)
+    if [ ! -f %q ]; then
+      %q -C %q worktree prune >/dev/null 2>&1
+      %q -C %q worktree add %q lane/r6-lock >/dev/null 2>&1
+      echo "$?" > %q
+    fi
+    ;;
+esac
+exec %q "$@"
+`, attemptLog, realGit, repo1, realGit, repo1, manualWT, attemptLog, realGit)
+			if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(
+				plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/r6-lock", Perm: 0o755},
+				plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/r6-lock", CreateBranch: true, StartCommit: c1},
+				plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/r6-lock", CreateBranch: true, StartCommit: c1},
+			)
+			err = NewExecutor().Apply(ctx, p)
+			var rb *RollbackError
+			if err == nil || errors.As(err, &rb) {
+				t.Fatalf("el rollback limpio no debía devolver RollbackError: %v", err)
+			}
+			rcRaw, readErr := os.ReadFile(attemptLog)
+			if readErr != nil || strings.TrimSpace(string(rcRaw)) == "0" {
+				t.Fatalf("el worktree add concurrente debía fallar mientras el registro bloqueado retenía la rama: rc=%q err=%v", strings.TrimSpace(string(rcRaw)), readErr)
+			}
+			if _, statErr := os.Stat(manualWT); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("no debía haberse creado el worktree manual %s", manualWT)
+			}
+			if _, ex, _ := GitLookupRef(ctx, repo1, "refs/heads/lane/r6-lock"); ex {
+				t.Errorf("la rama nueva sin otros usuarios debía haberse borrado")
+			}
+		})
+
+		t.Run("si otro worktree forzado ya usa la rama, el rollback conserva la rama e informa RollbackError", func(t *testing.T) {
+			root := t.TempDir()
+			repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+			c1 := initRepo(t, repo1)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raceBin := t.TempDir()
+			trigger := filepath.Join(raceBin, "force-wt.once")
+			if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			manualWT := filepath.Join(root, "manual-forced")
+			wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "r6-forced", "api")
+
+			shim := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" rev-parse --verify --end-of-options HEAD^{commit} "*)
+    if [ -f %q ]; then
+      rm -f %q
+      %q -C %q worktree add --force %q lane/r6-forced >/dev/null 2>&1 || exit 94
+      printf 'nota manual\n' > %q
+    fi
+    ;;
+esac
+exec %q "$@"
+`, trigger, trigger, realGit, repo1, manualWT, filepath.Join(manualWT, "draft.txt"), realGit)
+			if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(
+				plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/r6-forced", Perm: 0o755},
+				plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/r6-forced", CreateBranch: true, StartCommit: c1},
+				plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/r6-forced", CreateBranch: true, StartCommit: c1},
+			)
+			err = NewExecutor().Apply(ctx, p)
+			var rb *RollbackError
+			if err == nil || !errors.As(err, &rb) {
+				t.Fatalf("esperaba RollbackError al conservar la rama en uso por otro worktree: %v", err)
+			}
+			if oid, ex, err := GitLookupRef(ctx, repo1, "refs/heads/lane/r6-forced"); err != nil || !ex || oid != c1 {
+				t.Fatalf("la rama usada por el otro worktree debía conservarse en %s: exists=%v oid=%q err=%v", c1, ex, oid, err)
+			}
+			if got, readErr := os.ReadFile(filepath.Join(manualWT, "draft.txt")); readErr != nil || string(got) != "nota manual\n" {
+				t.Fatalf("el worktree manual y su borrador debían seguir intactos: %q, %v", string(got), readErr)
+			}
+		})
+
+		t.Run("si otro worktree forzado toma la rama justo antes de update-ref -d, la rama se restaura y se informa RollbackError (R7-2)", func(t *testing.T) {
+			root := t.TempDir()
+			repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+			c1 := initRepo(t, repo1)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raceBin := t.TempDir()
+			trigger := filepath.Join(raceBin, "late-force.once")
+			if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			manualWT := filepath.Join(root, "manual-late-forced")
+			wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "r7-late", "api")
+
+			shim := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" update-ref -d refs/heads/lane/r7-late "*)
+    if [ -f %q ]; then
+      rm -f %q
+      %q -C %q worktree add --force %q lane/r7-late >/dev/null 2>&1 || exit 95
+      printf 'borrador tardio\n' > %q
+    fi
+    ;;
+esac
+exec %q "$@"
+`, trigger, trigger, realGit, repo1, manualWT, filepath.Join(manualWT, "draft.txt"), realGit)
+			if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(
+				plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/r7-late", Perm: 0o755},
+				plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/r7-late", CreateBranch: true, StartCommit: c1},
+				plan.GitWorktreeAddStep{RepoDir: filepath.Join(root, "no-existe"), WorktreeDir: filepath.Join(root, "x"), Branch: "lane/r7-late", CreateBranch: true, StartCommit: c1},
+			)
+			err = NewExecutor().Apply(ctx, p)
+			var rb *RollbackError
+			if err == nil || !errors.As(err, &rb) {
+				t.Fatalf("esperaba RollbackError al restaurar la rama tomada por worktree forzado: %v", err)
+			}
+			if oid, ex, err := GitLookupRef(ctx, repo1, "refs/heads/lane/r7-late"); err != nil || !ex || oid != c1 {
+				t.Fatalf("la rama debía quedar restaurada en %s: exists=%v oid=%q err=%v", c1, ex, oid, err)
+			}
+			wts, err := GitListWorktrees(ctx, repo1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundManual := false
+			for _, w := range wts {
+				if canonicalPath(w.Path) == canonicalPath(manualWT) {
+					foundManual = true
+					if w.HEAD != c1 || w.Branch != "refs/heads/lane/r7-late" {
+						t.Fatalf("el worktree manual quedó con ref dañada: %+v", w)
+					}
+				}
+			}
+			if !foundManual {
+				t.Fatalf("no apareció el worktree manual en worktree list: %+v", wts)
+			}
+		})
+	})
+
+	t.Run("archivo borrador que reemplaza un gitlink o directorio esperado no se borra con rmdir (R7-1)", func(t *testing.T) {
+		root := t.TempDir()
+		repo1 := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		repo2 := filepath.Join(root, "workspaces", "ws", "repositories", "shared")
+		c1 := initRepo(t, repo1)
+		c2 := initRepo(t, repo2)
+
+		// Registrar un gitlink `vendor` en repo1 para que Git cree un directorio vacío `vendor` en el worktree.
+		runInRepo := func(args ...string) string {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo1
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=t@example.test",
+				"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=t@example.test",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runInRepo("update-index", "--add", "--cacheinfo", "160000,"+c1+",vendor")
+		runInRepo("commit", "-m", "add gitlink vendor")
+		c1 = runInRepo("rev-parse", "HEAD")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raceBin := t.TempDir()
+		startHolder := filepath.Join(raceBin, "start-vendor.once")
+		writeNow := filepath.Join(raceBin, "swap-vendor-now")
+		swapped := filepath.Join(raceBin, "swapped-vendor")
+		if err := os.WriteFile(startHolder, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "r7-vendor", "api")
+		wt2 := filepath.Join(root, "workspaces", "ws", "lanes", "r7-vendor", "shared")
+
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" worktree add "*)
+      rm -f %q
+      (
+        cd %q || exit 1
+        i=0
+        while [ ! -f %q ] && [ "$i" -lt 200 ]; do
+          sleep 0.01
+          i=$((i + 1))
+        done
+        if [ -f %q ]; then
+          rmdir vendor && printf 'borrador en vendor\n' > vendor
+          : > %q
+        fi
+      ) >/dev/null 2>&1 &
+      sleep 0.05
+      echo "fallo simulado en paso 2" >&2
+      exit 1
+      ;;
+  esac
+fi
+case " $* " in
+  *" rev-parse --verify --end-of-options HEAD^{commit} "*)
+    if [ ! -f %q ] && [ ! -f %q ]; then
+      : > %q
+      i=0
+      while [ ! -f %q ] && [ "$i" -lt 200 ]; do
+        sleep 0.01
+        i=$((i + 1))
+      done
+    fi
+    ;;
+esac
+exec %q "$@"
+`, startHolder, canonicalPath(repo2), startHolder, wt1, writeNow, writeNow, swapped, writeNow, swapped, writeNow, swapped, realGit)
+		if err := os.WriteFile(filepath.Join(raceBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", raceBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/r7-vendor", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo1, WorktreeDir: wt1, Branch: "lane/r7-vendor", CreateBranch: true, StartCommit: c1},
+			plan.GitWorktreeAddStep{RepoDir: repo2, WorktreeDir: wt2, Branch: "lane/r7-vendor", CreateBranch: true, StartCommit: c2},
+		)
+		err = NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || !errors.As(err, &rb) {
+			t.Fatalf("esperaba RollbackError al negarse rmdir a borrar el archivo vendor: %v", err)
+		}
+		if _, statErr := os.Stat(swapped); statErr != nil {
+			t.Fatalf("el subproceso no reemplazó vendor: %v", statErr)
+		}
+		gotVendor, readErr := os.ReadFile(filepath.Join(wt1, "vendor"))
+		if readErr != nil || string(gotVendor) != "borrador en vendor\n" {
+			t.Fatalf("el archivo borrador vendor debía conservarse intacto: data=%q err=%v", string(gotVendor), readErr)
+		}
+		if oid1, ex1, err := GitLookupRef(ctx, repo1, "refs/heads/lane/r7-vendor"); err != nil || !ex1 || oid1 != c1 {
+			t.Fatalf("la rama debía conservarse en %s: exists=%v oid=%q err=%v", c1, ex1, oid1, err)
+		}
+	})
+
+	t.Run("retiro y anchored_rmdir respetan contenido ajeno", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1 := initRepo(t, repo)
+		wt1 := filepath.Join(root, "workspaces", "ws", "lanes", "fix", "api")
+
+		var addPlan plan.Plan
+		addPlan.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/fix", Perm: 0o755},
+			plan.GitWorktreeAddStep{RepoDir: repo, WorktreeDir: wt1, Branch: "lane/fix", CreateBranch: true, StartCommit: c1},
+		)
+		if err := NewExecutor().Apply(ctx, addPlan); err != nil {
+			t.Fatalf("addPlan falló: %v", err)
+		}
+		// Poner nota en carpeta padre: IgnoreNotEmpty conserva la carpeta.
+		note := filepath.Join(root, "workspaces", "ws", "lanes", "fix", "nota.txt")
+		if err := os.WriteFile(note, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var rmPlan plan.Plan
+		rmPlan.Add(
+			plan.GitWorktreeRemoveStep{RepoDir: repo, WorktreeDir: wt1},
+			plan.AnchoredRmdirStep{Root: root, Rel: "workspaces/ws/lanes/fix", IgnoreNotEmpty: true},
+		)
+		if err := NewExecutor().Apply(ctx, rmPlan); err != nil {
+			t.Fatalf("rmPlan falló: %v", err)
+		}
+		if _, err := os.Stat(note); err != nil {
+			t.Errorf("la nota debía conservarse: %v", err)
+		}
+		if err := os.Remove(note); err != nil {
+			t.Fatal(err)
+		}
+		var rmdirPlan plan.Plan
+		rmdirPlan.Add(plan.AnchoredRmdirStep{Root: root, Rel: "workspaces/ws/lanes/fix"})
+		if err := NewExecutor().Apply(ctx, rmdirPlan); err != nil {
+			t.Fatalf("rmdir vacío falló: %v", err)
+		}
+		if _, err := os.Stat(filepath.Dir(note)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("la carpeta vacía debía eliminarse: %v", err)
+		}
+	})
+}
+
+func TestExecutorAttachLiveOnlyUsesIndexZeroAndEnv(t *testing.T) {
+	binDir := t.TempDir()
+	argsFile := filepath.Join(binDir, "args.txt")
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + argsFile + "\n"
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	var p plan.Plan
+	p.Add(plan.AttachStep{
+		Container:   "cid-lane",
+		User:        "yoby",
+		WorkDir:     "/workspace/lanes/fix-login/api",
+		SessionName: "lane--fix-login",
+		Env:         map[string]string{"ZELLIJ_SOCKET_DIR": "/tmp/yl/1234abcd"},
+		LiveOnly:    true,
+	})
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply(AttachStep LiveOnly): %v", err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	want := []string{
+		"exec", "-it", "--user", "yoby",
+		"-w", "/workspace/lanes/fix-login/api",
+		"-e", "ZELLIJ_SOCKET_DIR=/tmp/yl/1234abcd",
+		"cid-lane",
+		"zellij", "attach", "--index", "0",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("args = %q\nwant = %q", got, want)
+	}
+}

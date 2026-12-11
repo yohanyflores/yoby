@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 
@@ -158,14 +159,23 @@ func addUserDirs(p *plan.Plan, rootDir, agentDir string) {
 }
 
 // addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
-// raíz con 0700 primero, seguida de un punto de control.
-func addWorkspaceStructure(p *plan.Plan, rootDir, agentDir, wsDir string) {
+// raíz con 0700 primero, seguida de un punto de control. `lanes/` se crea
+// anclada a la raíz del target (ADR-0017).
+func addWorkspaceStructure(p *plan.Plan, rootDir, agentDir, wsDir string, wsID catalog.ID) {
 	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
 	addUserDirs(p, rootDir, agentDir)
 	p.Add(
 		plan.MkdirStep{Path: wsDir, Perm: 0o755},
 	)
 	for _, sub := range WorkspaceSubdirs {
+		if sub == "lanes" {
+			p.Add(plan.AnchoredMkdirStep{
+				Root: rootDir,
+				Rel:  path.Join("workspaces", wsID.String(), "lanes"),
+				Perm: 0o755,
+			})
+			continue
+		}
 		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
 	}
 	p.Add(plan.CheckpointStep{Label: "estructura"})

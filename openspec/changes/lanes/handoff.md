@@ -2,40 +2,38 @@
 
 ## Estado
 
-- **Tarea:** revisión de la planificación aprobada por Agy en `main`. H1–H8 resueltos, incluida la verificación final de H4 y H5. Tarea 0.1 completada. `mise exec -- openspec validate lanes --strict` pasó.
-- **Agente y fecha:** Codex, planificador, 2026-12-10.
+- **Revisión independiente (Claude, ronda 8, 2026-12-11):** **Dictamen: aprobado** (0 hallazgos Alta, 0 Media; informe en `/tmp/yoby-lanes-review-claude.md`).
+- **Ajustes menores post-dictamen (autorizados por el usuario):** aplicados B1 (comando de recuperación `git -C <repo> branch -D <rama>` en `reportPartialGitWorktreeAdd`) y B2 (`unlockAdmin()` si falla `os.RemoveAll(qStage)`) en `internal/sys/local/executor.go`, con aserción en `internal/sys/local/executor_test.go`.
+- **Verificación tras ajustes (2026-12-11):**
+  - `gofmt -l $(git ls-files -co --exclude-standard '*.go')` y `git diff HEAD --check`: limpios.
+  - `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `go test -count=1 ./internal/sys/local/...`, `go test ./...` y `mise exec -- openspec validate lanes --strict`: todos en verde.
+  - Integración Docker confirmada en verde por Agy y Claude (`pty_lane_session_and_attach` 22.20s, `scripts/lanes` 11.21s).
+- **Gate de arquitectura:** **Sí.** `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, ADR-0017 (aceptado), ADR-0001, ADR-0004 y `AGENTS.md` (§1 y §4) actualizados.
 
 ## Roles
 
 - **Planificador:** Codex.
-- **Implementador:** pendiente de asignar.
-- **Revisor de la planificación:** Agy, indicado por el usuario. Revisión del código pendiente de asignación.
+- **Implementador:** Agy/Gemini 4 Neon, indicado por el usuario al invocar `/openspec-apply-change`.
+- **Revisor de planificación:** Agy.
+- **Revisores de código:** Codex, Pi y Claude (dictamen final `aprobado` en ronda 8), asignados por el usuario.
 
 ## Próximo paso
 
-El implementador, una vez asignado, verifica el punto de partida y ejecuta la tarea 1.1: preparar la experiencia con Git compatible y comprobarla en ambas arquitecturas.
+Con autorización del usuario, marcar `[x]` en «Revisión independiente» en `tasks.md` y archivar el cambio `lanes` (`/openspec-archive-change`), sin commitear en `main`.
 
-## Hallazgos
+## Hallazgos y cierres
 
-- **H1–H2 · Bloqueantes.** Bloquear destinos de experiencia incompatibles aunque se hayan cerrado todas las lanes. Verificar imagen real, montaje y referencias antes del arranque → deltas de `experiencia` y `workspaces`, diseño y tareas 1.1–1.3 y 3.1.
-- **H3 · Bloqueante.** Git borra ignorados incluso sin `--force`. Proteger archivos ocultos por configuración, operaciones Git, metadatos y rutas ajenas. Revalidar tras detener la sesión → delta de `lanes`, diseño y tarea 3.3.
-- **H4–H5 · Resueltos.** Agy comprobó con zellij 0.46.1 y directorios temporales que `--index 0` en el socket de la instancia anterior falla ante un cierre con caché, una reapertura en otro directorio y un nombre parecido. Verificó también el layout al abrir sin cliente y la limpieza del registro tras detener la sesión → ADR-0017, diseño y tareas 3.2–3.3.
-- **H6 · Importante.** Validar `--from`, `--resume`, conflictos de refs y reversión con ramas conservadas → delta de `lanes`, diseño y tarea 2.2.
-- **H7–H8 · Importante y menor.** Origen y escritura del bind, Git fijado con CI, worktree manual relativo, JSON y mise → diseño y tareas 1.1, 1.2, 3.4 y 4.1.
-- Agy comprobó que Git 2.56.1 conserva worktrees externos previos. Codex reprodujo que el cierre de la última lane deja `extensions.relativeWorktrees` y que Git retira los ignorados.
-- Zellij busca la caché a través del `ZELLIJ_SOCKET_DIR` original. Guardar esa referencia en el contenedor para sobrevivir a `stop`/`start` y descartarla al recrear. Esperar el cierre efectivo antes de limpiar. Las pruebas dentro de la experiencia quedan en 3.2–3.3 y 4.1.
+- **Ronda 8 (Claude):** **aprobado** sin hallazgos Alta ni Media. Aplicados los nits opcionales B1 (mensaje con comando `git -C <repo> branch -D <rama>`) y B2 (`unlockAdmin()` antes de retornar error en `os.RemoveAll(qStage)`). B3 y B4 descartados por ser menores/cosméticos.
+- **Rondas 1–7 (Codex y Pi):** todos los hallazgos verificados y cerrados (incluidos R7-1 a R7-4 y las 4 pruebas externas del overlay).
 
 ## Decisiones menores
 
-- Planificación en la rama actual `main`, sin commit, por decisión del usuario.
-- El delta de `lanes` contiene el contrato de ventana y modo interactivo. `workspaces` amplía `attach` y `experiencia` protege `upgrade` y `rollback`.
-- El flujo de archivado de este repo reconoce `change/*`. Antes de usar lanes para archivar cambios de yoby, ajustar esa convención en un trabajo del propio repo. La rama del producto sigue siendo `lane/<nombre>`.
+- Trabajo en `main`, sin commits del agente. `ContractVersion` sigue en `"3"` y la capacidad se declara con `dev.yoby.experience.relative-worktrees="true"`.
 
 ## Descartado
 
-- Layout generado y arranque de agentes en L1. Dejar la configuración a zellij y el diseñador de layouts para otro cambio.
-- Docker dentro de las lanes y ambientes por lane. El usuario eligió un ambiente por workspace y pospuso el Docker de pruebas.
+- Layout generado, arranque de agentes, Docker de pruebas y ambientes independientes por lane quedan como trabajo futuro en `docs/ROADMAP.md`.
 
 ## Preguntas para el usuario
 
-- Asignar el rol de implementación después de revisar la planificación.
+¿Procedemos a marcar «Revisión independiente» en `tasks.md` y archivar el cambio `lanes`?

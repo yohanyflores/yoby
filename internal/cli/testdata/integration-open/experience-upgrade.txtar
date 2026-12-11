@@ -83,6 +83,39 @@ stdout '^herramienta-c$'
 checkcid $IT_WS_STAY intacto.txt
 cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-intacto.json
 
+# Sin repos convertidos, se puede volver a una imagen anterior sin soporte de worktrees relativos.
+experiencevariant herramienta-vieja vieja.txt --no-relative-worktrees
+exec yoby experience upgrade $IT_WS_STAY --yes --json
+stdout '"status":"updated"'
+exec yoby open $IT_WS_STAY --json
+experiencevariant herramienta-nueva nueva.txt
+exec yoby experience upgrade $IT_WS_STAY --yes --json
+stdout '"status":"updated"'
+exec yoby open $IT_WS_STAY --json
+savecid $IT_WS_STAY stay-nueva.txt
+cp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-stay-nueva.json
+
+# Con repos sin convertir, la revisión de rollback hacia herramienta-vieja es válida.
+exec yoby experience rollback $IT_WS_STAY --json
+stdout '"status":"pending"'
+
+# Tras abrir y cerrar una lane (queda extensions.relativeWorktrees=true),
+# rollback hacia herramienta-vieja falla con y sin --yes y conserva contenedor y registro.
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/repositories/api config worktree.useRelativePaths true
+exec mkdir -p $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/lanes/tmp-lane
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/repositories/api worktree add -b lane/tmp-lane $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/lanes/tmp-lane/api
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/repositories/api worktree remove $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/lanes/tmp-lane/api
+
+! exec yoby experience rollback $IT_WS_STAY --json
+stdout '"code":"experience.image_incompatible"'
+checkcid $IT_WS_STAY stay-nueva.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-stay-nueva.json
+
+! exec yoby experience rollback $IT_WS_STAY --yes --json
+stdout '"code":"experience.image_incompatible"'
+checkcid $IT_WS_STAY stay-nueva.txt
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_STAY/.yoby/experience.json registro-stay-nueva.json
+
 -- readme.txt --
 api
 -- dato.txt --

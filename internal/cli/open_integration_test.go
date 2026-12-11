@@ -95,7 +95,9 @@ func TestIntegrationOpen(t *testing.T) {
 	wsStay := runPrefix + "-stay"
 	wsAgentes := runPrefix + "-agentes"
 	wsImport := runPrefix + "-import"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport}
+	wsLanes := runPrefix + "-lanes"
+	wsLanePTY := runPrefix + "-lanepty"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -237,6 +239,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_STAY="+wsStay,
 					"IT_WS_AGENTES="+wsAgentes,
 					"IT_WS_IMPORT="+wsImport,
+					"IT_WS_LANES="+wsLanes,
 				)
 				env.Vars = filtered
 				return nil
@@ -274,6 +277,12 @@ func TestIntegrationOpen(t *testing.T) {
 		serialMu.Lock()
 		defer serialMu.Unlock()
 		runIntegrationOpenHereAndAttachPTY(t, binPath, wsPTY, projName)
+	})
+
+	t.Run("pty_lane_session_and_attach", func(t *testing.T) {
+		serialMu.Lock()
+		defer serialMu.Unlock()
+		runIntegrationLanePTY(t, binPath, wsLanePTY, projName)
 	})
 
 	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar
@@ -572,8 +581,15 @@ func cmdCheckWorkspaceImage(ts *testscript.TestScript, neg bool, args []string) 
 // cmdExperienceVariant deriva una imagen con una herramienta propia por prueba
 // y le mueve la etiqueta :dev. Guarda el ID para seguir la imagen sin etiqueta.
 func cmdExperienceVariant(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) != 2 {
-		ts.Fatalf("uso: experiencevariant <herramienta> <archivo-id>")
+	if neg || len(args) < 2 || len(args) > 3 {
+		ts.Fatalf("uso: experiencevariant <herramienta> <archivo-id> [--no-relative-worktrees]")
+	}
+	noRelative := false
+	if len(args) == 3 {
+		if args[2] != "--no-relative-worktrees" {
+			ts.Fatalf("opción desconocida en experiencevariant: %s", args[2])
+		}
+		noRelative = true
 	}
 	tool, err := catalog.ParseID(args[0])
 	if err != nil {
@@ -619,8 +635,13 @@ func cmdExperienceVariant(ts *testscript.TestScript, neg bool, args []string) {
 	if out, err := exec.Command("docker", "cp", file, container+":/usr/local/bin/"+tool.String()).CombinedOutput(); err != nil {
 		ts.Fatalf("copiar la herramienta de prueba: %v\n%s", err, out)
 	}
-	out, err = exec.Command("docker", "commit", "--change", "LABEL "+experience.ToolsLabel+"="+tools,
-		"--change", "LABEL yoby.test.rebuilt="+prefix, container, integrationExperienceRef).CombinedOutput()
+	commitArgs := []string{"commit", "--change", "LABEL " + experience.ToolsLabel + "=" + tools,
+		"--change", "LABEL yoby.test.rebuilt=" + prefix}
+	if noRelative {
+		commitArgs = append(commitArgs, "--change", "LABEL "+experience.RelativeWorktreesLabel+"=")
+	}
+	commitArgs = append(commitArgs, container, integrationExperienceRef)
+	out, err = exec.Command("docker", commitArgs...).CombinedOutput()
 	if err != nil {
 		ts.Fatalf("crear la variante %s: %v\n%s", tool, err, out)
 	}
@@ -663,6 +684,7 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	want := map[string]mount{
 		"/workspace/repositories":      {filepath.Join(wsDir, "repositories"), true},
+		"/workspace/lanes":             {filepath.Join(wsDir, "lanes"), true},
 		"/workspace/inbox":             {filepath.Join(wsDir, "inbox"), true},
 		"/workspace/sandbox":           {filepath.Join(wsDir, "sandbox"), true},
 		"/persistent/state":            {filepath.Join(wsDir, "state"), true},
@@ -1112,6 +1134,448 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, wsName, projName 
 	_ = exec.Command("docker", "exec", "-u", "yoby", newCID, "zellij", "kill-session", wsName).Run()
 }
 
+// runIntegrationLanePTY verifica sesiones reales de zellij 0.46.1 para lanes
+// bajo PTY (sin abrir terminales del escritorio): `lane open --here`,
+// `attach --lane`, fallo sin resucitar tras muerte de sesión con caché y
+// reapertura limpia con `--resume` tras cerrar con el contenedor apagado.
+func runIntegrationLanePTY(t *testing.T, binPath, wsName, projName string) {
+	work := t.TempDir()
+	xdgDir := filepath.Join(work, "xdg")
+	homeDir := filepath.Join(work, "home")
+	runDir := filepath.Join(work, "run")
+	cacheDir := filepath.Join(work, "cache")
+	for _, d := range []string{xdgDir, homeDir, runDir, cacheDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeLocalExperienceChannel(xdgDir); err != nil {
+		t.Fatal(err)
+	}
+	shortBase, err := os.MkdirTemp("", "yb-lpty-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+	shortRoot := filepath.Join(shortBase, "r")
+
+	gitCfgPath := filepath.Join(work, "gitconfig")
+	gitCfg := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+	if err := os.WriteFile(gitCfgPath, []byte(gitCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	isolatedBinDir := filepath.Join(work, "bin")
+	pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{
+		yobyBin:       binPath,
+		extraBinaries: []string{"docker", "bash"},
+	})
+	if err != nil {
+		t.Fatalf("buildIsolatedPath: %v", err)
+	}
+	baseEnv := []string{
+		"PATH=" + pathVal,
+		"HOME=" + homeDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runDir,
+		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"TERM=xterm-256color",
+	}
+
+	// Crear un repo local y una llave dummy para clonar con workspace create.
+	repoSrc := filepath.Join(work, "src-api")
+	if err := os.MkdirAll(repoSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"commit", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoSrc
+		cmd.Env = baseEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	keyPath := filepath.Join(work, "cliente_key")
+	if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+
+	runYoby := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = baseEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("yoby %v falló: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	t.Cleanup(func() { cleanupWorkspace(wsName) })
+
+	runYoby("init")
+	runYoby("identity", "add", "cliente", "--key", keyPath)
+	runYoby("project", "create", projName, "--identity", "cliente", "--repo", repoSrc)
+	runYoby("target", "add", "laptop", "--this-machine", "--root", shortRoot)
+	runYoby("workspace", "create", wsName, "--project", projName)
+
+	// 1. Abrir la lane con --here bajo PTY y desconectar con Ctrl+o d.
+	runPTYDetachExpecting(t, binPath, []string{"lane", "open", wsName, "fix-pty", "--here"}, baseEnv, "src-api")
+
+	cid := wsContainerID(t, wsName)
+	sockOut, err := exec.Command("docker", "exec", "-u", "yoby", cid, "cat", "/home/yoby/.local/state/yoby/lanes/fix-pty.sockdir").CombinedOutput()
+	if err != nil {
+		t.Fatalf("leer sockdir de fix-pty: %v\n%s", err, sockOut)
+	}
+	sockDir := strings.TrimSpace(string(sockOut))
+	if !strings.HasPrefix(sockDir, "/tmp/yl/") {
+		t.Fatalf("sockDir inesperado: %q", sockDir)
+	}
+	listOut, err := exec.Command("docker", "exec", "-u", "yoby", "-e", "ZELLIJ_SOCKET_DIR="+sockDir, cid,
+		"zellij", "list-sessions", "--no-formatting").CombinedOutput()
+	if err != nil || !strings.Contains(string(listOut), "lane--fix-pty") || strings.Contains(string(listOut), "(EXITED") {
+		t.Fatalf("la sesión lane--fix-pty debe seguir viva: err=%v out=%q", err, string(listOut))
+	}
+	assertZellijCwd(t, cid, "/workspace/lanes/fix-pty/src-api")
+
+	// 2. Reconectar con `yoby attach <ws> --lane fix-pty` bajo PTY y desconectar.
+	runPTYDetachExpecting(t, binPath, []string{"attach", wsName, "--lane", "fix-pty"}, baseEnv, "src-api")
+
+	// 2b. Carrera posterior a la validación (tanto en `attach --lane` como en `lane open --here`):
+	// un wrapper de docker intercepta únicamente el `docker exec -it ... zellij attach --index 0`
+	// final y mata/reemplaza la sesión justo antes de ejecutar el docker real.
+	realDocker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatalf("LookPath(docker): %v", err)
+	}
+	raceBinDir := filepath.Join(work, "race-bin")
+	racePath, err := buildIsolatedPath(raceBinDir, isolatedPathOpts{
+		yobyBin:       binPath,
+		extraBinaries: []string{"docker", "bash"},
+	})
+	if err != nil {
+		t.Fatalf("buildIsolatedPath(race): %v", err)
+	}
+	raceWrapper := fmt.Sprintf(`#!/bin/sh
+if [ -n "$YOBY_RACE_TRIGGER" ] && [ -f "$YOBY_RACE_TRIGGER" ] && [ "$1" = "exec" ] && [ "$2" = "-it" ]; then
+  case " $* " in
+    *" zellij attach --index 0 "*)
+      rm -f "$YOBY_RACE_TRIGGER"
+      sock=""
+      for a in "$@"; do
+        case "$a" in
+          ZELLIJ_SOCKET_DIR=*) sock="${a#ZELLIJ_SOCKET_DIR=}" ;;
+        esac
+      done
+      if [ -z "$sock" ] || [ -z "$YOBY_RACE_CID" ]; then
+        printf 'falta sock (%%s) o cid (%%s)\n' "$sock" "$YOBY_RACE_CID" > "$YOBY_RACE_ERR"
+        exit 1
+      fi
+      kill_out=$(%q exec -u yoby -e "ZELLIJ_SOCKET_DIR=$sock" "$YOBY_RACE_CID" zellij kill-session lane--fix-pty 2>&1)
+      kill_rc=$?
+      if [ "$kill_rc" -ne 0 ]; then
+        printf 'kill-session falló (rc=%%d) en %%s: %%s\n' "$kill_rc" "$sock" "$kill_out" > "$YOBY_RACE_ERR"
+        exit 1
+      fi
+      stopped=0
+      i=0
+      while [ "$i" -lt 80 ]; do
+        out=$(%q exec -u yoby -e "ZELLIJ_SOCKET_DIR=$sock" "$YOBY_RACE_CID" zellij list-sessions --no-formatting 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          found_live=0
+          found_exited=0
+          old_ifs=$IFS
+          IFS='
+'
+          for l in $out; do
+            first=$(IFS=$old_ifs; set -- $l; printf '%%s' "$1")
+            if [ "$first" = "lane--fix-pty" ]; then
+              case "$l" in
+                *"(EXITED"*) found_exited=1 ;;
+                *) found_live=1 ;;
+              esac
+            fi
+          done
+          IFS=$old_ifs
+          if [ "$found_live" -eq 0 ]; then
+            stopped=1
+            break
+          fi
+          sleep 0.05
+        elif [ "$rc" -eq 1 ]; then
+          trimmed=$(printf '%%s' "$out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [ "$trimmed" = "No active zellij sessions found." ]; then
+            stopped=1
+            break
+          fi
+          printf 'list-sessions falló (rc=%%d) en %%s: %%s\n' "$rc" "$sock" "$out" > "$YOBY_RACE_ERR"
+          exit 1
+        else
+          printf 'list-sessions falló inesperadamente (rc=%%d) en %%s: %%s\n' "$rc" "$sock" "$out" > "$YOBY_RACE_ERR"
+          exit 1
+        fi
+        i=$((i + 1))
+      done
+      if [ "$stopped" -ne 1 ]; then
+        printf 'la sesión no terminó antes del exec en %%s: %%s\n' "$sock" "$out" > "$YOBY_RACE_ERR"
+        exit 1
+      fi
+      ;;
+  esac
+fi
+exec %q "$@"
+`, realDocker, realDocker, realDocker)
+	if err := os.Remove(filepath.Join(raceBinDir, "docker")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(raceBinDir, "docker"), []byte(raceWrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	assertLaneSessionNotAlive := func(label, sDir string) {
+		t.Helper()
+		out, listErr := exec.Command("docker", "exec", "-u", "yoby", "-e", "ZELLIJ_SOCKET_DIR="+sDir, cid,
+			"zellij", "list-sessions", "--no-formatting").CombinedOutput()
+		text := string(out)
+		if listErr != nil {
+			var exitErr *exec.ExitError
+			trimmed := strings.TrimSpace(text)
+			if !errors.As(listErr, &exitErr) || exitErr.ExitCode() != 1 ||
+				trimmed != "No active zellij sessions found." {
+				t.Fatalf("%s: fallo observando zellij en %s: %v\n%s", label, sDir, listErr, text)
+			}
+			return
+		}
+		for _, rawLine := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+			line := strings.TrimSpace(rawLine)
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == "lane--fix-pty" && !strings.Contains(line, "(EXITED") {
+				t.Fatalf("%s resucitó la sesión en %s (línea=%q):\n%s", label, sDir, line, text)
+			}
+		}
+	}
+	wantSuggestion := fmt.Sprintf("yoby lane open %s fix-pty", wsName)
+	runWithPostValidationRace := func(label string, args []string, curSock string) {
+		t.Helper()
+		trigger := filepath.Join(work, "race-"+label+".flag")
+		errFile := filepath.Join(work, "race-"+label+".err")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raceEnv := make([]string, 0, len(baseEnv)+3)
+		for _, kv := range baseEnv {
+			if strings.HasPrefix(kv, "PATH=") {
+				raceEnv = append(raceEnv, "PATH="+racePath)
+			} else {
+				raceEnv = append(raceEnv, kv)
+			}
+		}
+		raceEnv = append(raceEnv, "YOBY_RACE_TRIGGER="+trigger, "YOBY_RACE_CID="+cid, "YOBY_RACE_ERR="+errFile)
+		exitCode, out, err := runPTYExpectFailure(t, binPath, args, raceEnv)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if errData, readErr := os.ReadFile(errFile); readErr == nil {
+			t.Fatalf("%s: el wrapper reportó error al matar/confirmar cierre de sesión: %s", label, strings.TrimSpace(string(errData)))
+		}
+		if _, err := os.Stat(trigger); !os.IsNotExist(err) {
+			t.Fatalf("%s: el wrapper no interceptó el docker exec -it final", label)
+		}
+		if exitCode != 1 {
+			t.Fatalf("%s: código de salida = %d, esperaba 1\nsalida:\n%s", label, exitCode, out)
+		}
+		if !strings.Contains(out, wantSuggestion) {
+			t.Fatalf("%s: la salida no sugiere %q:\n%s", label, wantSuggestion, out)
+		}
+		assertLaneSessionNotAlive(label, curSock)
+	}
+	// Carrera en `attach --lane`: la sesión está viva en el preflight y muere justo antes del exec -it.
+	runWithPostValidationRace("attach-race", []string{"attach", wsName, "--lane", "fix-pty"}, sockDir)
+
+	// Reabrir sesión viva (lane open --here) con carrera justo antes del exec -it final:
+	// debe preparar una sesión nueva y luego fallar al morir justo antes del attach --index 0.
+	runWithPostValidationRace("open-here-race", []string{"lane", "open", wsName, "fix-pty", "--here"}, sockDir)
+	sockAfterRace, err := exec.Command("docker", "exec", "-u", "yoby", cid, "cat", "/home/yoby/.local/state/yoby/lanes/fix-pty.sockdir").CombinedOutput()
+	if err != nil {
+		t.Fatalf("leer sockdir tras open-here-race: %v\n%s", err, sockAfterRace)
+	}
+	sockDir = strings.TrimSpace(string(sockAfterRace))
+	if !strings.HasPrefix(sockDir, "/tmp/yl/") {
+		t.Fatalf("sockDir tras open-here-race inesperado: %q", sockDir)
+	}
+	// Confirmar que la sesión nueva tampoco fue resucitada tras morir en la carrera.
+	assertLaneSessionNotAlive("open-here-race-new", sockDir)
+
+	// 3. Con la sesión ya muerta en caché antes del preflight, `attach --lane` también
+	// debe fallar con código 1, sugerir `lane open` y no resucitarla.
+	exitCode, out, err := runPTYExpectFailure(t, binPath, []string{"attach", wsName, "--lane", "fix-pty"}, baseEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exitCode != 1 || !strings.Contains(out, wantSuggestion) {
+		t.Fatalf("attach --lane con sesión en caché: exit=%d, esperaba 1 y sugerencia %q:\n%s", exitCode, wantSuggestion, out)
+	}
+	assertLaneSessionNotAlive("attach-cached", sockDir)
+
+	// 4. Detener el contenedor, cerrar la lane con contenedor apagado y reabrirla con --resume --here.
+	if out, err := exec.Command("docker", "stop", "-t", "1", cid).CombinedOutput(); err != nil {
+		t.Fatalf("docker stop: %v\n%s", err, out)
+	}
+	runYoby("lane", "close", wsName, "fix-pty")
+	runPTYDetachExpecting(t, binPath, []string{"lane", "open", wsName, "fix-pty", "--resume", "--here"}, baseEnv, "src-api")
+	assertZellijCwd(t, cid, "/workspace/lanes/fix-pty/src-api")
+
+	// 4a. Pi A2 con Docker y zellij reales: si el directorio de referencias no se
+	// puede atravesar (chmod 0000), `lane close` DEBE fallar con lane.session_failed
+	// y conservar tanto la sesión viva como el worktree.
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "chmod", "0000", "/home/yoby/.local/state/yoby/lanes").CombinedOutput(); err != nil {
+		t.Fatalf("chmod 0000 lanes state: %v\n%s", err, out)
+	}
+	closeNoSearchCmd := exec.Command(binPath, "lane", "close", wsName, "fix-pty", "--json")
+	closeNoSearchCmd.Env = baseEnv
+	closeNoSearchOut, closeNoSearchErr := closeNoSearchCmd.CombinedOutput()
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "chmod", "0700", "/home/yoby/.local/state/yoby/lanes").CombinedOutput(); err != nil {
+		t.Fatalf("chmod 0700 lanes state (tras 0000): %v\n%s", err, out)
+	}
+	if closeNoSearchErr == nil || !strings.Contains(string(closeNoSearchOut), `"code":"lane.session_failed"`) {
+		t.Fatalf("lane close con directorio 0000 debía fallar con lane.session_failed: err=%v\n%s", closeNoSearchErr, string(closeNoSearchOut))
+	}
+	if _, statErr := os.Stat(filepath.Join(shortRoot, "workspaces", wsName, "lanes", "fix-pty", "src-api")); statErr != nil {
+		t.Fatalf("el worktree debía conservarse cuando no se pudo observar la sesión: %v", statErr)
+	}
+	// La sesión debe seguir viva tras el rechazo.
+	sockResumedOut, err := exec.Command("docker", "exec", "-u", "yoby", cid, "cat", "/home/yoby/.local/state/yoby/lanes/fix-pty.sockdir").CombinedOutput()
+	if err != nil {
+		t.Fatalf("leer sockdir tras 0000: %v\n%s", err, sockResumedOut)
+	}
+	sockResumed := strings.TrimSpace(string(sockResumedOut))
+	liveAfterNoSearch, err := exec.Command("docker", "exec", "-u", "yoby", "-e", "ZELLIJ_SOCKET_DIR="+sockResumed, cid,
+		"zellij", "list-sessions", "--no-formatting").CombinedOutput()
+	if err != nil || !strings.Contains(string(liveAfterNoSearch), "lane--fix-pty") || strings.Contains(string(liveAfterNoSearch), "(EXITED") {
+		t.Fatalf("la sesión debía seguir viva tras el fallo de observación (0000): err=%v out=%q", err, string(liveAfterNoSearch))
+	}
+
+	// 4a2. Pi Media 1b: truncar `.sockdir` a 0 bytes con sesión viva -> `lane close`
+	// debe fallar con lane.session_failed y conservar sesión y checkout.
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c", `: > /home/yoby/.local/state/yoby/lanes/fix-pty.sockdir`).CombinedOutput(); err != nil {
+		t.Fatalf("truncar sockdir: %v\n%s", err, out)
+	}
+	closeEmptyRefCmd := exec.Command(binPath, "lane", "close", wsName, "fix-pty", "--json")
+	closeEmptyRefCmd.Env = baseEnv
+	closeEmptyRefOut, closeEmptyRefErr := closeEmptyRefCmd.CombinedOutput()
+	// Restaurar referencia para el paso 4b siguiente.
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c", `printf '%s\n' "$1" > /home/yoby/.local/state/yoby/lanes/fix-pty.sockdir`, "sh", sockResumed).CombinedOutput(); err != nil {
+		t.Fatalf("restaurar sockdir: %v\n%s", err, out)
+	}
+	if closeEmptyRefErr == nil || !strings.Contains(string(closeEmptyRefOut), `"code":"lane.session_failed"`) {
+		t.Fatalf("lane close con .sockdir vacío debía fallar con lane.session_failed: err=%v\n%s", closeEmptyRefErr, string(closeEmptyRefOut))
+	}
+	if _, statErr := os.Stat(filepath.Join(shortRoot, "workspaces", wsName, "lanes", "fix-pty", "src-api")); statErr != nil {
+		t.Fatalf("el worktree debía conservarse tras .sockdir vacío: %v", statErr)
+	}
+
+	// 4b. R7 con Docker y zellij reales: si el directorio de referencias no admite
+	// escritura, `lane close --json` detiene zellij, falla al borrar la referencia,
+	// informa session_stopped=true y pending_worktrees y conserva el checkout.
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "chmod", "0500", "/home/yoby/.local/state/yoby/lanes").CombinedOutput(); err != nil {
+		t.Fatalf("chmod 0500 lanes state: %v\n%s", err, out)
+	}
+	closeFailCmd := exec.Command(binPath, "lane", "close", wsName, "fix-pty", "--json")
+	closeFailCmd.Env = baseEnv
+	closeFailOut, closeFailErr := closeFailCmd.CombinedOutput()
+	// Restaurar permisos de inmediato para que la limpieza posterior funcione.
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "chmod", "0700", "/home/yoby/.local/state/yoby/lanes").CombinedOutput(); err != nil {
+		t.Fatalf("chmod 0700 lanes state: %v\n%s", err, out)
+	}
+	if closeFailErr == nil {
+		t.Fatalf("lane close con referencia no borrable debía fallar, pero salió con 0:\n%s", string(closeFailOut))
+	}
+	closeFailText := string(closeFailOut)
+	if !strings.Contains(closeFailText, `"code":"lane.session_failed"`) ||
+		!strings.Contains(closeFailText, `"session_stopped":true`) ||
+		!strings.Contains(closeFailText, `"pending_worktrees"`) {
+		t.Fatalf("lane close tras fallo de limpieza no reportó estado parcial esperado:\n%s", closeFailText)
+	}
+	if _, statErr := os.Stat(filepath.Join(shortRoot, "workspaces", wsName, "lanes", "fix-pty", "src-api")); statErr != nil {
+		t.Fatalf("el worktree debía conservarse tras el fallo de limpieza de referencia: %v", statErr)
+	}
+
+	// 5. Cerrar la lane con contenedor en marcha y comprobar limpieza.
+	runYoby("lane", "close", wsName, "fix-pty")
+}
+
+func runPTYExpectFailure(t *testing.T, binPath string, args, env []string) (int, string, error) {
+	t.Helper()
+	master, slave := openLinuxPTY(t)
+	defer func() { _ = master.Close() }()
+
+	cmd := exec.Command(binPath, args...)
+	cmd.Env = env
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+	}
+	if err := cmd.Start(); err != nil {
+		_ = slave.Close()
+		return 0, "", fmt.Errorf("iniciar %v bajo PTY: %w", args, err)
+	}
+	_ = slave.Close()
+
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, err := master.Read(tmp)
+			if n > 0 {
+				mu.Lock()
+				buf.Write(tmp[:n])
+				mu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case err := <-done:
+		_ = master.Close()
+		<-readDone
+		mu.Lock()
+		out := buf.String()
+		mu.Unlock()
+		if err == nil {
+			return 0, out, fmt.Errorf("yoby %v debía fallar, pero salió con 0:\n%s", args, out)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), out, nil
+		}
+		return -1, out, fmt.Errorf("yoby %v falló sin ExitError: %w\n%s", args, err, out)
+	case <-time.After(90 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = master.Close()
+		<-readDone
+		mu.Lock()
+		out := buf.String()
+		mu.Unlock()
+		return -1, out, fmt.Errorf("yoby %v no terminó a tiempo:\n%s", args, out)
+	}
+}
+
 // wsContainerID devuelve el ID del único contenedor del workspace.
 func wsContainerID(t *testing.T, ws string) string {
 	t.Helper()
@@ -1199,6 +1663,11 @@ func openLinuxPTY(t *testing.T) (master, slave *os.File) {
 
 func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 	t.Helper()
+	runPTYDetachExpecting(t, bin, args, env, "/workspace/repositories")
+}
+
+func runPTYDetachExpecting(t *testing.T, bin string, args []string, env []string, readyMarker string) {
+	t.Helper()
 	master, slave := openLinuxPTY(t)
 	defer func() { _ = master.Close() }()
 
@@ -1260,7 +1729,7 @@ func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 		mu.Unlock()
 		// El prompt depende de la shell de la experiencia (starship desde el
 		// contrato 3): la carpeta del panel aparece con cualquiera.
-		if strings.Contains(snap, "Zellij (") && strings.Contains(snap, "/workspace/repositories") {
+		if strings.Contains(snap, "Zellij (") && strings.Contains(snap, readyMarker) {
 			started = true
 			break
 		}
@@ -1292,7 +1761,7 @@ func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 			mu.Unlock()
 			t.Fatalf("comando %v debía terminar con código 0 al desconectarse, obtuvo: %v\nsalida:\n%s", args, err, out)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(90 * time.Second):
 		_ = cmd.Process.Kill()
 		mu.Lock()
 		out := captured.String()

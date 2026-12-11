@@ -31,6 +31,10 @@ const ToolsLabel = "dev.yoby.experience.tools"
 // comas (ADR-0016). Desde el contrato 3 es obligatoria.
 const DotfilesLabel = "dev.yoby.experience.dotfiles"
 
+// RelativeWorktreesLabel es la etiqueta con la que la imagen declara que su
+// Git admite worktrees con rutas relativas (Git >= 2.48, ADR-0017).
+const RelativeWorktreesLabel = "dev.yoby.experience.relative-worktrees"
+
 // RequiredTools son las herramientas que la lista de la imagen debe incluir
 // siempre (spec experiencia, "Herramientas declaradas por la experiencia").
 var RequiredTools = []string{"git", "mise", "zellij"}
@@ -80,4 +84,10 @@ func Dotfiles(labels map[string]string) ([]string, bool) {
 		}
 	}
 	return out, true
+}
+
+// SupportsRelativeWorktrees informa si la imagen declara soporte para
+// worktrees relativos mediante su etiqueta de capacidad (ADR-0017).
+func SupportsRelativeWorktrees(labels map[string]string) bool {
+	return strings.TrimSpace(labels[RelativeWorktreesLabel]) == "true"
 }

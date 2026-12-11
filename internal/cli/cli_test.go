@@ -521,6 +521,9 @@ func TestProjectImportMiseCLI(t *testing.T) {
 	xdg := setupIsolatedCLIEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
 	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	run := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
 		code := Run(args, &stdout, &stderr, "dev")
@@ -602,6 +605,9 @@ func TestImportMiseFlagsResetBetweenExecutions(t *testing.T) {
 	xdg := setupIsolatedCLIEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
 	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	var stdout, stderr bytes.Buffer
 	app := NewApp(&stdout, &stderr, "dev")
 	run := func(args ...string) (int, string) {
@@ -653,5 +659,72 @@ func TestImportMiseFlagsResetBetweenExecutions(t *testing.T) {
 	}
 	if _, err := os.Stat(record); err != nil {
 		t.Error("el registro debe seguir")
+	}
+}
+
+func TestLaneCLIUsageAndEmptyListJSON(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String(), stderr.String()
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"target", "add", "laptop", "--root", root, "--this-machine"},
+		{"identity", "add", "cliente"},
+		{"project", "create", "api", "--identity", "cliente", "--repo", "git@example.com:org/api.git"},
+	} {
+		if code, out, errOut := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s %s", args, code, out, errOut)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+	wsToml := filepath.Join(cat, "workspaces", "api-fix.toml")
+	if err := os.MkdirAll(filepath.Dir(wsToml), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsToml, []byte("project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flags incompatibles y nombres inválidos -> código 2 y cli.usage.
+	usageCases := [][]string{
+		{"lane", "open", "api-fix", "fix-1", "--here", "--json"},
+		{"lane", "open", "api-fix", "fix-1", "--resume", "--from", "main", "--json"},
+		{"lane", "open", "api-fix", "../fix-1", "--json"},
+		{"attach", "api-fix", "--lane", "fix-1", "--json"},
+		{"lane", "close", "api-fix", "../bad", "--json"},
+	}
+	for _, args := range usageCases {
+		code, out, _ := run(args...)
+		if code != ExitUsage || !strings.Contains(out, `"code":"cli.usage"`) {
+			t.Errorf("%v: código %d, stdout=%s", args, code, out)
+		}
+	}
+
+	// lane list vacío con JSON y sin Docker.
+	code, out, errOut := run("lane", "list", "api-fix", "--json")
+	if code != ExitOK {
+		t.Fatalf("lane list --json falló (%d): %s %s", code, out, errOut)
+	}
+	var listDoc struct {
+		Workspace string `json:"workspace"`
+		Target    string `json:"target"`
+		Lanes     []any  `json:"lanes"`
+	}
+	if err := json.Unmarshal([]byte(out), &listDoc); err != nil {
+		t.Fatalf("JSON inválido: %v (%s)", err, out)
+	}
+	if listDoc.Workspace != "api-fix" || listDoc.Lanes == nil || len(listDoc.Lanes) != 0 {
+		t.Errorf("lane list vacío inesperado: %+v (%s)", listDoc, out)
 	}
 }

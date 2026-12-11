@@ -47,9 +47,9 @@ flowchart LR
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
-| **L1 · Lanes** | `lane open`, `lane list` y `lane close` desde el CLI: un worktree de cada repo del workspace en `lanes/<nombre>/`, una sesión de zellij por lane y un layout generado con los agentes apagados hasta entrar | 0017 (por escribir) | Pendiente |
-| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | 0017 (por escribir) | Pendiente |
-| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | 0017 (por escribir) | Pendiente |
+| **L1 · Lanes** | `lane open`, `lane list`, `lane close` y `attach --lane` desde el CLI: un worktree relativo por repo del workspace en `lanes/<nombre>/` (`/workspace/lanes`), una sesión de zellij aislada por lane (usando la configuración y el layout de zellij), apertura en la terminal configurada (ventana propia con clase del workspace y título de la lane) o `--here`, y compatibilidad de experiencia | [0017](adr/0017-lanes.md) | En curso ([cambio](../openspec/changes/lanes/)) |
+| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | [0017](adr/0017-lanes.md) | Pendiente |
+| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | [0017](adr/0017-lanes.md) | Pendiente |
 | **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
 
 ### Notas para hitos concretos
@@ -75,6 +75,10 @@ flowchart LR
 
 - **Detener y borrar workspaces** (`workspace stop` / `workspace delete`, con `docker compose stop` / `down` desde H2c), respetando la regla del ADR-0004: por defecto solo los contenedores; borrar `repositories/`, `state/` o `services/` con acción explícita por separado.
 
+- **Diseñador de layouts de zellij y arranque de agentes por lane** (trabajo futuro fuera de L1): en L1, yoby crea la sesión de zellij en el repositorio principal de la lane y deja a zellij aplicar su configuración y layout; generar layouts a medida con paneles y agentes apagados (`start_suspended`) queda para un cambio posterior.
+
+- **Docker de pruebas dentro de las lanes / ambientes independientes por lane** (trabajo futuro fuera de L1): las lanes de un workspace comparten puertos, red, servicios y perfil; ejecutar contenedores de prueba aislados por lane o Docker desde dentro del workspace queda como trabajo futuro (según la restricción de diseño del ADR-0001).
+
 ## H2c: sin el CLI de devcontainer
 
 Decidido en la exploración del 2026-11-30, y la base del ADR-0013. El ADR-0003 eligió el CLI de devcontainer en el target por el ajuste de UID, los hooks y el ciclo de vida. Con una imagen de experiencia propia, opinada y fija, que no tiene que adaptarse a todos los ambientes, ninguna de esas razones pesa ya, y el costo sí: Node y el CLI en cada target (ADR-0012), unos 50 MB en el primer `open` y una imagen derivada `-uid` por workspace que nadie borra.
@@ -89,29 +93,26 @@ El reemplazo parcial de un ADR se marca con `Estado: Aceptado · Reemplazado en 
 
 ## Lanes: varios frentes de trabajo en un mismo workspace
 
-Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3b, porque el layout de una lane abre herramientas (agentes, yazi, lazygit) que trae la imagen completa. El ADR-0017 las formaliza al planificar L1 y amplía el alcance del ADR-0001. Lo siguiente se acordó en la exploración del 2026-11-29, y es la base de ese ADR:
+Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el ADR-0001 dejaba como restricción de diseño (no impedir). Van después de H3b, porque la imagen completa trae las herramientas (agentes, yazi, lazygit, zellij y Git >= 2.48). El [ADR-0017](adr/0017-lanes.md) formaliza la base de L1 y amplía el alcance del ADR-0001 y los montajes del ADR-0004:
 
 - **Una lane es un frente de trabajo paralelo dentro de un workspace**, con o sin agentes. No es un workspace por agente: el workspace es el ambiente de una rama, con la app, los servicios y los túneles, y levantarlo por cada agente es demasiado costoso.
-- **La lane principal es `repositories/`.** Las demás viven en `workspaces/<id>/lanes/<nombre>/` y replican su forma: un worktree de cada repo del workspace, como hermanos, para que las rutas relativas entre repos (`../shared`) funcionen igual en todas.
-- **Todo abre en el repo principal de la lane** (el primero del proyecto): zellij, yazi, lazygit y el agente. Los repos auxiliares quedan a mano como hermanos.
+- **La lane principal es `repositories/`.** Las demás viven en `workspaces/<id>/lanes/<nombre>/` (montado en `/workspace/lanes`) y replican su forma: un worktree de cada repo del workspace, como hermanos, para que las rutas relativas entre repos (`../shared`) funcionen igual en todas.
+- **Todo abre en el repo principal de la lane** (el primero del proyecto). Los repos auxiliares quedan a mano como hermanos.
 - **git es la fuente de verdad:** yoby descubre los worktrees con `git worktree list`, también los que crean el usuario o los agentes. Nada va al catálogo. `state/` solo guarda el estado volátil de los agentes.
 - **Rutas relativas para cualquiera:** yoby configura los repos con `worktree.useRelativePaths` (git 2.48 o superior), porque el target y el contenedor ven los repos en rutas distintas. Los worktrees viven dentro de carpetas montadas, para sobrevivir a recrear el contenedor.
-- **Una sesión de zellij por lane**, con un layout que yoby genera según lo que se elige al abrir (cuántos agentes y en qué tab). Los agentes quedan apagados (`start_suspended`) hasta que el usuario entra a su panel. zellij es el supervisor: no hay demonio.
-- **Monitoreo a demanda**, por hooks del agente y por procesos.
-- **Integración (modelo A):** las lanes son ramas hijas de la rama del workspace. Se revisan y se aplican desde la lane principal: lazygit compara las ramas, `git merge-tree` predice los conflictos y `merge --squash` integra cada repo con commits, con los mismos chequeos que `change.sh close`. Nunca se integra sin una acción del usuario. Una lane que se publica como PR propio (modelo B) queda como "no impedir": una tarea independiente va en otro workspace.
+- **Una sesión de zellij aislada por lane (`lane--<nombre>`):** en L1, yoby prepara la sesión en el repo principal de la lane con su propio directorio de sockets y deja a zellij aplicar su configuración y layout; el diseñador de layouts generados y los agentes con `start_suspended` quedan como trabajo futuro. zellij es el supervisor: no hay demonio.
+- **Monitoreo a demanda**, por hooks del agente y por procesos (L3).
+- **Integración (modelo A, L2):** las lanes son ramas hijas de la rama del workspace (`lane/<nombre>`). Se revisan y se aplican desde la lane principal: lazygit compara las ramas, `git merge-tree` predice los conflictos y `merge --squash` integra cada repo con commits, con los mismos chequeos que `change.sh close`. Nunca se integra sin una acción del usuario. Una lane que se publica como PR propio (modelo B) queda como "no impedir": una tarea independiente va en otro workspace.
 - **La TUI solo presenta:** administra la capa de comandos (`yoby lane …`), según la regla del ADR-0002.
 - **Continuidad:** el skill `handoff` y el skill `worktree` de este repositorio son la versión chica de las lanes. El objetivo es que yoby se construya con yoby.
 
-Preguntas abiertas, para resolver al planificar L1 y L2:
+Preguntas abiertas, para resolver en L2, L3 y trabajo futuro:
 
-- Nombre de la rama de una lane.
-- Repos auxiliares: en la lane principal quedan en la rama por defecto de su remoto, así que el squash de una lane que los toca caería en esa rama local.
-- Cerrar una lane con trabajo sin commitear o sin integrar.
-- Ambiente compartido: las lanes del mismo contenedor comparten puertos y servicios (por ejemplo, postgres), así que las migraciones de un agente afectan a todos. Al principio, el ambiente real es de la lane principal.
-- Spike de zellij: si `zellij run --floating` funciona sobre una sesión detachada, y `start_suspended` en layouts generados.
-- Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks.
-- Dueño de los layouts: la experiencia, el perfil del usuario o ambos.
-- Cómo marca el ADR-0001 que el ADR-0017 amplía su alcance. El reemplazo parcial ya tiene forma (`Reemplazado en parte por`, `AGENTS.md` §2); falta decidir si una ampliación usa la misma.
+- Repos auxiliares en L2: en la lane principal quedan en la rama por defecto de su remoto, así que el squash de una lane que los toca caería en esa rama local.
+- Ambiente compartido y Docker de pruebas: las lanes del mismo contenedor comparten puertos y servicios (por ejemplo, postgres), así que las migraciones de un agente afectan a todos. En L1 el ambiente real es compartido y Docker de pruebas queda como trabajo futuro.
+- Spike de zellij para el diseñador futuro: `zellij run --floating` sobre una sesión detachada y `start_suspended` en layouts generados.
+- Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks (L3).
+- Dueño de los layouts generados (trabajo futuro): la experiencia, el perfil del usuario o ambos.
 
 ## La ventana del workspace: la terminal del host como superficie de yoby
 
@@ -135,9 +136,10 @@ Las ideas, con el lugar donde se detalla cada una:
 ### La ventana y sus tabs
 
 - **Una ventana por workspace**, como proceso propio de kitty (lo que H2b ya hace). Así yoby le da opciones propias (`-o`, `--config`) sin tocar el `kitty.conf` del usuario: posición de la barra de tabs, atajos de yoby y control remoto solo por un socket propio (`allow_remote_control=socket-only`, `--listen-on`; la ruta respeta el límite de 108 bytes).
-- **Nace con dos tabs**, generados con un *session file* de kitty: el **tab de control** (un manager del workspace que corre en el host) y el **tab de la lane principal**. Cada lane que se abre agrega un tab. El tab de control queda siempre abierto, porque es el que pinta las señales; un atajo de kitty salta a él y vuelve al tab anterior (`yoby control --toggle`, que reconoce el workspace por `YOBY_WORKSPACE`). Si algún día molesta verlo en la barra, el pintor pasa a un proceso en segundo plano por ventana y el control se abre a pedido. → L1, y el manager completo en H8.
-- **Un tab es solo un cliente** de la sesión de zellij de su lane: cerrarlo no pierde nada. Pasar un tab a su propia ventana lo hace yoby (abre otra ventana con la clase del workspace, se atacha a la misma sesión y cierra el tab), así que la identidad no depende de kitty. → L1.
-- **Restaurar la ventana:** yoby recuerda qué lanes estaban abiertas como tabs y las vuelve a abrir igual después de reiniciar. → L1.
+- **En L1 (entregado):** cada `lane open` sin `--here` abre su propia ventana en la terminal configurada (`kitty` o `ghostty`) con la clase del workspace (`dev.yoby.ws-<ws>`), el título `yoby · <ws> · <lane>` y `YOBY_LANE=<lane>`, conectando por `yoby attach <ws> --lane <lane>`. El modo de ventana única con tabs de kitty queda para trabajo posterior (H8 / integración de terminal).
+- **Nace con dos tabs**, generados con un *session file* de kitty: el **tab de control** (un manager del workspace que corre en el host) y el **tab de la lane principal**. Cada lane que se abre agrega un tab. El tab de control queda siempre abierto, porque es el que pinta las señales; un atajo de kitty salta a él y vuelve al tab anterior (`yoby control --toggle`, que reconoce el workspace por `YOBY_WORKSPACE`). Si algún día molesta verlo en la barra, el pintor pasa a un proceso en segundo plano por ventana y el control se abre a pedido. → H8 / integración de terminal.
+- **Un tab es solo un cliente** de la sesión de zellij de su lane: cerrarlo no pierde nada. Pasar un tab a su propia ventana lo hace yoby (abre otra ventana con la clase del workspace, se atacha a la misma sesión y cierra el tab), así que la identidad no depende de kitty. → H8 / integración de terminal.
+- **Restaurar la ventana:** yoby recuerda qué lanes estaban abiertas como tabs y las vuelve a abrir igual después de reiniciar. → H8 / integración de terminal.
 - **ghostty:** si no se pueden controlar sus tabs desde afuera en Linux, cada lane abre su propia ventana con la misma identidad.
 - **Desde dentro del contenedor no se abren tabs del host:** abrir lanes y tabs se hace desde el tab de control, la TUI o la paleta.
 

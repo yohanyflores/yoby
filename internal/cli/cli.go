@@ -64,6 +64,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newWorkspaceCmd(),
 		app.newOpenCmd(),
 		app.newAttachCmd(),
+		app.newLaneCmd(),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
 	)

@@ -24,6 +24,14 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/y$$HOME$${X}b/workspaces/api-fix/lanes",
+          "target": "/workspace/lanes",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/y$$HOME$${X}b/workspaces/api-fix/inbox",
           "target": "/workspace/inbox",
           "bind": {
@@ -99,7 +107,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "15b157d2bebba53c6fd6173464c1c54d4dde859c7f77ea347b657eaa386ce075",
+        "yoby.config": "7fa0f8ddf5bf9dcb772b9c833794af472f012a0f2fd978d034984b617a7e21f2",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

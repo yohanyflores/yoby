@@ -31,6 +31,11 @@ func TestParseInspectOutput(t *testing.T) {
 		{
 			"Id": "abc123",
 			"Image": "sha256:derived",
+			"Mounts": [
+				{"Type": "bind", "Source": "/r/ws/repositories", "Destination": "/workspace/repositories", "RW": true},
+				{"Type": "bind", "Source": "/r/ws/lanes", "Destination": "/workspace/lanes", "RW": false},
+				{"Type": "volume", "Source": "/var/lib/docker/volumes/v/_data", "Destination": "/data", "RW": true}
+			],
 			"State": {"Status": "running", "Running": true},
 			"Config": {"Image": "localhost/yoby/experience:dev", "Labels": {"yoby.workspace": "api-fix", "yoby.image": "sha256:base", "yoby.config": "deadbeef"}},
 			"HostConfig": {"RestartPolicy": {"Name": "no"}}
@@ -59,6 +64,14 @@ func TestParseInspectOutput(t *testing.T) {
 	}
 	if c.Health != "" {
 		t.Errorf("sin healthcheck, Health = %q, esperaba vacío", c.Health)
+	}
+	wantMounts := []ContainerMount{
+		{Type: "bind", Source: "/r/ws/repositories", Destination: "/workspace/repositories", RW: true},
+		{Type: "bind", Source: "/r/ws/lanes", Destination: "/workspace/lanes", RW: false},
+		{Type: "volume", Source: "/var/lib/docker/volumes/v/_data", Destination: "/data", RW: true},
+	}
+	if !slices.Equal(c.Mounts, wantMounts) {
+		t.Errorf("Mounts = %+v, esperaba %+v", c.Mounts, wantMounts)
 	}
 	h := got[1]
 	if h.Health != "starting" {

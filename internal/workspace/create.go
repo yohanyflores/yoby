@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -13,10 +14,11 @@ import (
 	"github.com/yohanyflores/yoby/internal/target"
 )
 
-// WorkspaceSubdirs enumera las siete subcarpetas que forman la estructura de un workspace (ADR-0004).
+// WorkspaceSubdirs enumera las ocho subcarpetas que forman la estructura de un workspace (ADR-0004 y ADR-0017).
 var WorkspaceSubdirs = []string{
 	".yoby",
 	"repositories",
+	"lanes",
 	"inbox",
 	"sandbox",
 	"state",
@@ -153,9 +155,18 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		gitEnv = agentPlan.GitEnv
 	}
 
-	// 3. Estructura de carpetas del workspace.
+	// 3. Estructura de carpetas del workspace. `lanes/` se crea anclada a la
+	// raíz del target para no seguir enlaces simbólicos (ADR-0017).
 	p.Add(plan.MkdirStep{Path: wsDir, Perm: 0o755})
 	for _, sub := range WorkspaceSubdirs {
+		if sub == "lanes" {
+			p.Add(plan.AnchoredMkdirStep{
+				Root: rootDir,
+				Rel:  path.Join("workspaces", in.WorkspaceID.String(), "lanes"),
+				Perm: 0o755,
+			})
+			continue
+		}
 		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
 	}
 

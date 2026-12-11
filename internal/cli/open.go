@@ -36,9 +36,10 @@ func (a *App) newOpenCmd() *cobra.Command {
 }
 
 func (a *App) newAttachCmd() *cobra.Command {
+	var lane string
 	cmd := &cobra.Command{
 		Use:   "attach <workspace>",
-		Short: "Conecta la terminal actual a la sesión de un workspace en marcha",
+		Short: "Conecta la terminal actual a la sesión de un workspace o lane en marcha",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
@@ -48,9 +49,11 @@ func (a *App) newAttachCmd() *cobra.Command {
 				}
 				return commands.Attach(cmd.Context(), commands.AttachOptions{
 					Workspace: args[0],
+					Lane:      lane,
 				})
 			})
 		},
 	}
+	cmd.Flags().StringVar(&lane, "lane", "", "Conectar a la sesión viva de la lane indicada")
 	return cmd
 }

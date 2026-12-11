@@ -454,3 +454,82 @@ func TestPublishedImageLineMatchesWorkflow(t *testing.T) {
 		}
 	}
 }
+
+func TestSupportsRelativeWorktrees(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   bool
+	}{
+		{"sin etiquetas", nil, false},
+		{"vacía", map[string]string{RelativeWorktreesLabel: ""}, false},
+		{"falsa", map[string]string{RelativeWorktreesLabel: "false"}, false},
+		{"inválida", map[string]string{RelativeWorktreesLabel: "1"}, false},
+		{"verdadera", map[string]string{RelativeWorktreesLabel: "true"}, true},
+		{"con espacios", map[string]string{RelativeWorktreesLabel: " true "}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := SupportsRelativeWorktrees(c.labels); got != c.want {
+				t.Fatalf("SupportsRelativeWorktrees(%v) = %v, se esperaba %v", c.labels, got, c.want)
+			}
+		})
+	}
+}
+
+func TestDockerfileLanesSupport(t *testing.T) {
+	data := string(readDockerfile(t))
+
+	if got := dockerfileLabel(t, RelativeWorktreesLabel); got != "true" {
+		t.Fatalf("experience/Dockerfile declara %s=%q, se esperaba \"true\"", RelativeWorktreesLabel, got)
+	}
+	if !regexp.MustCompile(`(?m)^\s+/workspace/lanes \\$`).MatchString(data) {
+		t.Error("experience/Dockerfile no crea /workspace/lanes")
+	}
+	for _, want := range []string{
+		`(?m)^ARG GIT_BACKPORTS_SNAPSHOT=[0-9]{8}T[0-9]{6}Z$`,
+		`(?m)^ARG GIT_VERSION=1:2\.(4[89]|[5-9][0-9])\.[^[:space:]]+~bpo13\+`,
+		`URIs: https://snapshot\.debian\.org/archive/debian/\$\{GIT_BACKPORTS_SNAPSHOT\}/`,
+		`Suites: trixie-backports`,
+		`Signed-By: /usr/share/keyrings/debian-archive-keyring\.gpg`,
+		`"git=\$\{GIT_VERSION\}"`,
+		`"git-man=\$\{GIT_VERSION\}"`,
+		`rm -f /etc/apt/sources\.list\.d/trixie-backports-snapshot\.sources`,
+	} {
+		if !regexp.MustCompile(want).MatchString(data) {
+			t.Errorf("experience/Dockerfile no cumple %s", want)
+		}
+	}
+	for _, forbidden := range []string{"Trusted: yes", "allow-unauthenticated", "AllowInsecureRepositories"} {
+		if strings.Contains(data, forbidden) {
+			t.Errorf("experience/Dockerfile desactiva la validación de firmas APT con %q", forbidden)
+		}
+	}
+}
+
+func TestExperienceWorkflowVerifiesLanesPerArchByDigest(t *testing.T) {
+	wfBytes, err := os.ReadFile(filepath.Join(findModuleRoot(t), ".github", "workflows", "experience.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := string(wfBytes)
+	mergeIdx := strings.Index(wf, "\n  merge:")
+	if mergeIdx < 0 {
+		t.Fatal("el workflow no define el job merge")
+	}
+	buildJob := wf[:mergeIdx]
+	for _, want := range []string{
+		`ref="$IMAGE@$DIGEST"`,
+		`docker pull "$ref"`,
+		RelativeWorktreesLabel,
+		`test -d /workspace/lanes`,
+		`git --version`,
+		`worktree.useRelativePaths true`,
+		`extensions.relativeWorktrees`,
+		`worktree list --porcelain`,
+	} {
+		if !strings.Contains(buildJob, want) {
+			t.Errorf("el job build del workflow no verifica %q por digest antes de merge", want)
+		}
+	}
+}

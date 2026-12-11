@@ -1,0 +1,142 @@
+# Integración completa de lanes (tarea 4.1):
+# dos repos, dos lanes, worktree manual creado dentro del contenedor, recreación,
+# cierre y --resume, mise.toml/mise-tasks ignorados en lanes y tarea importada en repositories/.
+trackws $IT_WS_LANES
+
+# Crear dos repos locales: api (principal, con mise.toml importable) y shared (auxiliar).
+exec mkdir -p $WORK/repos/api $WORK/repos/shared
+cp api-readme.txt $WORK/repos/api/README.md
+cp api-mise.toml $WORK/repos/api/mise.toml
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial api'
+
+cp shared-readme.txt $WORK/repos/shared/README.md
+exec git -C $WORK/repos/shared init
+exec git -C $WORK/repos/shared add .
+exec git -C $WORK/repos/shared commit -m 'inicial shared'
+
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api --repo $WORK/repos/shared
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_LANES --project $IT_PROJ
+
+# Importar la tarea `ubicacion` de api al catálogo.
+exec yoby project import-mise $IT_PROJ --from $IT_WS_LANES --yes
+
+# Abrir dos lanes con terminal gráfica simulada (sin abrir terminales del escritorio).
+faketerm kitty $WORK/kitty.log
+exec yoby lane open $IT_WS_LANES lane-a --json
+stdout '"lane":"lane-a"'
+stdout '"session":"lane--lane-a"'
+stdout '"mode":"create"'
+stdout '"terminal":"kitty"'
+waitfile kitty.log
+grep 'ARG=yoby · ' kitty.log
+grep ARG=yoby.*$IT_WS_LANES.*lane-a kitty.log
+grep ARG=dev\.yoby\.ws-$IT_WS_LANES kitty.log
+grep 'ARG=--lane' kitty.log
+grep 'ARG=lane-a' kitty.log
+grep 'YOBY_LANE=lane-a' kitty.log
+
+checkmounts $IT_WS_LANES
+
+exec yoby lane open $IT_WS_LANES lane-b --json
+stdout '"lane":"lane-b"'
+stdout '"session":"lane--lane-b"'
+
+# Validar enlaces relativos en ambos entornos (target y contenedor).
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_LANES git -C /workspace/lanes/lane-a/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_LANES git -C /workspace/lanes/lane-b/shared rev-parse --is-inside-work-tree
+stdout '^true$'
+
+# Verificar que la sesión de zellij de lane-a está viva en su socketDir privado.
+dexec $IT_WS_LANES sh -c 'dir=$(cat /home/yoby/.local/state/yoby/lanes/lane-a.sockdir) && ZELLIJ_SOCKET_DIR="$dir" zellij list-sessions --no-formatting | grep -q "^lane--lane-a "'
+
+# Worktree manual creado DENTRO del contenedor con rutas relativas:
+# debe detectarse en `lane list` y ser válido en ambos entornos.
+dexec $IT_WS_LANES sh -c 'mkdir -p /workspace/lanes/manual && git -C /workspace/repositories/api worktree add --relative-paths -b lane/manual /workspace/lanes/manual/api'
+exec yoby lane list $IT_WS_LANES --json
+stdout '"name":"lane-a"'
+stdout '"name":"lane-b"'
+stdout '"name":"manual"'
+stdout '"missing_repositories":\["shared"\]'
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/manual/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_LANES git -C /workspace/lanes/manual/api rev-parse --is-inside-work-tree
+stdout '^true$'
+
+# Recrear el contenedor conserva todos los worktrees válidos en ambos entornos.
+exec yoby open $IT_WS_LANES --recreate --json
+stdout '"state":"created"'
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_LANES git -C /workspace/lanes/lane-a/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_LANES git -C /workspace/lanes/manual/api rev-parse --is-inside-work-tree
+stdout '^true$'
+
+# mise ignora mise.toml y mise-tasks/ en la lane; una tarea importada corre en repositories/api.
+cp lane-evil-mise.toml $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/mise.toml
+exec mkdir -p $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/mise-tasks
+cp lane-evil-task.sh $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/mise-tasks/peligro
+exec chmod 755 $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/mise-tasks/peligro
+
+dexecw $IT_WS_LANES /workspace/lanes/lane-a/api mise tasks ls
+stdout 'ubicacion'
+! stdout 'peligro|intrusa'
+dexecw $IT_WS_LANES /workspace/lanes/lane-a/api mise run ubicacion
+stdout '^/workspace/repositories/api$'
+
+# Limpiar archivos de prueba en lane-a, hacer commit propio, cerrar y reabrir con --resume.
+exec rm -rf $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/mise-tasks
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api checkout -- mise.toml
+cp lane-work.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/trabajo.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api add trabajo.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api commit -m 'trabajo en lane-a'
+
+exec yoby lane close $IT_WS_LANES lane-a --json
+stdout '"lane":"lane-a"'
+stdout '"branch":"lane/lane-a"'
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a
+
+exec yoby lane open $IT_WS_LANES lane-a --resume --json
+stdout '"mode":"resume"'
+cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/trabajo.txt lane-work.txt
+
+# Cerrar lane-a y lane-b al final.
+exec yoby lane close $IT_WS_LANES lane-a --json
+exec yoby lane close $IT_WS_LANES lane-b --json
+
+# R5: si se reemplaza lanes/ en el host con el contenedor en marcha, lane open
+# rechaza el montaje obsoleto con lane.mount_missing ANTES de tocar Git.
+exec mv $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes.old
+exec mkdir $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes
+! exec yoby lane open $IT_WS_LANES stale-bind --json
+stdout '"code":"lane.mount_missing"'
+! exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/api show-ref --verify --quiet refs/heads/lane/stale-bind
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/stale-bind
+exec rm -rf $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes
+exec mv $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes.old $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes
+
+-- api-readme.txt --
+api
+-- shared-readme.txt --
+shared
+-- api-mise.toml --
+[tasks.ubicacion]
+run = "pwd"
+-- lane-evil-mise.toml --
+[tasks.intrusa]
+run = "echo NO"
+-- lane-evil-task.sh --
+#!/bin/sh
+echo PELIGRO
+-- lane-work.txt --
+commit conservado en lane-a

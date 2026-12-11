@@ -1,6 +1,6 @@
 # ADR-0017: Lanes dentro de un workspace
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-10
 
 ## Contexto

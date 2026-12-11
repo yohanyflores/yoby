@@ -134,8 +134,8 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 10 {
-				t.Errorf("esperaba los cinco montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 11 {
+				t.Errorf("esperaba los seis montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
 			}
 			// Montajes de las capas de mise: instalaciones escribibles, el
 			// proyecto y el perfil en solo lectura. Los de los agentes: las
@@ -144,6 +144,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				source   string
 				readOnly bool
 			}{
+				"/workspace/lanes":                    {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/lanes"), false},
 				"/home/yoby/.local/share/mise":        {composeLiteral(tc.root + "/user/mise"), false},
 				"/workspace/.mise":                    {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/mise"), true},
 				"/home/yoby/.config/mise":             {composeLiteral(tc.root + "/user/profile"), true},
@@ -581,6 +582,7 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 		}
 	}
 	want := []string{
+		"mkdir " + wsDir + "/lanes",
 		"checkpoint estructura",
 		"mkdir " + wsDir + "/mise",
 		"write " + wsDir + "/mise/config.toml",
@@ -663,7 +665,7 @@ func TestCheckWorkspacePaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/.yoby", "workspaces/api-fix/repositories", "workspaces/api-fix/mise"} {
+	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/.yoby", "workspaces/api-fix/repositories", "workspaces/api-fix/lanes", "workspaces/api-fix/mise"} {
 		t.Run("enlace: "+rel, func(t *testing.T) {
 			root := t.TempDir()
 			full := filepath.Join(root, filepath.FromSlash(rel))
@@ -691,4 +693,171 @@ func TestCheckWorkspacePaths(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+func TestObserveWorkspaceReposFormat(t *testing.T) {
+	ws, _ := catalog.ParseID("api-fix")
+	writeFile := func(t *testing.T, p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("sin carpeta o sin repos convertidos", func(t *testing.T) {
+		root := t.TempDir()
+		got, err := ObserveWorkspaceReposFormat(root, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.UsesRelativeWorktrees || got.HasRegisteredLanes {
+			t.Fatalf("esperaba vacío, obtuvo %+v", got)
+		}
+
+		writeFile(t, filepath.Join(root, "workspaces", "api-fix", "repositories", "api", ".git", "config"),
+			"[core]\n\trepositoryformatversion = 0\n")
+		got, err = ObserveWorkspaceReposFormat(root, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.UsesRelativeWorktrees || got.HasRegisteredLanes {
+			t.Fatalf("esperaba sin formato relativo ni lanes, obtuvo %+v", got)
+		}
+	})
+
+	t.Run("detecta extensión en repo no declarado y sin worktrees activos", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, "workspaces", "api-fix", "repositories", "legacy-removed", ".git", "config"),
+			"[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n")
+		got, err := ObserveWorkspaceReposFormat(root, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.UsesRelativeWorktrees || !reflect.DeepEqual(got.RelativeRepos, []string{"legacy-removed"}) {
+			t.Fatalf("esperaba legacy-removed relativo, obtuvo %+v", got)
+		}
+		if got.HasRegisteredLanes {
+			t.Fatalf("no hay worktrees registrados, obtuvo %+v", got)
+		}
+	})
+
+	t.Run("detecta worktrees registrados en lanes con rutas relativas, absolutas o de contenedor e ignora externos", func(t *testing.T) {
+		root := t.TempDir()
+		wsDir := filepath.Join(root, "workspaces", "api-fix")
+		// Externo: no cuenta como lane.
+		writeFile(t, filepath.Join(wsDir, "repositories", "ext", ".git", "worktrees", "other", "gitdir"),
+			filepath.Join(t.TempDir(), "otro", ".git")+"\n")
+		// Relativo bajo lanes/.
+		writeFile(t, filepath.Join(wsDir, "repositories", "api", ".git", "worktrees", "api-1", "gitdir"),
+			"../../../../../lanes/fix-login/api/.git\n")
+		// Absoluto del contenedor bajo /workspace/lanes/.
+		writeFile(t, filepath.Join(wsDir, "repositories", "shared", ".git", "worktrees", "shared-1", "gitdir"),
+			"/workspace/lanes/fix-login/shared/.git\n")
+
+		got, err := ObserveWorkspaceReposFormat(root, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.HasRegisteredLanes || !reflect.DeepEqual(got.LaneRepos, []string{"api", "shared"}) {
+			t.Fatalf("esperaba [api shared] con lanes, obtuvo %+v", got)
+		}
+	})
+
+	t.Run("rechaza enlaces simbólicos en el recorrido", func(t *testing.T) {
+		root := t.TempDir()
+		wsDir := filepath.Join(root, "workspaces", "api-fix")
+		repoGit := filepath.Join(wsDir, "repositories", "api", ".git")
+		if err := os.MkdirAll(repoGit, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "cfg")
+		if err := os.WriteFile(outside, []byte("[extensions]\n\trelativeWorktrees = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repoGit, "config")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ObserveWorkspaceReposFormat(root, ws); !errors.Is(err, ErrCheckoutSymlink) {
+			t.Fatalf("esperaba ErrCheckoutSymlink, obtuvo %v", err)
+		}
+	})
+}
+
+func TestLaneSessionPlansAndParser(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	projID, _ := catalog.ParseID("api")
+	laneID, _ := catalog.ParseID("fix-login")
+	proj := cat.Projects()[projID]
+	sockDir := LaneSocketDir("abcd1234")
+
+	if got := ContainerLaneWorkDir(proj, laneID); got != "/workspace/lanes/fix-login/api" {
+		t.Errorf("ContainerLaneWorkDir = %q", got)
+	}
+
+	attachPlan := PlanLaneAttach("cid-1", proj, laneID, sockDir)
+	if len(attachPlan.Steps) != 1 {
+		t.Fatalf("esperaba 1 paso, obtuvo %d", len(attachPlan.Steps))
+	}
+	att := attachPlan.Steps[0].(plan.AttachStep)
+	if !att.LiveOnly || att.WorkDir != "/workspace/lanes/fix-login/api" || att.Env["ZELLIJ_SOCKET_DIR"] != sockDir {
+		t.Errorf("AttachStep de lane inesperado: %+v", att)
+	}
+
+	prep := PlanLanePrepareSession("cid-1", proj, laneID, sockDir)
+	if len(prep.Steps) != 2 {
+		t.Fatalf("esperaba 2 pasos en PlanLanePrepareSession, obtuvo %d", len(prep.Steps))
+	}
+	createStep := prep.Steps[1].(plan.ExecStep)
+	if createStep.WorkDir != "/workspace/lanes/fix-login/api" || createStep.Env["ZELLIJ_SOCKET_DIR"] != sockDir ||
+		!reflect.DeepEqual(createStep.Args, []string{"zellij", "attach", "--create-background", "lane--fix-login"}) {
+		t.Errorf("paso create-background inesperado: %+v", createStep)
+	}
+
+	// ParseZellijSessions distingue viva, cacheada (EXITED), prefijo parecido y ausente.
+	if st, n := ParseZellijSessions("No active zellij sessions found.\n", "lane--fix"); st != SessionAbsent || n != 0 {
+		t.Errorf("vacío = %q, %d", st, n)
+	}
+	if st, n := ParseZellijSessions("lane--fix-extra [Created 1s ago]\n", "lane--fix"); st != SessionAbsent || n != 1 {
+		t.Errorf("prefijo parecido = %q, %d", st, n)
+	}
+	if st, n := ParseZellijSessions("lane--fix [Created 1s ago] (EXITED - attach to resurrect)\n", "lane--fix"); st != SessionExited || n != 0 {
+		t.Errorf("exited = %q, %d", st, n)
+	}
+	if st, n := ParseZellijSessions("lane--fix [Created 1s ago]\n", "lane--fix"); st != SessionAlive || n != 1 {
+		t.Errorf("alive = %q, %d", st, n)
+	}
+
+	// IsValidLaneSocketDir y PlanLaneClearSessionRef rechazan rutas fuera de /tmp/yl/<id>.
+	if !IsValidLaneSocketDir(sockDir) {
+		t.Errorf("IsValidLaneSocketDir(%q) = false, esperaba true", sockDir)
+	}
+	for _, bad := range []string{
+		"",
+		"/tmp/yl",
+		"/tmp/yl/",
+		"/tmp/yl/.",
+		"/tmp/yl/..",
+		"/tmp/yl/../../workspace/repositories",
+		"/tmp/yl/a/b",
+		"/workspace/repositories",
+		"/persistent/identities/cliente",
+		"/tmp/yl/a b",
+	} {
+		if IsValidLaneSocketDir(bad) {
+			t.Errorf("IsValidLaneSocketDir(%q) = true, debía rechazarse", bad)
+		}
+		clearPlan := PlanLaneClearSessionRef("cid-1", laneID, bad)
+		step := clearPlan.Steps[0].(plan.ExecStep)
+		if len(step.Args) < 6 || step.Args[5] != "" {
+			t.Errorf("PlanLaneClearSessionRef(%q) pasó $2=%q; debía omitir cualquier borrado fuera de /tmp/yl/<id>", bad, step.Args)
+		}
+	}
+	validClear := PlanLaneClearSessionRef("cid-1", laneID, sockDir)
+	validStep := validClear.Steps[0].(plan.ExecStep)
+	if len(validStep.Args) < 6 || validStep.Args[5] != sockDir || !strings.Contains(validStep.Args[2], "! -L") || !strings.HasPrefix(validStep.Args[2], "set -e;") {
+		t.Errorf("PlanLaneClearSessionRef válido inesperado: %+v", validStep)
+	}
 }

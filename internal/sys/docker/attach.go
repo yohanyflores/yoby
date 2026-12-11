@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"syscall"
 )
 
@@ -15,6 +17,7 @@ type ExecOptions struct {
 	Container string
 	User      string
 	WorkDir   string
+	Env       map[string]string
 	Command   []string
 }
 
@@ -35,11 +38,14 @@ func (e *AttachError) Unwrap() error {
 	return e.Err
 }
 
-// ExecArgs construye los argumentos de `docker exec -it --user <u> -w <dir> <contenedor> <comando...>`.
+// ExecArgs construye los argumentos de `docker exec -it --user <u> [-w <dir>] [-e K=V…] <contenedor> <comando...>`.
 func ExecArgs(opts ExecOptions) []string {
 	args := []string{"exec", "-it", "--user", opts.User}
 	if opts.WorkDir != "" {
 		args = append(args, "-w", opts.WorkDir)
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts.Env)) {
+		args = append(args, "-e", k+"="+opts.Env[k])
 	}
 	args = append(args, opts.Container)
 	return append(args, opts.Command...)

@@ -1,0 +1,1691 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/identity"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+// LaneOpenOptions agrupa los parámetros de `yoby lane open <ws> <nombre>`.
+type LaneOpenOptions struct {
+	Workspace string
+	Lane      string
+	From      string
+	Resume    bool
+	Here      bool
+	Progress  io.Writer
+}
+
+// LaneOpenResult describe el resultado exitoso de `yoby lane open`.
+type LaneOpenResult struct {
+	Workspace   string                          `json:"workspace"`
+	Target      string                          `json:"target"`
+	Lane        string                          `json:"lane"`
+	Session     string                          `json:"session"`
+	Mode        string                          `json:"mode"`
+	Container   OpenContainerResult             `json:"container"`
+	Worktrees   []workspace.LanePlannedWorktree `json:"worktrees"`
+	ClonedRepos []string                        `json:"cloned_repositories"`
+	Terminal    string                          `json:"terminal,omitempty"`
+	Warnings    []string                        `json:"warnings"`
+	here        bool
+}
+
+func (r LaneOpenResult) Text() string {
+	if r.here {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Lane %s abierta en el workspace %s (target %s)", r.Lane, r.Workspace, r.Target)
+	fmt.Fprintf(&b, "\nSesión: %s", r.Session)
+	for _, wt := range r.Worktrees {
+		fmt.Fprintf(&b, "\n  - %s: %s (%s)", wt.Repository, wt.Path, wt.Branch)
+	}
+	if r.Terminal != "" {
+		fmt.Fprintf(&b, "\nTerminal: %s", r.Terminal)
+	}
+	for _, w := range r.Warnings {
+		fmt.Fprintf(&b, "\nAviso: %s", w)
+	}
+	return b.String()
+}
+
+// LaneListOptions agrupa los parámetros de `yoby lane list <ws>`.
+type LaneListOptions struct {
+	Workspace string
+}
+
+// LaneListResult describe el resultado de `yoby lane list <ws>`.
+type LaneListResult struct {
+	Workspace string                  `json:"workspace"`
+	Target    string                  `json:"target"`
+	Lanes     []workspace.LaneSummary `json:"lanes"`
+}
+
+func (r LaneListResult) Text() string {
+	if len(r.Lanes) == 0 {
+		return fmt.Sprintf("No hay lanes activas en %s", r.Workspace)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Lanes en %s (target %s):", r.Workspace, r.Target)
+	for _, lane := range r.Lanes {
+		status := "completa"
+		if lane.Status != workspace.LaneStatusComplete {
+			status = "incompleta"
+		}
+		fmt.Fprintf(&b, "\n- %s [%s]", lane.Name, status)
+		for _, wt := range lane.Worktrees {
+			ref := wt.Branch
+			if wt.Detached {
+				ref = "HEAD separado"
+			}
+			extra := ""
+			if wt.Prunable || wt.Missing {
+				extra += " (checkout ausente)"
+			}
+			if wt.Locked {
+				extra += " (bloqueado)"
+			}
+			fmt.Fprintf(&b, "\n    %s: %s (%s)%s", wt.Repository, wt.Path, ref, extra)
+		}
+		if len(lane.MissingRepositories) > 0 {
+			fmt.Fprintf(&b, "\n    faltan repos: %s", strings.Join(lane.MissingRepositories, ", "))
+		}
+	}
+	return b.String()
+}
+
+// LaneCloseOptions agrupa los parámetros de `yoby lane close <ws> <nombre>`.
+type LaneCloseOptions struct {
+	Workspace string
+	Lane      string
+}
+
+// LaneCloseWorktree describe un worktree retirado, pendiente o con rama conservada.
+type LaneCloseWorktree struct {
+	Repository string `json:"repository"`
+	Path       string `json:"path"`
+	Branch     string `json:"branch"`
+	HEAD       string `json:"head,omitempty"`
+}
+
+// LaneCloseResult describe el resultado del cierre de una lane (completo o parcial en detalles de error).
+type LaneCloseResult struct {
+	Workspace         string              `json:"workspace"`
+	Target            string              `json:"target"`
+	Lane              string              `json:"lane"`
+	SessionStopped    bool                `json:"session_stopped"`
+	RemovedWorktrees  []LaneCloseWorktree `json:"removed_worktrees"`
+	PendingWorktrees  []LaneCloseWorktree `json:"pending_worktrees,omitempty"`
+	PreservedBranches []LaneCloseWorktree `json:"preserved_branches"`
+}
+
+func (r LaneCloseResult) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Lane %s cerrada en %s (target %s)", r.Lane, r.Workspace, r.Target)
+	if r.SessionStopped {
+		b.WriteString("\nSesión detenida")
+	}
+	for _, wt := range r.RemovedWorktrees {
+		fmt.Fprintf(&b, "\n  - retirado %s (%s); rama %s conservada", wt.Repository, wt.Path, wt.Branch)
+	}
+	return b.String()
+}
+
+// LaneOpen crea o retoma una lane dentro de un workspace local y abre su sesión.
+func LaneOpen(ctx context.Context, opts LaneOpenOptions) (LaneOpenResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return laneOpenAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultOpenDeps())
+}
+
+// LaneList consulta las lanes registradas en Git para un workspace local sin
+// arrancar ni necesitar Docker.
+func LaneList(ctx context.Context, opts LaneListOptions) (LaneListResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return LaneListResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return laneListAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultOpenDeps())
+}
+
+// LaneClose verifica seguridad, detiene la sesión de la lane si está activa y
+// retira los worktrees conservando siempre las ramas.
+func LaneClose(ctx context.Context, opts LaneCloseOptions) (LaneCloseResult, error) {
+	paths, err := config.DefaultPaths()
+	if err != nil {
+		return LaneCloseResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
+	}
+	return laneCloseAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultOpenDeps())
+}
+
+func withLaneDefaults(deps openDeps) openDeps {
+	if deps.dockerExec == nil {
+		deps.dockerExec = local.DockerExec
+	}
+	if deps.gitCheckRelative == nil {
+		deps.gitCheckRelative = local.GitCheckRelativeWorktreesSupport
+	}
+	if deps.gitListWorktrees == nil {
+		deps.gitListWorktrees = local.GitListWorktrees
+	}
+	if deps.gitResolveCommit == nil {
+		deps.gitResolveCommit = local.GitResolveCommit
+	}
+	if deps.gitLookupRef == nil {
+		deps.gitLookupRef = local.GitLookupRef
+	}
+	if deps.gitInspectStatus == nil {
+		deps.gitInspectStatus = local.GitInspectWorktreeStatus
+	}
+	if deps.gitInspectPaths == nil {
+		deps.gitInspectPaths = local.GitInspectWorktreeGitPaths
+	}
+	if deps.readyWaitTimeout == 0 {
+		deps.readyWaitTimeout = 65 * time.Second
+	}
+	if deps.readyPollInterval == 0 {
+		deps.readyPollInterval = 200 * time.Millisecond
+	}
+	if deps.sessionStopTimeout == 0 {
+		deps.sessionStopTimeout = 5 * time.Second
+	}
+	if deps.sessionPollInterval == 0 {
+		deps.sessionPollInterval = 50 * time.Millisecond
+	}
+	return deps
+}
+
+type laneContext struct {
+	cat            catalog.Catalog
+	localCfg       config.LocalConfig
+	wsID           catalog.ID
+	ws             catalog.Workspace
+	proj           catalog.Project
+	resolvedTarget target.Resolved
+	homeDir        string
+	wsDir          string
+}
+
+func loadLaneContext(catalogDir, localFile, workspaceName string) (laneContext, error) {
+	cat, err := loadValidCatalog(catalogDir)
+	if err != nil {
+		return laneContext{}, err
+	}
+	localCfg, err := config.LoadLocal(localFile)
+	if err != nil {
+		return laneContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+		return laneContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+	}
+	wsID, err := catalog.ParseID(workspaceName)
+	if err != nil {
+		return laneContext{}, NewError(CategoryGeneral, "workspace.not_found",
+			fmt.Sprintf("el workspace %q no existe en el catálogo", workspaceName))
+	}
+	ws, ok := cat.Workspaces()[wsID]
+	if !ok {
+		return laneContext{}, NewError(CategoryGeneral, "workspace.not_found",
+			fmt.Sprintf("el workspace %q no existe en el catálogo", workspaceName))
+	}
+	proj := cat.Projects()[ws.Project()]
+	tgt := cat.Targets()[ws.Target()]
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return laneContext{}, WrapError(CategoryGeneral, "config.paths_error",
+			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
+	}
+	resolvedTarget := target.Resolve(tgt, localCfg, homeDir)
+	switch resolvedTarget.Kind {
+	case target.KindRemote:
+		return laneContext{}, NewError(CategoryGeneral, "target.remote_unsupported", resolvedTarget.Reason)
+	case target.KindUnreachable:
+		return laneContext{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
+	}
+	return laneContext{
+		cat:            cat,
+		localCfg:       localCfg,
+		wsID:           wsID,
+		ws:             ws,
+		proj:           proj,
+		resolvedTarget: resolvedTarget,
+		homeDir:        homeDir,
+		wsDir:          resolvedTarget.WorkspaceDir(wsID),
+	}, nil
+}
+
+func checkTargetRootAndPaths(rootDir string, wsID catalog.ID) error {
+	if info, statErr := os.Stat(rootDir); statErr == nil && info.IsDir() {
+		if err := workspace.ValidateRootObservation(rootDir, true, true, info.Mode().Perm()); err != nil {
+			return WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+		}
+	}
+	if err := workspace.CheckWorkspacePaths(rootDir, wsID); err != nil {
+		if errors.Is(err, workspace.ErrWorkspaceLink) {
+			return WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
+		}
+		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	return nil
+}
+
+func checkTargetGitForLanes(ctx context.Context, deps openDeps) error {
+	if _, err := deps.gitCheckRelative(ctx); err != nil {
+		return WrapError(CategoryGeneral, "lane.git_incompatible",
+			fmt.Sprintf("Git en el target no admite worktrees relativos; actualiza Git a 2.48 o posterior (%v)", err), err)
+	}
+	return nil
+}
+
+func mapLaneError(err error) error {
+	var le *workspace.LaneError
+	if errors.As(err, &le) {
+		return WrapError(CategoryGeneral, le.Code, le.Message, err)
+	}
+	if errors.Is(err, local.ErrGitIncompatible) {
+		return WrapError(CategoryGeneral, "lane.git_incompatible",
+			fmt.Sprintf("Git en el target es incompatible con los worktrees relativos del repositorio; actualiza Git a 2.48 o posterior (%v)", err), err)
+	}
+	return WrapError(CategoryGeneral, "lane.error", err.Error(), err)
+}
+
+func canonicalLanesDir(wsDir string) string {
+	lanes := filepath.Join(wsDir, "lanes")
+	if resolved, err := filepath.EvalSymlinks(lanes); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if resolvedWs, err := filepath.EvalSymlinks(wsDir); err == nil {
+		return filepath.Join(filepath.Clean(resolvedWs), "lanes")
+	}
+	return filepath.Clean(lanes)
+}
+
+func listObservedRepoDirs(wsDir string, proj catalog.Project) ([]string, map[string]bool, error) {
+	declared := make(map[string]bool, len(proj.Repositories()))
+	var ordered []string
+	seen := map[string]bool{}
+	for _, r := range proj.Repositories() {
+		declared[r.Name()] = true
+		ordered = append(ordered, r.Name())
+		seen[r.Name()] = true
+	}
+	reposDir := filepath.Join(wsDir, "repositories")
+	entries, err := os.ReadDir(reposDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("no se pudo leer %s: %w", reposDir, err)
+	}
+	var extras []string
+	for _, e := range entries {
+		if !e.IsDir() || seen[e.Name()] {
+			continue
+		}
+		extras = append(extras, e.Name())
+	}
+	slices.Sort(extras)
+	return append(ordered, extras...), declared, nil
+}
+
+func observeLaneDirEntries(wsDir string, lane catalog.ID) (exists, isDir bool, entries []workspace.LaneDirEntry, err error) {
+	laneDir := workspace.LaneDir(wsDir, lane)
+	info, statErr := os.Lstat(laneDir)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return false, false, nil, nil
+	}
+	if statErr != nil {
+		return false, false, nil, statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return true, false, nil, nil
+	}
+	dirEntries, readErr := os.ReadDir(laneDir)
+	if readErr != nil {
+		return true, true, nil, readErr
+	}
+	out := make([]workspace.LaneDirEntry, 0, len(dirEntries))
+	for _, e := range dirEntries {
+		out = append(out, workspace.LaneDirEntry{
+			Name: e.Name(),
+			Path: filepath.Join(laneDir, e.Name()),
+		})
+	}
+	slices.SortFunc(out, func(a, b workspace.LaneDirEntry) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return true, true, out, nil
+}
+
+func canonicalHostPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
+}
+
+func worktreeCheckoutMissing(ctx context.Context, deps openDeps, wtPath, repoDir string, prunable bool, wsDir, canonLanes string) bool {
+	if prunable {
+		return true
+	}
+	if _, _, inHost := workspace.SplitHostLaneWorktreePath(wtPath, wsDir, canonLanes); !inHost {
+		return false
+	}
+	info, err := os.Lstat(wtPath)
+	if err != nil || !info.IsDir() {
+		return true
+	}
+	gitPtrPath := filepath.Join(wtPath, ".git")
+	gitInfo, err := os.Lstat(gitPtrPath)
+	if err != nil || !gitInfo.Mode().IsRegular() {
+		return true
+	}
+	// Consultar a Git en solo lectura con su propia semántica de gitfile,
+	// commondir y toplevel (evita aceptar rutas normalizadas inexistentes o
+	// registros con commondir roto que Git rechazaría con código 128).
+	inspectPaths := deps.gitInspectPaths
+	if inspectPaths == nil {
+		inspectPaths = local.GitInspectWorktreeGitPaths
+	}
+	paths, err := inspectPaths(ctx, wtPath)
+	if err != nil {
+		return true
+	}
+	if canonicalHostPath(paths.TopLevel) != canonicalHostPath(wtPath) {
+		return true
+	}
+	target := paths.GitDir
+	targetInfo, err := os.Stat(target)
+	if err != nil || !targetInfo.IsDir() {
+		return true
+	}
+	gitdirMetaPath := filepath.Join(target, "gitdir")
+	if gitdirMeta, err := os.Lstat(gitdirMetaPath); err != nil || !gitdirMeta.Mode().IsRegular() {
+		return true
+	}
+	if repoDir != "" {
+		wantCommon := canonicalHostPath(filepath.Join(repoDir, ".git"))
+		if canonicalHostPath(paths.CommonDir) != wantCommon {
+			return true
+		}
+		wantRoot := canonicalHostPath(filepath.Join(repoDir, ".git", "worktrees"))
+		resolvedTarget := canonicalHostPath(target)
+		if filepath.Dir(resolvedTarget) != wantRoot || resolvedTarget == wantRoot {
+			return true
+		}
+	}
+	// Comprobar el enlace de vuelta `<admin>/gitdir` -> exactamente `wtPath/.git`
+	// para rechazar un gitfile redirigido al registro de otro worktree.
+	backRaw, err := os.ReadFile(gitdirMetaPath)
+	if err != nil {
+		return true
+	}
+	backLine := strings.TrimRight(string(backRaw), "\r\n")
+	if backLine == "" || strings.ContainsAny(backLine, "\r\n") {
+		return true
+	}
+	backPath := backLine
+	if !filepath.IsAbs(backPath) {
+		backPath = filepath.Join(target, backPath)
+	}
+	backInfo, err := os.Lstat(backPath)
+	if err != nil || !backInfo.Mode().IsRegular() || !os.SameFile(gitInfo, backInfo) {
+		return true
+	}
+	return false
+}
+
+func toWorkspaceWorktrees(ctx context.Context, deps openDeps, entries []local.WorktreeEntry, repoDir, wsDir, canonLanes string) []workspace.LaneWorktreeEntry {
+	out := make([]workspace.LaneWorktreeEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, workspace.LaneWorktreeEntry{
+			Path:           e.Path,
+			HEAD:           e.HEAD,
+			Branch:         e.Branch,
+			Detached:       e.Detached,
+			Bare:           e.Bare,
+			Locked:         e.Locked,
+			LockedReason:   e.LockedReason,
+			Prunable:       e.Prunable,
+			PrunableReason: e.PrunableReason,
+			Missing:        worktreeCheckoutMissing(ctx, deps, e.Path, repoDir, e.Prunable, wsDir, canonLanes),
+		})
+	}
+	return out
+}
+
+func observeLaneRepos(ctx context.Context, deps openDeps, wsDir string, proj catalog.Project, lane catalog.ID, from string, needBase bool) ([]workspace.LaneRepoObservation, error) {
+	names, declared, err := listObservedRepoDirs(wsDir, proj)
+	if err != nil {
+		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	primaryName := ""
+	if repos := proj.Repositories(); len(repos) > 0 {
+		primaryName = repos[0].Name()
+	}
+	canonLanes := canonicalLanesDir(wsDir)
+	expectedRef := workspace.LaneFullRef(lane)
+	out := make([]workspace.LaneRepoObservation, 0, len(names))
+	for _, name := range names {
+		repoDir := filepath.Join(wsDir, "repositories", name)
+		info, statErr := os.Stat(repoDir)
+		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+			if declared[name] {
+				out = append(out, workspace.LaneRepoObservation{
+					Name:      name,
+					RepoDir:   repoDir,
+					IsPrimary: name == primaryName,
+					Declared:  true,
+				})
+			}
+			continue
+		}
+		if statErr != nil {
+			return nil, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
+		}
+		// Si no es un repositorio git (p. ej. una carpeta ajena en repositories/), omitir si no está declarado.
+		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) && !declared[name] {
+			continue
+		}
+		wts, err := deps.gitListWorktrees(ctx, repoDir)
+		if err != nil {
+			return nil, mapLaneError(err)
+		}
+		obs := workspace.LaneRepoObservation{
+			Name:      name,
+			RepoDir:   repoDir,
+			IsPrimary: name == primaryName,
+			Declared:  declared[name],
+			Worktrees: toWorkspaceWorktrees(ctx, deps, wts, repoDir, wsDir, canonLanes),
+		}
+		if declared[name] {
+			oid, exists, err := deps.gitLookupRef(ctx, repoDir, expectedRef)
+			if err != nil {
+				return nil, mapLaneError(err)
+			}
+			obs.LaneBranchExists = exists
+			obs.LaneBranchOID = oid
+
+			_, prefixExists, err := deps.gitLookupRef(ctx, repoDir, "refs/heads/lane")
+			if err != nil {
+				return nil, mapLaneError(err)
+			}
+			obs.LanePrefixRefExists = prefixExists
+
+			if needBase {
+				rev := "HEAD"
+				if obs.IsPrimary && from != "" {
+					rev = from
+				}
+				obs.BaseRev = rev
+				commitOID, revErr := deps.gitResolveCommit(ctx, repoDir, rev)
+				if revErr != nil {
+					if errors.Is(revErr, local.ErrGitIncompatible) {
+						return nil, mapLaneError(revErr)
+					}
+					obs.BaseMissing = true
+				} else {
+					obs.BaseCommit = commitOID
+				}
+			}
+		}
+		out = append(out, obs)
+	}
+	return out, nil
+}
+
+func observeLaneSession(ctx context.Context, deps openDeps, container string, lane catalog.ID) (socketDir string, state workspace.ZellijSessionState, liveCount int, err error) {
+	stateFile := workspace.LaneSessionStateFile(lane)
+	// Comprobar cada ancestro desde /home hasta LaneSessionStateDir en orden para
+	// distinguir ausencia real (ENOENT -> salida vacía) de falta de permisos
+	// (EACCES en /home o cualquier subdirectorio), enlaces/tipos inválidos o un
+	// archivo de referencia existente pero vacío (exit 2 -> lane.session_failed).
+	const readStateScript = `for d in /home /home/yoby /home/yoby/.local /home/yoby/.local/state /home/yoby/.local/state/yoby /home/yoby/.local/state/yoby/lanes; do
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+    exit 0
+  fi
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
+    printf 'no se puede inspeccionar el directorio de sesiones %s\n' "$d" >&2
+    exit 2
+  fi
+done
+if [ -e "$1" ] || [ -L "$1" ]; then
+  if [ -L "$1" ] || [ ! -f "$1" ]; then
+    printf 'referencia de sesión inválida %s\n' "$1" >&2
+    exit 2
+  fi
+  content=$(cat -- "$1") || exit 2
+  trimmed=$(printf '%s' "$content" | tr -d '[:space:]')
+  if [ -z "$trimmed" ]; then
+    printf 'referencia de sesión vacía %s\n' "$1" >&2
+    exit 2
+  fi
+  printf '%s\n' "$content"
+fi`
+	rawDir, execErr := deps.dockerExec(ctx, container, workspace.ContainerRemoteUser, "", nil,
+		"sh", "-c", readStateScript, "sh", stateFile)
+	if execErr != nil {
+		return "", workspace.SessionAbsent, 0, execErr
+	}
+	socketDir = strings.TrimSpace(rawDir)
+	if socketDir == "" {
+		return "", workspace.SessionAbsent, 0, nil
+	}
+	if !workspace.IsValidLaneSocketDir(socketDir) {
+		return "", workspace.SessionAbsent, 0, fmt.Errorf(
+			"referencia de sesión de la lane %s inválida (%q): debe pertenecer a %s/",
+			lane, socketDir, workspace.LaneSocketBaseDir)
+	}
+	out, listErr := deps.dockerExec(ctx, container, workspace.ContainerRemoteUser, "",
+		map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
+		"zellij", "list-sessions", "--no-formatting")
+	if listErr != nil {
+		// zellij list-sessions sale con código 1 cuando no hay sesiones en ese
+		// directorio; cualquier error de Docker sí se propaga.
+		if errors.Is(listErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+			return socketDir, workspace.SessionAbsent, 0, listErr
+		}
+		var cmdErr *local.CommandError
+		if errors.As(listErr, &cmdErr) {
+			out = cmdErr.Output
+			lower := strings.ToLower(out)
+			if strings.Contains(lower, "no active zellij sessions") || strings.Contains(lower, "no sessions") || strings.TrimSpace(out) == "" {
+				return socketDir, workspace.SessionAbsent, 0, nil
+			}
+		}
+		return socketDir, workspace.SessionAbsent, 0, listErr
+	}
+	state, liveCount = workspace.ParseZellijSessions(out, workspace.LaneSessionName(lane))
+	return socketDir, state, liveCount, nil
+}
+
+func mapLaneSessionError(err error, wsID, laneID catalog.ID, detail string) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+	}
+	msg := detail
+	if err != nil {
+		msg = fmt.Sprintf("%s: %v", detail, err)
+	}
+	return WrapError(CategoryGeneral, "lane.session_failed", msg, err)
+}
+
+func waitForReadyContainer(ctx context.Context, deps openDeps, project, wsDir string, wsID catalog.ID) (workspace.Container, error) {
+	deadline := time.Now().Add(deps.readyWaitTimeout)
+	for {
+		containers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
+		if err != nil {
+			return workspace.Container{}, err
+		}
+		if ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), project); ok {
+			return ready, nil
+		}
+		current := pickCurrentContainer(containers)
+		if current == nil || !current.Running {
+			return workspace.Container{}, NewError(CategoryGeneral, "docker.error",
+				fmt.Sprintf("el contenedor de %s se detuvo antes de quedar listo", wsID))
+		}
+		if time.Now().After(deadline) {
+			return workspace.Container{}, NewError(CategoryGeneral, "docker.error",
+				fmt.Sprintf("el contenedor de %s no quedó listo dentro del plazo esperado", wsID))
+		}
+		select {
+		case <-ctx.Done():
+			return workspace.Container{}, WrapError(CategoryGeneral, "docker.error", ctx.Err().Error(), ctx.Err())
+		case <-time.After(deps.readyPollInterval):
+		}
+	}
+}
+
+func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpenOptions, deps openDeps) (LaneOpenResult, error) {
+	deps = withLaneDefaults(deps)
+
+	// 1. Validar flags incompatibles y nombre de lane antes de tocar nada.
+	if opts.Resume && opts.From != "" {
+		return LaneOpenResult{}, NewError(CategoryUsage, "cli.usage",
+			"las opciones --resume y --from no se pueden usar juntas")
+	}
+	laneID, err := workspace.ParseLaneName(opts.Lane)
+	if err != nil {
+		return LaneOpenResult{}, NewError(CategoryUsage, "cli.usage", err.Error())
+	}
+
+	lc, err := loadLaneContext(catalogDir, localFile, opts.Workspace)
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	if len(lc.proj.Repositories()) == 0 {
+		return LaneOpenResult{}, NewError(CategoryGeneral, "lane.no_repositories",
+			fmt.Sprintf("el proyecto %s no declara repositorios para crear lanes", lc.proj.ID()))
+	}
+
+	// 2. Validar terminal antes de Docker y antes de tocar Git.
+	var termChoice terminal.Choice
+	if opts.Here {
+		if !deps.hasInteractiveTTY() {
+			return LaneOpenResult{}, NewError(CategoryGeneral, "terminal.required",
+				"se requiere una terminal interactiva en la entrada y la salida estándar para usar --here")
+		}
+	} else {
+		installed := deps.detectTerminals()
+		choice, termErr := terminal.Choose(lc.localCfg.Terminal, terminal.Installed{
+			KittyPath:   installed.KittyPath,
+			GhosttyPath: installed.GhosttyPath,
+		})
+		if termErr != nil {
+			var nf *terminal.NotFoundError
+			if errors.As(termErr, &nf) {
+				return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.not_found", termErr.Error(), termErr)
+			}
+			var nc *terminal.NotConfiguredError
+			if errors.As(termErr, &nc) {
+				return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.not_configured", termErr.Error(), termErr)
+			}
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.error", termErr.Error(), termErr)
+		}
+		termChoice = choice
+	}
+
+	// 3. Permisos de raíz, rutas del workspace y observación de clones faltantes.
+	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
+		return LaneOpenResult{}, err
+	}
+	obs, err := workspace.ObserveForOpen(lc.resolvedTarget.RootDir, lc.wsDir, lc.proj)
+	if err != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if err := workspace.ValidateRootObservation(lc.resolvedTarget.RootDir, obs.RootExists, obs.RootIsDir, obs.RootPerm); err != nil {
+		if errors.Is(err, workspace.ErrInsecureRoot) {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+		}
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
+	}
+
+	agentDir := lc.resolvedTarget.IdentityAgentDir(lc.ws.Identity())
+	_, linkPath, err := identity.ValidateSocketPath(agentDir)
+	if err != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+	}
+	var expandedKeys []string
+	agentAlive := false
+	missingRepos := obs.MissingReposCount(lc.proj)
+	if missingRepos > 0 {
+		keys, keyErr := identity.ResolveKeys(lc.ws.Identity(), lc.localCfg, lc.homeDir)
+		if keyErr != nil {
+			if errors.Is(keyErr, identity.ErrNoKeys) {
+				return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
+			}
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
+		}
+		for _, k := range keys {
+			info, statErr := os.Stat(k)
+			if statErr != nil {
+				return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
+					fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, lc.ws.Identity()), statErr)
+			}
+			if info.IsDir() {
+				return LaneOpenResult{}, NewError(CategoryGeneral, "identity.invalid_key",
+					fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
+			}
+		}
+		expandedKeys = keys
+		agentAlive = deps.agentIsAlive(ctx, linkPath)
+	}
+
+	// 4. Comprobar Git del target antes de tomar Docker o arrancar.
+	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+		return LaneOpenResult{}, err
+	}
+
+	// 5. Candado compartido del workspace.
+	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
+	lockFile, err := acquireWorkspaceLock(deps.workspaceLockBase, project, os.Getuid())
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	lockReleased := false
+	releaseLock := func() {
+		if !lockReleased && lockFile != nil {
+			lockReleased = true
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}
+	}
+	defer releaseLock()
+
+	stored, err := readWorkspaceExperience(lc.wsDir, lc.wsID)
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	if err := deps.dockerCheck(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+	if err := deps.dockerCheckCompose(ctx); err != nil {
+		switch {
+		case errors.Is(err, local.ErrDockerUnavailable):
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		case errors.Is(err, local.ErrDockerComposeUnavailable):
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.compose_unavailable", err.Error(), err)
+		}
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+
+	beforeContainers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	existing := pickCurrentContainer(beforeContainers)
+	image, err := workspaceExperienceForOpen(ctx, imageDeps{
+		applier:   deps.targetApplier,
+		inspect:   deps.dockerInspectImage,
+		details:   deps.dockerImageDetails,
+		readFile:  deps.dockerReadImageFile,
+		published: deps.publishedImage,
+		progress:  opts.Progress,
+	}, lc.localCfg.Experience, lc.wsID, stored, existing)
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+
+	// lane open comprueba siempre la imagen seleccionada y, si reutiliza un
+	// contenedor existente, su imagen real y el montaje escribible de lanes/.
+	if !experience.SupportsRelativeWorktrees(image.Labels) {
+		return LaneOpenResult{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+			"la experiencia %s de %s no admite worktrees relativos; ejecuta `yoby experience upgrade %s`",
+			image.Identity.Ref(), lc.wsID, lc.wsID))
+	}
+	if existing != nil {
+		existingLabels, err := inspectContainerImageLabels(ctx, deps, existing.ImageID, image)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
+		if !experience.SupportsRelativeWorktrees(existingLabels) {
+			return LaneOpenResult{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+				"el contenedor actual de %s usa una experiencia (%s) que no admite worktrees relativos; ejecuta `yoby open %s --recreate`",
+				lc.wsID, existing.ImageID, lc.wsID))
+		}
+		if err := checkLanesMount(ctx, deps, *existing, lc.wsDir, lc.wsID); err != nil {
+			return LaneOpenResult{}, err
+		}
+	}
+
+	warnings := []string{}
+	layerWarnings, err := checkMiseLayers(lc.cat, lc.proj, image.Labels)
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	warnings = append(warnings, layerWarnings...)
+	if (stored.Current().ID() != "" || existing != nil) && anotherExperienceAvailable(ctx, deps, lc.localCfg.Experience, image.Identity) {
+		warnings = append(warnings, fmt.Sprintf(
+			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s` para revisarla", lc.wsID, lc.wsID))
+	}
+
+	// Preparar clones faltantes antes del preflight de Git (incluso si el
+	// contenedor ya está listo), sin sincronizar perfil ni escribir registro aún.
+	var clonedNames []string
+	var preparePlanRes *workspace.OpenPlanResult
+	structurePrepared := false
+	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
+	legacyRef := ""
+	if existing != nil {
+		legacyRef = existing.ImageRef
+	}
+	if missingRepos > 0 {
+		planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
+			Workspace:      lc.ws,
+			Project:        lc.proj,
+			Target:         lc.resolvedTarget,
+			Observation:    obs,
+			OwnerUID:       deps.ownerUID,
+			OwnerGID:       deps.ownerGID,
+			ImageRef:       image.Identity.Ref(),
+			LegacyImageRef: legacyRef,
+			AgentAlive:     agentAlive,
+			IdentityKeys:   expandedKeys,
+			SSHConfigDir:   sshConfigDir,
+			HomeDir:        lc.homeDir,
+		})
+		if err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+		}
+		preparePlanRes = &planRes
+		if opts.Progress != nil && len(planRes.ClonedRepos) > 0 {
+			_, _ = fmt.Fprintln(opts.Progress, "Clonando repositorios faltantes...")
+		}
+		prepare := plan.Plan{Steps: planRes.Plan.Steps[:planRes.PrepareSteps], AlwaysSteps: planRes.Plan.AlwaysSteps}
+		if err := applyTargetPlan(ctx, deps, prepare, &warnings); err != nil {
+			return LaneOpenResult{}, err
+		}
+		structurePrepared = true
+		for _, r := range planRes.ClonedRepos {
+			clonedNames = append(clonedNames, r.Name)
+		}
+	}
+
+	// Preflight de Git ANTES de sincronizar perfil, confirmar registro, arrancar Compose o ejecutar mise.
+	planLane := func() (workspace.LaneOpenPlanResult, error) {
+		repos, err := observeLaneRepos(ctx, deps, lc.wsDir, lc.proj, laneID, opts.From, !opts.Resume)
+		if err != nil {
+			return workspace.LaneOpenPlanResult{}, err
+		}
+		dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+		if err != nil {
+			return workspace.LaneOpenPlanResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+		}
+		res, err := workspace.PlanLaneOpen(workspace.LaneOpenPlanInput{
+			RootDir:           lc.resolvedTarget.RootDir,
+			WorkspaceID:       lc.wsID,
+			WorkspaceDir:      lc.wsDir,
+			CanonicalLanesDir: canonicalLanesDir(lc.wsDir),
+			Project:           lc.proj,
+			Lane:              laneID,
+			From:              opts.From,
+			Resume:            opts.Resume,
+			Repos:             repos,
+			LaneDirExists:     dirExists,
+			LaneDirIsDir:      dirIsDir,
+			LaneDirEntries:    dirEntries,
+		})
+		if err != nil {
+			return workspace.LaneOpenPlanResult{}, mapLaneError(err)
+		}
+		return res, nil
+	}
+	lanePlan, err := planLane()
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+
+	// Asegurar contenedor listo (reutilizar listo, esperar si arrancando o arrancar con flujo de open).
+	var ready workspace.Container
+	containerState := "running"
+	switch {
+	case existing != nil && existing.Running && existing.Health == workspace.HealthHealthy:
+		ready = toWorkspaceContainer(*existing)
+		containerState = "running"
+	case existing != nil && existing.Running:
+		ready, err = waitForReadyContainer(ctx, deps, project, lc.wsDir, lc.wsID)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
+		containerState = "running"
+	default:
+		profileCatalog, err := workspace.ObserveTree(filepath.Join(catalogDir, catalog.ProfileDir), workspace.SkipGitkeep)
+		if err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+		}
+		if err := syncProfile(ctx, deps, lc.ws.Target().String(), lc.resolvedTarget.RootDir, profileCatalog); err != nil {
+			return LaneOpenResult{}, err
+		}
+		var planRes workspace.OpenPlanResult
+		if preparePlanRes != nil {
+			planRes = *preparePlanRes
+		} else {
+			planRes, err = workspace.PlanOpen(workspace.OpenPlanInput{
+				Workspace:      lc.ws,
+				Project:        lc.proj,
+				Target:         lc.resolvedTarget,
+				Observation:    obs,
+				OwnerUID:       deps.ownerUID,
+				OwnerGID:       deps.ownerGID,
+				ImageRef:       image.Identity.Ref(),
+				LegacyImageRef: legacyRef,
+				HomeDir:        lc.homeDir,
+			})
+			if err != nil {
+				return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+			}
+		}
+		if existing != nil && workspace.IsStale(toWorkspaceContainer(*existing), image.Identity.ID(), planRes.ConfigHash, planRes.LegacyConfigHash) {
+			warnings = append(warnings, fmt.Sprintf(
+				"el contenedor de %s está desactualizado respecto a la imagen o configuración actual; ejecuta `yoby open %s --recreate` para recrearlo",
+				lc.wsID, lc.wsID))
+		}
+		if opts.Progress != nil {
+			_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
+		}
+		if !structurePrepared {
+			structure := plan.Plan{Steps: planRes.Plan.Steps[:planRes.StructureSteps]}
+			if err := deps.targetApplier.Apply(ctx, structure); err != nil {
+				return LaneOpenResult{}, mapTargetApplyError(err)
+			}
+		}
+		if stored.Current().ID() == "" {
+			if err := writeWorkspaceExperience(ctx, deps.targetApplier, lc.wsDir, stored.Upgrade(image.Identity)); err != nil {
+				return LaneOpenResult{}, invalidWorkspaceExperience(lc.wsID, err)
+			}
+		}
+		projectMise, importWarnings, err := openProjectMise(lc.resolvedTarget.RootDir, lc.wsID, lc.proj)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
+		warnings = append(warnings, importWarnings...)
+		publish, err := workspace.PlanOpenPublish(workspace.OpenPlanInput{
+			Workspace:      lc.ws,
+			Project:        lc.proj,
+			Target:         lc.resolvedTarget,
+			OwnerUID:       deps.ownerUID,
+			OwnerGID:       deps.ownerGID,
+			ImageRef:       image.Identity.Ref(),
+			LegacyImageRef: legacyRef,
+			Mise:           &projectMise,
+		})
+		if err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+		}
+		if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+			return LaneOpenResult{}, err
+		}
+		afterContainers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
+		var ok bool
+		ready, ok = workspace.ReadyContainer(toWorkspaceContainers(afterContainers), project)
+		if !ok {
+			return LaneOpenResult{}, NewError(CategoryGeneral, "docker.error",
+				fmt.Sprintf("el contenedor de %s no quedó en marcha y listo después de levantarlo", lc.wsID))
+		}
+		containerState = "created"
+		if existing != nil && existing.ID == ready.ID {
+			if existing.Running {
+				containerState = "running"
+			} else {
+				containerState = "started"
+			}
+		}
+		if layersPlan, ok := workspace.LayersPlan(ready, image.Identity.ID()); ok {
+			if opts.Progress != nil {
+				_, _ = fmt.Fprintln(opts.Progress, "Aplicando las capas de mise…")
+			}
+			if err := deps.targetApplier.Apply(ctx, layersPlan); err != nil {
+				return LaneOpenResult{}, mapLayersError(err, lc.wsID, lc.proj)
+			}
+		} else {
+			warnings = append(warnings, fmt.Sprintf(
+				"las capas de mise no se aplicaron porque el contenedor de %s usa otra imagen de experiencia; ejecuta `yoby open %s --recreate` para recrearlo",
+				lc.wsID, lc.wsID))
+		}
+	}
+
+	// Con el contenedor listo: revalidar rutas y refs para obtener el modo
+	// definitivo ANTES de comprobar/limpiar sesión huérfana y aplicar Git.
+	lanePlan, err = planLane()
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	if lanePlan.NeedsCleanSession {
+		prevSock, prevState, _, sessErr := observeLaneSession(ctx, deps, ready.ID, laneID)
+		if sessErr != nil {
+			return LaneOpenResult{}, mapLaneSessionError(sessErr, lc.wsID, laneID,
+				fmt.Sprintf("no se pudo observar la sesión previa de la lane %s", laneID))
+		}
+		switch prevState {
+		case workspace.SessionAlive:
+			return LaneOpenResult{}, NewError(CategoryGeneral, "lane.session_failed",
+				fmt.Sprintf("existe una sesión viva %s sin worktrees para la lane %s; revísala o detén la sesión antes de crear la lane",
+					workspace.LaneSessionName(laneID), laneID))
+		case workspace.SessionExited:
+			if delErr := deps.targetApplier.Apply(ctx, workspace.PlanLaneDeleteSession(ready.ID, laneID, prevSock)); delErr != nil {
+				return LaneOpenResult{}, mapLaneSessionError(delErr, lc.wsID, laneID,
+					fmt.Sprintf("no se pudo limpiar el registro resucitable de la sesión %s", workspace.LaneSessionName(laneID)))
+			}
+			_, verifyState, _, verifyErr := observeLaneSession(ctx, deps, ready.ID, laneID)
+			if verifyErr != nil || verifyState != workspace.SessionAbsent {
+				return LaneOpenResult{}, mapLaneSessionError(verifyErr, lc.wsID, laneID,
+					fmt.Sprintf("el registro resucitable de la sesión %s sigue presente tras la limpieza", workspace.LaneSessionName(laneID)))
+			}
+		}
+		if prevSock != "" {
+			if clrErr := deps.targetApplier.Apply(ctx, workspace.PlanLaneClearSessionRef(ready.ID, laneID, prevSock)); clrErr != nil {
+				return LaneOpenResult{}, mapLaneSessionError(clrErr, lc.wsID, laneID,
+					fmt.Sprintf("no se pudo limpiar la referencia de sesión previa de %s", laneID))
+			}
+		}
+	}
+
+	if len(lanePlan.Plan.Steps) > 0 {
+		if err := deps.targetApplier.Apply(ctx, lanePlan.Plan); err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "lane.open_failed", formatWorkspaceApplyError(err), err)
+		}
+	}
+
+	// Preparar o reutilizar la sesión viva de la lane. Un fallo desde aquí
+	// conserva los worktrees recién completados.
+	var socketDir string
+	if !lanePlan.NeedsCleanSession {
+		curSock, curState, curLive, sessErr := observeLaneSession(ctx, deps, ready.ID, laneID)
+		if sessErr != nil {
+			return LaneOpenResult{}, mapLaneSessionError(sessErr, lc.wsID, laneID,
+				fmt.Sprintf("no se pudo observar la sesión de la lane %s", laneID))
+		}
+		if curState == workspace.SessionAlive && curLive == 1 {
+			socketDir = curSock
+		} else {
+			if curState == workspace.SessionExited {
+				if delErr := deps.targetApplier.Apply(ctx, workspace.PlanLaneDeleteSession(ready.ID, laneID, curSock)); delErr != nil {
+					return LaneOpenResult{}, mapLaneSessionError(delErr, lc.wsID, laneID,
+						fmt.Sprintf("no se pudo limpiar la sesión terminada de %s", laneID))
+				}
+			}
+			if curSock != "" {
+				_ = deps.targetApplier.Apply(ctx, workspace.PlanLaneClearSessionRef(ready.ID, laneID, curSock))
+			}
+		}
+	}
+	if socketDir == "" {
+		socketDir = workspace.LaneSocketDir(randomSuffix()[:8])
+		if err := deps.targetApplier.Apply(ctx, workspace.PlanLanePrepareSession(ready.ID, lc.proj, laneID, socketDir)); err != nil {
+			return LaneOpenResult{}, mapLaneSessionError(err, lc.wsID, laneID,
+				fmt.Sprintf("no se pudo iniciar la sesión de zellij %s", workspace.LaneSessionName(laneID)))
+		}
+		_, st, live, err := observeLaneSession(ctx, deps, ready.ID, laneID)
+		if err != nil || st != workspace.SessionAlive || live != 1 {
+			return LaneOpenResult{}, mapLaneSessionError(err, lc.wsID, laneID,
+				fmt.Sprintf("la sesión %s no quedó activa tras crearla; intenta `yoby lane open %s %s`",
+					workspace.LaneSessionName(laneID), lc.wsID, laneID))
+		}
+	}
+
+	if clonedNames == nil {
+		clonedNames = []string{}
+	}
+	result := LaneOpenResult{
+		Workspace:   lc.wsID.String(),
+		Target:      lc.ws.Target().String(),
+		Lane:        laneID.String(),
+		Session:     workspace.LaneSessionName(laneID),
+		Mode:        string(lanePlan.Mode),
+		Container:   OpenContainerResult{ID: ready.ID, State: containerState},
+		Worktrees:   lanePlan.Worktrees,
+		ClonedRepos: clonedNames,
+		Warnings:    warnings,
+	}
+
+	// Conectar terminal actual (--here) o abrir ventana gráfica.
+	if opts.Here {
+		if opts.Progress != nil {
+			for _, w := range warnings {
+				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
+			}
+		}
+		// Soltar el candado antes de bloquear en la sesión interactiva,
+		// conservando el socketDir verificado de esta instancia.
+		releaseLock()
+		hostPlan := workspace.PlanLaneAttach(ready.ID, lc.proj, laneID, socketDir)
+		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
+				"no se pudo conectar a la sesión viva de la lane %s; ejecuta `yoby lane open %s %s`: %s",
+				laneID, lc.wsID, laneID, formatWorkspaceApplyError(err)), err)
+		}
+		result.here = true
+		return result, nil
+	}
+
+	yobyExec, err := deps.executable()
+	if err != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed",
+			fmt.Sprintf("no se pudo determinar la ruta del ejecutable yoby: %v", err), err)
+	}
+	hostPlan := terminal.PlanLaneLaunch(termChoice, lc.wsID, laneID, yobyExec)
+	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
+	}
+	result.Terminal = string(termChoice.Name)
+	return result, nil
+}
+
+func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (AttachResult, error) {
+	deps = withLaneDefaults(deps)
+
+	laneID, err := workspace.ParseLaneName(opts.Lane)
+	if err != nil {
+		return AttachResult{}, NewError(CategoryUsage, "cli.usage", err.Error())
+	}
+	lc, err := loadLaneContext(catalogDir, localFile, opts.Workspace)
+	if err != nil {
+		return AttachResult{}, err
+	}
+	if !deps.hasInteractiveTTY() {
+		return AttachResult{}, NewError(CategoryGeneral, "terminal.required",
+			"se requiere una terminal interactiva en la entrada y la salida estándar para conectarse a una lane")
+	}
+	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+		return AttachResult{}, err
+	}
+	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
+		return AttachResult{}, err
+	}
+	if err := deps.dockerCheck(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return AttachResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+
+	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
+	containers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
+	if err != nil {
+		return AttachResult{}, err
+	}
+	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), project)
+	if !ok {
+		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
+			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby lane open %s %s` primero",
+				lc.wsID, lc.wsID, laneID))
+	}
+	var readyInfo local.ContainerInfo
+	for _, c := range containers {
+		if c.ID == ready.ID {
+			readyInfo = c
+			break
+		}
+	}
+
+	// Comprobar imagen compatible y montaje escribible de lanes/.
+	readyLabels, err := inspectContainerImageLabels(ctx, deps, readyInfo.ImageID, experienceImage{})
+	if err != nil {
+		return AttachResult{}, err
+	}
+	if !experience.SupportsRelativeWorktrees(readyLabels) {
+		fix := fmt.Sprintf("ejecuta `yoby experience upgrade %s`", lc.wsID)
+		if stored, readErr := readWorkspaceExperience(lc.wsDir, lc.wsID); readErr == nil &&
+			stored.Current().ID() != "" && stored.Current().ID() != readyInfo.ImageID {
+			if storedLabels, storedErr := inspectContainerImageLabels(ctx, deps, stored.Current().ID(), experienceImage{}); storedErr == nil &&
+				experience.SupportsRelativeWorktrees(storedLabels) {
+				fix = fmt.Sprintf("ejecuta `yoby open %s --recreate`", lc.wsID)
+			}
+		}
+		return AttachResult{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+			"el contenedor actual de %s usa una experiencia (%s) que no admite worktrees relativos; %s",
+			lc.wsID, readyInfo.ImageID, fix))
+	}
+	if err := checkLanesMount(ctx, deps, readyInfo, lc.wsDir, lc.wsID); err != nil {
+		return AttachResult{}, err
+	}
+
+	// Validar que la lane exista y siga completa en las ramas esperadas.
+	repos, err := observeLaneRepos(ctx, deps, lc.wsDir, lc.proj, laneID, "", false)
+	if err != nil {
+		return AttachResult{}, err
+	}
+	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+	if err != nil {
+		return AttachResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if _, err := workspace.ValidateLaneForAttach(workspace.LaneOpenPlanInput{
+		RootDir:           lc.resolvedTarget.RootDir,
+		WorkspaceID:       lc.wsID,
+		WorkspaceDir:      lc.wsDir,
+		CanonicalLanesDir: canonicalLanesDir(lc.wsDir),
+		Project:           lc.proj,
+		Lane:              laneID,
+		Repos:             repos,
+		LaneDirExists:     dirExists,
+		LaneDirIsDir:      dirIsDir,
+		LaneDirEntries:    dirEntries,
+	}); err != nil {
+		return AttachResult{}, mapLaneError(err)
+	}
+
+	// Comprobar que la sesión de la lane está viva en su instancia actual.
+	socketDir, state, liveCount, err := observeLaneSession(ctx, deps, readyInfo.ID, laneID)
+	if err != nil {
+		return AttachResult{}, mapLaneSessionError(err, lc.wsID, laneID,
+			fmt.Sprintf("no se pudo comprobar la sesión viva de la lane %s", laneID))
+	}
+	if socketDir == "" || state != workspace.SessionAlive || liveCount != 1 {
+		return AttachResult{}, NewError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
+			"la sesión de la lane %s no está activa; ejecuta `yoby lane open %s %s`",
+			laneID, lc.wsID, laneID))
+	}
+
+	hostPlan := workspace.PlanLaneAttach(readyInfo.ID, lc.proj, laneID, socketDir)
+	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
+		return AttachResult{}, WrapError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
+			"no se pudo conectar a la sesión viva de la lane %s; ejecuta `yoby lane open %s %s`: %s",
+			laneID, lc.wsID, laneID, formatWorkspaceApplyError(err)), err)
+	}
+	return AttachResult{}, nil
+}
+
+func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneListOptions, deps openDeps) (LaneListResult, error) {
+	deps = withLaneDefaults(deps)
+
+	lc, err := loadLaneContext(catalogDir, localFile, opts.Workspace)
+	if err != nil {
+		return LaneListResult{}, err
+	}
+	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
+		return LaneListResult{}, err
+	}
+	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+		return LaneListResult{}, err
+	}
+
+	names, declared, err := listObservedRepoDirs(lc.wsDir, lc.proj)
+	if err != nil {
+		return LaneListResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	canonLanes := canonicalLanesDir(lc.wsDir)
+	var repos []workspace.LaneRepoObservation
+	for _, name := range names {
+		repoDir := filepath.Join(lc.wsDir, "repositories", name)
+		info, statErr := os.Stat(repoDir)
+		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+			continue
+		}
+		if statErr != nil {
+			return LaneListResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
+		}
+		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+			continue
+		}
+		wts, err := deps.gitListWorktrees(ctx, repoDir)
+		if err != nil {
+			return LaneListResult{}, mapLaneError(err)
+		}
+		repos = append(repos, workspace.LaneRepoObservation{
+			Name:      name,
+			RepoDir:   repoDir,
+			Declared:  declared[name],
+			Worktrees: toWorkspaceWorktrees(ctx, deps, wts, repoDir, lc.wsDir, canonLanes),
+		})
+	}
+	lanes := workspace.BuildLaneList(workspace.LaneListInput{
+		WorkspaceDir:      lc.wsDir,
+		CanonicalLanesDir: canonLanes,
+		Project:           lc.proj,
+		Repos:             repos,
+	})
+	return LaneListResult{
+		Workspace: lc.wsID.String(),
+		Target:    lc.ws.Target().String(),
+		Lanes:     lanes,
+	}, nil
+}
+
+func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext, laneID catalog.ID) (workspace.LaneClosePlanResult, []LaneCloseWorktree, error) {
+	names, _, err := listObservedRepoDirs(lc.wsDir, lc.proj)
+	if err != nil {
+		return workspace.LaneClosePlanResult{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	canonLanes := canonicalLanesDir(lc.wsDir)
+	var closeObs []workspace.LaneCloseObservation
+	var observedWorktrees []LaneCloseWorktree
+
+	for _, name := range names {
+		repoDir := filepath.Join(lc.wsDir, "repositories", name)
+		info, statErr := os.Stat(repoDir)
+		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+			continue
+		}
+		if statErr != nil {
+			return workspace.LaneClosePlanResult{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
+		}
+		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+			continue
+		}
+		wts, err := deps.gitListWorktrees(ctx, repoDir)
+		if err != nil {
+			return workspace.LaneClosePlanResult{}, nil, mapLaneError(err)
+		}
+		for _, wt := range wts {
+			laneName, _, ok := workspace.SplitLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
+			if !ok || laneName != laneID.String() {
+				continue
+			}
+			hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
+			missing := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, lc.wsDir, canonLanes)
+			var wsStatus workspace.LaneWorktreeStatus
+			// Solo invocar git status sobre checkouts existentes dentro de la ruta
+			// esperada del workspace en el host; cualquier ruta ajena o ausente la
+			// clasifica PlanLaneClose como lane.path_conflict / lane.incomplete.
+			if inHost && hostLane == laneID.String() && hostRel == name && !missing {
+				st, stErr := deps.gitInspectStatus(ctx, wt.Path)
+				if stErr != nil {
+					return workspace.LaneClosePlanResult{}, nil, mapLaneError(stErr)
+				}
+				wsStatus = workspace.LaneWorktreeStatus{
+					DirtyFiles:     st.DirtyFiles,
+					IgnoredFiles:   st.IgnoredFiles,
+					IndexFlagFiles: st.IndexFlagFiles,
+					InProgressOps:  st.InProgressOps,
+				}
+			}
+			entry := workspace.LaneWorktreeEntry{
+				Path:           wt.Path,
+				HEAD:           wt.HEAD,
+				Branch:         wt.Branch,
+				Detached:       wt.Detached,
+				Bare:           wt.Bare,
+				Locked:         wt.Locked,
+				LockedReason:   wt.LockedReason,
+				Prunable:       wt.Prunable,
+				PrunableReason: wt.PrunableReason,
+				Missing:        missing,
+			}
+			closeObs = append(closeObs, workspace.LaneCloseObservation{
+				Repository: name,
+				RepoDir:    repoDir,
+				Entry:      entry,
+				Status:     wsStatus,
+			})
+			observedWorktrees = append(observedWorktrees, LaneCloseWorktree{
+				Repository: name,
+				Path:       wt.Path,
+				Branch:     strings.TrimPrefix(wt.Branch, "refs/heads/"),
+				HEAD:       wt.HEAD,
+			})
+		}
+	}
+
+	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+	if err != nil {
+		return workspace.LaneClosePlanResult{}, observedWorktrees, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	res, err := workspace.PlanLaneClose(workspace.LaneClosePlanInput{
+		RootDir:           lc.resolvedTarget.RootDir,
+		WorkspaceID:       lc.wsID,
+		WorkspaceDir:      lc.wsDir,
+		CanonicalLanesDir: canonLanes,
+		Project:           lc.proj,
+		Lane:              laneID,
+		Worktrees:         closeObs,
+		LaneDirExists:     dirExists,
+		LaneDirIsDir:      dirIsDir,
+		LaneDirEntries:    dirEntries,
+	})
+	if err != nil {
+		return workspace.LaneClosePlanResult{}, observedWorktrees, mapLaneError(err)
+	}
+	return res, observedWorktrees, nil
+}
+
+func stopAndCleanLaneSession(ctx context.Context, deps openDeps, container string, wsID, laneID catalog.ID) (stopped bool, err error) {
+	sockDir, state, _, err := observeLaneSession(ctx, deps, container, laneID)
+	if err != nil {
+		return false, mapLaneSessionError(err, wsID, laneID,
+			fmt.Sprintf("no se pudo observar la sesión de la lane %s antes de cerrarla", laneID))
+	}
+	if state == workspace.SessionAlive {
+		if err := deps.targetApplier.Apply(ctx, workspace.PlanLaneKillSession(container, laneID, sockDir)); err != nil {
+			return false, mapLaneSessionError(err, wsID, laneID,
+				fmt.Sprintf("no se pudo detener la sesión viva %s", workspace.LaneSessionName(laneID)))
+		}
+		// Esperar con un plazo a que la sesión deje de estar viva antes de
+		// limpiar la caché y revalidar los worktrees (ADR-0017).
+		deadline := time.Now().Add(deps.sessionStopTimeout)
+		for {
+			_, state, _, err = observeLaneSession(ctx, deps, container, laneID)
+			if err != nil {
+				return false, mapLaneSessionError(err, wsID, laneID,
+					fmt.Sprintf("no se pudo confirmar el cierre de la sesión %s", workspace.LaneSessionName(laneID)))
+			}
+			if state != workspace.SessionAlive {
+				stopped = true
+				break
+			}
+			if time.Now().After(deadline) {
+				return false, NewError(CategoryGeneral, "lane.session_failed",
+					fmt.Sprintf("la sesión %s no terminó dentro del plazo esperado", workspace.LaneSessionName(laneID)))
+			}
+			select {
+			case <-ctx.Done():
+				return false, mapLaneSessionError(ctx.Err(), wsID, laneID,
+					fmt.Sprintf("interrumpido esperando el cierre de la sesión %s", workspace.LaneSessionName(laneID)))
+			case <-time.After(deps.sessionPollInterval):
+			}
+		}
+	}
+	if state == workspace.SessionExited {
+		if err := deps.targetApplier.Apply(ctx, workspace.PlanLaneDeleteSession(container, laneID, sockDir)); err != nil {
+			return stopped, mapLaneSessionError(err, wsID, laneID,
+				fmt.Sprintf("no se pudo retirar el registro resucitable de la sesión %s", workspace.LaneSessionName(laneID)))
+		}
+		_, afterState, _, err := observeLaneSession(ctx, deps, container, laneID)
+		if err != nil || afterState != workspace.SessionAbsent {
+			return stopped, mapLaneSessionError(err, wsID, laneID,
+				fmt.Sprintf("el registro resucitable de la sesión %s persistió tras su borrado", workspace.LaneSessionName(laneID)))
+		}
+	}
+	if sockDir != "" {
+		if err := deps.targetApplier.Apply(ctx, workspace.PlanLaneClearSessionRef(container, laneID, sockDir)); err != nil {
+			return stopped, mapLaneSessionError(err, wsID, laneID,
+				fmt.Sprintf("no se pudo limpiar la referencia de sesión de la lane %s", laneID))
+		}
+	}
+	return stopped, nil
+}
+
+func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneCloseOptions, deps openDeps) (LaneCloseResult, error) {
+	deps = withLaneDefaults(deps)
+
+	laneID, err := workspace.ParseLaneName(opts.Lane)
+	if err != nil {
+		return LaneCloseResult{}, NewError(CategoryUsage, "cli.usage", err.Error())
+	}
+	lc, err := loadLaneContext(catalogDir, localFile, opts.Workspace)
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
+		return LaneCloseResult{}, err
+	}
+	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+		return LaneCloseResult{}, err
+	}
+
+	// Candado compartido del workspace.
+	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
+	lockFile, err := acquireWorkspaceLock(deps.workspaceLockBase, project, os.Getuid())
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	// Comprobar Docker y pertenencia del contenedor sin arrancarlo.
+	if err := deps.dockerCheck(ctx); err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return LaneCloseResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return LaneCloseResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+	containers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+	existing := pickCurrentContainer(containers)
+
+	// Fase 1: observar y validar TODOS los worktrees y entradas ajenas ANTES de detener la sesión.
+	closePlan, _, err := observeAndPlanLaneClose(ctx, deps, lc, laneID)
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+	buildTargets := func(p workspace.LaneClosePlanResult) []LaneCloseWorktree {
+		targets := make([]LaneCloseWorktree, 0, len(p.Targets))
+		for _, t := range p.Targets {
+			targets = append(targets, LaneCloseWorktree{
+				Repository: t.Repository,
+				Path:       t.WorktreeDir,
+				Branch:     t.Branch,
+				HEAD:       t.HEAD,
+			})
+		}
+		return targets
+	}
+	allTargets := buildTargets(closePlan)
+
+	// Fase 2: si el contenedor está en marcha, detener solo la sesión de esta lane y esperar su cierre.
+	sessionStopped := false
+	if existing != nil && existing.Running {
+		sessionStopped, err = stopAndCleanLaneSession(ctx, deps, existing.ID, lc.wsID, laneID)
+		if err != nil {
+			if sessionStopped {
+				partial := LaneCloseResult{
+					Workspace:         lc.wsID.String(),
+					Target:            lc.ws.Target().String(),
+					Lane:              laneID.String(),
+					SessionStopped:    true,
+					RemovedWorktrees:  []LaneCloseWorktree{},
+					PendingWorktrees:  slices.Clone(allTargets),
+					PreservedBranches: slices.Clone(allTargets),
+				}
+				if typed, ok := AsError(err); ok {
+					return partial, WrapError(typed.Category, typed.Code,
+						"la sesión de la lane quedó detenida, pero falló su limpieza posterior; se conservan los worktrees y las ramas: "+typed.Message, err).WithDetails(partial)
+				}
+				return partial, WrapError(CategoryGeneral, "lane.session_failed",
+					fmt.Sprintf("la sesión de la lane quedó detenida, pero falló su limpieza posterior; se conservan los worktrees y las ramas: %v", err), err).WithDetails(partial)
+			}
+			return LaneCloseResult{}, err
+		}
+		// Revalidar todos los worktrees después de detener la sesión.
+		if sessionStopped {
+			var pending []LaneCloseWorktree
+			closePlan, pending, err = observeAndPlanLaneClose(ctx, deps, lc, laneID)
+			if err != nil {
+				partial := LaneCloseResult{
+					Workspace:         lc.wsID.String(),
+					Target:            lc.ws.Target().String(),
+					Lane:              laneID.String(),
+					SessionStopped:    true,
+					RemovedWorktrees:  []LaneCloseWorktree{},
+					PendingWorktrees:  pending,
+					PreservedBranches: pending,
+				}
+				if typed, ok := AsError(err); ok {
+					return partial, WrapError(typed.Category, typed.Code,
+						"la sesión de la lane quedó detenida, pero se canceló el retiro de worktrees: "+typed.Message, err).WithDetails(partial)
+				}
+				return partial, WrapError(CategoryGeneral, "lane.close_failed",
+					fmt.Sprintf("la sesión de la lane quedó detenida, pero falló la revalidación: %v", err), err).WithDetails(partial)
+			}
+			allTargets = buildTargets(closePlan)
+		}
+	}
+
+	// Fase 3: retirar cada worktree en su turno, revalidando ruta, rama y estado justo antes de retirar.
+	canonLanes := canonicalLanesDir(lc.wsDir)
+	expectedRef := workspace.LaneFullRef(laneID)
+	expectedBranch := workspace.LaneBranch(laneID)
+	removed := []LaneCloseWorktree{}
+	for i, target := range closePlan.Targets {
+		makePartial := func(currentOverride *LaneCloseWorktree) LaneCloseResult {
+			pending := slices.Clone(allTargets[i:])
+			if currentOverride != nil && len(pending) > 0 {
+				pending[0] = *currentOverride
+			}
+			return LaneCloseResult{
+				Workspace:         lc.wsID.String(),
+				Target:            lc.ws.Target().String(),
+				Lane:              laneID.String(),
+				SessionStopped:    sessionStopped,
+				RemovedWorktrees:  slices.Clone(removed),
+				PendingWorktrees:  pending,
+				PreservedBranches: slices.Clone(allTargets),
+			}
+		}
+
+		wts, listErr := deps.gitListWorktrees(ctx, target.RepoDir)
+		if listErr != nil {
+			partial := makePartial(nil)
+			return partial, WrapError(CategoryGeneral, "lane.close_failed",
+				fmt.Sprintf("falló la comprobación de worktrees de %s antes de retirarlo: %v", target.Repository, listErr), listErr).WithDetails(partial)
+		}
+		var matched *local.WorktreeEntry
+		for idx := range wts {
+			wt := &wts[idx]
+			laneName, rel, ok := workspace.SplitHostLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
+			if ok && laneName == laneID.String() && rel == target.Repository {
+				matched = wt
+				break
+			}
+		}
+		if matched == nil || worktreeCheckoutMissing(ctx, deps, matched.Path, target.RepoDir, matched.Prunable, lc.wsDir, canonLanes) {
+			partial := makePartial(nil)
+			return partial, NewError(CategoryGeneral, "lane.incomplete",
+				fmt.Sprintf("el worktree de %s en %s desapareció o quedó ausente antes de retirarlo; revísalo manualmente sin podarlo automáticamente", target.Repository, target.WorktreeDir)).WithDetails(partial)
+		}
+		observedCurrent := LaneCloseWorktree{
+			Repository: target.Repository,
+			Path:       matched.Path,
+			Branch:     strings.TrimPrefix(matched.Branch, "refs/heads/"),
+			HEAD:       matched.HEAD,
+		}
+		if matched.Locked {
+			partial := makePartial(&observedCurrent)
+			return partial, NewError(CategoryGeneral, "lane.dirty",
+				fmt.Sprintf("el worktree de %s en %s quedó bloqueado antes de retirarlo; se conservan los worktrees pendientes y las ramas", target.Repository, matched.Path)).WithDetails(partial)
+		}
+		if matched.Detached {
+			observedCurrent.Branch = ""
+			partial := makePartial(&observedCurrent)
+			return partial, NewError(CategoryGeneral, "lane.dirty",
+				fmt.Sprintf("el worktree de %s en %s cambió a HEAD separado antes de retirarlo; se conservan los worktrees pendientes y las ramas", target.Repository, matched.Path)).WithDetails(partial)
+		}
+		if matched.Branch != expectedRef {
+			partial := makePartial(&observedCurrent)
+			return partial, NewError(CategoryGeneral, "lane.dirty",
+				fmt.Sprintf("el worktree de %s en %s cambió a la rama %q en lugar de %q antes de retirarlo; se conservan los worktrees pendientes y las ramas", target.Repository, matched.Path, observedCurrent.Branch, expectedBranch)).WithDetails(partial)
+		}
+		allTargets[i].HEAD = matched.HEAD
+
+		st, stErr := deps.gitInspectStatus(ctx, target.WorktreeDir)
+		if stErr != nil || !st.Clean() {
+			partial := makePartial(&observedCurrent)
+			if stErr != nil {
+				return partial, WrapError(CategoryGeneral, "lane.close_failed",
+					fmt.Sprintf("falló la comprobación de %s antes de retirarlo: %v", target.Repository, stErr), stErr).WithDetails(partial)
+			}
+			return partial, NewError(CategoryGeneral, "lane.dirty",
+				fmt.Sprintf("el worktree de %s cambió antes de retirarlo; se conservan los worktrees pendientes y las ramas", target.Repository)).WithDetails(partial)
+		}
+		var stepPlan plan.Plan
+		stepPlan.Add(target.Step)
+		if err := deps.targetApplier.Apply(ctx, stepPlan); err != nil {
+			partial := makePartial(&observedCurrent)
+			return partial, WrapError(CategoryGeneral, "lane.close_failed",
+				fmt.Sprintf("no se pudo retirar el worktree de %s (%s): %s", target.Repository, target.WorktreeDir, formatWorkspaceApplyError(err)), err).WithDetails(partial)
+		}
+		removed = append(removed, allTargets[i])
+	}
+
+	// Fase 4: retirar la carpeta de la lane solo si quedó vacía.
+	var cleanupPlan plan.Plan
+	cleanupPlan.Add(closePlan.CleanupDirStep)
+	_ = deps.targetApplier.Apply(ctx, cleanupPlan)
+
+	return LaneCloseResult{
+		Workspace:         lc.wsID.String(),
+		Target:            lc.ws.Target().String(),
+		Lane:              laneID.String(),
+		SessionStopped:    sessionStopped,
+		RemovedWorktrees:  removed,
+		PreservedBranches: slices.Clone(allTargets),
+	}, nil
+}

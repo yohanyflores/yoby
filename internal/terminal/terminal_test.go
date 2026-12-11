@@ -134,4 +134,26 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("identidad gráfica de una lane para kitty y ghostty", func(t *testing.T) {
+		wsID := mustID(t, "api-fix")
+		laneID := mustID(t, "fix-login")
+		if got := LaneWindowTitle(wsID, laneID); got != "yoby · api-fix · fix-login" {
+			t.Errorf("LaneWindowTitle = %q", got)
+		}
+
+		pKitty := PlanLaneLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, laneID, "/abs/yoby")
+		stepK := pKitty.Steps[0].(plan.TerminalLaunchStep)
+		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix · fix-login", "/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
+		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Env["YOBY_WORKSPACE"] != "api-fix" || stepK.Env["YOBY_LANE"] != "fix-login" {
+			t.Fatalf("paso kitty lane inesperado: %+v", stepK)
+		}
+
+		pGhostty := PlanLaneLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, laneID, "/abs/yoby")
+		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
+		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix · fix-login", "-e", "/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
+		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Env["YOBY_WORKSPACE"] != "api-fix" || stepG.Env["YOBY_LANE"] != "fix-login" {
+			t.Fatalf("paso ghostty lane inesperado: %+v", stepG)
+		}
+	})
 }

@@ -18,12 +18,15 @@ faketerm kitty $WORK/kitty.log
 exec yoby open $IT_WS_REC --json
 savecid $IT_WS_REC cid1.txt
 
-# Poblar carpetas persistentes antes de recrear.
+# Poblar carpetas persistentes y un worktree relativo en lanes/ antes de recrear.
 cp f-inbox.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/inbox/in.txt
 cp f-sandbox.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/sandbox/sb.txt
 cp f-state.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/state/st.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/repositories/api config worktree.useRelativePaths true
+exec mkdir -p $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/lanes/fix-rec
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/repositories/api worktree add -b lane/fix-rec $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/lanes/fix-rec/api
 
-# Escenario: Recrear -> contenedor nuevo, carpetas intactas.
+# Escenario: Recrear -> contenedor nuevo, carpetas y worktrees intactos.
 exec yoby open $IT_WS_REC --recreate --json
 stdout '"state":"created"'
 ! checkcid $IT_WS_REC cid1.txt
@@ -32,6 +35,11 @@ cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/inbox/in.txt f-inbox.txt
 cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/sandbox/sb.txt f-sandbox.txt
 cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/state/st.txt f-state.txt
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/repositories/api/README.md
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/lanes/fix-rec/api/README.md
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_REC/lanes/fix-rec/api rev-parse --is-inside-work-tree
+stdout '^true$'
+dexec $IT_WS_REC git -C /workspace/lanes/fix-rec/api rev-parse --is-inside-work-tree
+stdout '^true$'
 
 # Escenario: Historial tras recrear (bash -i viva dentro del contenedor mientras se recrea).
 livehistoryrecreate $IT_WS_REC YOBY_HIST_MARKER_42

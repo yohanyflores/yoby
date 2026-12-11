@@ -87,42 +87,52 @@ func WindowTitle(wsID catalog.ID) string {
 	return "yoby · " + wsID.String()
 }
 
+// LaneWindowTitle devuelve el título de la ventana de una lane (`yoby · <ws> · <lane>`).
+func LaneWindowTitle(wsID, laneID catalog.ID) string {
+	return "yoby · " + wsID.String() + " · " + laneID.String()
+}
+
 // PlanLaunch arma el plan del host para abrir una ventana independiente conectada
 // a la sesión de wsID mediante `<yobyExecutable> attach <ws>`.
 func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string) plan.Plan {
-	ws := wsID.String()
+	return planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
+		[]string{yobyExecutable, "attach", wsID.String()},
+		map[string]string{"YOBY_WORKSPACE": wsID.String()})
+}
+
+// PlanLaneLaunch arma el plan del host para abrir una ventana independiente
+// conectada a la sesión viva de laneID en wsID mediante
+// `<yobyExecutable> attach <ws> --lane <lane>`.
+func PlanLaneLaunch(choice Choice, wsID, laneID catalog.ID, yobyExecutable string) plan.Plan {
+	return planLaunchWithArgs(choice, wsID, LaneWindowTitle(wsID, laneID),
+		[]string{yobyExecutable, "attach", wsID.String(), "--lane", laneID.String()},
+		map[string]string{"YOBY_WORKSPACE": wsID.String(), "YOBY_LANE": laneID.String()})
+}
+
+func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []string, env map[string]string) plan.Plan {
 	class := WindowClass(wsID)
-	title := WindowTitle(wsID)
 
 	var args []string
 	switch choice.Name {
 	case config.TerminalGhostty:
-		args = []string{
+		args = append([]string{
 			"--class=" + class,
 			"--title=" + title,
 			"-e",
-			yobyExecutable,
-			"attach",
-			ws,
-		}
+		}, cmdArgs...)
 	default:
 		// kitty
-		args = []string{
+		args = append([]string{
 			"--class", class,
 			"--title", title,
-			yobyExecutable,
-			"attach",
-			ws,
-		}
+		}, cmdArgs...)
 	}
 
 	var p plan.Plan
 	p.Add(plan.TerminalLaunchStep{
 		Binary: choice.BinaryPath,
 		Args:   args,
-		Env: map[string]string{
-			"YOBY_WORKSPACE": ws,
-		},
+		Env:    env,
 	})
 	return p
 }

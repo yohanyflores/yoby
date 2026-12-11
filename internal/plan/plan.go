@@ -47,6 +47,11 @@ const (
 	KindAnchoredMkdir  StepKind = "anchored_mkdir"
 	KindAnchoredWrite  StepKind = "anchored_write"
 	KindAnchoredRemove StepKind = "anchored_remove"
+
+	// Operaciones de worktrees y limpieza anclada para lanes (ADR-0017).
+	KindGitWorktreeAdd    StepKind = "git_worktree_add"
+	KindGitWorktreeRemove StepKind = "git_worktree_remove"
+	KindAnchoredRmdir     StepKind = "anchored_rmdir"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -244,12 +249,14 @@ func (s ComposeUpStep) Describe() string { return fmt.Sprintf("compose_up %s", s
 func (s ComposeUpStep) isStep()          {}
 
 // AttachStep conecta la terminal interactiva actual a la sesión de zellij del
-// workspace con `docker exec`, como User y en WorkDir.
+// workspace (o de una lane con LiveOnly) mediante `docker exec`, como User y en WorkDir.
 type AttachStep struct {
-	Container   string `json:"container"`
-	User        string `json:"user"`
-	WorkDir     string `json:"work_dir,omitempty"`
-	SessionName string `json:"session_name"`
+	Container   string            `json:"container"`
+	User        string            `json:"user"`
+	WorkDir     string            `json:"work_dir,omitempty"`
+	SessionName string            `json:"session_name"`
+	Env         map[string]string `json:"env,omitempty"`
+	LiveOnly    bool              `json:"live_only,omitempty"`
 }
 
 func (s AttachStep) Kind() StepKind { return KindAttach }
@@ -356,6 +363,51 @@ func (s AnchoredRemoveStep) Describe() string {
 	return fmt.Sprintf("anchored_remove %s/%s", s.Root, s.Rel)
 }
 func (s AnchoredRemoveStep) isStep() {}
+
+// AnchoredRmdirStep elimina el directorio vacío Root/Rel mediante recorrido
+// anclado sin seguir enlaces simbólicos. Si IgnoreNotEmpty es true, conserva el
+// directorio sin error cuando no está vacío.
+type AnchoredRmdirStep struct {
+	Root           string `json:"root"`
+	Rel            string `json:"rel"`
+	IgnoreNotEmpty bool   `json:"ignore_not_empty,omitempty"`
+}
+
+func (s AnchoredRmdirStep) Kind() StepKind { return KindAnchoredRmdir }
+func (s AnchoredRmdirStep) Describe() string {
+	return fmt.Sprintf("anchored_rmdir %s/%s", s.Root, s.Rel)
+}
+func (s AnchoredRmdirStep) isStep() {}
+
+// GitWorktreeAddStep habilita `worktree.useRelativePaths=true` en RepoDir y
+// crea o reabre un worktree relativo en WorktreeDir sobre Branch. Si
+// CreateBranch es true crea la rama desde StartCommit sin seguimiento remoto;
+// al deshacer retira solo si el worktree y la rama siguen intactos.
+type GitWorktreeAddStep struct {
+	RepoDir      string `json:"repo_dir"`
+	WorktreeDir  string `json:"worktree_dir"`
+	Branch       string `json:"branch"`
+	CreateBranch bool   `json:"create_branch,omitempty"`
+	StartCommit  string `json:"start_commit,omitempty"`
+}
+
+func (s GitWorktreeAddStep) Kind() StepKind { return KindGitWorktreeAdd }
+func (s GitWorktreeAddStep) Describe() string {
+	return fmt.Sprintf("git_worktree_add %s (%s)", s.WorktreeDir, s.Branch)
+}
+func (s GitWorktreeAddStep) isStep() {}
+
+// GitWorktreeRemoveStep retira WorktreeDir de RepoDir sin forzar. No tiene deshacer.
+type GitWorktreeRemoveStep struct {
+	RepoDir     string `json:"repo_dir"`
+	WorktreeDir string `json:"worktree_dir"`
+}
+
+func (s GitWorktreeRemoveStep) Kind() StepKind { return KindGitWorktreeRemove }
+func (s GitWorktreeRemoveStep) Describe() string {
+	return fmt.Sprintf("git_worktree_remove %s", s.WorktreeDir)
+}
+func (s GitWorktreeRemoveStep) isStep() {}
 
 // ImagePullStep descarga Image con `docker pull` (ADR-0016). Si la imagen no
 // cambió en el registro, no transfiere nada. No tiene deshacer: una imagen
@@ -479,6 +531,12 @@ type stepEnvelope struct {
 	ReadOnly        []Mount           `json:"read_only,omitempty"`
 	Script          string            `json:"script,omitempty"`
 	Output          string            `json:"output,omitempty"`
+	RepoDir         string            `json:"repo_dir,omitempty"`
+	WorktreeDir     string            `json:"worktree_dir,omitempty"`
+	CreateBranch    bool              `json:"create_branch,omitempty"`
+	StartCommit     string            `json:"start_commit,omitempty"`
+	IgnoreNotEmpty  bool              `json:"ignore_not_empty,omitempty"`
+	LiveOnly        bool              `json:"live_only,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -619,6 +677,8 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			User:        s.User,
 			WorkDir:     s.WorkDir,
 			SessionName: s.SessionName,
+			Env:         s.Env,
+			LiveOnly:    s.LiveOnly,
 		}, nil
 	case ExecStep:
 		return stepEnvelope{
@@ -647,6 +707,19 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindAnchoredWrite, Root: s.Root, Rel: s.Rel, Data: s.Data, Perm: s.Perm}, nil
 	case AnchoredRemoveStep:
 		return stepEnvelope{Kind: KindAnchoredRemove, Root: s.Root, Rel: s.Rel}, nil
+	case AnchoredRmdirStep:
+		return stepEnvelope{Kind: KindAnchoredRmdir, Root: s.Root, Rel: s.Rel, IgnoreNotEmpty: s.IgnoreNotEmpty}, nil
+	case GitWorktreeAddStep:
+		return stepEnvelope{
+			Kind:         KindGitWorktreeAdd,
+			RepoDir:      s.RepoDir,
+			WorktreeDir:  s.WorktreeDir,
+			Branch:       s.Branch,
+			CreateBranch: s.CreateBranch,
+			StartCommit:  s.StartCommit,
+		}, nil
+	case GitWorktreeRemoveStep:
+		return stepEnvelope{Kind: KindGitWorktreeRemove, RepoDir: s.RepoDir, WorktreeDir: s.WorktreeDir}, nil
 	case ImagePullStep:
 		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
 	case ContainerRemoveStep:
@@ -712,6 +785,8 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			User:        env.User,
 			WorkDir:     env.WorkDir,
 			SessionName: env.SessionName,
+			Env:         env.Env,
+			LiveOnly:    env.LiveOnly,
 		}, nil
 	case KindExec:
 		return ExecStep{
@@ -748,6 +823,18 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return AnchoredWriteStep{Root: env.Root, Rel: env.Rel, Data: data, Perm: env.Perm}, nil
 	case KindAnchoredRemove:
 		return AnchoredRemoveStep{Root: env.Root, Rel: env.Rel}, nil
+	case KindAnchoredRmdir:
+		return AnchoredRmdirStep{Root: env.Root, Rel: env.Rel, IgnoreNotEmpty: env.IgnoreNotEmpty}, nil
+	case KindGitWorktreeAdd:
+		return GitWorktreeAddStep{
+			RepoDir:      env.RepoDir,
+			WorktreeDir:  env.WorktreeDir,
+			Branch:       env.Branch,
+			CreateBranch: env.CreateBranch,
+			StartCommit:  env.StartCommit,
+		}, nil
+	case KindGitWorktreeRemove:
+		return GitWorktreeRemoveStep{RepoDir: env.RepoDir, WorktreeDir: env.WorktreeDir}, nil
 	case KindImagePull:
 		return ImagePullStep{Image: env.Image}, nil
 	case KindContainerRemove:

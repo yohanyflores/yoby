@@ -235,8 +235,24 @@ func metadataForDiff(labels map[string]string, versions map[string][]string) exp
 	return experience.Metadata{Contract: labels[experience.ContractLabel], Tools: tools, Versions: versions}
 }
 
-func describeExperienceChange(ctx context.Context, deps imageDeps, cat catalog.Catalog, change *workspaceExperienceChange, destination experienceImage, rollback bool) error {
+func checkExperienceDestinationCompatibility(rootDir string, wsID catalog.ID, destination experienceImage) error {
+	format, err := observeWorkspaceReposFormat(rootDir, wsID)
+	if err != nil {
+		return err
+	}
+	if format.UsesRelativeWorktrees && !experience.SupportsRelativeWorktrees(destination.Labels) {
+		return NewError(CategoryGeneral, "experience.image_incompatible", fmt.Sprintf(
+			"la imagen de destino %s no admite los worktrees relativos usados en %s (%s)",
+			destination.Identity.Ref(), wsID, strings.Join(format.RelativeRepos, ", ")))
+	}
+	return nil
+}
+
+func describeExperienceChange(ctx context.Context, deps imageDeps, rootDir string, cat catalog.Catalog, change *workspaceExperienceChange, destination experienceImage, rollback bool) error {
 	change.output.Destination = &destination.Identity
+	if err := checkExperienceDestinationCompatibility(rootDir, change.id, destination); err != nil {
+		return err
+	}
 	if !rollback && (change.output.Source == nil || change.output.Source.ID() == destination.Identity.ID()) {
 		change.output.Status = experienceUpToDate
 		return nil
@@ -323,22 +339,36 @@ func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts 
 		result := experienceOutput(changes)
 		return result, experienceReviewError(err, result)
 	}
+	var firstReviewErr error
 	for i := range changes {
 		change := &changes[i]
 		if change.output.Error != nil {
 			continue
 		}
-		err := describeExperienceChange(ctx, imageIO, scope.catalog, change, destination, rollback)
+		err := describeExperienceChange(ctx, imageIO, scope.target.RootDir, scope.catalog, change, destination, rollback)
 		if err != nil {
 			change.fail(err)
-			result := experienceOutput(changes)
-			return result, experienceReviewError(err, result)
+			if change.output.Error != nil && (change.output.Error.Code == "docker.unavailable" || change.output.Error.Code == "docker.error") {
+				result := experienceOutput(changes)
+				return result, experienceReviewError(err, result)
+			}
+			if firstReviewErr == nil {
+				firstReviewErr = err
+			}
 		}
 	}
 	if !opts.Yes {
-		return experienceOutput(changes), nil
+		result := experienceOutput(changes)
+		if firstReviewErr != nil {
+			return result, experienceReviewError(firstReviewErr, result)
+		}
+		return result, nil
 	}
-	return applyExperienceChanges(ctx, deps, scope, changes, destination.Identity, rollback)
+	if (rollback || len(changes) == 1) && firstReviewErr != nil {
+		result := experienceOutput(changes)
+		return result, experienceReviewError(firstReviewErr, result)
+	}
+	return applyExperienceChanges(ctx, deps, scope, changes, destination, rollback)
 }
 
 func collectExperienceChanges(ctx context.Context, scope experienceContext, deps openDeps, applying bool) ([]workspaceExperienceChange, error) {

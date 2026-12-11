@@ -10,6 +10,8 @@ FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e0
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ARG TARGETARCH
+ARG GIT_BACKPORTS_SNAPSHOT=20261206T024035Z
+ARG GIT_VERSION=1:2.53.0-1~bpo13+1
 ARG ZELLIJ_VERSION=0.46.1
 ARG ZELLIJ_SHA256_AMD64=1633211357c236053b51d1ae6415c23f7ff71aaae8e087315e499ceca1b17fa4
 ARG ZELLIJ_SHA256_ARM64=5371af1eae34a22da0fdc0a2d4c4bff648e3e75345adb341f14d93d678487c5c
@@ -20,6 +22,9 @@ ARG MISE_SHA256_ARM64=b38b571090efbb9058e5048c77e41c092e79daf777afa43c2041e052ee
 # Lo básico del sistema (ADR-0016). curl se queda: lo usan los instaladores
 # oficiales de los agentes (ADR-0015). libatomic1 la necesitan los binarios de
 # Node desde la 26, el de los agentes y el que fije un proyecto con mise.
+# Git >= 2.48 (ADR-0017) se fija desde un snapshot fechado y firmado de
+# trixie-backports; el snapshot solo se usa para git y git-man (NotAutomatic)
+# y se retira antes de cerrar la capa.
 # xterm-ghostty no está en Debian: se
 # compila desde la entrada ghostty de ncurses-term (la primera línea de
 # infocmp es un comentario).
@@ -30,7 +35,6 @@ RUN set -eux; \
         ca-certificates \
         curl \
         file \
-        git \
         kitty-terminfo \
         less \
         libatomic1 \
@@ -42,6 +46,19 @@ RUN set -eux; \
         unzip \
         xz-utils \
         zstd; \
+    printf '%s\n' \
+        'Types: deb' \
+        "URIs: https://snapshot.debian.org/archive/debian/${GIT_BACKPORTS_SNAPSHOT}/" \
+        'Suites: trixie-backports' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+        'Check-Valid-Until: no' \
+        > /etc/apt/sources.list.d/trixie-backports-snapshot.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        "git=${GIT_VERSION}" \
+        "git-man=${GIT_VERSION}"; \
+    rm -f /etc/apt/sources.list.d/trixie-backports-snapshot.sources; \
     infocmp -x ghostty | sed 's/^ghostty|/xterm-ghostty|/' | tic -x -; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
@@ -76,6 +93,7 @@ RUN set -eux; \
     printf '\n# yoby: shell de la experiencia (ADR-0016)\n. /etc/yoby/shell/init.bash\n' >> /etc/bash.bashrc; \
     mkdir -p \
         /workspace/repositories \
+        /workspace/lanes \
         /workspace/inbox \
         /workspace/sandbox \
         /workspace/.mise \
@@ -167,6 +185,10 @@ LABEL dev.yoby.experience.tools="ast-grep,atac,atuin,bat,btop,csvlens,delta,diff
 # Archivos del home a los que la experiencia aplica defaults, separados por
 # comas (ADR-0016). El perfil no puede reemplazarlos por completo.
 LABEL dev.yoby.experience.dotfiles="~/.config/atuin/config.toml,~/.config/lazygit/config.yml,~/.config/starship.toml"
+# Capacidad de worktrees relativos (Git >= 2.48, ADR-0017). Las imágenes
+# anteriores sin esta etiqueta siguen sirviendo para workspaces sin repos en
+# formato relativo.
+LABEL dev.yoby.experience.relative-worktrees="true"
 
 # El entrypoint arranca como root para ajustar el UID y el GID de `yoby`;
 # yoby lanza los procesos del usuario con `docker exec --user yoby`.

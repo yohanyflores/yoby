@@ -35,7 +35,7 @@ func takeExperienceWorkspaceLocks(deps openDeps, ids []catalog.ID) (func(), erro
 	return release, nil
 }
 
-func applyExperienceChanges(ctx context.Context, deps openDeps, scope experienceContext, changes []workspaceExperienceChange, destination experience.Identity, rollback bool) (ExperienceResult, error) {
+func applyExperienceChanges(ctx context.Context, deps openDeps, scope experienceContext, changes []workspaceExperienceChange, destination experienceImage, rollback bool) (ExperienceResult, error) {
 	if err := experienceConflictError(changes); err != nil {
 		result := experienceOutput(changes)
 		return result, err.WithDetails(result)
@@ -46,7 +46,11 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 		if change.output.Status != experiencePending {
 			continue
 		}
-		next := change.effective.Upgrade(destination)
+		if err := checkExperienceDestinationCompatibility(scope.target.RootDir, change.id, destination); err != nil {
+			change.fail(err)
+			continue
+		}
+		next := change.effective.Upgrade(destination.Identity)
 		if rollback {
 			next, _ = change.stored.Rollback()
 		}
@@ -60,7 +64,7 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 		}
 	}
 	result := experienceOutput(changes)
-	cleanRetiredExperienceImages(ctx, deps, scope, retired, destination, &result)
+	cleanRetiredExperienceImages(ctx, deps, scope, retired, destination.Identity, &result)
 	return result, experienceBatchError(result)
 }
 

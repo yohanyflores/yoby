@@ -2224,8 +2224,13 @@ func TestOpenWithMiseImport(t *testing.T) {
 				t.Error("no debe levantarse compose")
 			}
 			for _, s := range p.Steps {
-				if s.Kind() == plan.KindAnchoredWrite || s.Kind() == plan.KindAnchoredMkdir {
+				switch st := s.(type) {
+				case plan.AnchoredWriteStep:
 					t.Errorf("no debe publicarse la capa: %s", s.Describe())
+				case plan.AnchoredMkdirStep:
+					if strings.Contains(st.Rel, "/mise") {
+						t.Errorf("no debe publicarse la capa: %s", s.Describe())
+					}
 				}
 			}
 		}
@@ -2507,4 +2512,268 @@ func TestOpenInsecureRootBeforeWorkspacePaths(t *testing.T) {
 	if len(targetApp.plans) != 0 {
 		t.Error("no debe aplicarse ningún plan")
 	}
+}
+
+func TestOpenAndAttachLanesCompatibilityAndMounts(t *testing.T) {
+	const (
+		oldImageID = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		newImageID = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	oldLabels := map[string]string{
+		experience.ContractLabel: experience.ContractVersion,
+		experience.ToolsLabel:    "git,mise,zellij",
+		experience.DotfilesLabel: "~/.config/lazygit/config.yml",
+	}
+	newLabels := map[string]string{
+		experience.ContractLabel:          experience.ContractVersion,
+		experience.ToolsLabel:             "git,mise,zellij",
+		experience.DotfilesLabel:          "~/.config/lazygit/config.yml",
+		experience.RelativeWorktreesLabel: "true",
+	}
+
+	setup := func(t *testing.T, withRelative, withLane bool, storedID string, container *local.ContainerInfo) (openFixture, openDeps, *openRecordingApplier, *openRecordingApplier) {
+		t.Helper()
+		fx := setupOpenFixture(t, "", "", "")
+		if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api", ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fx.wsDir, "lanes"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if withRelative {
+			cfg := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n"
+			if err := os.WriteFile(filepath.Join(fx.wsDir, "repositories", "api", ".git", "config"), []byte(cfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if withLane {
+			wtDir := filepath.Join(fx.wsDir, "repositories", "api", ".git", "worktrees", "api")
+			if err := os.MkdirAll(wtDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(wtDir, "gitdir"), []byte("../../../../../lanes/fix-login/api/.git\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if storedID != "" {
+			if err := os.MkdirAll(filepath.Join(fx.wsDir, ".yoby"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rec := fmt.Sprintf("{\"current\":{\"id\":%q}}\n", storedID)
+			if err := os.WriteFile(filepath.Join(fx.wsDir, ".yoby", "experience.json"), []byte(rec), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		deps.dockerInspectImage = func(ctx context.Context, imageRef string) (string, error) {
+			if storedID != "" {
+				return storedID, nil
+			}
+			return oldImageID, nil
+		}
+		deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+			if imageRef == newImageID {
+				return local.ImageInfo{Labels: newLabels}, nil
+			}
+			return local.ImageInfo{Labels: oldLabels}, nil
+		}
+		if container != nil {
+			c := *container
+			wsID, _ := catalog.ParseID("api-fix")
+			projID, _ := catalog.ParseID("api")
+			c.Labels = workspace.ProjectContainerLabels(wsID, projID, deps.ownerUID)
+			deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+				return []local.ContainerInfo{c}, nil
+			}
+		}
+		return fx, deps, targetApp, hostApp
+	}
+
+	t.Run("open rechaza imagen seleccionada incompatible cuando un repo usa worktrees relativos", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := setup(t, true, false, oldImageID, nil)
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr := requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby experience upgrade api-fix") {
+			t.Errorf("mensaje = %q", cmdErr.Message)
+		}
+		if len(targetApp.plans)+len(hostApp.plans) != 0 {
+			t.Error("no debe aplicarse ningún plan")
+		}
+	})
+
+	t.Run("imagen observada antigua con registro compatible falla en open y attach sugiriendo recreate", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := setup(t, true, false, newImageID, &local.ContainerInfo{
+			ID:      "cid-old",
+			ImageID: oldImageID,
+			Running: true,
+			Health:  workspace.HealthHealthy,
+			Mounts: []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join("placeholder"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+			},
+		})
+		// Ajustar mount real al wsDir del fixture.
+		origFind := deps.dockerFindContainers
+		deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			list, _ := origFind(ctx, labels)
+			list[0].Mounts = []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				{Type: "bind", Source: filepath.Join(fx.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+			}
+			return list, nil
+		}
+
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		cmdErr := requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+			t.Errorf("open mensaje = %q", cmdErr.Message)
+		}
+		if len(targetApp.plans)+len(hostApp.plans) != 0 {
+			t.Error("open no debe tocar el contenedor ni el registro")
+		}
+
+		_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
+		cmdErr = requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+			t.Errorf("attach mensaje = %q", cmdErr.Message)
+		}
+		if len(hostApp.plans) != 0 {
+			t.Error("attach no debe conectar")
+		}
+	})
+
+	mountCases := []struct {
+		name  string
+		mount func(wsDir string) []local.ContainerMount
+	}{
+		{"sin montaje de lanes", func(wsDir string) []local.ContainerMount {
+			return []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+			}
+		}},
+		{"lanes en solo lectura", func(wsDir string) []local.ContainerMount {
+			return []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				{Type: "bind", Source: filepath.Join(wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: false},
+			}
+		}},
+		{"lanes de otra raíz", func(wsDir string) []local.ContainerMount {
+			return []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				{Type: "bind", Source: t.TempDir(), Destination: workspace.ContainerLanesDir, RW: true},
+			}
+		}},
+	}
+	for _, tc := range mountCases {
+		t.Run("montaje inválido con lanes registradas: "+tc.name, func(t *testing.T) {
+			fx, deps, targetApp, hostApp := setup(t, true, true, newImageID, &local.ContainerInfo{
+				ID:      "cid-badmount",
+				ImageID: newImageID,
+				Running: true,
+				Health:  workspace.HealthHealthy,
+			})
+			origFind := deps.dockerFindContainers
+			deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+				list, _ := origFind(ctx, labels)
+				list[0].Mounts = tc.mount(fx.wsDir)
+				return list, nil
+			}
+
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr := requireCode(t, err, "lane.mount_missing", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+				t.Errorf("open mensaje = %q", cmdErr.Message)
+			}
+			if len(targetApp.plans)+len(hostApp.plans) != 0 {
+				t.Error("open sin --recreate no debe recrear ni mutar")
+			}
+
+			_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
+			cmdErr = requireCode(t, err, "lane.mount_missing", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+				t.Errorf("attach mensaje = %q", cmdErr.Message)
+			}
+		})
+	}
+
+	t.Run("open --recreate reemplaza contenedor con montaje inválido y conserva lanes", func(t *testing.T) {
+		fx, deps, targetApp, _ := setup(t, true, true, newImageID, &local.ContainerInfo{
+			ID:      "cid-oldmount",
+			ImageID: newImageID,
+			Running: true,
+			Health:  workspace.HealthHealthy,
+		})
+		calls := 0
+		origFind := deps.dockerFindContainers
+		deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			calls++
+			list, _ := origFind(ctx, labels)
+			if calls == 1 {
+				list[0].Mounts = []local.ContainerMount{
+					{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				}
+			} else {
+				list[0].ID = "cid-recreated"
+				list[0].Mounts = []local.ContainerMount{
+					{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+					{Type: "bind", Source: filepath.Join(fx.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+				}
+			}
+			return list, nil
+		}
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
+		if err != nil {
+			t.Fatalf("open --recreate falló: %v", err)
+		}
+		if res.Container.ID != "cid-recreated" || res.Container.State != "created" {
+			t.Errorf("resultado = %+v", res.Container)
+		}
+		var hasRecreate bool
+		for _, p := range targetApp.plans {
+			for _, s := range p.Steps {
+				if up, ok := s.(plan.ComposeUpStep); ok && up.Recreate {
+					hasRecreate = true
+				}
+			}
+		}
+		if !hasRecreate {
+			t.Error("esperaba ComposeUpStep con Recreate=true")
+		}
+	})
+
+	t.Run("lanes enlazado es rechazado en open y attach", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := setup(t, false, false, newImageID, &local.ContainerInfo{
+			ID:      "cid-ok",
+			ImageID: newImageID,
+			Running: true,
+			Health:  workspace.HealthHealthy,
+		})
+		lanesPath := filepath.Join(fx.wsDir, "lanes")
+		if err := os.Remove(lanesPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), lanesPath); err != nil {
+			t.Fatal(err)
+		}
+		origFind := deps.dockerFindContainers
+		deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			list, _ := origFind(ctx, labels)
+			list[0].Mounts = []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+			}
+			return list, nil
+		}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "workspace.symlink", CategoryGeneral)
+		_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "workspace.symlink", CategoryGeneral)
+		if len(targetApp.plans)+len(hostApp.plans) != 0 {
+			t.Error("no debe aplicarse ningún plan con lanes enlazado")
+		}
+	})
 }

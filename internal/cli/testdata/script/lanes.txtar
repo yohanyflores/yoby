@@ -1,0 +1,58 @@
+# Comandos CLI de lanes sin Docker: flags incompatibles, nombres inválidos,
+# consulta sin contenedor, detección de lanes manuales/parciales y terminal requerida.
+
+exec yoby init
+exec yoby target add laptop --this-machine --root $WORK/yoby-root
+exec yoby identity add cliente
+
+# Crear un repo local y un workspace manual en el catálogo.
+exec mkdir -p $WORK/yoby-root/workspaces/api-fix/repositories/api
+exec chmod 700 $WORK/yoby-root
+exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api init -b main
+cp readme.txt $WORK/yoby-root/workspaces/api-fix/repositories/api/README.md
+exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api add .
+exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api commit -m init
+
+exec yoby project create api --identity cliente --repo git@example.com:org/api.git --repo git@example.com:org/shared.git
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+# Flags incompatibles -> código 2 y cli.usage.
+! exec yoby lane open api-fix fix-1 --here --json
+stdout '"code":"cli.usage"'
+! exec yoby lane open api-fix fix-1 --resume --from main --json
+stdout '"code":"cli.usage"'
+! exec yoby lane open api-fix ../escape --json
+stdout '"code":"cli.usage"'
+! exec yoby attach api-fix --lane fix-1 --json
+stdout '"code":"cli.usage"'
+
+# --here sin TTY -> código 1 y terminal.required antes de Docker.
+! exec yoby lane open api-fix fix-1 --here
+stderr 'terminal interactiva'
+
+# lane list vacío funciona sin Docker.
+exec yoby lane list api-fix --json
+stdout '"workspace":"api-fix"'
+stdout '"lanes":\[\]'
+
+# Crear worktree manual en api (falta shared) -> lane list lo descubre incompleto sin Docker.
+exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api config worktree.useRelativePaths true
+exec mkdir -p $WORK/yoby-root/workspaces/api-fix/lanes/fix-manual
+exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api worktree add -b lane/fix-manual $WORK/yoby-root/workspaces/api-fix/lanes/fix-manual/api
+
+exec yoby lane list api-fix --json
+stdout '"name":"fix-manual"'
+stdout '"status":"incomplete"'
+stdout '"missing_repositories":\["shared"\]'
+
+# Texto legible también muestra el estado incompleto y el repo faltante.
+exec yoby lane list api-fix
+stdout 'fix-manual \[incompleta\]'
+stdout 'faltan repos: shared'
+
+-- readme.txt --
+hola
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -82,9 +83,10 @@ func (r OpenResult) Text() string {
 	return b.String()
 }
 
-// AttachOptions agrupa los parámetros de `yoby attach <ws>`.
+// AttachOptions agrupa los parámetros de `yoby attach <ws> [--lane <nombre>]`.
 type AttachOptions struct {
 	Workspace string
+	Lane      string
 }
 
 // AttachResult es el resultado vacío de `yoby attach` (termina con código 0 sin salida extra).
@@ -92,8 +94,8 @@ type AttachResult struct{}
 
 func (AttachResult) Text() string { return "" }
 
-// openDeps centraliza las observaciones y aplicadores de Open y Attach para poder
-// probar toda la orquestación sin Docker ni terminales reales.
+// openDeps centraliza las observaciones y aplicadores de Open, Attach y Lanes
+// para poder probar toda la orquestación sin Docker ni terminales reales.
 type openDeps struct {
 	targetApplier        planApplier
 	hostApplier          planApplier
@@ -105,12 +107,23 @@ type openDeps struct {
 	dockerImageDetails   func(ctx context.Context, imageRef string) (local.ImageInfo, error)
 	dockerReadImageFile  func(ctx context.Context, imageRef, file string) ([]byte, error)
 	dockerFindContainers func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
+	dockerExec           func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
+	gitCheckRelative     func(ctx context.Context) (local.GitVersion, error)
+	gitListWorktrees     func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
+	gitResolveCommit     func(ctx context.Context, repoDir, rev string) (string, error)
+	gitLookupRef         func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
+	gitInspectStatus     func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
+	gitInspectPaths      func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
 	agentIsAlive         func(ctx context.Context, socketPath string) bool
 	executable           func() (string, error)
 	ownerUID             int
 	ownerGID             int
 	publishedImage       string
 	workspaceLockBase    string
+	readyWaitTimeout     time.Duration
+	readyPollInterval    time.Duration
+	sessionStopTimeout   time.Duration
+	sessionPollInterval  time.Duration
 }
 
 func defaultOpenDeps() openDeps {
@@ -126,12 +139,23 @@ func defaultOpenDeps() openDeps {
 		dockerImageDetails:   local.DockerInspectImage,
 		dockerReadImageFile:  local.DockerReadImageFile,
 		dockerFindContainers: local.DockerFindContainersByLabels,
+		dockerExec:           local.DockerExec,
+		gitCheckRelative:     local.GitCheckRelativeWorktreesSupport,
+		gitListWorktrees:     local.GitListWorktrees,
+		gitResolveCommit:     local.GitResolveCommit,
+		gitLookupRef:         local.GitLookupRef,
+		gitInspectStatus:     local.GitInspectWorktreeStatus,
+		gitInspectPaths:      local.GitInspectWorktreeGitPaths,
 		agentIsAlive:         local.AgentIsAlive,
 		executable:           os.Executable,
 		ownerUID:             os.Getuid(),
 		ownerGID:             os.Getgid(),
 		publishedImage:       experience.PublishedImage,
 		workspaceLockBase:    filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid())),
+		readyWaitTimeout:     65 * time.Second,
+		readyPollInterval:    200 * time.Millisecond,
+		sessionStopTimeout:   5 * time.Second,
+		sessionPollInterval:  50 * time.Millisecond,
 	}
 }
 
@@ -345,6 +369,17 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 	imageRef, imageID, imageLabels := image.Identity.Ref(), image.Identity.ID(), image.Labels
 
+	// Compatibilidad del contenedor y de la experiencia con worktrees relativos
+	// y el montaje `/workspace/lanes` (ADR-0017), antes de sincronizar el perfil,
+	// confirmar el registro o arrancar Compose.
+	repoFormat, err := observeWorkspaceReposFormat(resolvedTarget.RootDir, wsID)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	if err := checkOpenLanesCompatibility(ctx, deps, wsID, wsDir, repoFormat, image, existing, opts.Recreate); err != nil {
+		return OpenResult{}, err
+	}
+
 	// 12. Capas de mise (ADR-0014), antes de modificar nada: el perfil no
 	// redeclara herramientas de la experiencia, los lockfiles están al día y,
 	// si el perfil y el proyecto comparten herramientas, se avisa.
@@ -549,6 +584,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 }
 
 func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (AttachResult, error) {
+	if opts.Lane != "" {
+		return attachLaneAt(ctx, catalogDir, localFile, opts, deps)
+	}
 	// 1. Catálogo y local.toml válidos.
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
@@ -605,8 +643,9 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	}
 
 	// 6. Contenedor propio, en marcha y listo.
+	wsDir := resolvedTarget.WorkspaceDir(wsID)
 	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
-	containers, err := observeWorkspaceContainers(ctx, deps, project, resolvedTarget.WorkspaceDir(wsID), wsID)
+	containers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
 		return AttachResult{}, err
 	}
@@ -614,6 +653,16 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	if !ok {
 		return AttachResult{}, NewError(CategoryGeneral, "workspace.not_running",
 			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby open %s` primero", wsID, wsID))
+	}
+	var readyInfo local.ContainerInfo
+	for _, c := range containers {
+		if c.ID == ready.ID {
+			readyInfo = c
+			break
+		}
+	}
+	if err := checkAttachLanesCompatibility(ctx, deps, resolvedTarget.RootDir, wsDir, wsID, readyInfo); err != nil {
+		return AttachResult{}, err
 	}
 
 	hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)

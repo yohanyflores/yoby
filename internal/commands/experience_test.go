@@ -135,7 +135,7 @@ func testExperienceRecord(t *testing.T, dir string) experience.Record {
 func testApplyExperienceFileSteps(ctx context.Context, p plan.Plan) error {
 	for _, step := range p.Steps {
 		switch step.(type) {
-		case plan.MkdirStep, plan.WriteFileStep, plan.CheckpointStep:
+		case plan.MkdirStep, plan.AnchoredMkdirStep, plan.WriteFileStep, plan.CheckpointStep:
 		default:
 			return errors.New("paso inesperado: " + step.Describe())
 		}
@@ -585,4 +585,205 @@ func TestExperienceRetiredDuringOpenRecoversOnNextOpen(t *testing.T) {
 	if !containerExists || !slices.Equal(pulled, []string{retired.Ref()}) || !strings.Contains(observedRef, retired.Ref()) {
 		t.Fatalf("recuperación = %v, contenedor = %t, composición = %s", pulled, containerExists, observedRef)
 	}
+}
+
+func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
+	oldImg := testExperienceIdentity(t, "1", false)
+	newImg := testExperienceIdentity(t, "2", false)
+	oldInfo := compatibleExperienceInfo("git,mise,zellij")
+	newInfo := compatibleExperienceInfo("git,mise,zellij")
+	newInfo.Labels[experience.RelativeWorktreesLabel] = "true"
+
+	enableRelative := func(t *testing.T, wsDir string) {
+		t.Helper()
+		gitDir := filepath.Join(wsDir, "repositories", "api", ".git")
+		if err := os.MkdirAll(gitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trelativeWorktrees = true\n"
+		if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("rollback a imagen anterior funciona sin repos convertidos", func(t *testing.T) {
+		fx := readyFixture(t)
+		record := (experience.Record{}).Upgrade(oldImg).Upgrade(newImg)
+		putExperienceRecord(t, fx.wsDir, record)
+		app := &openRecordingApplier{fn: testApplyExperienceFileSteps}
+		deps := makeTestDeps(fx, app, app)
+		deps.dockerFindContainers = findSequence(fx.wsDir, nil)
+		deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+			if id == newImg.ID() {
+				return newInfo, nil
+			}
+			return oldInfo, nil
+		}
+		res, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+			ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: true}, true, deps)
+		if err != nil || len(res.Workspaces) != 1 || res.Workspaces[0].Status != experienceUpdated {
+			t.Fatalf("rollback sin repos convertidos = %+v, %v", res, err)
+		}
+		if got := testExperienceRecord(t, fx.wsDir).Current().ID(); got != oldImg.ID() {
+			t.Fatalf("registro actual = %s, esperaba %s", got, oldImg.ID())
+		}
+	})
+
+	t.Run("rollback a imagen antigua falla tras cerrar la última lane, con y sin --yes", func(t *testing.T) {
+		fx := readyFixture(t)
+		enableRelative(t, fx.wsDir)
+		record := (experience.Record{}).Upgrade(oldImg).Upgrade(newImg)
+		putExperienceRecord(t, fx.wsDir, record)
+		own := ownedExperienceContainer(fx.wsDir, "cid-live", newImg.ID())
+		app := &openRecordingApplier{}
+		deps := makeTestDeps(fx, app, app)
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own})
+		deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+			if id == newImg.ID() {
+				return newInfo, nil
+			}
+			return oldInfo, nil
+		}
+		for _, yes := range []bool{false, true} {
+			_, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: yes}, true, deps)
+			cmdErr := requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "api-fix") || !strings.Contains(cmdErr.Message, oldImg.Ref()) {
+				t.Errorf("yes=%v mensaje = %q (debe nombrar workspace e imagen destino)", yes, cmdErr.Message)
+			}
+			if len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir) != record {
+				t.Fatalf("yes=%v modificó contenedor o registro: planes=%d", yes, len(app.plans))
+			}
+		}
+	})
+
+	t.Run("upgrade hacia destino incompatible falla antes de declarar al día y conserva estado", func(t *testing.T) {
+		for _, currentImg := range []experience.Identity{newImg, oldImg} {
+			fx := readyFixture(t)
+			enableRelative(t, fx.wsDir)
+			record := (experience.Record{}).Upgrade(currentImg)
+			putExperienceRecord(t, fx.wsDir, record)
+			own := ownedExperienceContainer(fx.wsDir, "cid-up", currentImg.ID())
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerInspectImage = func(context.Context, string) (string, error) { return oldImg.ID(), nil }
+			deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own})
+			deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+				if id == newImg.ID() {
+					return newInfo, nil
+				}
+				return oldInfo, nil
+			}
+			for _, yes := range []bool{false, true} {
+				_, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+					ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: yes}, false, deps)
+				cmdErr := requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
+				if !strings.Contains(cmdErr.Message, "api-fix") || !strings.Contains(cmdErr.Message, oldImg.Ref()) {
+					t.Errorf("current=%s yes=%v mensaje = %q", currentImg.ID(), yes, cmdErr.Message)
+				}
+				if len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir) != record {
+					t.Fatalf("current=%s yes=%v tocó contenedor o registro", currentImg.ID(), yes)
+				}
+			}
+		}
+	})
+
+	t.Run("rollback --yes comparte el candado del workspace", func(t *testing.T) {
+		fx := readyFixture(t)
+		record := (experience.Record{}).Upgrade(oldImg).Upgrade(newImg)
+		putExperienceRecord(t, fx.wsDir, record)
+		app := &openRecordingApplier{}
+		deps := makeTestDeps(fx, app, app)
+		lock, err := acquireWorkspaceLock(deps.workspaceLockBase, testProject, os.Getuid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+
+		_, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+			ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: true}, true, deps)
+		requireCode(t, err, "workspace.busy", CategoryGeneral)
+		if len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir) != record {
+			t.Fatal("rollback bajo bloqueo modificó el estado")
+		}
+	})
+
+	t.Run("lote mixto de upgrade --yes actualiza los compatibles y rechaza solo el incompatible (R6)", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, map[string]string{
+			"workspaces/web.toml": "id = \"web\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+		})
+		webDir := filepath.Join(filepath.Dir(fx.wsDir), "web")
+		if err := os.MkdirAll(filepath.Join(webDir, "repositories"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		enableRelative(t, fx.wsDir)
+
+		recAPI := (experience.Record{}).Upgrade(newImg)
+		recWeb := (experience.Record{}).Upgrade(newImg)
+		putExperienceRecord(t, fx.wsDir, recAPI)
+		putExperienceRecord(t, webDir, recWeb)
+
+		ownAPI := ownedExperienceContainer(fx.wsDir, "cid-api", newImg.ID())
+		ownWeb := ownedExperienceContainer(webDir, "cid-web", newImg.ID())
+
+		removedContainers := []string{}
+		app := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if len(p.Steps) == 1 {
+				if rm, ok := p.Steps[0].(plan.ContainerRemoveStep); ok {
+					removedContainers = append(removedContainers, rm.Container)
+					return nil
+				}
+			}
+			return testApplyExperienceFileSteps(ctx, p)
+		}}
+		deps := makeTestDeps(fx, app, app)
+		deps.dockerInspectImage = func(context.Context, string) (string, error) { return oldImg.ID(), nil }
+		deps.dockerFindContainers = func(_ context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			if strings.HasSuffix(labels[workspace.LabelComposeProject], "-web") {
+				return []local.ContainerInfo{ownWeb}, nil
+			}
+			return []local.ContainerInfo{ownAPI}, nil
+		}
+		deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+			if id == newImg.ID() {
+				return newInfo, nil
+			}
+			return oldInfo, nil
+		}
+
+		// Revisión sin --yes: falla con experience.image_incompatible e informa ambos workspaces.
+		revRes, revErr := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+			ExperienceOptions{Workspaces: []string{"api-fix", "web"}, Yes: false}, false, deps)
+		requireCode(t, revErr, "experience.image_incompatible", CategoryGeneral)
+		if len(revRes.Workspaces) != 2 || revRes.Workspaces[0].Status != experienceFailed || revRes.Workspaces[1].Status != experiencePending {
+			t.Fatalf("revisión mixta inesperada: %+v", revRes.Workspaces)
+		}
+
+		// Aplicación con --yes: actualiza web, conserva api-fix y devuelve experience.upgrade_failed.
+		applyRes, applyErr := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+			ExperienceOptions{Workspaces: []string{"api-fix", "web"}, Yes: true}, false, deps)
+		batchErr := requireCode(t, applyErr, "experience.upgrade_failed", CategoryGeneral)
+		details, ok := batchErr.Details.(ExperienceResult)
+		if !ok || len(details.Workspaces) != 2 {
+			t.Fatalf("detalles inesperados: %+v", batchErr.Details)
+		}
+		if applyRes.Workspaces[0].Status != experienceFailed || applyRes.Workspaces[0].Error == nil ||
+			applyRes.Workspaces[0].Error.Code != "experience.image_incompatible" {
+			t.Errorf("api-fix debía quedar failed con experience.image_incompatible: %+v", applyRes.Workspaces[0])
+		}
+		if applyRes.Workspaces[1].Status != experienceUpdated {
+			t.Errorf("web debía quedar updated: %+v", applyRes.Workspaces[1])
+		}
+		if got := testExperienceRecord(t, fx.wsDir); got != recAPI {
+			t.Errorf("registro de api-fix no debía cambiar: %+v", got)
+		}
+		if got := testExperienceRecord(t, webDir).Current().ID(); got != oldImg.ID() {
+			t.Errorf("web debía actualizarse a %s, obtuvo %s", oldImg.ID(), got)
+		}
+		// Verificar que solo se eliminó el contenedor de web, no el de api-fix.
+		if !slices.Equal(removedContainers, []string{"cid-web"}) {
+			t.Fatalf("contenedores eliminados = %v, esperaba [cid-web]", removedContainers)
+		}
+	})
 }

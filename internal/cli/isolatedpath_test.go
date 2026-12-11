@@ -191,9 +191,9 @@ func isGuardedTerminal(name string) bool {
 }
 
 // fakeTerminalScript devuelve un script POSIX mínimo que registra sus
-// argumentos y YOBY_WORKSPACE en logFile sin abrir ninguna ventana.
+// argumentos y variables en logFile de forma atómica (tmp + mv) sin abrir ninguna ventana.
 func fakeTerminalScript(name, logFile string) string {
-	return fmt.Sprintf("#!/bin/sh\n{\n  printf 'TERM=%%s\\n' %q\n  printf 'YOBY_WORKSPACE=%%s\\n' \"$YOBY_WORKSPACE\"\n  for a in \"$@\"; do\n    printf 'ARG=%%s\\n' \"$a\"\n  done\n} > %q\n", name, logFile)
+	return fmt.Sprintf("#!/bin/sh\ntmp=%q\".tmp.$$\"\n{\n  printf 'TERM=%%s\\n' %q\n  printf 'YOBY_WORKSPACE=%%s\\n' \"$YOBY_WORKSPACE\"\n  if [ -n \"$YOBY_LANE\" ]; then printf 'YOBY_LANE=%%s\\n' \"$YOBY_LANE\"; fi\n  for a in \"$@\"; do\n    printf 'ARG=%%s\\n' \"$a\"\n  done\n} > \"$tmp\"\nmv -f \"$tmp\" %q\n", logFile, name, logFile)
 }
 
 func TestIsolatedPathGuard(t *testing.T) {
