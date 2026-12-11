@@ -19,7 +19,7 @@
 
 ## Próximo paso
 
-Con autorización del usuario, marcar `[x]` en «Revisión independiente» en `tasks.md` y archivar el cambio `lanes` (`/openspec-archive-change`), sin commitear en `main`.
+Archivado el 2026-12-11 tras aprobación de revisión independiente (Claude, ronda 8) y autorización del usuario; todos los cambios quedan en `main` sin commitear para revisión final del usuario.
 
 ## Hallazgos y cierres
 
@@ -36,4 +36,4 @@ Con autorización del usuario, marcar `[x]` en «Revisión independiente» en `t
 
 ## Preguntas para el usuario
 
-¿Procedemos a marcar «Revisión independiente» en `tasks.md` y archivar el cambio `lanes`?
+Ninguna.
