@@ -1,0 +1,179 @@
+# Integración de lanes en el CLI (diff y apply) sin Docker:
+# validación de flags (cli.usage, código 2), salida texto y JSON de diff,
+# avisos de apply en texto y JSON, --strict, --base repetible y códigos de error estables.
+
+exec yoby init
+exec yoby target add laptop --this-machine --root $WORK/yoby-root
+exec yoby identity add cliente
+
+# Preparar dos repositorios reales: api (principal en develop) y shared (auxiliar en work/shared con origin/HEAD=main).
+exec mkdir -p $WORK/yoby-root/workspaces/lane-int-cli/repositories/api
+exec mkdir -p $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared
+exec chmod 700 $WORK/yoby-root
+
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api init -b develop
+cp api-auth.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/auth.go
+cp api-base.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/base.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add .
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'init api'
+
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared init -b main
+cp shared-base.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared/shared.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared add .
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared commit -m 'init shared'
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared update-ref refs/remotes/origin/main HEAD
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared checkout -b work/shared
+
+exec yoby project create api --identity cliente --repo git@example.com:org/api.git --repo git@example.com:org/shared.git
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/lane-int-cli.toml
+
+# 1. Errores de uso (código 2 y cli.usage) antes de tocar ningún repo.
+exitcode 2 yoby lane diff lane-int-cli fix-cli --base api --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby lane diff lane-int-cli fix-cli --base ajeno=HEAD --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby lane diff lane-int-cli fix-cli --base api=HEAD --base api=HEAD --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby lane apply lane-int-cli fix-cli --base api= --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby lane apply lane-int-cli fix-cli -m 'Yoby-Lane: falsa 1 2' --json
+stdout '"code":"cli.usage"'
+
+# 2. Lane inexistente -> código 1 y lane.not_found.
+exitcode 1 yoby lane diff lane-int-cli no-existe --json
+stdout '"code":"lane.not_found"'
+exitcode 1 yoby lane apply lane-int-cli no-existe --json
+stdout '"code":"lane.not_found"'
+
+# 3. Crear la lane fix-cli en ambos repos con base registrada, renombrar auth.go -> login.go en api y avanzar develop en base.go.
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api branch lane/fix-cli develop
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api config branch.lane/fix-cli.yobyBase develop
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared branch lane/fix-cli work/shared
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared config branch.lane/fix-cli.yobyBase work/shared
+
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout lane/fix-cli
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api mv auth.go login.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'refactor: renombra auth a login'
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout develop
+
+# Avanzar develop en otro archivo para provocar el aviso de destino adelantado sin conflicto.
+cp api-base-v2.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/base.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add base.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'chore: avanza develop'
+
+# 4. --base con revisión inexistente -> código 1 y lane.base_not_found en ambos comandos (diff y apply).
+exitcode 1 yoby lane diff lane-int-cli fix-cli --base api=no-existe --json
+stdout '"code":"lane.base_not_found"'
+exitcode 1 yoby lane apply lane-int-cli fix-cli --base api=no-existe --json
+stdout '"code":"lane.base_not_found"'
+
+# 5. lane diff en texto y en JSON.
+exec yoby lane diff lane-int-cli fix-cli --base api=develop~1 --base shared=work/shared
+stdout '- api \[pendiente\]'
+stdout 'destino: develop'
+stdout 'base: .* \(flag\)'
+stdout 'refactor: renombra auth a login'
+stdout 'R.* auth\.go -> login\.go'
+stdout '- shared \[sin_cambios\]'
+
+exec yoby lane diff lane-int-cli fix-cli --base api=develop~1 --base shared=work/shared --json
+stdout '"lane":"fix-cli"'
+stdout '"repository":"api"'
+stdout '"target_branch":"develop"'
+stdout '"base_source":"flag"'
+stdout '"target_contains_base":true'
+stdout '"target_contained_in_lane":false'
+stdout '"status":"pendiente"'
+stdout '"old_path":"auth.go"'
+stdout '"path":"login.go"'
+stdout '"repository":"shared"'
+stdout '"status":"sin_cambios"'
+
+# Fijar yobyBase con el OID exacto de develop~1 para que no dependa del nombre móvil de la rama.
+exec sh -c 'oid=$(git -C "$WORK/yoby-root/workspaces/lane-int-cli/repositories/api" rev-parse develop~1) && git -C "$WORK/yoby-root/workspaces/lane-int-cli/repositories/api" config branch.lane/fix-cli.yobyBase "$oid"'
+exec sh -c 'oid=$(git -C "$WORK/yoby-root/workspaces/lane-int-cli/repositories/shared" rev-parse work/shared) && git -C "$WORK/yoby-root/workspaces/lane-int-cli/repositories/shared" config branch.lane/fix-cli.yobyBase "$oid"'
+
+# 6. lane apply --strict con destino adelantado -> código 1 y lane.behind.
+exitcode 1 yoby lane apply lane-int-cli fix-cli --strict --json
+stdout '"code":"lane.behind"'
+
+# 7. lane apply sin --strict en texto -> integra y emite aviso de destino adelantado.
+exec yoby lane apply lane-int-cli fix-cli -m 'feat(api): migra auth a login'
+stdout 'Lane fix-cli integrada'
+stdout 'api -> develop'
+stdout 'Aviso: api: la lane no contiene el destino actual \(develop\)'
+exists $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/login.go
+
+# 8. Segundo commit incremental + avance del destino -> lane apply --json incluye aviso en warnings.
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout lane/fix-cli
+cp api-extra.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'feat: agrega extra'
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout develop
+
+cp api-base-v3.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/base.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add base.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'chore: otro avance en develop'
+
+exec yoby lane apply lane-int-cli fix-cli --json
+stdout '"applied":\[\{"repository":"api"'
+stdout '"warnings":\["api: la lane no contiene el destino actual \(develop\)'
+
+# 9. Conflicto predicho -> diff reporta conflicto y apply falla con código 1 y lane.conflict.
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout lane/fix-cli
+cp api-conflict-lane.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'lane: cambia extra'
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api checkout develop
+
+cp api-conflict-target.go $WORK/yoby-root/workspaces/lane-int-cli/repositories/api/extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api add extra.go
+exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api commit -m 'target: cambia extra'
+
+exec yoby lane diff lane-int-cli fix-cli --json
+stdout '"status":"conflicto"'
+stdout '"code":"lane.conflict"'
+
+exitcode 1 yoby lane apply lane-int-cli fix-cli --json
+stdout '"code":"lane.conflict"'
+stdout '"suggestion":'
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- api-auth.go --
+package api
+
+func Auth() string {
+	return "ok"
+}
+-- api-base.go --
+package api
+
+const Version = 1
+-- api-base-v2.go --
+package api
+
+const Version = 2
+-- api-base-v3.go --
+package api
+
+const Version = 3
+-- api-extra.go --
+package api
+
+const Extra = "v1"
+-- api-conflict-lane.go --
+package api
+
+const Extra = "lane"
+-- api-conflict-target.go --
+package api
+
+const Extra = "target"
+-- shared-base.go --
+package shared
+
+const Shared = 1

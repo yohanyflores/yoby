@@ -420,6 +420,7 @@ func PlanLaneOpen(in LaneOpenPlanInput) (LaneOpenPlanResult, error) {
 			Branch:       expectedBranch,
 			CreateBranch: true,
 			StartCommit:  r.BaseCommit,
+			RecordBase:   true,
 		})
 		worktrees = append(worktrees, LanePlannedWorktree{
 			Repository: decl.Name(),
@@ -487,23 +488,25 @@ func ValidateLaneForAttach(in LaneOpenPlanInput) (LaneOpenPlanResult, error) {
 
 // LaneWorktreeSummary resume un worktree descubierto por `lane list`.
 type LaneWorktreeSummary struct {
-	Repository string `json:"repository"`
-	Path       string `json:"path"`
-	Branch     string `json:"branch,omitempty"`
-	Detached   bool   `json:"detached,omitempty"`
-	HEAD       string `json:"head,omitempty"`
-	Locked     bool   `json:"locked,omitempty"`
-	Prunable   bool   `json:"prunable,omitempty"`
-	Missing    bool   `json:"missing,omitempty"`
-	Expected   bool   `json:"expected"`
+	Repository  string                    `json:"repository"`
+	Path        string                    `json:"path"`
+	Branch      string                    `json:"branch,omitempty"`
+	Detached    bool                      `json:"detached,omitempty"`
+	HEAD        string                    `json:"head,omitempty"`
+	Locked      bool                      `json:"locked,omitempty"`
+	Prunable    bool                      `json:"prunable,omitempty"`
+	Missing     bool                      `json:"missing,omitempty"`
+	Expected    bool                      `json:"expected"`
+	Integration LaneListIntegrationStatus `json:"integration,omitempty"`
 }
 
 // LaneSummary resume una lane descubierta por `lane list`.
 type LaneSummary struct {
-	Name                string                `json:"name"`
-	Status              string                `json:"status"`
-	Worktrees           []LaneWorktreeSummary `json:"worktrees"`
-	MissingRepositories []string              `json:"missing_repositories,omitempty"`
+	Name                string                    `json:"name"`
+	Status              string                    `json:"status"`
+	Integration         LaneListIntegrationStatus `json:"integration,omitempty"`
+	Worktrees           []LaneWorktreeSummary     `json:"worktrees"`
+	MissingRepositories []string                  `json:"missing_repositories,omitempty"`
 }
 
 // LaneListInput agrupa lo observado en disco para `yoby lane list <ws>`.

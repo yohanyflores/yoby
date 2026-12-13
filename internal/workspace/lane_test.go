@@ -103,10 +103,10 @@ func TestPlanLaneOpen(t *testing.T) {
 		}
 		add1 := res.Plan.Steps[1].(plan.GitWorktreeAddStep)
 		add2 := res.Plan.Steps[2].(plan.GitWorktreeAddStep)
-		if !add1.CreateBranch || add1.StartCommit != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || add1.Branch != "lane/fix-login" {
+		if !add1.CreateBranch || !add1.RecordBase || add1.StartCommit != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || add1.Branch != "lane/fix-login" {
 			t.Errorf("add1 = %+v", add1)
 		}
-		if !add2.CreateBranch || add2.StartCommit != "2222222222222222222222222222222222222222" || add2.Branch != "lane/fix-login" {
+		if !add2.CreateBranch || !add2.RecordBase || add2.StartCommit != "2222222222222222222222222222222222222222" || add2.Branch != "lane/fix-login" {
 			t.Errorf("add2 = %+v", add2)
 		}
 	})
@@ -164,8 +164,8 @@ func TestPlanLaneOpen(t *testing.T) {
 			t.Fatalf("modo=%q clean=%v", res.Mode, res.NeedsCleanSession)
 		}
 		for _, s := range res.Plan.Steps[1:] {
-			if add := s.(plan.GitWorktreeAddStep); add.CreateBranch {
-				t.Errorf("--resume no debe crear rama: %+v", add)
+			if add := s.(plan.GitWorktreeAddStep); add.CreateBranch || add.RecordBase {
+				t.Errorf("--resume no debe crear rama ni sobreescribir la base: %+v", add)
 			}
 		}
 	})

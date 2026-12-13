@@ -24,6 +24,8 @@ flowchart LR
     H4 --> H7
     H3b --> L1["L1 · Lanes"]
     L1 --> L2["L2 · Integración de lanes"]
+    L2 --> L2b["L2b · Publicación de lanes"]
+    L2 --> H9["H9 · Git seguro en el target"]
     H3b --> L3["L3 · Estado de los agentes"]
     L1 --> L3
     H1 --> H8["H8 · TUI"]
@@ -48,7 +50,9 @@ flowchart LR
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
 | **L1 · Lanes** | `lane open`, `lane list`, `lane close` y `attach --lane` desde el CLI: un worktree relativo por repo del workspace en `lanes/<nombre>/` (`/workspace/lanes`), una sesión de zellij aislada por lane (usando la configuración y el layout de zellij), apertura en la terminal configurada (ventana propia con clase del workspace y título de la lane) o `--here`, y compatibilidad de experiencia | [0017](adr/0017-lanes.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-11-lanes/)) |
-| **L2 · Integración de lanes** | `lane diff` y `lane apply`: resumen por lane, conflictos predichos sin tocar ningún checkout y squash por repo sobre la lane principal | [0017](adr/0017-lanes.md) | Pendiente |
+| **L2 · Integración de lanes** | Base registrada al abrir cada lane, `lane diff` (resumen por repo y conflictos predichos sin tocar ningún checkout, con la lane abierta o cerrada), `lane apply` (un commit por repo sobre la rama actual de la lane principal, marcado con `Yoby-Lane`, con aviso o `--strict` si el destino avanzó y reintento tras un fallo parcial). El borrado de las ramas integradas (`lane close --prune`) queda fuera | [0017](adr/0017-lanes.md), [0020](adr/0020-integracion-de-lanes.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-13-lane-integration/)) |
+| **H9 · Git seguro en el target** | Política para la configuración local de los repos, que el contenedor puede escribir y que hace que Git ejecute comandos en el target (filtros, *merge drivers*, `textconv`, `gpg.program`, `.git` o `commondir` redirigidos), aplicada a todo el Git que yoby corre sobre esos repos (L1, L2 y lo que siga). Comparar una lista de configuración permitida con correr Git en un contenedor desechable. Parte de la investigación y el spike de L2 (`f3c228a`) | Por escribir | Pendiente |
+| **L2b · Publicación de lanes** | `lane push`: publicar una lane como rama propia en el remoto (modelo B), un push por repo cambiado contra su base registrada, sin abrir el PR | [0020](adr/0020-integracion-de-lanes.md) | Pendiente |
 | **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | [0017](adr/0017-lanes.md) | Pendiente |
 | **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
 
@@ -79,6 +83,8 @@ flowchart LR
 
 - **Docker de pruebas dentro de las lanes / ambientes independientes por lane** (trabajo futuro fuera de L1): las lanes de un workspace comparten puertos, red, servicios y perfil; ejecutar contenedores de prueba aislados por lane o Docker desde dentro del workspace queda como trabajo futuro (según la restricción de diseño del ADR-0001).
 
+- **Docker 29 con `io.containerd.snapshotter.v1` y `experience = "local"` (bug preexistente detectado al validar L2):** cuando `docker build --provenance=false -t localhost/yoby/experience:dev` sobrescribe la única etiqueta de una imagen local bajo el snapshotter de containerd, `docker image inspect <id-anterior>` devuelve `No such image` de inmediato aunque siga existiendo un contenedor con ese ID (`TestIntegrationOpen/scripts/open-recreate` y `experiencia` fallan con `experience.image_missing` tras reconstruir `:dev`). No afecta a imágenes publicadas en GHCR (tienen digest). Queda pendiente revisar cómo retener o etiquetar imágenes locales en Docker 29 + containerd.
+
 ## H2c: sin el CLI de devcontainer
 
 Decidido en la exploración del 2026-11-30, y la base del ADR-0013. El ADR-0003 eligió el CLI de devcontainer en el target por el ajuste de UID, los hooks y el ciclo de vida. Con una imagen de experiencia propia, opinada y fija, que no tiene que adaptarse a todos los ambientes, ninguna de esas razones pesa ya, y el costo sí: Node y el CLI en cada target (ADR-0012), unos 50 MB en el primer `open` y una imagen derivada `-uid` por workspace que nadie borra.
@@ -102,17 +108,18 @@ Las lanes (L1–L3) son la forma que tomó la orquestación de agentes que el AD
 - **Rutas relativas para cualquiera:** yoby configura los repos con `worktree.useRelativePaths` (git 2.48 o superior), porque el target y el contenedor ven los repos en rutas distintas. Los worktrees viven dentro de carpetas montadas, para sobrevivir a recrear el contenedor.
 - **Una sesión de zellij aislada por lane (`lane--<nombre>`):** en L1, yoby prepara la sesión en el repo principal de la lane con su propio directorio de sockets y deja a zellij aplicar su configuración y layout; el diseñador de layouts generados y los agentes con `start_suspended` quedan como trabajo futuro. zellij es el supervisor: no hay demonio.
 - **Monitoreo a demanda**, por hooks del agente y por procesos (L3).
-- **Integración (modelo A, L2):** las lanes son ramas hijas de la rama del workspace (`lane/<nombre>`). Se revisan y se aplican desde la lane principal: lazygit compara las ramas, `git merge-tree` predice los conflictos y `merge --squash` integra cada repo con commits, con los mismos chequeos que `change.sh close`. Nunca se integra sin una acción del usuario. Una lane que se publica como PR propio (modelo B) queda como "no impedir": una tarea independiente va en otro workspace.
+- **Integración (modelo A, L2):** las lanes son ramas hijas de la rama del workspace (`lane/<nombre>`), con su base registrada en Git. Se revisan y se aplican desde la lane principal: `lane diff` resume y predice conflictos con `git merge-tree`, y `lane apply` crea un commit por repo sin dejar nunca el checkout a medio merge; los conflictos se resuelven en la lane. Nunca se integra sin una acción del usuario ([ADR-0020](adr/0020-integracion-de-lanes.md)).
+- **Publicación (modelo B, L2b):** una lane con una tarea independiente se publica como rama propia en el remoto para un PR aparte, sin levantar otro workspace. yoby hace el push; el PR lo abre el usuario o el agente.
 - **La TUI solo presenta:** administra la capa de comandos (`yoby lane …`), según la regla del ADR-0002.
 - **Continuidad:** el skill `handoff` y el skill `worktree` de este repositorio son la versión chica de las lanes. El objetivo es que yoby se construya con yoby.
 
-Preguntas abiertas, para resolver en L2, L3 y trabajo futuro:
+Preguntas abiertas, para resolver en L2b, L3 y trabajo futuro:
 
-- Repos auxiliares en L2: en la lane principal quedan en la rama por defecto de su remoto, así que el squash de una lane que los toca caería en esa rama local.
 - Ambiente compartido y Docker de pruebas: las lanes del mismo contenedor comparten puertos y servicios (por ejemplo, postgres), así que las migraciones de un agente afectan a todos. En L1 el ambiente real es compartido y Docker de pruebas queda como trabajo futuro.
 - Spike de zellij para el diseñador futuro: `zellij run --floating` sobre una sesión detachada y `start_suspended` en layouts generados.
 - Qué agentes aceptan directorios extra (`--add-dir` o equivalente) y cuáles tienen hooks (L3).
 - Dueño de los layouts generados (trabajo futuro): la experiencia, el perfil del usuario o ambos.
+- Borrado de las ramas de lanes integradas (`lane close --prune`), sacado de L2: Git no ofrece un borrado atómico que contemple todos sus usos concurrentes (rebase, bisect, alias, checkouts en transición), así que hace falta decidir qué garantía dar. Mientras tanto, `git branch -D lane/<nombre>` también quita el registro de base.
 
 ## La ventana del workspace: la terminal del host como superficie de yoby
 

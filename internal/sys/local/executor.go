@@ -499,6 +499,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return git.CommitFiles(context.WithoutCancel(ctx), s.Dir, s.Files, s.Message)
 
 	case plan.GitWorktreeAddStep:
+		if s.RecordBase && !s.CreateBranch {
+			return errors.New("git worktree add: record_base solo es válido al crear la rama")
+		}
 		expectedOID := s.StartCommit
 		branchExistedBefore := false
 		if recordUndo {
@@ -538,6 +541,7 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 			stepCopy := s
 			oidCopy := expectedOID
 			deleteBranch := s.CreateBranch && !branchExistedBefore
+			unsetBase := deleteBranch && s.RecordBase
 			wtID, pinErr := pinWorktreeIdentity(state, s.WorktreeDir)
 			undoCtx := context.WithoutCancel(ctx)
 			state.undo = append(state.undo, undoAction{
@@ -546,14 +550,22 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 					if pinErr != nil {
 						return fmt.Errorf("no se pudo fijar la identidad de %s al crearlo (%v); se conserva el worktree y la rama %s", stepCopy.WorktreeDir, pinErr, stepCopy.Branch)
 					}
-					return undoGitWorktreeAdd(undoCtx, stepCopy, oidCopy, deleteBranch, wtID)
+					return undoGitWorktreeAdd(undoCtx, stepCopy, oidCopy, deleteBranch, unsetBase, wtID)
 				},
 			})
+		}
+		if s.CreateBranch && s.RecordBase {
+			if err := git.WriteLaneBase(ctx, s.RepoDir, s.Branch, s.StartCommit); err != nil {
+				return err
+			}
 		}
 		return nil
 
 	case plan.GitWorktreeRemoveStep:
 		return git.WorktreeRemove(ctx, s.RepoDir, s.WorktreeDir)
+
+	case plan.GitLaneIntegrateStep:
+		return runGitLaneIntegrateStep(ctx, s)
 
 	case plan.CheckpointStep:
 		if recordUndo {
@@ -861,7 +873,7 @@ func snapshotWorktreeFile(p string) (fileSnapshot, error) {
 // (ENOTEMPTY en rmdir), restaura íntegro el checkout y conserva la rama. La
 // rama se elimina mientras el registro administrativo sigue activo y solo si
 // ningún otro worktree la referencia.
-func undoGitWorktreeAdd(ctx context.Context, s plan.GitWorktreeAddStep, expectedOID string, deleteBranch bool, wantID worktreeIdentity) error {
+func undoGitWorktreeAdd(ctx context.Context, s plan.GitWorktreeAddStep, expectedOID string, deleteBranch, unsetBase bool, wantID worktreeIdentity) error {
 	if !matchesInode(s.WorktreeDir, wantID.dir) ||
 		!matchesInode(filepath.Join(s.WorktreeDir, ".git"), wantID.gitFile) ||
 		!matchesInode(wantID.adminDir, wantID.admin) {
@@ -1155,6 +1167,10 @@ func undoGitWorktreeAdd(ctx context.Context, s plan.GitWorktreeAddStep, expected
 							branchErr = fmt.Errorf("no se pudo confirmar el uso de la rama %s tras borrarla (%v); se restauró en %s", s.Branch, postErr, expectedOID)
 						}
 					}
+				} else if unsetBase {
+					if unsetErr := git.UnsetLaneBase(ctx, s.RepoDir, s.Branch); unsetErr != nil {
+						branchErr = fmt.Errorf("se borró la rama %s pero no se pudo quitar su registro de base: %w", s.Branch, unsetErr)
+					}
 				}
 			}
 		}
@@ -1339,6 +1355,8 @@ func stepPath(step plan.Step) string {
 		return s.SocketPath
 	case plan.GitCloneStep:
 		return s.Dir
+	case plan.GitLaneIntegrateStep:
+		return s.RepoDir
 	case plan.AnchoredMkdirStep:
 		return s.Root + "/" + s.Rel
 	case plan.AnchoredWriteStep:

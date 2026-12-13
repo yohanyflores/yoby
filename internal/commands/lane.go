@@ -90,13 +90,20 @@ func (r LaneListResult) Text() string {
 		if lane.Status != workspace.LaneStatusComplete {
 			status = "incompleta"
 		}
-		fmt.Fprintf(&b, "\n- %s [%s]", lane.Name, status)
+		if lane.Integration != "" {
+			fmt.Fprintf(&b, "\n- %s [%s] (integración: %s)", lane.Name, status, lane.Integration)
+		} else {
+			fmt.Fprintf(&b, "\n- %s [%s]", lane.Name, status)
+		}
 		for _, wt := range lane.Worktrees {
 			ref := wt.Branch
 			if wt.Detached {
 				ref = "HEAD separado"
 			}
 			extra := ""
+			if wt.Integration != "" {
+				extra += fmt.Sprintf(" [%s]", wt.Integration)
+			}
 			if wt.Prunable || wt.Missing {
 				extra += " (checkout ausente)"
 			}
@@ -1319,6 +1326,10 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 		Project:           lc.proj,
 		Repos:             repos,
 	})
+	lanes, err = observeLaneListIntegration(ctx, deps, lc.wsDir, lanes)
+	if err != nil {
+		return LaneListResult{}, err
+	}
 	return LaneListResult{
 		Workspace: lc.wsID.String(),
 		Target:    lc.ws.Target().String(),

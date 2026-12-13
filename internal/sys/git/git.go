@@ -312,6 +312,27 @@ func isSSHConnectionFailure(msg string) bool {
 		strings.Contains(lower, "could not read from remote repository")
 }
 
+type anchoredGitDirKey struct{}
+
+// WithAnchoredGitDir adjunta al contexto un descriptor abierto del directorio
+// `.git` (sin seguir enlaces) para que los subcomandos de Git operen sobre ese
+// gitdir anclado (`--git-dir=/proc/self/fd/3 --work-tree=.`) sin redescubrir
+// `.git` por nombre en disco (R3-A2).
+func WithAnchoredGitDir(ctx context.Context, gitDir *os.File) context.Context {
+	if gitDir == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, anchoredGitDirKey{}, gitDir)
+}
+
+func anchoredGitDirFromContext(ctx context.Context) *os.File {
+	if ctx == nil {
+		return nil
+	}
+	f, _ := ctx.Value(anchoredGitDirKey{}).(*os.File)
+	return f
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return runGitWithOpts(ctx, dir, nil, false, nil, args...)
 }
@@ -319,7 +340,17 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 // runGitWithOpts ejecuta git. Sin terminal, stdin (si no es nil) es su entrada
 // estándar; con terminal, la entrada es la del proceso.
 func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string, hasTerminal bool, stdin []byte, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	anchoredGitDir := anchoredGitDirFromContext(ctx)
+	fullArgs := args
+	if anchoredGitDir != nil {
+		fullArgs = make([]string, 0, 2+len(args))
+		fullArgs = append(fullArgs, "--git-dir=/proc/self/fd/3", "--work-tree=.")
+		fullArgs = append(fullArgs, args...)
+	}
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	if anchoredGitDir != nil {
+		cmd.ExtraFiles = []*os.File{anchoredGitDir}
+	}
 	if dir != "" {
 		cmd.Dir = dir
 	}

@@ -99,6 +99,12 @@ func (e WorktreeEntry) ShortBranch() string {
 // runGitSafe invoca git sobre un checkout del target anulando callbacks y
 // hooks controlados por la configuración del repositorio (ADR-0017).
 func runGitSafe(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitSafeWithOpts(ctx, dir, nil, nil, args...)
+}
+
+// runGitSafeWithOpts comparte las mismas anulaciones de seguridad que
+// runGitSafe, permitiendo inyectar entorno adicional y entrada estándar.
+func runGitSafeWithOpts(ctx context.Context, dir string, extraEnv map[string]string, stdin []byte, args ...string) (string, error) {
 	safe := make([]string, 0, 14+len(args))
 	safe = append(safe,
 		"-c", "core.hooksPath=/dev/null",
@@ -110,7 +116,7 @@ func runGitSafe(ctx context.Context, dir string, args ...string) (string, error)
 		"-c", "protocol.ext.allow=never",
 	)
 	safe = append(safe, args...)
-	return runGit(ctx, dir, safe...)
+	return runGitWithOpts(ctx, dir, extraEnv, false, stdin, safe...)
 }
 
 // ListWorktrees ejecuta `git worktree list --porcelain -z` en repoDir.
@@ -199,7 +205,7 @@ func ResolveCommit(ctx context.Context, repoDir, rev string) (string, error) {
 
 // LookupRef consulta la existencia exacta de una referencia completa (p. ej.
 // `refs/heads/lane/fix-login` o `refs/heads/lane`) sin ambigüedad entre ausencia
-// y fallo del repositorio.
+// real y una referencia corrupta o simbólica colgante (R2-M3).
 func LookupRef(ctx context.Context, repoDir, fullRef string) (oid string, exists bool, err error) {
 	if strings.TrimSpace(repoDir) == "" {
 		return "", false, errors.New("git for-each-ref: el directorio no puede estar vacío")
@@ -217,7 +223,17 @@ func LookupRef(ctx context.Context, repoDir, fullRef string) (oid string, exists
 			return id, true, nil
 		}
 	}
-	return "", false, nil
+	// `for-each-ref` omite silenciosamente referencias rotas (p. ej. truncadas) o
+	// simbólicas colgantes. Comprobar con `show-ref --exists`: solo salida 2
+	// confirma ausencia real; 0 indica simbólica colgante y 1 referencia dañada.
+	if _, showErr := runGitSafe(ctx, repoDir, "--no-optional-locks", "show-ref", "--exists", "--", fullRef); showErr != nil {
+		if absent, ferr := isAllowedExit(ctx, showErr, "git show-ref --exists", 2); absent {
+			return "", false, nil
+		} else {
+			return "", false, ferr
+		}
+	}
+	return "", false, fmt.Errorf("la referencia %s existe en el repositorio pero está rota o es simbólica colgante", fullRef)
 }
 
 // WorktreeStatus resume el estado de seguridad de un worktree antes de retirarlo.
@@ -235,12 +251,28 @@ func (s WorktreeStatus) Clean() bool {
 		len(s.IndexFlagFiles) == 0 && len(s.InProgressOps) == 0
 }
 
+// CleanIgnoringIgnored informa si el worktree está limpio sin considerar
+// archivos ignorados (útil para validar el destino de una integración, donde
+// los ignorados ajenos no bloquean y las colisiones se comprueban aparte).
+func (s WorktreeStatus) CleanIgnoringIgnored() bool {
+	return len(s.DirtyFiles) == 0 && len(s.IndexFlagFiles) == 0 && len(s.InProgressOps) == 0
+}
+
 // InspectWorktreeStatus observa el worktree sin operaciones opcionales de
 // escritura, anulando la configuración que oculte archivos sin rastrear,
 // ignorados o submódulos, y comprueba marcas de índice y operaciones en curso.
 func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeStatus, error) {
 	if strings.TrimSpace(worktreeDir) == "" {
 		return WorktreeStatus{}, errors.New("git status: el directorio no puede estar vacío")
+	}
+
+	// Comprobar primero marcas del índice (`assume-unchanged`, `skip-worktree`)
+	// que pueden ocultar cambios del árbol de trabajo, y ejecutar `git status`
+	// al final para que el escaneo del árbol de trabajo sea la última lectura
+	// de subproceso en `InspectWorktreeStatus` (R6-A1).
+	lsOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "ls-files", "-v", "-z")
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("git ls-files -v", err)
 	}
 
 	statusOut, err := runGitSafe(ctx, worktreeDir,
@@ -256,16 +288,13 @@ func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeSta
 		return WorktreeStatus{}, classifyGitError("git status", err)
 	}
 	st := parseStatusPorcelainV1Z(statusOut)
-
-	// Comprobar marcas del índice (`assume-unchanged`, `skip-worktree`) que
-	// pueden ocultar cambios del árbol de trabajo a `git status`.
-	lsOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "ls-files", "-v", "-z")
-	if err != nil {
-		return WorktreeStatus{}, classifyGitError("git ls-files -v", err)
-	}
 	st.IndexFlagFiles = parseIndexFlagFilesZ(lsOut)
 
 	// Comprobar operaciones de Git en curso (merge, rebase, bisect, cherry-pick, revert).
+	if anchoredGitDir := anchoredGitDirFromContext(ctx); anchoredGitDir != nil {
+		st.InProgressOps = detectInProgressOps(fmt.Sprintf("/proc/self/fd/%d", anchoredGitDir.Fd()))
+		return st, nil
+	}
 	gitDirOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "rev-parse", "--git-dir")
 	if err != nil {
 		return WorktreeStatus{}, classifyGitError("git rev-parse --git-dir", err)

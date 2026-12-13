@@ -2319,3 +2319,2295 @@ func TestExecutorAttachLiveOnlyUsesIndexZeroAndEnv(t *testing.T) {
 		t.Fatalf("args = %q\nwant = %q", got, want)
 	}
 }
+
+func TestGitWorktreeAddRecordBase(t *testing.T) {
+	setupIsolatedGit(t)
+	ctx := context.Background()
+	if _, err := GitCheckRelativeWorktreesSupport(ctx); err != nil {
+		t.Skipf("el Git del entorno no admite worktrees relativos (%v)", err)
+	}
+
+	initRepo := func(t *testing.T, dir string) (string, string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) string {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		run("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", ".")
+		run("commit", "-m", "c1")
+		c1 := run("rev-parse", "HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("commit", "-am", "c2")
+		c2 := run("rev-parse", "HEAD")
+		return c1, c2
+	}
+
+	t.Run("registra yobyBase al crear y lo conserva en resume", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1, _ := initRepo(t, repo)
+		wt := filepath.Join(root, "workspaces", "ws", "lanes", "fix", "api")
+
+		var createPlan plan.Plan
+		createPlan.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/fix", Perm: 0o755},
+			plan.GitWorktreeAddStep{
+				RepoDir:      repo,
+				WorktreeDir:  wt,
+				Branch:       "lane/fix",
+				CreateBranch: true,
+				StartCommit:  c1,
+				RecordBase:   true,
+			},
+		)
+		if err := NewExecutor().Apply(ctx, createPlan); err != nil {
+			t.Fatalf("Apply createPlan: %v", err)
+		}
+		if base, ok, err := GitReadLaneBase(ctx, repo, "lane/fix"); err != nil || !ok || base != c1 {
+			t.Fatalf("GitReadLaneBase tras crear = (%q, %v, %v), esperaba %q", base, ok, err, c1)
+		}
+
+		// Cerrar el worktree y reabrir sin RecordBase (resume): la base registrada sigue siendo c1.
+		var closePlan plan.Plan
+		closePlan.Add(plan.GitWorktreeRemoveStep{RepoDir: repo, WorktreeDir: wt})
+		if err := NewExecutor().Apply(ctx, closePlan); err != nil {
+			t.Fatalf("Apply closePlan: %v", err)
+		}
+		var resumePlan plan.Plan
+		resumePlan.Add(plan.GitWorktreeAddStep{
+			RepoDir:      repo,
+			WorktreeDir:  wt,
+			Branch:       "lane/fix",
+			CreateBranch: false,
+		})
+		if err := NewExecutor().Apply(ctx, resumePlan); err != nil {
+			t.Fatalf("Apply resumePlan: %v", err)
+		}
+		if base, ok, err := GitReadLaneBase(ctx, repo, "lane/fix"); err != nil || !ok || base != c1 {
+			t.Fatalf("GitReadLaneBase tras resume = (%q, %v, %v), esperaba %q", base, ok, err, c1)
+		}
+	})
+
+	t.Run("reversión por fallo del segundo repo elimina la rama y su registro", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1, _ := initRepo(t, repo)
+		wt := filepath.Join(root, "workspaces", "ws", "lanes", "fix", "api")
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/fix", Perm: 0o755},
+			plan.GitWorktreeAddStep{
+				RepoDir:      repo,
+				WorktreeDir:  wt,
+				Branch:       "lane/fix",
+				CreateBranch: true,
+				StartCommit:  c1,
+				RecordBase:   true,
+			},
+			plan.GitWorktreeAddStep{
+				RepoDir:      filepath.Join(root, "no-existe"),
+				WorktreeDir:  filepath.Join(root, "x"),
+				Branch:       "lane/fix",
+				CreateBranch: true,
+				StartCommit:  c1,
+				RecordBase:   true,
+			},
+		)
+		err := NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || errors.As(err, &rb) {
+			t.Fatalf("debía fallar y revertirse limpio sin RollbackError: %v", err)
+		}
+		if _, exists, err := GitLookupRef(ctx, repo, "refs/heads/lane/fix"); err != nil || exists {
+			t.Fatalf("la rama nueva debió borrarse: exists=%v err=%v", exists, err)
+		}
+		if base, ok, err := GitReadLaneBase(ctx, repo, "lane/fix"); err != nil || ok || base != "" {
+			t.Fatalf("el registro yobyBase debió eliminarse en la reversión: (%q, %v, %v)", base, ok, err)
+		}
+	})
+
+	t.Run("fallo al escribir yobyBase revierte la creación del worktree y la rama", func(t *testing.T) {
+		root := t.TempDir()
+		repo := filepath.Join(root, "workspaces", "ws", "repositories", "api")
+		c1, _ := initRepo(t, repo)
+		wt := filepath.Join(root, "workspaces", "ws", "lanes", "failcfg", "api")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" config --local branch.lane/failcfg.yobyBase "*)
+      echo "fatal: simulated config write error" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(repo), realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(
+			plan.AnchoredMkdirStep{Root: root, Rel: "workspaces/ws/lanes/failcfg", Perm: 0o755},
+			plan.GitWorktreeAddStep{
+				RepoDir:      repo,
+				WorktreeDir:  wt,
+				Branch:       "lane/failcfg",
+				CreateBranch: true,
+				StartCommit:  c1,
+				RecordBase:   true,
+			},
+		)
+		err = NewExecutor().Apply(ctx, p)
+		var rb *RollbackError
+		if err == nil || errors.As(err, &rb) {
+			t.Fatalf("debía fallar al escribir yobyBase y revertir limpio sin RollbackError: %v", err)
+		}
+		if _, statErr := os.Stat(wt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("el worktree debía haberse revertido tras fallo al escribir yobyBase: %v", statErr)
+		}
+		if _, exists, err := GitLookupRef(ctx, repo, "refs/heads/lane/failcfg"); err != nil || exists {
+			t.Errorf("la rama debía haberse revertido tras fallo al escribir yobyBase: exists=%v err=%v", exists, err)
+		}
+		if base, ok, err := GitReadLaneBase(ctx, repo, "lane/failcfg"); err != nil || ok || base != "" {
+			t.Errorf("no debía quedar registro yobyBase: (%q, %v, %v)", base, ok, err)
+		}
+	})
+}
+
+func TestGitLaneIntegrateStep(t *testing.T) {
+	setupIsolatedGit(t)
+	ctx := context.Background()
+
+	type integrateFixture struct {
+		repo      string
+		baseOID   string
+		indexTree string
+		newTree   string
+		laneOID   string
+		step      plan.GitLaneIntegrateStep
+	}
+
+	setupFixture := func(t *testing.T, laneFiles map[string]string) integrateFixture {
+		t.Helper()
+		repo := filepath.Join(t.TempDir(), "api")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) string {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		run("init", "-b", "develop")
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.ignored\nlocal.log\nslot/\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", ".")
+		run("commit", "-m", "base")
+		baseOID := run("rev-parse", "HEAD")
+
+		run("checkout", "-b", "lane/fix")
+		for rel, body := range laneFiles {
+			full := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run("add", "-f", rel)
+		}
+		run("commit", "-m", "cambio de lane")
+		laneOID := run("rev-parse", "HEAD")
+		newTree := run("rev-parse", "HEAD^{tree}")
+
+		run("checkout", "develop")
+		indexTree, err := GitWriteIndexTree(ctx, repo)
+		if err != nil {
+			t.Fatalf("GitWriteIndexTree: %v", err)
+		}
+		msg := fmt.Sprintf("Integra la lane fix\n\n- cambio de lane\n\nYoby-Lane: fix %s %s\n", laneOID, baseOID)
+		return integrateFixture{
+			repo:      repo,
+			baseOID:   baseOID,
+			indexTree: indexTree,
+			newTree:   newTree,
+			laneOID:   laneOID,
+			step: plan.GitLaneIntegrateStep{
+				RepoDir:           repo,
+				TargetBranch:      "develop",
+				ExpectedCommit:    baseOID,
+				ExpectedIndexTree: indexTree,
+				TreeOID:           newTree,
+				Message:           msg,
+			},
+		}
+	}
+
+	gitRun := func(t *testing.T, repo string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("éxito conserva ignorado ajeno y crea commit con mensaje y marca", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n", "nuevo.txt": "ok\n"})
+		unrelatedIgnored := filepath.Join(fx.repo, "cache.ignored")
+		if err := os.WriteFile(unrelatedIgnored, []byte("conservar\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var p plan.Plan
+		p.Add(fx.step)
+		if err := NewExecutor().Apply(ctx, p); err != nil {
+			t.Fatalf("Apply(GitLaneIntegrateStep) falló: %v", err)
+		}
+
+		headOID, ok, err := GitLookupRef(ctx, fx.repo, "refs/heads/develop")
+		if err != nil || !ok || headOID == fx.baseOID {
+			t.Fatalf("develop debía avanzar desde %s: (%q, %v, %v)", fx.baseOID, headOID, ok, err)
+		}
+		if gotParent := gitRun(t, fx.repo, "rev-parse", headOID+"^"); gotParent != fx.baseOID {
+			t.Errorf("padre del commit = %q, esperaba %q", gotParent, fx.baseOID)
+		}
+		if gotTree := gitRun(t, fx.repo, "rev-parse", headOID+"^{tree}"); gotTree != fx.newTree {
+			t.Errorf("árbol del commit = %q, esperaba %q", gotTree, fx.newTree)
+		}
+		if gotMsg := gitRun(t, fx.repo, "log", "-1", "--format=%B", headOID); strings.TrimSpace(gotMsg) != strings.TrimSpace(fx.step.Message) {
+			t.Errorf("mensaje =\n%q\nesperaba:\n%q", gotMsg, fx.step.Message)
+		}
+		if raw, err := os.ReadFile(filepath.Join(fx.repo, "a.txt")); err != nil || string(raw) != "v2\n" {
+			t.Errorf("a.txt = %q, %v", string(raw), err)
+		}
+		if raw, err := os.ReadFile(unrelatedIgnored); err != nil || string(raw) != "conservar\n" {
+			t.Errorf("ignorado ajeno alterado: %q, %v", string(raw), err)
+		}
+	})
+
+	t.Run("HEAD que avanzó rechaza antes de avanzar", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		if err := os.WriteFile(filepath.Join(fx.repo, "otro.txt"), []byte("user\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, fx.repo, "add", "otro.txt")
+		gitRun(t, fx.repo, "commit", "-m", "commit del usuario")
+		advancedOID := gitRun(t, fx.repo, "rev-parse", "HEAD")
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err := NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError, obtuvo %v", err)
+		}
+		if preErr.Code != "lane.target_dirty" {
+			t.Errorf("Code = %q, esperaba lane.target_dirty", preErr.Code)
+		}
+		if cur := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); cur != advancedOID {
+			t.Errorf("develop no debía cambiar: %q vs %q", cur, advancedOID)
+		}
+	})
+
+	t.Run("archivo modificado rechaza y conserva el contenido", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"nuevo.txt": "ok\n"})
+		if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("editado\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err := NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) || preErr.Code != "lane.target_dirty" {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError(lane.target_dirty), obtuvo %v", err)
+		}
+		if raw, _ := os.ReadFile(filepath.Join(fx.repo, "a.txt")); string(raw) != "editado\n" {
+			t.Errorf("a.txt fue alterado: %q", string(raw))
+		}
+		if cur := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); cur != fx.baseOID {
+			t.Errorf("develop avanzó indebidamente: %q", cur)
+		}
+	})
+
+	t.Run("archivo sin rastrear con status.showUntrackedFiles=no rechaza", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"nuevo.txt": "ok\n"})
+		gitRun(t, fx.repo, "config", "status.showUntrackedFiles", "no")
+		if err := os.WriteFile(filepath.Join(fx.repo, "oculto.txt"), []byte("sin rastrear\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err := NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) || preErr.Code != "lane.target_dirty" {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError(lane.target_dirty), obtuvo %v", err)
+		}
+		if !strings.Contains(preErr.Message, "oculto.txt") {
+			t.Errorf("el error debía identificar oculto.txt: %v", preErr)
+		}
+		if cur := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); cur != fx.baseOID {
+			t.Errorf("develop avanzó indebidamente: %q", cur)
+		}
+	})
+
+	t.Run("ignorado que se sobrescribiría rechaza y conserva su contenido", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"local.log": "de la lane\n"})
+		logPath := filepath.Join(fx.repo, "local.log")
+		if err := os.WriteFile(logPath, []byte("ignorado valioso\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err := NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) || preErr.Code != "lane.target_dirty" {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError(lane.target_dirty), obtuvo %v", err)
+		}
+		if !slices.Contains(preErr.Collisions, "local.log") {
+			t.Errorf("esperaba colisión en local.log, obtuvo %v", preErr.Collisions)
+		}
+		if raw, _ := os.ReadFile(logPath); string(raw) != "ignorado valioso\n" {
+			t.Errorf("local.log fue sobrescrito: %q", string(raw))
+		}
+		if cur := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); cur != fx.baseOID {
+			t.Errorf("develop avanzó indebidamente: %q", cur)
+		}
+	})
+
+	t.Run("merge.autostash=true no guarda cambios ni oculta suciedad durante el avance", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "config", "merge.autostash", "true")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "dirty.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      printf 'edicion concurrente\n' > %q
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, filepath.Join(fx.repo, "a.txt"), realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if stash := gitRun(t, fx.repo, "stash", "list"); stash != "" {
+			t.Errorf("no debía crear ningún stash con --no-autostash: %q", stash)
+		}
+		if raw, _ := os.ReadFile(filepath.Join(fx.repo, "a.txt")); string(raw) != "edicion concurrente\n" {
+			t.Errorf("a.txt debía conservar la edición concurrente: %q", string(raw))
+		}
+		if cur := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); cur != fx.baseOID {
+			t.Errorf("develop no debía avanzar: %q vs %q", cur, fx.baseOID)
+		}
+	})
+
+	t.Run("cambio a other en el mismo commit entre revalidación y avance (other libre y bloqueada)", func(t *testing.T) {
+		for _, lockOther := range []bool{false, true} {
+			name := "other_libre"
+			if lockOther {
+				name = "other_bloqueada"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+				gitRun(t, fx.repo, "branch", "other", fx.baseOID)
+
+				realGit, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				shimBin := t.TempDir()
+				trigger := filepath.Join(shimBin, "switch.once")
+				if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				otherLock := filepath.Join(fx.repo, ".git", "refs", "heads", "other.lock")
+				t.Cleanup(func() { _ = os.Remove(otherLock) })
+				lockCmd := ""
+				if lockOther {
+					lockCmd = fmt.Sprintf(": > %q", otherLock)
+				}
+				shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/other
+      %s
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, lockCmd, realGit)
+				if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				var p plan.Plan
+				p.Add(fx.step)
+				err = NewExecutor().Apply(ctx, p)
+				var pubErr *LaneIntegratePublishError
+				if !errors.As(err, &pubErr) {
+					t.Fatalf("esperaba *LaneIntegratePublishError (%s), obtuvo %v", name, err)
+				}
+				if pubErr.ExpectedBranch != "develop" || pubErr.ExpectedBranchOID != fx.baseOID {
+					t.Errorf("rama esperada inesperada: %+v", pubErr)
+				}
+				if pubErr.ActualBranch != "other" || pubErr.ActualDetached {
+					t.Errorf("rama actual inesperada: %+v", pubErr)
+				}
+				if pubErr.IndexTree != fx.newTree || pubErr.CreatedCommit == "" {
+					t.Errorf("índice o commit creado inesperado: %+v", pubErr)
+				}
+				if !lockOther {
+					if pubErr.ActualBranchOID != pubErr.CreatedCommit {
+						t.Errorf("con other libre, ActualBranchOID (%q) debía ser CreatedCommit (%q)", pubErr.ActualBranchOID, pubErr.CreatedCommit)
+					}
+					if !strings.Contains(pubErr.Message, "other") {
+						t.Errorf("el mensaje debía indicar que avanzó other: %v", pubErr.Message)
+					}
+				} else {
+					if pubErr.ActualBranchOID != fx.baseOID {
+						t.Errorf("con other bloqueada, ActualBranchOID (%q) debía seguir en %q", pubErr.ActualBranchOID, fx.baseOID)
+					}
+				}
+				// En ambos casos, develop NO debe haber avanzado (no se permite CAS falso).
+				if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+					t.Errorf("develop no debía haberse movido: %q vs %q", curDev, fx.baseOID)
+				}
+			})
+		}
+	})
+
+	t.Run("lock recuperado con verificación repetida (limpio y con edición tardía)", func(t *testing.T) {
+		for _, lateEdit := range []bool{false, true} {
+			name := "limpio"
+			if lateEdit {
+				name = "con_edicion_tardia"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+				realGit, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				shimBin := t.TempDir()
+				trigger := filepath.Join(shimBin, "lock.once")
+				if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				devLock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop.lock")
+				t.Cleanup(func() { _ = os.Remove(devLock) })
+				lateCmd := ""
+				if lateEdit {
+					lateCmd = fmt.Sprintf("printf 'edicion tardia\\n' > %q", filepath.Join(fx.repo, "a.txt"))
+				}
+				shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      : > %q
+      %q "$@"
+      rc=$?
+      rm -f %q
+      %s
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, devLock, realGit, devLock, lateCmd, realGit)
+				if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				var p plan.Plan
+				p.Add(fx.step)
+				err = NewExecutor().Apply(ctx, p)
+				if !lateEdit {
+					if err != nil {
+						t.Fatalf("el lock recuperable limpio debía terminar con éxito: %v", err)
+					}
+					headOID := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop")
+					if headOID == fx.baseOID {
+						t.Fatal("develop debía haber avanzado tras recuperar el lock")
+					}
+					if tree := gitRun(t, fx.repo, "rev-parse", headOID+"^{tree}"); tree != fx.newTree {
+						t.Errorf("árbol de develop = %q, esperaba %q", tree, fx.newTree)
+					}
+				} else {
+					var pubErr *LaneIntegratePublishError
+					if !errors.As(err, &pubErr) {
+						t.Fatalf("la verificación repetida debía detectar la edición tardía con *LaneIntegratePublishError, obtuvo %v", err)
+					}
+					// El CAS conservó la edición tardía sin resetear el checkout.
+					if raw, _ := os.ReadFile(filepath.Join(fx.repo, "a.txt")); string(raw) != "edicion tardia\n" {
+						t.Errorf("se perdió la edición tardía: %q", string(raw))
+					}
+					if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != pubErr.CreatedCommit {
+						t.Errorf("develop (%q) debía haberse actualizado a CreatedCommit (%q) antes de la verificación repetida", curDev, pubErr.CreatedCommit)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("lock persistente que no se recupera informa rama, OID, índice y commit creado", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "lock.persist")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		devLock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop.lock")
+		t.Cleanup(func() { _ = os.Remove(devLock) })
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      : > %q
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, devLock, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if pubErr.ExpectedBranch != "develop" || pubErr.ExpectedBranchOID != fx.baseOID {
+			t.Errorf("ExpectedBranch/OID inesperados: %+v", pubErr)
+		}
+		if pubErr.ActualBranch != "develop" || pubErr.ActualBranchOID != fx.baseOID {
+			t.Errorf("ActualBranch/OID inesperados: %+v", pubErr)
+		}
+		if pubErr.IndexTree != fx.newTree {
+			t.Errorf("IndexTree = %q, esperaba %q", pubErr.IndexTree, fx.newTree)
+		}
+		if pubErr.CreatedCommit == "" {
+			t.Fatal("CreatedCommit no debe estar vacío")
+		}
+		// El mensaje incluye la rama, su OID, el árbol del índice y el commit creado.
+		for _, want := range []string{"develop", fx.baseOID, fx.newTree, pubErr.CreatedCommit} {
+			if !strings.Contains(pubErr.Message, want) {
+				t.Errorf("el mensaje debía incluir %q: %s", want, pubErr.Message)
+			}
+		}
+		// No se restauró ni reseteó el checkout.
+		if raw, _ := os.ReadFile(filepath.Join(fx.repo, "a.txt")); string(raw) != "v2\n" {
+			t.Errorf("no debía hacerse reset del checkout: a.txt=%q", string(raw))
+		}
+	})
+
+	t.Run("los hooks del repositorio no se ejecutan", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		marker := filepath.Join(t.TempDir(), "hook-ran")
+		customHooks := filepath.Join(t.TempDir(), "custom-hooks")
+		if err := os.MkdirAll(customHooks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hookBody := "#!/bin/sh\necho RAN > '" + marker + "'\nexit 1\n"
+		for _, name := range []string{"post-merge", "post-checkout", "pre-commit", "commit-msg", "post-commit", "reference-transaction"} {
+			if err := os.WriteFile(filepath.Join(fx.repo, ".git", "hooks", name), []byte(hookBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(customHooks, name), []byte(hookBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gitRun(t, fx.repo, "config", "core.hooksPath", customHooks)
+
+		var p plan.Plan
+		p.Add(fx.step)
+		if err := NewExecutor().Apply(ctx, p); err != nil {
+			t.Fatalf("Apply debía ignorar hooks del repo: %v", err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("se ejecutó un hook del repositorio en el target: %v", err)
+		}
+	})
+
+	t.Run("A1: cambio a other antes de merge exitoso y vuelta a develop da publish_failed sin CAS", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "branch", "other", fx.baseOID)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "a1.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/other
+      %q "$@"
+      rc=$?
+      %q symbolic-ref HEAD refs/heads/develop
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, realGit, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (A1), obtuvo %v", err)
+		}
+		if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+			t.Errorf("develop no debía haberse avanzado por CAS tras merge exitoso en other: %q vs %q", curDev, fx.baseOID)
+		}
+	})
+
+	t.Run("A2: commit --amend intercalado tras el primer for-each-ref posterior da publish_failed y el receptor en memoria devuelve OID verificado", func(t *testing.T) {
+		fxOK := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		var recordedOID string
+		recCtx := WithLaneIntegrateCommitRecorder(ctx, func(_, oid string) {
+			recordedOID = oid
+		})
+		var pOK plan.Plan
+		pOK.Add(fxOK.step)
+		if err := NewExecutor().Apply(recCtx, pOK); err != nil {
+			t.Fatalf("éxito con receptor de OID falló: %v", err)
+		}
+		gotHead := gitRun(t, fxOK.repo, "rev-parse", "refs/heads/develop")
+		if recordedOID != gotHead {
+			t.Fatalf("recordedOID = %q, esperaba %q", recordedOID, gotHead)
+		}
+
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		var failedRecordedOID string
+		failRecCtx := WithLaneIntegrateCommitRecorder(ctx, func(_, oid string) {
+			failedRecordedOID = oid
+		})
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		amendedFlag := filepath.Join(shimBin, "amended")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" for-each-ref "*)
+      %q "$@"
+      rc=$?
+      if [ -f %q ] && [ ! -f %q ]; then
+        : > %q
+        GIT_AUTHOR_NAME=Other GIT_AUTHOR_EMAIL=other@example.test GIT_COMMITTER_NAME=Other GIT_COMMITTER_EMAIL=other@example.test %q commit --amend -m unrelated >/dev/null 2>&1
+      fi
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, amendedFlag, amendedFlag, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(failRecCtx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError tras commit --amend concurrente (A2), obtuvo %v", err)
+		}
+		if failedRecordedOID != "" {
+			t.Errorf("el receptor de OID no debía invocarse cuando falla la verificación posterior, obtuvo %q", failedRecordedOID)
+		}
+	})
+
+	t.Run("A3: reemplazo del checkout por un enlace simbólico a una copia rechaza antes de escribir", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		repoInfo, err := os.Lstat(fx.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitInfo, err := os.Lstat(filepath.Join(fx.repo, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoSt := repoInfo.Sys().(*syscall.Stat_t)
+		gitSt := gitInfo.Sys().(*syscall.Stat_t)
+		fx.step.ExpectedRepoIdentity = fmt.Sprintf("%d:%d", repoSt.Dev, repoSt.Ino)
+		fx.step.ExpectedGitDirIdentity = fmt.Sprintf("%d:%d", gitSt.Dev, gitSt.Ino)
+
+		outside := filepath.Join(t.TempDir(), "copied-repo")
+		if out, err := exec.Command("cp", "-a", fx.repo, outside).CombinedOutput(); err != nil {
+			t.Fatalf("cp -a: %v\n%s", err, out)
+		}
+		origMoved := filepath.Join(t.TempDir(), "orig-repo")
+		if err := os.Rename(fx.repo, origMoved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, fx.repo); err != nil {
+			t.Fatal(err)
+		}
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) || preErr.Code != "lane.repo_unavailable" {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError con lane.repo_unavailable (A3), obtuvo %v", err)
+		}
+		if gotCopy := gitRun(t, outside, "rev-parse", "refs/heads/develop"); gotCopy != fx.baseOID {
+			t.Errorf("la copia externa no debía haberse avanzado: %q vs %q", gotCopy, fx.baseOID)
+		}
+		if gotOrig := gitRun(t, origMoved, "rev-parse", "refs/heads/develop"); gotOrig != fx.baseOID {
+			t.Errorf("el repo original no debía haberse avanzado: %q vs %q", gotOrig, fx.baseOID)
+		}
+	})
+
+	t.Run("R2-A1: lock en rama con prefijo develop2 y vuelta a develop no dispara CAS", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "branch", "develop2", fx.baseOID)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "r2a1.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dev2Lock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop2.lock")
+		t.Cleanup(func() { _ = os.Remove(dev2Lock) })
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/develop2
+      : > %q
+      %q "$@"
+      rc=$?
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/develop
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, dev2Lock, realGit, dev2Lock, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (R2-A1), obtuvo %v", err)
+		}
+		if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+			t.Errorf("develop no debía haberse avanzado por prefijo de develop2.lock: %q vs %q", curDev, fx.baseOID)
+		}
+	})
+
+	t.Run("R2-A2: reemplazo del repo por symlink tras commit-tree rechaza antes de merge sin escribir en la copia", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		outside := filepath.Join(t.TempDir(), "copied-after-ct")
+		origMoved := filepath.Join(t.TempDir(), "orig-after-ct")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "r2a2.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" commit-tree "*)
+      rm -f %q
+      out=$(%q "$@")
+      rc=$?
+      cp -a %q %q
+      mv %q %q
+      ln -s %q %q
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, fx.repo, outside, fx.repo, origMoved, outside, fx.repo, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var preErr *LaneIntegratePrecheckError
+		if !errors.As(err, &preErr) || preErr.Code != "lane.repo_unavailable" {
+			t.Fatalf("esperaba *LaneIntegratePrecheckError lane.repo_unavailable (R2-A2), obtuvo %v", err)
+		}
+		if gotCopy := gitRun(t, outside, "rev-parse", "refs/heads/develop"); gotCopy != fx.baseOID {
+			t.Errorf("la copia externa no debía haberse avanzado tras commit-tree: %q vs %q", gotCopy, fx.baseOID)
+		}
+		if gotOrig := gitRun(t, origMoved, "rev-parse", "refs/heads/develop"); gotOrig != fx.baseOID {
+			t.Errorf("el repo original no debía haberse avanzado tras commit-tree: %q vs %q", gotOrig, fx.baseOID)
+		}
+	})
+
+	t.Run("R2-M1: git switch other tras status posterior informa instantánea coherente sin atribuir el avance a other", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "branch", "other", fx.baseOID)
+		baseTree := gitRun(t, fx.repo, "rev-parse", fx.baseOID+"^{tree}")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		switchedFlag := filepath.Join(shimBin, "switched")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" status "*)
+      %q "$@"
+      rc=$?
+      if [ -f %q ] && [ ! -f %q ]; then
+        : > %q
+        %q switch other >/dev/null 2>&1
+      fi
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, switchedFlag, switchedFlag, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (R2-M1), obtuvo %v", err)
+		}
+		if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != fx.baseOID {
+			t.Errorf("instantánea final de other incoherente: branch=%q oid=%q (esperaba other @ %q)", pubErr.ActualBranch, pubErr.ActualBranchOID, fx.baseOID)
+		}
+		if pubErr.ExpectedBranchOID != pubErr.CreatedCommit {
+			t.Errorf("develop debía reportarse en CreatedCommit (%q), obtuvo %q", pubErr.CreatedCommit, pubErr.ExpectedBranchOID)
+		}
+		if pubErr.IndexTree != baseTree {
+			t.Errorf("IndexTree final debía ser %q (el de other), obtuvo %q", baseTree, pubErr.IndexTree)
+		}
+		if strings.Contains(pubErr.Message, "avanzó la rama other") {
+			t.Errorf("el mensaje no debía afirmar falsamente que avanzó other: %s", pubErr.Message)
+		}
+	})
+
+	t.Run("R3-A1: lock en rama topic/refs/heads/develop y vuelta a develop no dispara CAS", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "branch", "topic/refs/heads/develop", fx.baseOID)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "r3a1.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		topicLock := filepath.Join(fx.repo, ".git", "refs", "heads", "topic", "refs", "heads", "develop.lock")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/topic/refs/heads/develop
+      mkdir -p %q
+      : > %q
+      %q "$@"
+      rc=$?
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/develop
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, filepath.Dir(topicLock), topicLock, realGit, topicLock, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (R3-A1), obtuvo %v", err)
+		}
+		if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+			t.Errorf("develop no debía haberse avanzado tras lock en topic/refs/heads/develop: %q vs %q", curDev, fx.baseOID)
+		}
+	})
+
+	t.Run("R3-A2: reemplazo de .git al salir de rev-parse post-commit-tree o al entrar a merge no escribe en la copia externa", func(t *testing.T) {
+		t.Run("reemplazo al salir de rev-parse rechaza antes de merge", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			outside := filepath.Join(t.TempDir(), "copied-r3a2-revparse")
+			origGit := filepath.Join(t.TempDir(), "orig-git-r3a2-revparse")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			ctDone := filepath.Join(shimBin, "ct.done")
+			swapped := filepath.Join(shimBin, "swapped")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" commit-tree "*)
+      out=$(%q "$@")
+      rc=$?
+      : > %q
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+    *" rev-parse "*"--show-toplevel"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ] && [ ! -f %q ]; then
+        : > %q
+        cp -a %q %q
+        mv %q %q
+        ln -s %q %q
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, ctDone, realGit, ctDone, swapped, swapped,
+				fx.repo, outside, filepath.Join(fx.repo, ".git"), origGit,
+				filepath.Join(outside, ".git"), filepath.Join(fx.repo, ".git"), realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var preErr *LaneIntegratePrecheckError
+			if !errors.As(err, &preErr) || preErr.Code != "lane.repo_unavailable" {
+				t.Fatalf("esperaba *LaneIntegratePrecheckError lane.repo_unavailable (R3-A2), obtuvo %v", err)
+			}
+			if gotCopy := gitRun(t, outside, "rev-parse", "refs/heads/develop"); gotCopy != fx.baseOID {
+				t.Errorf("la copia externa no debía haberse avanzado: %q vs %q", gotCopy, fx.baseOID)
+			}
+			if gotOrig := gitRun(t, fx.repo, "--git-dir="+origGit, "rev-parse", "refs/heads/develop"); gotOrig != fx.baseOID {
+				t.Errorf("el .git original no debía haberse avanzado antes de merge: %q vs %q", gotOrig, fx.baseOID)
+			}
+		})
+
+		t.Run("reemplazo de .git justo al entrar en merge --ff-only no escribe en la copia externa gracias al gitdir anclado", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			outside := filepath.Join(t.TempDir(), "copied-r3a2-merge")
+			origGit := filepath.Join(t.TempDir(), "orig-git-r3a2-merge")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			swapped := filepath.Join(shimBin, "swapped")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      if [ ! -f %q ]; then
+        : > %q
+        cp -a %q %q
+        mv %q %q
+        ln -s %q %q
+      fi
+      exec %q "$@"
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), swapped, swapped,
+				fx.repo, outside, filepath.Join(fx.repo, ".git"), origGit,
+				filepath.Join(outside, ".git"), filepath.Join(fx.repo, ".git"), realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError al perder identidad de .git durante merge, obtuvo %v", err)
+			}
+			if gotCopy := gitRun(t, outside, "rev-parse", "refs/heads/develop"); gotCopy != fx.baseOID {
+				t.Errorf("la copia externa NO debía haberse escrito por merge anclado: %q vs %q", gotCopy, fx.baseOID)
+			}
+		})
+	})
+
+	t.Run("R3-A3: git switch other tras el segundo symbolic-ref o antes del CAS no da éxito ni avanza develop", func(t *testing.T) {
+		t.Run("switch a other (mismo árbol, distinto OID) tras segundo symbolic-ref posterior", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			// Crear `other` en el commit de la lane (mismo árbol que TreeOID, distinto OID).
+			gitRun(t, fx.repo, "branch", "other", fx.laneOID)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			symCountFile := filepath.Join(shimBin, "symcount")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          %q switch other >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError (R3-A3 sin lock), obtuvo %v", err)
+			}
+			if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != fx.laneOID {
+				t.Errorf("esperaba ActualBranch=other @ %q, obtuvo %q @ %q", fx.laneOID, pubErr.ActualBranch, pubErr.ActualBranchOID)
+			}
+			if pubErr.IndexTree != "" {
+				t.Errorf("IndexTree debía quedar vacío tras el cambio de rama al cerrar la instantánea, obtuvo %q", pubErr.IndexTree)
+			}
+		})
+
+		t.Run("lock recuperable de develop con switch a other antes de update-ref aborta bajo prepare sin avanzar develop", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			gitRun(t, fx.repo, "branch", "other", fx.laneOID)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			lockOnce := filepath.Join(shimBin, "lock.once")
+			switchOnce := filepath.Join(shimBin, "switch.once")
+			if err := os.WriteFile(lockOnce, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(switchOnce, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			devLock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop.lock")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      if [ -f %q ]; then
+        rm -f %q
+        : > %q
+        %q "$@"
+        rc=$?
+        rm -f %q
+        exit $rc
+      fi
+      ;;
+    *" update-ref --no-deref --stdin"*)
+      if [ -f %q ]; then
+        rm -f %q
+        %q switch other >/dev/null 2>&1
+      fi
+      exec %q "$@"
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), lockOnce, lockOnce, devLock, realGit, devLock, switchOnce, switchOnce, realGit, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError (R3-A3 CAS abortado), obtuvo %v", err)
+			}
+			if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+				t.Errorf("R3-A3: develop NO debía avanzar cuando HEAD ya estaba en other al ejecutar CAS: %q vs %q", curDev, fx.baseOID)
+			}
+			if curHead := gitRun(t, fx.repo, "symbolic-ref", "-q", "HEAD"); curHead != "refs/heads/other" {
+				t.Errorf("HEAD debía seguir en other, obtuvo %q", curHead)
+			}
+		})
+	})
+
+	t.Run("R3-M1: write-tree final fallido por conflicto UU concurrente informa índice desconocido sin mezclar instantáneas", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		// Crear `other` modificando a.txt de forma incompatible con v2 para provocar `UU a.txt` al hacer `git merge develop`.
+		gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+		if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-conflict\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, fx.repo, "add", "a.txt")
+		gitRun(t, fx.repo, "commit", "-m", "other modifica a.txt")
+		otherOID := gitRun(t, fx.repo, "rev-parse", "HEAD")
+		gitRun(t, fx.repo, "checkout", "develop")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		conflictFlag := filepath.Join(shimBin, "conflicted")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" status "*)
+      %q "$@"
+      rc=$?
+      if [ -f %q ] && [ ! -f %q ]; then
+        : > %q
+        %q switch other >/dev/null 2>&1
+        %q merge --no-edit develop >/dev/null 2>&1 || true
+      fi
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, conflictFlag, conflictFlag, realGit, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (R3-M1), obtuvo %v", err)
+		}
+		if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != otherOID {
+			t.Errorf("esperaba ActualBranch=other @ %q, obtuvo %q @ %q", otherOID, pubErr.ActualBranch, pubErr.ActualBranchOID)
+		}
+		if pubErr.IndexTree != "" {
+			t.Errorf("R3-M1: IndexTree debía quedar vacío (<desconocido>) al fallar write-tree final por UU, obtuvo %q", pubErr.IndexTree)
+		}
+		if !strings.Contains(pubErr.Message, "índice=<desconocido>") {
+			t.Errorf("R3-M1: el mensaje debía indicar índice=<desconocido>: %s", pubErr.Message)
+		}
+	})
+
+	t.Run("R4-A1: rama con apóstrofo develop.lock'foo o diagnóstico directo con ruta ajena no dispara CAS", func(t *testing.T) {
+		t.Run("rama real develop.lock'foo bloqueada sin alterar stderr", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			trickyBranch := "develop.lock'foo"
+			gitRun(t, fx.repo, "branch", trickyBranch, fx.baseOID)
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			trigger := filepath.Join(shimBin, "r4a1.once")
+			if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			trickyLock := filepath.Join(fx.repo, ".git", "refs", "heads", trickyBranch+".lock")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      %q symbolic-ref HEAD %q
+      : > %q
+      %q "$@"
+      rc=$?
+      rm -f %q
+      %q symbolic-ref HEAD refs/heads/develop
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, realGit, "refs/heads/"+trickyBranch, trickyLock, realGit, trickyLock, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError (R4-A1 rama con apóstrofo), obtuvo %v", err)
+			}
+			if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+				t.Errorf("develop no debía avanzar tras bloqueo de %s: %q vs %q", trickyBranch, curDev, fx.baseOID)
+			}
+		})
+
+		t.Run("diagnóstico directo con ruta ajena no dispara CAS", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			trigger := filepath.Join(shimBin, "r4a1-direct.once")
+			if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			devLock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop.lock")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      : > %q
+      %q "$@" >/dev/null 2>&1
+      rm -f %q
+      printf "fatal: cannot lock ref 'refs/heads/develop': Unable to create '/otro/repo/.git/refs/heads/develop.lock': File exists.\n" >&2
+      exit 128
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, devLock, realGit, devLock, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError (R4-A1 directo ajeno), obtuvo %v", err)
+			}
+			if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+				t.Errorf("develop no debía avanzar ante diagnóstico directo con ruta ajena: %q vs %q", curDev, fx.baseOID)
+			}
+		})
+	})
+
+	t.Run("R4-A2: cierre atómico con VerifyHeadLocked impide switch a other en el mismo OID y evita atribuir OID ajeno a develop", func(t *testing.T) {
+		t.Run("git branch -f other HEAD y switch other antes del cierre detecta other y falla", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			symCountFile := filepath.Join(shimBin, "symcount")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          %q branch -f other HEAD >/dev/null 2>&1
+          %q switch other >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("esperaba *LaneIntegratePublishError (R4-A2 switch a other con mismo OID), obtuvo %v", err)
+			}
+			if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != pubErr.CreatedCommit {
+				t.Errorf("esperaba ActualBranch=other @ %q, obtuvo %q @ %q", pubErr.CreatedCommit, pubErr.ActualBranch, pubErr.ActualBranchOID)
+			}
+			// En el cierre atómico se verifica también el árbol de índice actual bajo prepare.
+			if pubErr.IndexTree != fx.newTree {
+				t.Errorf("IndexTree del cierre atómico debía reflejar el índice real de other (%q), obtuvo %q", fx.newTree, pubErr.IndexTree)
+			}
+		})
+
+		t.Run("intento de git switch other durante el tercer symbolic-ref (bajo VerifyHeadLocked) queda bloqueado por HEAD.lock", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			symCountFile := filepath.Join(shimBin, "symcount")
+			switchRCFile := filepath.Join(shimBin, "switch.rc")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ]; then
+          %q branch -f other HEAD >/dev/null 2>&1
+          %q switch other >/dev/null 2>&1
+          printf '%%s' "$?" > %q
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit, switchRCFile, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			if err := NewExecutor().Apply(ctx, p); err != nil {
+				t.Fatalf("con switch bloqueado por HEAD.lock bajo prepare, Apply debía terminar con HEAD en develop: %v", err)
+			}
+			rcBytes, rErr := os.ReadFile(switchRCFile)
+			if rErr != nil || strings.TrimSpace(string(rcBytes)) == "0" {
+				t.Fatalf("R4-A2: git switch other debía fallar bajo HEAD.lock, rc=%q err=%v", string(rcBytes), rErr)
+			}
+			if curHead := gitRun(t, fx.repo, "symbolic-ref", "-q", "HEAD"); curHead != "refs/heads/develop" {
+				t.Errorf("HEAD debía permanecer en develop, obtuvo %q", curHead)
+			}
+		})
+	})
+
+	t.Run("R4-M1: switch other + conflicto UU + fallo del segundo symbolic-ref informa cierre verificable sin índice previo", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+		if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-conflict-r4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, fx.repo, "add", "a.txt")
+		gitRun(t, fx.repo, "commit", "-m", "other modifica a.txt r4")
+		otherOID := gitRun(t, fx.repo, "rev-parse", "HEAD")
+		gitRun(t, fx.repo, "checkout", "develop")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		conflictFlag := filepath.Join(shimBin, "conflicted")
+		symCountFile := filepath.Join(shimBin, "symcount")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" status "*)
+      %q "$@"
+      rc=$?
+      if [ -f %q ] && [ ! -f %q ]; then
+        : > %q
+        %q switch other >/dev/null 2>&1
+        %q merge --no-edit develop >/dev/null 2>&1 || true
+      fi
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          echo "simulated symbolic-ref failure" >&2
+          exit 128
+        fi
+      fi
+      exec %q "$@"
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, conflictFlag, conflictFlag, realGit, realGit,
+			mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("esperaba *LaneIntegratePublishError (R4-M1), obtuvo %v", err)
+		}
+		if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != otherOID {
+			t.Errorf("R4-M1: debía informar cierre verificable other @ %q (no retroceder a develop), obtuvo %q @ %q", otherOID, pubErr.ActualBranch, pubErr.ActualBranchOID)
+		}
+		if pubErr.ExpectedBranchOID != pubErr.CreatedCommit {
+			t.Errorf("R4-M1: ExpectedBranchOID debía ser CreatedCommit (%q), obtuvo %q", pubErr.CreatedCommit, pubErr.ExpectedBranchOID)
+		}
+		if pubErr.IndexTree != "" {
+			t.Errorf("R4-M1: IndexTree no debía reutilizar el árbol previo cuando falló el final, obtuvo %q", pubErr.IndexTree)
+		}
+		if !strings.Contains(pubErr.Message, "índice=<desconocido>") {
+			t.Errorf("R4-M1: el mensaje debía indicar índice=<desconocido>: %s", pubErr.Message)
+		}
+	})
+
+	t.Run("R5-A1: git switch other con distinto contenido bajo prepare falla sin restaurar ni continuar al siguiente repo", func(t *testing.T) {
+		t.Run("al salir del tercer symbolic-ref bajo prepare", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+			gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+			if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-r5a1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, fx.repo, "add", "a.txt")
+			gitRun(t, fx.repo, "commit", "-m", "other distinto contenido")
+			otherTree := gitRun(t, fx.repo, "rev-parse", "HEAD^{tree}")
+			gitRun(t, fx.repo, "checkout", "develop")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			symCountFile := filepath.Join(shimBin, "symcount")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ]; then
+          %q switch other >/dev/null 2>&1 || true
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step, fx2.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("R5-A1: esperaba *LaneIntegratePublishError, obtuvo %v", err)
+			}
+			if pubErr.IndexTree != otherTree {
+				t.Errorf("R5-A1: IndexTree debía reflejar el índice real de other (%q), obtuvo %q", otherTree, pubErr.IndexTree)
+			}
+			// No se restauró el archivo ni se avanzó el segundo repo.
+			gotFile, rErr := os.ReadFile(filepath.Join(fx.repo, "a.txt"))
+			if rErr != nil || string(gotFile) != "other-r5a1\n" {
+				t.Errorf("R5-A1: no debía restaurar a.txt, obtuvo %q (err=%v)", string(gotFile), rErr)
+			}
+			if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+				t.Errorf("R5-A1: el segundo repo no debía haberse integrado tras fallar el primero: %q vs %q", cur2, fx2.baseOID)
+			}
+		})
+
+		t.Run("al salir del último write-tree bajo prepare detectado por cambio de bytes en .git/index", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+			if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-r5a1-wt\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, fx.repo, "add", "a.txt")
+			gitRun(t, fx.repo, "commit", "-m", "other distinto contenido wt")
+			gitRun(t, fx.repo, "checkout", "develop")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			wtCountFile := filepath.Join(shimBin, "wtcount")
+			switchedFlag := filepath.Join(shimBin, "switched")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" write-tree"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ]; then
+          : > %q
+          env -u GIT_INDEX_FILE %q switch other >/dev/null 2>&1 || true
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, wtCountFile, wtCountFile, wtCountFile, switchedFlag, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("R5-A1 (write-tree): esperaba *LaneIntegratePublishError, obtuvo %v", err)
+			}
+			if _, statErr := os.Stat(switchedFlag); statErr != nil {
+				t.Fatalf("R5-A1 (write-tree): el shim no disparó switch other en el 3.er write-tree")
+			}
+			if pubErr.IndexTree != "" {
+				t.Errorf("R5-A1 (write-tree): IndexTree debía quedar vacío al cambiar .git/index al salir de write-tree, obtuvo %q", pubErr.IndexTree)
+			}
+		})
+	})
+
+	t.Run("R5-A2: SIGTERM a git update-ref tras prepare: ok + switch other falla sin continuar al segundo repo", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		pidFile := filepath.Join(shimBin, "updateref.pid")
+		symCountFile := filepath.Join(shimBin, "symcount")
+		killedFlag := filepath.Join(shimBin, "killed")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" update-ref --stdin"*)
+      exec 9<&0
+      %q "$@" <&9 &
+      pid=$!
+      printf '%%s' "$pid" > %q
+      wait "$pid"
+      exit $?
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ] && [ ! -f %q ] && [ -f %q ]; then
+          : > %q
+          pid=$(cat %q)
+          kill -TERM "$pid" 2>/dev/null || true
+          i=0
+          while [ "$i" -lt 100 ] && [ -e %q ]; do
+            sleep 0.01
+            i=$((i + 1))
+          done
+          %q branch -f other HEAD >/dev/null 2>&1
+          %q switch other >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, pidFile, realGit, mergedFlag,
+			symCountFile, symCountFile, symCountFile, killedFlag, pidFile, killedFlag, pidFile,
+			filepath.Join(fx.repo, ".git", "HEAD.lock"), realGit, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step, fx2.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("R5-A2: esperaba *LaneIntegratePublishError tras SIGTERM a update-ref, obtuvo %v", err)
+		}
+		if _, statErr := os.Stat(killedFlag); statErr != nil {
+			t.Fatalf("R5-A2: el shim no mató a git update-ref tras prepare: ok")
+		}
+		if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != pubErr.CreatedCommit {
+			t.Errorf("R5-A2: esperaba ActualBranch=other @ %q, obtuvo %q @ %q", pubErr.CreatedCommit, pubErr.ActualBranch, pubErr.ActualBranchOID)
+		}
+		if pubErr.IndexTree != "" {
+			t.Errorf("R5-A2: IndexTree debía quedar vacío tras perder el bloqueo, obtuvo %q", pubErr.IndexTree)
+		}
+		if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+			t.Errorf("R5-A2: el segundo repo no debía haberse integrado tras fallar el primero: %q vs %q", cur2, fx2.baseOID)
+		}
+	})
+
+	t.Run("R5-M1: switch other y branch -D develop tras el segundo symbolic-ref omite expected_branch_oid e indica ausencia", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		gitRun(t, fx.repo, "branch", "other", fx.baseOID)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		symCountFile := filepath.Join(shimBin, "symcount")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          %q switch other >/dev/null 2>&1
+          %q branch -D develop >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, symCountFile, symCountFile, symCountFile, realGit, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("R5-M1: esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if pubErr.ActualBranch != "other" || pubErr.ActualBranchOID != fx.baseOID {
+			t.Errorf("R5-M1: esperaba ActualBranch=other @ %q, obtuvo %q @ %q", fx.baseOID, pubErr.ActualBranch, pubErr.ActualBranchOID)
+		}
+		if pubErr.ExpectedBranchOID != "" {
+			t.Errorf("R5-M1: ExpectedBranchOID debía omitirse (vacío) al borrarse develop, obtuvo %q", pubErr.ExpectedBranchOID)
+		}
+		if pubErr.CreatedCommit == "" {
+			t.Errorf("R5-M1: CreatedCommit debía conservarse")
+		}
+		if !strings.Contains(pubErr.Message, "develop=<ausente>") {
+			t.Errorf("R5-M1: el mensaje debía indicar develop=<ausente>: %s", pubErr.Message)
+		}
+	})
+
+	t.Run("R5-B1: línea directa duplicada con Unable to create no dispara CAS", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		trigger := filepath.Join(shimBin, "r5b1.once")
+		if err := os.WriteFile(trigger, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		devLock := filepath.Join(fx.repo, ".git", "refs", "heads", "develop.lock")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ] && [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      rm -f %q
+      : > %q
+      %q "$@" >/dev/null 2>&1
+      rm -f %q
+      printf "fatal: cannot lock ref 'refs/heads/develop': Unable to create '/proc/self/fd/3/refs/heads/develop.lock': File exists.\nfatal: cannot lock ref 'refs/heads/develop': Unable to create '/proc/self/fd/3/refs/heads/develop.lock': File exists.\n" >&2
+      exit 128
+      ;;
+  esac
+fi
+exec %q "$@"
+`, trigger, canonicalPath(fx.repo), trigger, devLock, realGit, devLock, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("R5-B1: esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if curDev := gitRun(t, fx.repo, "rev-parse", "refs/heads/develop"); curDev != fx.baseOID {
+			t.Errorf("R5-B1: develop no debía avanzar ante doble Unable to create idéntico: %q vs %q", curDev, fx.baseOID)
+		}
+	})
+
+	t.Run("R6-A1: git restore --worktree al salir del tercer write-tree o de ls-files bajo prepare falla sin restaurar ni continuar", func(t *testing.T) {
+		t.Run("al salir del tercer write-tree bajo prepare", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+			gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+			if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-r6a1-wt\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, fx.repo, "add", "a.txt")
+			gitRun(t, fx.repo, "commit", "-m", "other r6a1 wt")
+			gitRun(t, fx.repo, "checkout", "develop")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			wtCountFile := filepath.Join(shimBin, "wtcount")
+			restoredFlag := filepath.Join(shimBin, "restored")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" write-tree"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ]; then
+          : > %q
+          env -u GIT_INDEX_FILE %q restore --source=other --worktree a.txt >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, wtCountFile, wtCountFile, wtCountFile, restoredFlag, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step, fx2.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("R6-A1 (write-tree): esperaba *LaneIntegratePublishError, obtuvo %v", err)
+			}
+			if _, statErr := os.Stat(restoredFlag); statErr != nil {
+				t.Fatalf("R6-A1 (write-tree): el shim no ejecutó restore --worktree")
+			}
+			gotFile, rErr := os.ReadFile(filepath.Join(fx.repo, "a.txt"))
+			if rErr != nil || string(gotFile) != "other-r6a1-wt\n" {
+				t.Errorf("R6-A1 (write-tree): no debía restaurar a.txt, obtuvo %q (err=%v)", string(gotFile), rErr)
+			}
+			if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+				t.Errorf("R6-A1 (write-tree): el segundo repo no debía avanzar: %q vs %q", cur2, fx2.baseOID)
+			}
+		})
+
+		t.Run("al salir de ls-files -v bajo prepare (antes del status final)", func(t *testing.T) {
+			fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+			fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+			gitRun(t, fx.repo, "checkout", "-b", "other", fx.baseOID)
+			if err := os.WriteFile(filepath.Join(fx.repo, "a.txt"), []byte("other-r6a1-ls\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, fx.repo, "add", "a.txt")
+			gitRun(t, fx.repo, "commit", "-m", "other r6a1 ls")
+			gitRun(t, fx.repo, "checkout", "develop")
+
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shimBin := t.TempDir()
+			mergedFlag := filepath.Join(shimBin, "merged")
+			lsCountFile := filepath.Join(shimBin, "lscount")
+			restoredFlag := filepath.Join(shimBin, "restored")
+			shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" ls-files -v "*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          : > %q
+          %q restore --source=other --worktree a.txt >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, lsCountFile, lsCountFile, lsCountFile, restoredFlag, realGit, realGit)
+			if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var p plan.Plan
+			p.Add(fx.step, fx2.step)
+			err = NewExecutor().Apply(ctx, p)
+			var pubErr *LaneIntegratePublishError
+			if !errors.As(err, &pubErr) {
+				t.Fatalf("R6-A1 (ls-files): esperaba *LaneIntegratePublishError, obtuvo %v", err)
+			}
+			if _, statErr := os.Stat(restoredFlag); statErr != nil {
+				t.Fatalf("R6-A1 (ls-files): el shim no ejecutó restore --worktree tras ls-files")
+			}
+			gotFile, rErr := os.ReadFile(filepath.Join(fx.repo, "a.txt"))
+			if rErr != nil || string(gotFile) != "other-r6a1-ls\n" {
+				t.Errorf("R6-A1 (ls-files): no debía restaurar a.txt, obtuvo %q (err=%v)", string(gotFile), rErr)
+			}
+			if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+				t.Errorf("R6-A1 (ls-files): el segundo repo no debía avanzar: %q vs %q", cur2, fx2.baseOID)
+			}
+		})
+	})
+
+	t.Run("R6-M1: SIGTERM a git update-ref + git add sin cambiar de rama omite índice previo y no atribuye cambio a HEAD", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		pidFile := filepath.Join(shimBin, "updateref.pid")
+		symCountFile := filepath.Join(shimBin, "symcount")
+		killedFlag := filepath.Join(shimBin, "killed")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" update-ref --stdin"*)
+      exec 9<&0
+      %q "$@" <&9 &
+      pid=$!
+      printf '%%s' "$pid" > %q
+      wait "$pid"
+      exit $?
+      ;;
+    *" symbolic-ref -q HEAD"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "3" ] && [ ! -f %q ] && [ -f %q ]; then
+          : > %q
+          pid=$(cat %q)
+          kill -TERM "$pid" 2>/dev/null || true
+          i=0
+          while [ "$i" -lt 100 ] && [ -e %q ]; do
+            sleep 0.01
+            i=$((i + 1))
+          done
+          printf 'editado-r6m1\n' > %q
+          %q add a.txt >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, pidFile, realGit, mergedFlag,
+			symCountFile, symCountFile, symCountFile, killedFlag, pidFile, killedFlag, pidFile,
+			filepath.Join(fx.repo, ".git", "HEAD.lock"), filepath.Join(fx.repo, "a.txt"), realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step, fx2.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("R6-M1: esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if _, statErr := os.Stat(killedFlag); statErr != nil {
+			t.Fatalf("R6-M1: el shim no disparó SIGTERM + git add")
+		}
+		if pubErr.ActualBranch != "develop" || pubErr.ActualBranchOID != pubErr.CreatedCommit {
+			t.Errorf("R6-M1: esperaba HEAD en develop @ %q, obtuvo %q @ %q", pubErr.CreatedCommit, pubErr.ActualBranch, pubErr.ActualBranchOID)
+		}
+		if pubErr.IndexTree != "" {
+			t.Errorf("R6-M1: tras perder la confirmación del cierre, IndexTree no debía reutilizar el árbol previo (%q), obtuvo %q", fx.newTree, pubErr.IndexTree)
+		}
+		if strings.Contains(pubErr.Message, "HEAD cambió") {
+			t.Errorf("R6-M1: no debía atribuir un cambio a HEAD cuando HEAD siguió en develop: %s", pubErr.Message)
+		}
+		if !strings.Contains(pubErr.Message, "no se pudo confirmar el bloqueo de verificación final") {
+			t.Errorf("R6-M1: debía informar el fallo de confirmación del bloqueo de cierre: %s", pubErr.Message)
+		}
+		if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+			t.Errorf("R6-M1: el segundo repo no debía avanzar: %q vs %q", cur2, fx2.baseOID)
+		}
+	})
+
+	t.Run("R6-M2: update-ref -d refs/heads/develop sin cambiar HEAD omite actual_branch_oid y expected_branch_oid", func(t *testing.T) {
+		fx := setupFixture(t, map[string]string{"a.txt": "v2\n"})
+		fx2 := setupFixture(t, map[string]string{"a.txt": "v2-shared\n"})
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimBin := t.TempDir()
+		mergedFlag := filepath.Join(shimBin, "merged")
+		wtCountFile := filepath.Join(shimBin, "wtcount")
+		deletedFlag := filepath.Join(shimBin, "deleted")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$(pwd -P)" = %q ]; then
+  case " $* " in
+    *" merge --ff-only "*)
+      %q "$@"
+      rc=$?
+      : > %q
+      exit $rc
+      ;;
+    *" write-tree"*)
+      out=$(%q "$@")
+      rc=$?
+      if [ -f %q ]; then
+        n=0
+        if [ -f %q ]; then n=$(cat %q); fi
+        n=$((n + 1))
+        printf '%%s' "$n" > %q
+        if [ "$n" = "2" ]; then
+          : > %q
+          env -u GIT_INDEX_FILE %q update-ref -d refs/heads/develop >/dev/null 2>&1
+        fi
+      fi
+      printf '%%s\n' "$out"
+      exit $rc
+      ;;
+  esac
+fi
+exec %q "$@"
+`, canonicalPath(fx.repo), realGit, mergedFlag, realGit, mergedFlag, wtCountFile, wtCountFile, wtCountFile, deletedFlag, realGit, realGit)
+		if err := os.WriteFile(filepath.Join(shimBin, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var p plan.Plan
+		p.Add(fx.step, fx2.step)
+		err = NewExecutor().Apply(ctx, p)
+		var pubErr *LaneIntegratePublishError
+		if !errors.As(err, &pubErr) {
+			t.Fatalf("R6-M2: esperaba *LaneIntegratePublishError, obtuvo %v", err)
+		}
+		if _, statErr := os.Stat(deletedFlag); statErr != nil {
+			t.Fatalf("R6-M2: el shim no borró refs/heads/develop")
+		}
+		if pubErr.ActualBranch != "develop" {
+			t.Errorf("R6-M2: debía conservar ActualBranch=develop leyendo symbolic-ref, obtuvo %q", pubErr.ActualBranch)
+		}
+		if pubErr.ActualBranchOID != "" {
+			t.Errorf("R6-M2: ActualBranchOID debía omitirse cuando HEAD ya no resuelve, obtuvo %q", pubErr.ActualBranchOID)
+		}
+		if pubErr.ExpectedBranchOID != "" {
+			t.Errorf("R6-M2: ExpectedBranchOID debía omitirse al estar ausente develop, obtuvo %q", pubErr.ExpectedBranchOID)
+		}
+		if pubErr.IndexTree != "" {
+			t.Errorf("R6-M2: IndexTree debía quedar vacío tras borrarse develop, obtuvo %q", pubErr.IndexTree)
+		}
+		if pubErr.CreatedCommit == "" {
+			t.Errorf("R6-M2: CreatedCommit debía conservarse")
+		}
+		if !strings.Contains(pubErr.Message, "develop=<ausente>") || !strings.Contains(pubErr.Message, "HEAD=develop=<desconocido>") {
+			t.Errorf("R6-M2: mensaje inesperado (debía mostrar develop=<ausente> y HEAD=develop=<desconocido>): %s", pubErr.Message)
+		}
+		if cur2 := gitRun(t, fx2.repo, "rev-parse", "refs/heads/develop"); cur2 != fx2.baseOID {
+			t.Errorf("R6-M2: el segundo repo no debía avanzar: %q vs %q", cur2, fx2.baseOID)
+		}
+	})
+}

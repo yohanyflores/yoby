@@ -17,6 +17,11 @@ type GitVersion = git.GitVersion
 type WorktreeEntry = git.WorktreeEntry
 type WorktreeStatus = git.WorktreeStatus
 type WorktreeGitPaths = git.WorktreeGitPaths
+type CommitSummary = git.CommitSummary
+type LaneMark = git.LaneMark
+type MergeConflict = git.MergeConflict
+type MergeTreeResult = git.MergeTreeResult
+type FileChange = git.FileChange
 
 func GitVersionInfo(ctx context.Context) (GitVersion, error) {
 	return git.Version(ctx)
@@ -44,4 +49,76 @@ func GitInspectWorktreeStatus(ctx context.Context, worktreeDir string) (Worktree
 
 func GitInspectWorktreeGitPaths(ctx context.Context, worktreeDir string) (WorktreeGitPaths, error) {
 	return git.InspectWorktreeGitPaths(ctx, worktreeDir)
+}
+
+func GitReadLaneBase(ctx context.Context, repoDir, branch string) (string, bool, error) {
+	return git.ReadLaneBase(ctx, repoDir, branch)
+}
+
+func GitReadBranchCreationBase(ctx context.Context, repoDir, fullRef string) (string, bool, error) {
+	return git.ReadBranchCreationBase(ctx, repoDir, fullRef)
+}
+
+func GitReadHeadSymbolicRef(ctx context.Context, repoDir string) (string, bool, error) {
+	return git.ReadHeadSymbolicRef(ctx, repoDir)
+}
+
+func GitReadOriginDefaultBranch(ctx context.Context, repoDir string) (string, bool, error) {
+	return git.ReadOriginDefaultBranch(ctx, repoDir)
+}
+
+func GitResolveTree(ctx context.Context, repoDir, rev string) (string, error) {
+	return git.ResolveTree(ctx, repoDir, rev)
+}
+
+func GitWriteIndexTree(ctx context.Context, repoDir string) (string, error) {
+	return git.WriteIndexTree(ctx, repoDir)
+}
+
+func GitIsAncestor(ctx context.Context, repoDir, ancestorOID, descendantOID string) (bool, error) {
+	return git.IsAncestor(ctx, repoDir, ancestorOID, descendantOID)
+}
+
+func GitIsCommitAncestor(ctx context.Context, repoDir, ancestorOID, descendantOID string) (bool, error) {
+	return git.IsCommitAncestor(ctx, repoDir, ancestorOID, descendantOID)
+}
+
+func GitMergeBases(ctx context.Context, repoDir, aOID, bOID string) ([]string, error) {
+	return git.MergeBases(ctx, repoDir, aOID, bOID)
+}
+
+func GitListMergeCommits(ctx context.Context, repoDir, includeOID string, excludeOIDs []string) ([]string, error) {
+	return git.ListMergeCommits(ctx, repoDir, includeOID, excludeOIDs)
+}
+
+func GitListCommits(ctx context.Context, repoDir, includeOID string, excludeOIDs []string) ([]CommitSummary, error) {
+	return git.ListCommits(ctx, repoDir, includeOID, excludeOIDs)
+}
+
+func GitListLaneMarks(ctx context.Context, repoDir, targetOID, baseOID, laneName string) ([]LaneMark, error) {
+	return git.ListLaneMarks(ctx, repoDir, targetOID, baseOID, laneName)
+}
+
+func GitCheckCommitIdentity(ctx context.Context, repoDir string) error {
+	return git.CheckCommitIdentity(ctx, repoDir)
+}
+
+func GitCreateVirtualTarget(ctx context.Context, repoDir, targetOID string, extraParents []string) (string, error) {
+	return git.CreateVirtualTarget(ctx, repoDir, targetOID, extraParents)
+}
+
+func GitMergeTree(ctx context.Context, repoDir, targetOID, laneOID string) (MergeTreeResult, error) {
+	return git.MergeTree(ctx, repoDir, targetOID, laneOID)
+}
+
+func GitDiffTreeNameStatus(ctx context.Context, repoDir, targetOID, treeOID string) ([]FileChange, error) {
+	return git.DiffTreeNameStatus(ctx, repoDir, targetOID, treeOID)
+}
+
+func GitFindGitlinks(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
+	return git.FindGitlinks(ctx, repoDir, targetOID, treeOID)
+}
+
+func GitCheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
+	return git.CheckTargetCollisions(ctx, repoDir, targetOID, treeOID)
 }

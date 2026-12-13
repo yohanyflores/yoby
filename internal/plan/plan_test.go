@@ -121,6 +121,22 @@ func TestStepRoundTripJSON(t *testing.T) {
 			Args:    []string{"/home/yoby/.local/share/yoby/agents/pi/releases/2/bin/pi", "--version"},
 			Output:  "/r/user/agents/pi/releases/2/.yoby-version-output",
 		},
+		GitWorktreeAddStep{
+			RepoDir:      "/r/ws/repositories/api",
+			WorktreeDir:  "/r/ws/lanes/fix/api",
+			Branch:       "lane/fix",
+			CreateBranch: true,
+			StartCommit:  "abcdef123456",
+			RecordBase:   true,
+		},
+		GitLaneIntegrateStep{
+			RepoDir:           "/r/ws/repositories/api",
+			TargetBranch:      "develop",
+			ExpectedCommit:    "1111111111111111111111111111111111111111",
+			ExpectedIndexTree: "2222222222222222222222222222222222222222",
+			TreeOID:           "3333333333333333333333333333333333333333",
+			Message:           "Integra la lane fix\n\nYoby-Lane: fix aaaa bbbb\n",
+		},
 	}
 
 	for _, want := range steps {
@@ -252,5 +268,112 @@ func TestMiseStepsJSONLiterals(t *testing.T) {
 func TestMiseLockStepRequiresUIDAndGID(t *testing.T) {
 	if _, err := UnmarshalStep([]byte(`{"kind":"mise_lock","dir":"/tmp/l","image":"img"}`)); err == nil {
 		t.Fatal("se esperaba error sin uid ni gid")
+	}
+}
+
+func TestLaneIntegrationStepsJSONAndDescribe(t *testing.T) {
+	integrateMsg := "Integra la lane fix-login\n\n- corrige token\n\nYoby-Lane: fix-login 4444444444444444444444444444444444444444 0000000000000000000000000000000000000000\n"
+	cases := []struct {
+		name     string
+		step     Step
+		kind     StepKind
+		describe string
+		literal  string
+	}{
+		{
+			name: "git_worktree_add con registro de base",
+			step: GitWorktreeAddStep{
+				RepoDir:      "/r/ws/repositories/api",
+				WorktreeDir:  "/r/ws/lanes/fix/api",
+				Branch:       "lane/fix",
+				CreateBranch: true,
+				StartCommit:  "abcdef123456",
+				RecordBase:   true,
+			},
+			kind:     KindGitWorktreeAdd,
+			describe: "git_worktree_add /r/ws/lanes/fix/api (lane/fix)",
+			literal:  `{"kind":"git_worktree_add","branch":"lane/fix","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api","create_branch":true,"start_commit":"abcdef123456","record_base":true}`,
+		},
+		{
+			name: "git_worktree_add sin registro de base en resume",
+			step: GitWorktreeAddStep{
+				RepoDir:      "/r/ws/repositories/api",
+				WorktreeDir:  "/r/ws/lanes/fix/api",
+				Branch:       "lane/fix",
+				CreateBranch: false,
+			},
+			kind:     KindGitWorktreeAdd,
+			describe: "git_worktree_add /r/ws/lanes/fix/api (lane/fix)",
+			literal:  `{"kind":"git_worktree_add","branch":"lane/fix","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api"}`,
+		},
+		{
+			name: "git_lane_integrate completo",
+			step: GitLaneIntegrateStep{
+				RepoDir:           "/r/ws/repositories/api",
+				TargetBranch:      "develop",
+				ExpectedCommit:    "1111111111111111111111111111111111111111",
+				ExpectedIndexTree: "2222222222222222222222222222222222222222",
+				TreeOID:           "3333333333333333333333333333333333333333",
+				Message:           integrateMsg,
+			},
+			kind:     KindGitLaneIntegrate,
+			describe: "git_lane_integrate /r/ws/repositories/api (develop)",
+			literal:  `{"kind":"git_lane_integrate","message":"Integra la lane fix-login\n\n- corrige token\n\nYoby-Lane: fix-login 4444444444444444444444444444444444444444 0000000000000000000000000000000000000000\n","repo_dir":"/r/ws/repositories/api","target_branch":"develop","expected_commit":"1111111111111111111111111111111111111111","expected_index_tree":"2222222222222222222222222222222222222222","tree_oid":"3333333333333333333333333333333333333333"}`,
+		},
+		{
+			name: "git_lane_integrate con identidad anclada",
+			step: GitLaneIntegrateStep{
+				RepoDir:                "/r/ws/repositories/api",
+				TargetBranch:           "develop",
+				ExpectedCommit:         "1111111111111111111111111111111111111111",
+				ExpectedIndexTree:      "2222222222222222222222222222222222222222",
+				ExpectedRepoIdentity:   "42:1001",
+				ExpectedGitDirIdentity: "42:1002",
+				TreeOID:                "3333333333333333333333333333333333333333",
+				Message:                integrateMsg,
+			},
+			kind:     KindGitLaneIntegrate,
+			describe: "git_lane_integrate /r/ws/repositories/api (develop)",
+			literal:  `{"kind":"git_lane_integrate","message":"Integra la lane fix-login\n\n- corrige token\n\nYoby-Lane: fix-login 4444444444444444444444444444444444444444 0000000000000000000000000000000000000000\n","repo_dir":"/r/ws/repositories/api","target_branch":"develop","expected_commit":"1111111111111111111111111111111111111111","expected_index_tree":"2222222222222222222222222222222222222222","expected_repo_identity":"42:1001","expected_git_dir_identity":"42:1002","tree_oid":"3333333333333333333333333333333333333333"}`,
+		},
+	}
+
+	var p Plan
+	for _, c := range cases {
+		p.Add(c.step)
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.step.Kind(); got != c.kind {
+				t.Errorf("Kind() = %q, esperaba %q", got, c.kind)
+			}
+			if got := c.step.Describe(); got != c.describe {
+				t.Errorf("Describe() = %q, esperaba %q", got, c.describe)
+			}
+			raw, err := MarshalStep(c.step)
+			if err != nil {
+				t.Fatalf("MarshalStep falló: %v", err)
+			}
+			if string(raw) != c.literal {
+				t.Errorf("JSON:\n got  %s\n want %s", raw, c.literal)
+			}
+			got, err := UnmarshalStep([]byte(c.literal))
+			if err != nil {
+				t.Fatalf("UnmarshalStep falló: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.step) {
+				t.Fatalf("paso difiere:\nobtuvo:   %#v\nesperaba: %#v", got, c.step)
+			}
+		})
+	}
+
+	rawPlan, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("json.Marshal(Plan) falló: %v", err)
+	}
+	var decoded Plan
+	if err := json.Unmarshal(rawPlan, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(Plan) falló: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, p) {
+		t.Fatalf("Plan tras round-trip difiere:\nobtuvo:   %#v\nesperaba: %#v", decoded, p)
 	}
 }

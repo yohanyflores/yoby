@@ -14,6 +14,8 @@ func (a *App) newLaneCmd() *cobra.Command {
 	cmd.AddCommand(
 		a.newLaneOpenCmd(),
 		a.newLaneListCmd(),
+		a.newLaneDiffCmd(),
+		a.newLaneApplyCmd(),
 		a.newLaneCloseCmd(),
 	)
 	return cmd
@@ -69,6 +71,54 @@ func (a *App) newLaneListCmd() *cobra.Command {
 			})
 		},
 	}
+}
+
+func (a *App) newLaneDiffCmd() *cobra.Command {
+	var base []string
+	cmd := &cobra.Command{
+		Use:   "diff <workspace> <nombre>",
+		Short: "Consulta los cambios y el estado de integración de una lane",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.LaneDiff(cmd.Context(), commands.LaneDiffOptions{
+					Workspace: args[0],
+					Lane:      args[1],
+					Base:      base,
+				})
+			})
+		},
+	}
+	cmd.Flags().StringArrayVar(&base, "base", nil, "Base de origen explícita para un repositorio (<repo>=<revisión>, repetible)")
+	return cmd
+}
+
+func (a *App) newLaneApplyCmd() *cobra.Command {
+	var (
+		message string
+		strict  bool
+		base    []string
+	)
+	cmd := &cobra.Command{
+		Use:   "apply <workspace> <nombre>",
+		Short: "Integra los cambios pendientes de una lane en los checkouts de repositories/",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.LaneApply(cmd.Context(), commands.LaneApplyOptions{
+					Workspace: args[0],
+					Lane:      args[1],
+					Message:   message,
+					Strict:    strict,
+					Base:      base,
+				})
+			})
+		},
+	}
+	cmd.Flags().StringVarP(&message, "message", "m", "", "Mensaje personalizado para el commit de integración")
+	cmd.Flags().BoolVar(&strict, "strict", false, "Fallar si algún repositorio pendiente no contiene el commit actual del destino")
+	cmd.Flags().StringArrayVar(&base, "base", nil, "Base de origen explícita para un repositorio (<repo>=<revisión>, repetible)")
+	return cmd
 }
 
 func (a *App) newLaneCloseCmd() *cobra.Command {

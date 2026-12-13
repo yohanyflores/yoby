@@ -52,6 +52,9 @@ const (
 	KindGitWorktreeAdd    StepKind = "git_worktree_add"
 	KindGitWorktreeRemove StepKind = "git_worktree_remove"
 	KindAnchoredRmdir     StepKind = "anchored_rmdir"
+
+	// Integración de lanes en la copia principal (ADR-0020).
+	KindGitLaneIntegrate StepKind = "git_lane_integrate"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -382,13 +385,16 @@ func (s AnchoredRmdirStep) isStep() {}
 // GitWorktreeAddStep habilita `worktree.useRelativePaths=true` en RepoDir y
 // crea o reabre un worktree relativo en WorktreeDir sobre Branch. Si
 // CreateBranch es true crea la rama desde StartCommit sin seguimiento remoto;
-// al deshacer retira solo si el worktree y la rama siguen intactos.
+// si además RecordBase es true, registra StartCommit en
+// `branch.<Branch>.yobyBase` (ADR-0020). Al deshacer retira solo si el
+// worktree y la rama siguen intactos, eliminando también ese registro.
 type GitWorktreeAddStep struct {
 	RepoDir      string `json:"repo_dir"`
 	WorktreeDir  string `json:"worktree_dir"`
 	Branch       string `json:"branch"`
 	CreateBranch bool   `json:"create_branch,omitempty"`
 	StartCommit  string `json:"start_commit,omitempty"`
+	RecordBase   bool   `json:"record_base,omitempty"`
 }
 
 func (s GitWorktreeAddStep) Kind() StepKind { return KindGitWorktreeAdd }
@@ -408,6 +414,27 @@ func (s GitWorktreeRemoveStep) Describe() string {
 	return fmt.Sprintf("git_worktree_remove %s", s.WorktreeDir)
 }
 func (s GitWorktreeRemoveStep) isStep() {}
+
+// GitLaneIntegrateStep crea un commit de integración en RepoDir sobre
+// TargetBranch a partir de TreeOID y ExpectedCommit, con Message, revalidando
+// antes y verificando después que HEAD, la rama, el árbol del índice y el
+// checkout coincidan con lo esperado (ADR-0020). No tiene deshacer.
+type GitLaneIntegrateStep struct {
+	RepoDir                string `json:"repo_dir"`
+	TargetBranch           string `json:"target_branch"`
+	ExpectedCommit         string `json:"expected_commit"`
+	ExpectedIndexTree      string `json:"expected_index_tree"`
+	ExpectedRepoIdentity   string `json:"expected_repo_identity,omitempty"`
+	ExpectedGitDirIdentity string `json:"expected_git_dir_identity,omitempty"`
+	TreeOID                string `json:"tree_oid"`
+	Message                string `json:"message"`
+}
+
+func (s GitLaneIntegrateStep) Kind() StepKind { return KindGitLaneIntegrate }
+func (s GitLaneIntegrateStep) Describe() string {
+	return fmt.Sprintf("git_lane_integrate %s (%s)", s.RepoDir, s.TargetBranch)
+}
+func (s GitLaneIntegrateStep) isStep() {}
 
 // ImagePullStep descarga Image con `docker pull` (ADR-0016). Si la imagen no
 // cambió en el registro, no transfiere nada. No tiene deshacer: una imagen
@@ -489,54 +516,61 @@ func (s AgentVersionStep) Describe() string { return fmt.Sprintf("agent_version 
 func (s AgentVersionStep) isStep()          {}
 
 type stepEnvelope struct {
-	Kind            StepKind          `json:"kind"`
-	Path            string            `json:"path,omitempty"`
-	Root            string            `json:"root,omitempty"`
-	Rel             string            `json:"rel,omitempty"`
-	Content         string            `json:"content,omitempty"`
-	Perm            fs.FileMode       `json:"perm,omitempty"`
-	Atomic          bool              `json:"atomic,omitempty"`
-	Target          string            `json:"target,omitempty"`
-	Link            string            `json:"link,omitempty"`
-	Recursive       bool              `json:"recursive,omitempty"`
-	SocketPath      string            `json:"socket_path,omitempty"`
-	LifetimeSeconds int               `json:"lifetime_seconds,omitempty"`
-	KeyPath         string            `json:"key_path,omitempty"`
-	LinkPath        string            `json:"link_path,omitempty"`
-	Dir             string            `json:"dir,omitempty"`
-	URL             string            `json:"url,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
-	Branch          string            `json:"branch,omitempty"`
-	Files           []string          `json:"files,omitempty"`
-	Message         string            `json:"message,omitempty"`
-	Label           string            `json:"label,omitempty"`
-	Recreate        bool              `json:"recreate,omitempty"`
-	SessionName     string            `json:"session_name,omitempty"`
-	Binary          string            `json:"binary,omitempty"`
-	Args            []string          `json:"args,omitempty"`
-	Project         string            `json:"project,omitempty"`
-	File            string            `json:"file,omitempty"`
-	EnvFile         string            `json:"env_file,omitempty"`
-	ProjectDir      string            `json:"project_dir,omitempty"`
-	Container       string            `json:"container,omitempty"`
-	User            string            `json:"user,omitempty"`
-	WorkDir         string            `json:"work_dir,omitempty"`
-	Image           string            `json:"image,omitempty"`
-	UID             *int              `json:"uid,omitempty"`
-	GID             *int              `json:"gid,omitempty"`
-	PassEnv         []string          `json:"pass_env,omitempty"`
-	Data            []byte            `json:"data,omitempty"`
-	Replace         bool              `json:"replace,omitempty"`
-	MountAt         string            `json:"mount_at,omitempty"`
-	ReadOnly        []Mount           `json:"read_only,omitempty"`
-	Script          string            `json:"script,omitempty"`
-	Output          string            `json:"output,omitempty"`
-	RepoDir         string            `json:"repo_dir,omitempty"`
-	WorktreeDir     string            `json:"worktree_dir,omitempty"`
-	CreateBranch    bool              `json:"create_branch,omitempty"`
-	StartCommit     string            `json:"start_commit,omitempty"`
-	IgnoreNotEmpty  bool              `json:"ignore_not_empty,omitempty"`
-	LiveOnly        bool              `json:"live_only,omitempty"`
+	Kind                   StepKind          `json:"kind"`
+	Path                   string            `json:"path,omitempty"`
+	Root                   string            `json:"root,omitempty"`
+	Rel                    string            `json:"rel,omitempty"`
+	Content                string            `json:"content,omitempty"`
+	Perm                   fs.FileMode       `json:"perm,omitempty"`
+	Atomic                 bool              `json:"atomic,omitempty"`
+	Target                 string            `json:"target,omitempty"`
+	Link                   string            `json:"link,omitempty"`
+	Recursive              bool              `json:"recursive,omitempty"`
+	SocketPath             string            `json:"socket_path,omitempty"`
+	LifetimeSeconds        int               `json:"lifetime_seconds,omitempty"`
+	KeyPath                string            `json:"key_path,omitempty"`
+	LinkPath               string            `json:"link_path,omitempty"`
+	Dir                    string            `json:"dir,omitempty"`
+	URL                    string            `json:"url,omitempty"`
+	Env                    map[string]string `json:"env,omitempty"`
+	Branch                 string            `json:"branch,omitempty"`
+	Files                  []string          `json:"files,omitempty"`
+	Message                string            `json:"message,omitempty"`
+	Label                  string            `json:"label,omitempty"`
+	Recreate               bool              `json:"recreate,omitempty"`
+	SessionName            string            `json:"session_name,omitempty"`
+	Binary                 string            `json:"binary,omitempty"`
+	Args                   []string          `json:"args,omitempty"`
+	Project                string            `json:"project,omitempty"`
+	File                   string            `json:"file,omitempty"`
+	EnvFile                string            `json:"env_file,omitempty"`
+	ProjectDir             string            `json:"project_dir,omitempty"`
+	Container              string            `json:"container,omitempty"`
+	User                   string            `json:"user,omitempty"`
+	WorkDir                string            `json:"work_dir,omitempty"`
+	Image                  string            `json:"image,omitempty"`
+	UID                    *int              `json:"uid,omitempty"`
+	GID                    *int              `json:"gid,omitempty"`
+	PassEnv                []string          `json:"pass_env,omitempty"`
+	Data                   []byte            `json:"data,omitempty"`
+	Replace                bool              `json:"replace,omitempty"`
+	MountAt                string            `json:"mount_at,omitempty"`
+	ReadOnly               []Mount           `json:"read_only,omitempty"`
+	Script                 string            `json:"script,omitempty"`
+	Output                 string            `json:"output,omitempty"`
+	RepoDir                string            `json:"repo_dir,omitempty"`
+	WorktreeDir            string            `json:"worktree_dir,omitempty"`
+	CreateBranch           bool              `json:"create_branch,omitempty"`
+	StartCommit            string            `json:"start_commit,omitempty"`
+	RecordBase             bool              `json:"record_base,omitempty"`
+	TargetBranch           string            `json:"target_branch,omitempty"`
+	ExpectedCommit         string            `json:"expected_commit,omitempty"`
+	ExpectedIndexTree      string            `json:"expected_index_tree,omitempty"`
+	ExpectedRepoIdentity   string            `json:"expected_repo_identity,omitempty"`
+	ExpectedGitDirIdentity string            `json:"expected_git_dir_identity,omitempty"`
+	TreeOID                string            `json:"tree_oid,omitempty"`
+	IgnoreNotEmpty         bool              `json:"ignore_not_empty,omitempty"`
+	LiveOnly               bool              `json:"live_only,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -717,9 +751,22 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			Branch:       s.Branch,
 			CreateBranch: s.CreateBranch,
 			StartCommit:  s.StartCommit,
+			RecordBase:   s.RecordBase,
 		}, nil
 	case GitWorktreeRemoveStep:
 		return stepEnvelope{Kind: KindGitWorktreeRemove, RepoDir: s.RepoDir, WorktreeDir: s.WorktreeDir}, nil
+	case GitLaneIntegrateStep:
+		return stepEnvelope{
+			Kind:                   KindGitLaneIntegrate,
+			RepoDir:                s.RepoDir,
+			TargetBranch:           s.TargetBranch,
+			ExpectedCommit:         s.ExpectedCommit,
+			ExpectedIndexTree:      s.ExpectedIndexTree,
+			ExpectedRepoIdentity:   s.ExpectedRepoIdentity,
+			ExpectedGitDirIdentity: s.ExpectedGitDirIdentity,
+			TreeOID:                s.TreeOID,
+			Message:                s.Message,
+		}, nil
 	case ImagePullStep:
 		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
 	case ContainerRemoveStep:
@@ -832,9 +879,21 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			Branch:       env.Branch,
 			CreateBranch: env.CreateBranch,
 			StartCommit:  env.StartCommit,
+			RecordBase:   env.RecordBase,
 		}, nil
 	case KindGitWorktreeRemove:
 		return GitWorktreeRemoveStep{RepoDir: env.RepoDir, WorktreeDir: env.WorktreeDir}, nil
+	case KindGitLaneIntegrate:
+		return GitLaneIntegrateStep{
+			RepoDir:                env.RepoDir,
+			TargetBranch:           env.TargetBranch,
+			ExpectedCommit:         env.ExpectedCommit,
+			ExpectedIndexTree:      env.ExpectedIndexTree,
+			ExpectedRepoIdentity:   env.ExpectedRepoIdentity,
+			ExpectedGitDirIdentity: env.ExpectedGitDirIdentity,
+			TreeOID:                env.TreeOID,
+			Message:                env.Message,
+		}, nil
 	case KindImagePull:
 		return ImagePullStep{Image: env.Image}, nil
 	case KindContainerRemove:

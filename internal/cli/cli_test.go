@@ -728,3 +728,78 @@ func TestLaneCLIUsageAndEmptyListJSON(t *testing.T) {
 		t.Errorf("lane list vacío inesperado: %+v (%s)", listDoc, out)
 	}
 }
+
+func TestLaneDiffAndApplyCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String(), stderr.String()
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"target", "add", "laptop", "--root", root, "--this-machine"},
+		{"identity", "add", "cliente"},
+		{"project", "create", "api", "--identity", "cliente", "--repo", "git@example.com:org/api.git", "--repo", "git@example.com:org/shared.git"},
+	} {
+		if code, out, errOut := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s %s", args, code, out, errOut)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+	wsToml := filepath.Join(cat, "workspaces", "lane-int-unit.toml")
+	if err := os.MkdirAll(filepath.Dir(wsToml), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsToml, []byte("project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Errores de uso (código 2 y cli.usage): --base mal formado, repo ajeno, repetido y -m con Yoby-Lane:.
+	usageCases := [][]string{
+		{"lane", "diff", "lane-int-unit", "fix-1", "--base", "api", "--json"},
+		{"lane", "diff", "lane-int-unit", "fix-1", "--base", "=HEAD", "--json"},
+		{"lane", "diff", "lane-int-unit", "fix-1", "--base", "api=", "--json"},
+		{"lane", "diff", "lane-int-unit", "fix-1", "--base", "ajeno=HEAD", "--json"},
+		{"lane", "diff", "lane-int-unit", "fix-1", "--base", "api=HEAD", "--base", "api=HEAD", "--json"},
+		{"lane", "apply", "lane-int-unit", "fix-1", "--base", "api", "--json"},
+		{"lane", "apply", "lane-int-unit", "fix-1", "--base", "ajeno=HEAD", "--json"},
+		{"lane", "apply", "lane-int-unit", "fix-1", "--base", "api=HEAD", "--base", "api=HEAD", "--json"},
+		{"lane", "apply", "lane-int-unit", "fix-1", "-m", "titulo\n\nYoby-Lane: falsa a b", "--json"},
+	}
+	for _, args := range usageCases {
+		code, out, errOut := run(args...)
+		if code != ExitUsage || !strings.Contains(out, `"code":"cli.usage"`) || errOut != "" {
+			t.Errorf("%v: código=%d stdout=%q stderr=%q", args, code, out, errOut)
+		}
+	}
+
+	// Verificar que el error de -m reservado en texto va por stderr con código 2 y stdout vacío.
+	code, out, errOut := run("lane", "apply", "lane-int-unit", "fix-1", "-m", "Yoby-Lane: reservada")
+	if code != ExitUsage || out != "" || !strings.Contains(errOut, "Yoby-Lane:") {
+		t.Errorf("-m reservado en texto: código=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// Reset de flags entre invocaciones en la misma App: una invocación con --strict o --base
+	// no debe arrastrar esos flags a la siguiente.
+	code, out, _ = run("lane", "diff", "lane-int-unit", "inexistente", "--base", "api=HEAD", "--json")
+	if code != ExitError || !strings.Contains(out, `"code":"lane.repo_unavailable"`) && !strings.Contains(out, `"code":"lane.not_found"`) {
+		// Sin clones presentes en repositories/, los repos aparecen bloqueados por repo_unavailable en diff (exit 0)
+		// o not_found; solo verificamos que la siguiente llamada sin --base no falle por cli.usage.
+		if code != ExitOK {
+			t.Fatalf("diff sin clones: código=%d stdout=%q", code, out)
+		}
+	}
+	code, out, _ = run("lane", "apply", "lane-int-unit", "inexistente", "--strict", "--json")
+	if code != ExitError || !strings.Contains(out, `"code":"lane.repo_unavailable"`) {
+		t.Fatalf("apply sin clones con --strict: código=%d stdout=%q", code, out)
+	}
+}

@@ -1197,3 +1197,143 @@ func TestLaneReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("registra --from en el repo principal, HEAD en auxiliares, y conserva el registro en --resume", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+
+		// Crear una referencia remota origin/release/1.2 en api apuntando a R2, distinta del HEAD actual de api.
+		runGitTest(t, apiDir, "checkout", "-b", "release-tmp")
+		if err := os.WriteFile(filepath.Join(apiDir, "rel.txt"), []byte("r2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, apiDir, "add", "rel.txt")
+		runGitTest(t, apiDir, "commit", "-m", "R2")
+		r2 := runGitTest(t, apiDir, "rev-parse", "HEAD")
+		runGitTest(t, apiDir, "update-ref", "refs/remotes/origin/release/1.2", r2)
+		runGitTest(t, apiDir, "checkout", "develop")
+		runGitTest(t, apiDir, "branch", "-D", "release-tmp")
+		if err := os.WriteFile(filepath.Join(apiDir, "dev.txt"), []byte("d2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, apiDir, "add", "dev.txt")
+		runGitTest(t, apiDir, "commit", "-m", "D2")
+
+		sharedBase := runGitTest(t, sharedDir, "rev-parse", "HEAD")
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{
+			Workspace: "api-fix",
+			Lane:      "hotfix",
+			From:      "origin/release/1.2",
+		}, deps); err != nil {
+			t.Fatalf("laneOpenAt --from falló: %v", err)
+		}
+
+		// api registra R2 y shared registra su propio HEAD.
+		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/hotfix"); err != nil || !ok || got != r2 {
+			t.Fatalf("yobyBase en api = (%q, %v, %v), esperaba %q", got, ok, err, r2)
+		}
+		if got, ok, err := local.GitReadLaneBase(ctx, sharedDir, "lane/hotfix"); err != nil || !ok || got != sharedBase {
+			t.Fatalf("yobyBase en shared = (%q, %v, %v), esperaba %q", got, ok, err, sharedBase)
+		}
+
+		// Cerrar, avanzar ambos checkouts principales y retomar con --resume: el registro original se conserva.
+		if _, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "hotfix"}, deps); err != nil {
+			t.Fatalf("laneCloseAt: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(apiDir, "dev-after.txt"), []byte("d3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, apiDir, "add", "dev-after.txt")
+		runGitTest(t, apiDir, "commit", "-m", "D3")
+		if err := os.WriteFile(filepath.Join(sharedDir, "shared-after.txt"), []byte("s2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, sharedDir, "add", "shared-after.txt")
+		runGitTest(t, sharedDir, "commit", "-m", "S2")
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{
+			Workspace: "api-fix",
+			Lane:      "hotfix",
+			Resume:    true,
+		}, deps); err != nil {
+			t.Fatalf("laneOpenAt --resume falló: %v", err)
+		}
+		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/hotfix"); err != nil || !ok || got != r2 {
+			t.Fatalf("yobyBase en api tras --resume = (%q, %v, %v), esperaba %q", got, ok, err, r2)
+		}
+		if got, ok, err := local.GitReadLaneBase(ctx, sharedDir, "lane/hotfix"); err != nil || !ok || got != sharedBase {
+			t.Fatalf("yobyBase en shared tras --resume = (%q, %v, %v), esperaba %q", got, ok, err, sharedBase)
+		}
+	})
+
+	t.Run("reversión por fallo del segundo repo elimina la rama de api y su registro de base", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		origFn := targetApp.fn
+		targetApp.fn = func(c context.Context, p plan.Plan) error {
+			// Hacer fallar el paso de creación del worktree de shared apuntando su RepoDir a una ruta inexistente
+			// para que el ejecutor real cree api (con yobyBase) y luego revierta al fallar shared.
+			modified := plan.Plan{AlwaysSteps: p.AlwaysSteps}
+			for _, step := range p.Steps {
+				if add, ok := step.(plan.GitWorktreeAddStep); ok && add.RepoDir == sharedDir {
+					add.RepoDir = filepath.Join(fx.rootDir, "repo-shared-inexistente")
+					modified.Add(add)
+					continue
+				}
+				modified.Add(step)
+			}
+			return origFn(c, modified)
+		}
+
+		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{
+			Workspace: "api-fix",
+			Lane:      "fail-second",
+		}, deps)
+		if err == nil {
+			t.Fatal("esperaba error al fallar el segundo repo")
+		}
+		if _, exists, err := local.GitLookupRef(ctx, apiDir, "refs/heads/lane/fail-second"); err != nil || exists {
+			t.Fatalf("la rama de api debía eliminarse en la reversión: exists=%v err=%v", exists, err)
+		}
+		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/fail-second"); err != nil || ok || got != "" {
+			t.Fatalf("el registro yobyBase de api debía eliminarse en la reversión: (%q, %v, %v)", got, ok, err)
+		}
+	})
+
+	t.Run("lane close sigue conservando las ramas y su registro yobyBase", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		apiBase := runGitTest(t, apiDir, "rev-parse", "HEAD")
+		sharedBase := runGitTest(t, sharedDir, "rev-parse", "HEAD")
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{
+			Workspace: "api-fix",
+			Lane:      "keep-base",
+		}, deps); err != nil {
+			t.Fatalf("laneOpenAt: %v", err)
+		}
+		if _, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{
+			Workspace: "api-fix",
+			Lane:      "keep-base",
+		}, deps); err != nil {
+			t.Fatalf("laneCloseAt: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			dir  string
+			base string
+		}{
+			{"api", apiDir, apiBase},
+			{"shared", sharedDir, sharedBase},
+		} {
+			if oid, exists, err := local.GitLookupRef(ctx, tc.dir, "refs/heads/lane/keep-base"); err != nil || !exists || oid != tc.base {
+				t.Errorf("%s: la rama lane/keep-base debía conservarse en %s: (%q, %v, %v)", tc.name, tc.base, oid, exists, err)
+			}
+			if got, ok, err := local.GitReadLaneBase(ctx, tc.dir, "lane/keep-base"); err != nil || !ok || got != tc.base {
+				t.Errorf("%s: yobyBase debía conservarse tras lane close: (%q, %v, %v), esperaba %q", tc.name, got, ok, err, tc.base)
+			}
+		}
+	})
+}

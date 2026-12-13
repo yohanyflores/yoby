@@ -114,6 +114,80 @@ cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/lane-a/api/trabajo.txt lane-wo
 exec yoby lane close $IT_WS_LANES lane-a --json
 exec yoby lane close $IT_WS_LANES lane-b --json
 
+# Integración de lanes de punta a punta (L2, tarea 6.1):
+# dos repos (api en main, shared en rama de trabajo), abrir lane, commitear dentro del
+# contenedor, lane diff, lane apply con la sesión de zellij viva, commit nuevo e
+# integración incremental, lane close y lista final (sin abrir terminales del escritorio).
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/shared checkout -b work/shared
+
+exec yoby lane open $IT_WS_LANES int-l2 --json
+stdout '"lane":"int-l2"'
+stdout '"session":"lane--int-l2"'
+stdout '"mode":"create"'
+
+# Verificar sesión de zellij activa antes de integrar.
+dexec $IT_WS_LANES sh -c 'dir=$(cat /home/yoby/.local/state/yoby/lanes/int-l2.sockdir) && ZELLIJ_SOCKET_DIR="$dir" zellij list-sessions --no-formatting | grep -q "^lane--int-l2 "'
+
+# Commitear dentro del contenedor en ambos repos de la lane.
+dexec $IT_WS_LANES sh -c 'printf "v1\n" > /workspace/lanes/int-l2/api/integracion.txt && git -C /workspace/lanes/int-l2/api add integracion.txt && git -C /workspace/lanes/int-l2/api -c user.name="Yoby Test" -c user.email="yoby@example.com" commit -m "feat(api): cambio 1 desde contenedor"'
+dexec $IT_WS_LANES sh -c 'printf "s1\n" > /workspace/lanes/int-l2/shared/shared-l2.txt && git -C /workspace/lanes/int-l2/shared add shared-l2.txt && git -C /workspace/lanes/int-l2/shared -c user.name="Yoby Test" -c user.email="yoby@example.com" commit -m "feat(shared): cambio 1 desde contenedor"'
+
+# lane diff y lane list reflejan los dos repos pendientes.
+exec yoby lane diff $IT_WS_LANES int-l2 --json
+stdout '"lane":"int-l2"'
+stdout '"repository":"api".*"base_source":"config".*"status":"pendiente"'
+stdout '"path":"integracion.txt"'
+stdout '"repository":"shared".*"base_source":"config".*"status":"pendiente"'
+stdout '"path":"shared-l2.txt"'
+
+exec yoby lane list $IT_WS_LANES --json
+stdout '"name":"int-l2".*"status":"complete".*"integration":"pendiente"'
+
+# lane apply con la sesión de zellij viva integra ambos repos sin detener la sesión.
+exec yoby lane apply $IT_WS_LANES int-l2 -m 'feat: integra primer bloque de int-l2' --json
+stdout '"repository":"api","target_branch":"main"'
+stdout '"repository":"shared","target_branch":"work/shared"'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/api/integracion.txt
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/shared/shared-l2.txt
+dexec $IT_WS_LANES sh -c 'dir=$(cat /home/yoby/.local/state/yoby/lanes/int-l2.sockdir) && ZELLIJ_SOCKET_DIR="$dir" zellij list-sessions --no-formatting | grep -q "^lane--int-l2 "'
+
+exec yoby lane list $IT_WS_LANES --json
+stdout '"name":"int-l2".*"status":"complete".*"integration":"integrada"'
+
+# Segundo commit dentro del contenedor en api e integración incremental.
+dexec $IT_WS_LANES sh -c 'printf "v2\n" > /workspace/lanes/int-l2/api/integracion-2.txt && git -C /workspace/lanes/int-l2/api add integracion-2.txt && git -C /workspace/lanes/int-l2/api -c user.name="Yoby Test" -c user.email="yoby@example.com" commit -m "feat(api): cambio 2 incremental"'
+
+exec yoby lane diff $IT_WS_LANES int-l2 --json
+stdout '"repository":"api".*"status":"pendiente"'
+stdout '"subject":"feat\(api\): cambio 2 incremental"'
+! stdout 'cambio 1 desde contenedor'
+stdout '"repository":"shared".*"status":"integrada"'
+
+exec yoby lane apply $IT_WS_LANES int-l2 --json
+stdout '"repository":"api","target_branch":"main"'
+stdout '"skipped":\[\{"repository":"shared","status":"integrada"\}\]'
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/api/integracion-2.txt
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/api log -1 --format=%B
+stdout '^Integra la lane int-l2'
+stdout 'Yoby-Lane: int-l2 '
+dexec $IT_WS_LANES sh -c 'dir=$(cat /home/yoby/.local/state/yoby/lanes/int-l2.sockdir) && ZELLIJ_SOCKET_DIR="$dir" zellij list-sessions --no-formatting | grep -q "^lane--int-l2 "'
+
+# Cerrar int-l2 conserva ramas y registro de base; lista final ya no incluye int-l2 pero diff sigue funcionando.
+exec yoby lane close $IT_WS_LANES int-l2 --json
+stdout '"lane":"int-l2"'
+stdout '"session_stopped":true'
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes/int-l2
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/api config --local --get branch.lane/int-l2.yobyBase
+exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/repositories/shared config --local --get branch.lane/int-l2.yobyBase
+
+exec yoby lane list $IT_WS_LANES --json
+! stdout '"name":"int-l2"'
+stdout '"name":"manual"'
+
+exec yoby lane diff $IT_WS_LANES int-l2 --json
+stdout '"repository":"api".*"status":"integrada"'
+stdout '"repository":"shared".*"status":"integrada"'
+
 # R5: si se reemplaza lanes/ en el host con el contenedor en marcha, lane open
 # rechaza el montaje obsoleto con lane.mount_missing ANTES de tocar Git.
 exec mv $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes $YOBY_TEST_ROOT/workspaces/$IT_WS_LANES/lanes.old
