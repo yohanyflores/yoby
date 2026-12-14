@@ -70,7 +70,10 @@ Lo que hay hoy y que este cambio toca:
 - Se quitan `openAnchoredRepo`, `anchoredDir` y el gitdir por `/proc/self/fd/3`.
 
 **Lo que queda en el target:**
-- **Rutas:** al cargar el contexto del comando, `commands` resuelve con `EvalSymlinks` las rutas de `repositories/` y `lanes/`, que son estructura. Si la raíz no existe, el workspace tampoco, y el comando falla como hoy. Esas rutas resueltas son las que se montan en el relevo y contra las que se comparan las salidas de Git. `yoby.root` es el hash de la raíz resuelta.
+- **Rutas:** `commands` resuelve con `EvalSymlinks` las rutas de `repositories/` y `lanes/`, que son estructura. Esas rutas resueltas se montan en el relevo, se comparan con las salidas de Git y van a los pasos de `PlanLane*`. `yoby.root` es el hash de la raíz resuelta.
+  - **Carpeta que falta:** si no existe, se resuelve su ancestro más cercano y se le agrega el resto, como hoy hace `canonicalLanesDir`. `lane open` vuelve a resolverlas después de preparar los clones y crear `lanes/`.
+  - **Ruta cruda:** `observeWorkspaceContainers`, `PlanOpen` e `IsStale` siguen usando la carpeta del workspace sin resolver.
+  - **`lanes/` como enlace:** `CheckWorkspacePaths` lo sigue rechazando (`workspace.symlink`). Montado en su ruta resuelta rompería los worktrees relativos dentro del contenedor del workspace.
 - **Comparación como texto:** las rutas de `rev-parse` y de `worktree list` se comparan con `filepath.Clean` contra esas rutas. Se quitan `canonicalLocalPath`, `canonicalHostPath` y `canonicalPath`.
 - **Lecturas ancladas debajo de `repositories/` y `lanes/`:** un solo observador en `internal/workspace`, sobre `openAnchored` de `checkout.go`, que solo usa `internal/commands`.
   - Abre `repositories/` y `lanes/` por su ruta resuelta y, desde ahí, cada componente con `O_NOFOLLOW`.
@@ -201,11 +204,33 @@ sequenceDiagram
 - **`cli_test.go`** (`package cli`): `newLaneCmd` recibe sus manejadores, como `newExperienceCmd`, y el test inyecta manejadores falsos para probar los flags, el reinicio entre ejecuciones y el JSON. No se exportan ganchos de `commands`. El relevo en el proceso se prueba en los tests de `commands`.
 - **`archtest`:** las aristas de `gitrelay` se registran al crear el paquete (1.2 y 1.4), porque `archtest` falla con cualquier paquete sin registrar.
 - **Controles mecánicos**, para no depender de listas de sitios:
-  - **Regla de `archtest` sobre el target:** en `commands/lane*.go`, `commands/workspace_experience.go`, `sys/local/lane_integrate.go` y los pasos de worktrees de `sys/local` (que pasan a su propio archivo, `sys/local/worktree_steps.go`), el test recorre el AST. Falla con cualquier llamada a `os.Stat`, `os.Lstat`, `os.ReadDir`, `os.Open*`, `os.ReadFile`, `filepath.EvalSymlinks` o `filepath.Walk*`, salvo en las funciones de estructura que nombra: la resolución de `repositories/` y `lanes/`, `canonicalLanesDir`, `ownsWorkspaceContainer`, `hasValidLanesMount` y `checkLanesMount`. Lo que sea necesario debajo de `repositories/` y `lanes/` usa el observador anclado o el relevo.
-  - **Test de fallo del relevo:** un abridor de sesiones de prueba envuelve el relevo en el proceso y lo mata en la operación número k.
-    - Para cada escenario de `lane list`, `diff`, `apply` (uno y dos repos), `close` y `open`, primero cuenta las N operaciones de una ejecución limpia y después corre una vez con cada k entre 1 y N.
-    - El resultado tiene que ser siempre `lane.git_container_failed`, `docker.unavailable` o la integración parcial con la causa en el contenedor.
-    - Ningún repo puede figurar `bloqueada`, `desconocida`, cambiado o no disponible por el corte, y un repo que avanzó figura integrado o sin verificar.
+  - **Regla de `archtest` sobre el target**, por AST:
+    - **Archivos:** `commands/lane*.go`, `commands/workspace_experience.go`, `sys/local/lane_integrate.go` y `sys/local/worktree_steps.go`, donde pasan los pasos de worktrees de `sys/local`.
+    - **Prohibido:**
+      - importar `syscall` o `golang.org/x/sys/unix`;
+      - llamar a cualquier función de `os` que reciba una ruta: como mínimo `Stat`, `Lstat`, `ReadDir`, `Open`, `OpenFile`, `ReadFile`, `Readlink`, `DirFS`, `Rename`, `Remove`, `RemoveAll`, `Mkdir`, `MkdirAll`, `WriteFile`, `Create`, `CreateTemp`, `Chmod`, `Chown`, `Lchown`, `Symlink`, `Link` y `Truncate`;
+      - llamar a `filepath.EvalSymlinks`, `filepath.Walk`, `filepath.WalkDir` y `filepath.Glob`.
+
+      En los dos archivos de `sys/local`, toda operación sobre archivos va por el relevo, y en `commands`, por el observador anclado o por el relevo.
+    - **Permitido, solo dentro de las funciones que nombra el test:**
+      - la estructura: la resolución de `repositories/` y `lanes/`, `canonicalLanesDir`, `ownsWorkspaceContainer`, `hasValidLanesMount` y `checkLanesMount`;
+      - lo que no es un repo expuesto: `workspaceExperienceDir` y `readWorkspaceExperience` (`.yoby/`, que no se monta) y `checkTargetRootAndPaths` (la raíz).
+    - **Llaves SSH:** su comprobación, hoy repetida en `lane.go`, `open.go` y `workspace.go`, pasa a un helper fuera de `lane*.go`. Así no se permite `laneOpenAt` entero.
+  - **Test de fallo del relevo:** un abridor de sesiones de prueba envuelve el relevo en el proceso, cuenta los mensajes que envía el cliente y mata el relevo al recibir el mensaje número k.
+    - **N:** todos los mensajes del protocolo hasta que el comando decide su resultado, es decir cada `git`, cada `proc.*`, cada operación sobre archivos y `worktree.pin`.
+    - **Limpieza:** `worktree.release` y el cierre de la sesión no entran en N. Un caso aparte mata el relevo durante la limpieza de una ejecución correcta y espera el mismo resultado correcto, sin relevos que queden vivos.
+    - **Escenarios**, cada uno con k entre 1 y N:
+      - `lane list` con lanes abiertas y cerradas;
+      - `lane diff`;
+      - `lane apply` con uno y con dos repos;
+      - `lane apply` con recuperación del *lock*: el relevo de prueba hace fallar el primer `merge --ff-only` con el error del *lock*, para recorrer `UpdateRefCASIfHead` y `checkUnderCASPrepare`;
+      - `lane close` con la sesión activa y dos repos;
+      - `lane open` nuevo y `lane open --resume`;
+      - `attach --lane`.
+    - **Criterio:** con cualquier k, el comando nunca termina bien.
+      - El código es `lane.git_container_failed` o `docker.unavailable`, salvo en `lane apply` con al menos un repo ya integrado, que da el código de la integración parcial con la causa en el contenedor.
+      - Con cero repos integrados, nunca `lane.publish_failed` ni otro código de `lane apply`.
+      - Ningún repo figura `bloqueada`, `desconocida`, cambiado o no disponible por el corte. Un repo que avanzó figura integrado o sin verificar, y `lane close` conserva su detalle parcial.
 - **Testscripts:** `fakedocker relevo` (en `e2e_test.go`) agrega un `run` que comprueba los flags y los montajes, y ejecuta `<binario> <subcomando-oculto>` en el target. Con las mismas rutas no hace falta traducir nada. No hay ninguna variable ni flag de producción que evite el contenedor.
 - **Integración:** con Docker real, bajo `YOBY_INTEGRATION=1`.
 

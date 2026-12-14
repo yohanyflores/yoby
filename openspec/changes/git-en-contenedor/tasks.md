@@ -98,7 +98,7 @@
     - cada escenario nuevo y modificado de la delta de `lanes`, con la precedencia;
     - Git 2.47 en el target con la imagen compatible;
     - la sesión cerrada antes de conectar;
-    - **test de fallo del relevo:** para cada escenario de `list`, `diff`, `apply` (uno y dos repos), `close` y `open`, cuenta las N operaciones de una ejecución limpia y lo mata en cada operación k de 1 a N. El resultado es siempre `lane.git_container_failed`, `docker.unavailable` o la integración parcial con la causa, y ningún repo figura con un estado causado por el corte.
+    - **test de fallo del relevo**, con N, los escenarios y el criterio del diseño (Tests → Controles mecánicos): `list`, `diff`, `apply` con uno y dos repos y con recuperación del *lock*, `close` con sesión y dos repos, `open` nuevo, `open --resume` y `attach --lane`, matando el relevo en cada mensaje k de 1 a N, más un caso de corte durante la limpieza.
 - [ ] Tests: internal/commands/lane_test.go
 - [ ] Tests: internal/commands/lane_integration_test.go
 - [ ] Tests: internal/commands/lane_relayfault_test.go
@@ -136,7 +136,8 @@
 - [ ] Tests: internal/workspace/checkout_test.go
 - [ ] 3.4 Extender `archtest`, con 3.2 ya hecha.
   - **Aristas:** ya registradas en 1.2 y 1.4. El control de `os/exec` ya existente cubre `gitrelay` sin cambios.
-  - **Regla de lecturas en el target:** la del diseño (AST, funciones de `os` y `filepath` prohibidas en los archivos de lanes, salvo las funciones de estructura que nombra).
+  - **Regla de accesos en el target:** la del diseño (AST; sin `syscall` ni `unix`, sin funciones de `os` que reciban una ruta y sin `EvalSymlinks`, `Walk*` ni `Glob` en los archivos de lanes, salvo en las funciones que nombra). Antes, extraer a un helper fuera de `lane*.go` la comprobación de llaves SSH que hoy repiten `lane.go`, `open.go` y `workspace.go`.
+  - **Probar** que la regla falla con un `os.Readlink`, un `os.Stat` dentro de `laneOpenAt` y un `syscall.Open` agregados a propósito.
   - **Regla nueva:** el permiso del ejecutor del target solo se da en los archivos de clonado, identidad y catálogo que nombra el test.
   - **Se verifica** con el test en verde y fallando si se agrega un uso a propósito.
 - [ ] Tests: internal/archtest/archtest_test.go
