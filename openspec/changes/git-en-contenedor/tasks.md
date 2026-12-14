@@ -136,8 +136,8 @@
 - [ ] Tests: internal/workspace/checkout_test.go
 - [ ] 3.4 Extender `archtest`, con 3.2 ya hecha.
   - **Aristas:** ya registradas en 1.2 y 1.4. El control de `os/exec` ya existente cubre `gitrelay` sin cambios.
-  - **Regla de accesos en el target:** la del diseño (AST; sin `syscall` ni `unix`, sin funciones de `os` que reciban una ruta y sin `EvalSymlinks`, `Walk*` ni `Glob` en los archivos de lanes, salvo en las funciones que nombra). Antes, extraer a un helper fuera de `lane*.go` la comprobación de llaves SSH que hoy repiten `lane.go`, `open.go` y `workspace.go`.
-  - **Probar** que la regla falla con un `os.Readlink`, un `os.Stat` dentro de `laneOpenAt` y un `syscall.Open` agregados a propósito.
+  - **Regla de accesos en el target:** la del diseño (AST, con lista blanca de `os`, sin `syscall`, `unix`, `io/ioutil` ni `os/exec`, y sin `EvalSymlinks`, `Walk*`, `Glob` ni las lecturas de `io/fs`, salvo en las funciones que nombra). Antes, mover a `commands/open.go` o a un archivo propio `checkIdentityKeys`, `releaseWorkspaceLock` y `fileDevIno`, y hacer que el observador anclado devuelva el `dev:ino`.
+  - **Probar** que la regla falla con un `os.Readlink`, un `os.OpenRoot`, un `os.Stat` dentro de `laneOpenAt`, un `ioutil.ReadFile` y un `syscall.Open` agregados a propósito.
   - **Regla nueva:** el permiso del ejecutor del target solo se da en los archivos de clonado, identidad y catálogo que nombra el test.
   - **Se verifica** con el test en verde y fallando si se agrega un uso a propósito.
 - [ ] Tests: internal/archtest/archtest_test.go

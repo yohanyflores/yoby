@@ -206,16 +206,24 @@ sequenceDiagram
 - **Controles mecánicos**, para no depender de listas de sitios:
   - **Regla de `archtest` sobre el target**, por AST:
     - **Archivos:** `commands/lane*.go`, `commands/workspace_experience.go`, `sys/local/lane_integrate.go` y `sys/local/worktree_steps.go`, donde pasan los pasos de worktrees de `sys/local`.
-    - **Prohibido:**
-      - importar `syscall` o `golang.org/x/sys/unix`;
-      - llamar a cualquier función de `os` que reciba una ruta: como mínimo `Stat`, `Lstat`, `ReadDir`, `Open`, `OpenFile`, `ReadFile`, `Readlink`, `DirFS`, `Rename`, `Remove`, `RemoveAll`, `Mkdir`, `MkdirAll`, `WriteFile`, `Create`, `CreateTemp`, `Chmod`, `Chown`, `Lchown`, `Symlink`, `Link` y `Truncate`;
-      - llamar a `filepath.EvalSymlinks`, `filepath.Walk`, `filepath.WalkDir` y `filepath.Glob`.
+    - **Lista blanca, no lista negra.** En esos archivos:
+      - **Importaciones prohibidas:** `syscall`, `golang.org/x/sys/unix`, `io/ioutil` y `os/exec`.
+      - **De `os`:** solo se usan los símbolos que el test enumera, que no reciben rutas: `Getuid`, `Getgid`, `Getpid`, `Getenv`, `LookupEnv`, `UserHomeDir`, `Stdin`, `Stdout`, `Stderr`, `ErrNotExist`, `ErrExist`, `IsNotExist`, `IsExist` y los tipos `File`, `FileInfo` y `FileMode`. Cualquier otro símbolo de `os`, incluido uno que agregue una versión futura de Go, hace fallar el test.
+      - **De `path/filepath`:** se prohíben `EvalSymlinks`, `Walk`, `WalkDir` y `Glob`. El resto solo opera sobre texto.
+      - **De `io/fs`:** se prohíben `ReadDir`, `ReadFile`, `Stat`, `Sub`, `Glob` y `WalkDir`.
 
-      En los dos archivos de `sys/local`, toda operación sobre archivos va por el relevo, y en `commands`, por el observador anclado o por el relevo.
-    - **Permitido, solo dentro de las funciones que nombra el test:**
+      En los dos archivos de `sys/local`, toda operación sobre archivos va por el relevo. En `commands`, va por el observador anclado o por el relevo.
+    - **Excepción por función**, con los símbolos de `os` y `filepath` necesarios, solo dentro de las funciones que nombra el test:
       - la estructura: la resolución de `repositories/` y `lanes/`, `canonicalLanesDir`, `ownsWorkspaceContainer`, `hasValidLanesMount` y `checkLanesMount`;
       - lo que no es un repo expuesto: `workspaceExperienceDir` y `readWorkspaceExperience` (`.yoby/`, que no se monta) y `checkTargetRootAndPaths` (la raíz).
-    - **Llaves SSH:** su comprobación, hoy repetida en `lane.go`, `open.go` y `workspace.go`, pasa a un helper fuera de `lane*.go`. Así no se permite `laneOpenAt` entero.
+
+      Las importaciones prohibidas no tienen excepción.
+    - **Lo que sale de esos archivos antes de aplicar la regla:**
+      - `checkIdentityKeys`, la comprobación de llaves SSH que hoy repiten `lane.go`, `open.go` y `workspace.go`;
+      - `releaseWorkspaceLock`, el `syscall.Flock(…, LOCK_UN)` de `laneOpenAt`, `laneCloseAt` y `laneApplyAt`, junto a `acquireWorkspaceLock` en `commands/open.go`;
+      - `fileDevIno`, el `info.Sys().(*syscall.Stat_t)` de `checkLanesMount`, también en `commands/open.go`.
+
+      El observador anclado devuelve el `dev:ino` de lo que observa, así que `verifyExpectedMainRepo` no necesita `syscall`.
   - **Test de fallo del relevo:** un abridor de sesiones de prueba envuelve el relevo en el proceso, cuenta los mensajes que envía el cliente y mata el relevo al recibir el mensaje número k.
     - **N:** todos los mensajes del protocolo hasta que el comando decide su resultado, es decir cada `git`, cada `proc.*`, cada operación sobre archivos y `worktree.pin`.
     - **Limpieza:** `worktree.release` y el cierre de la sesión no entran en N. Un caso aparte mata el relevo durante la limpieza de una ejecución correcta y espera el mismo resultado correcto, sin relevos que queden vivos.
@@ -223,7 +231,7 @@ sequenceDiagram
       - `lane list` con lanes abiertas y cerradas;
       - `lane diff`;
       - `lane apply` con uno y con dos repos;
-      - `lane apply` con recuperación del *lock*: el relevo de prueba hace fallar el primer `merge --ff-only` con el error del *lock*, para recorrer `UpdateRefCASIfHead` y `checkUnderCASPrepare`;
+      - `lane apply` con recuperación del *lock*. Antes del primer `merge --ff-only`, el relevo de prueba planta `<repo>/.git/refs/heads/<rama>.lock`, deja correr el `merge` real (que actualiza el índice) y borra el `.lock` antes de responder, como `executor_test.go`. Con k = 0 se comprueba que corrió `UpdateRefCASIfHead`;
       - `lane close` con la sesión activa y dos repos;
       - `lane open` nuevo y `lane open --resume`;
       - `attach --lane`.
