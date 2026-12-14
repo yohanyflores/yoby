@@ -50,11 +50,12 @@
   - **Confinamiento:** el `gitdir:` debe quedar bajo `repositories/<repo>/.git/worktrees/`.
   - **`commit-tree`:** `CommitTreeWithMessage` pasa el mensaje por stdin.
   - **Lo que se quita:** `openAnchoredRepo`, `anchoredDir` y `/proc/self/fd/3` de `integrate.go` y de `lane_integrate.go`.
-  - **En el target:**
-    - un observador anclado de la estructura en `internal/workspace`, sobre `openAnchored`, para `repositories/`, `repositories/<repo>`, su `.git`, `lanes/`, `lanes/<lane>` y `lanes/<lane>/<repo>`;
-    - lo usan `statCheckoutPair`, `listObservedRepoDirs`, `observeLaneDirEntries` y los `Stat`/`Lstat` de `commands/lane.go` y `commands/lane_integration.go`;
-    - `EvalSymlinks(rootDir)` una sola vez al cargar el contexto, y las rutas de Git comparadas con `filepath.Clean`;
-    - se quitan `canonicalLocalPath`, `canonicalHostPath`, `canonicalLanesDir`, `canonicalPath` y los `EvalSymlinks` de `workspace_experience.go`.
+  - **También al relevo:** `verifyRepoCheckoutIdentity` completa, con `statCheckoutPair` por `openat(O_NOFOLLOW)` y `fstat`, y la comprobación de `WorktreeDir` de `GitWorktreeAddStep` y `reportPartialGitWorktreeAdd`. Los pasos de worktrees pasan a `sys/local/worktree_steps.go`.
+  - **En el target (`commands`):**
+    - un observador anclado en `internal/workspace`, sobre `openAnchored`, que abre `repositories/` y `lanes/` por su ruta resuelta y debajo usa `O_NOFOLLOW`;
+    - lo usan `listObservedRepoDirs`, `observeLaneDirEntries` y los `Stat`/`Lstat` de `commands/lane.go` y `commands/lane_integration.go`;
+    - las rutas de Git se comparan con `filepath.Clean` contra `repositories/` y `lanes/` resueltas, y se quitan `canonicalLocalPath`, `canonicalHostPath` y `canonicalPath`;
+    - `canonicalLanesDir` y `workspace_experience.go` siguen resolviendo la estructura.
   - **Probar:**
     - que la revalidación, la publicación, el *lock* recuperado y las operaciones en curso de L2 se comportan igual;
     - `R3-A2` acotado al rechazo antes y después de la operación;
@@ -62,6 +63,7 @@
     - `WriteIndexTree` sobre el índice copiado devuelve el árbol real, y `ReadIndexHash`, el hash del índice;
     - una raíz de yoby que es un enlace, con las lanes y la integración iguales;
     - un `lanes/<lane>` o un `repositories/<repo>/.git` reemplazados por un enlace, que no se siguen;
+    - un contenedor del workspace creado con la raíz enlazada sin resolver, que sigue siendo propio;
     - un `TopLevel` informado a través de un enlace, que no coincide y no se resuelve en el target.
 - [ ] Tests: internal/sys/git/repofiles_test.go
 - [ ] Tests: internal/workspace/checkout_test.go
@@ -70,6 +72,7 @@
 - [ ] 1.4 Implementar en `internal/sys/docker` los argumentos del relevo y, en `internal/sys/local`, la sesión y el servidor expuesto.
   - **Arranque:** los flags del diseño, `--mount` armado con `encoding/csv`, `repositories/` y `lanes/` solo si existen, el binario resuelto con `EvalSymlinks` y las etiquetas, con `pid_start` leído desde el último `)` y `yoby.root` como hash de la raíz resuelta.
   - **`archtest`:** registrar la arista `internal/sys/local` → `internal/sys/gitrelay`.
+  - **Qué montar:** lo decide `commands` con el observador y se lo pasa a `sys/local`, que no importa `internal/workspace`.
   - **Rutas rechazadas:** una ruta de workspace bajo `/proc`, `/sys`, `/dev` u `/opt/yoby`.
   - **Limpieza:** por raíz, workspace y espacio de PID, si el PID no existe o arrancó en otro momento. Ignora `No such container` y `removal … in progress`.
   - **Clasificación:** `docker.unavailable` frente a `ErrRelay`.
@@ -90,19 +93,15 @@
   - **Orden:** después del candado, si lo hay. `lane open` prepara los clones y crea `lanes/` antes, y cierra la sesión apenas crea los worktrees. `attach --lane` la cierra antes de `PlanLaneAttach`.
   - **Dependencias:** agregar a las de cada comando un abridor de sesiones; los tests inyectan uno que corre el relevo en el proceso.
   - **Lo que se quita:** `gitCheckRelative` y el texto de `lane.git_incompatible` que culpa al Git del target.
-  - **Errores:** `ErrRelay` llega hasta `mapLaneError` desde todos los puntos que lista el diseño, incluidos:
-    - los `return err` sin envolver de `runGitLaneIntegrateStep`;
-    - la causa de `post.*Err` en `buildPublishError`;
-    - los `workspace.observe_failed` de `lane.go`.
-
-    En `lane apply` con algún repo ya integrado, conserva la integración parcial. `lane close` conserva su detalle parcial.
+  - **Errores:** se aplica la regla de `ErrRelay` del diseño. Sus puntos conocidos son una guía, y el control es el test de fallo del relevo.
   - **Probar:**
     - cada escenario nuevo y modificado de la delta de `lanes`, con la precedencia;
     - Git 2.47 en el target con la imagen compatible;
     - la sesión cerrada antes de conectar;
-    - un relevo que muere a mitad de `list`, `open`, `close` y `apply`: antes de integrar un repo, después, y entre el avance de la rama y su verificación.
+    - **test de fallo del relevo:** para cada escenario de `list`, `diff`, `apply` (uno y dos repos), `close` y `open`, cuenta las N operaciones de una ejecución limpia y lo mata en cada operación k de 1 a N. El resultado es siempre `lane.git_container_failed`, `docker.unavailable` o la integración parcial con la causa, y ningún repo figura con un estado causado por el corte.
 - [ ] Tests: internal/commands/lane_test.go
 - [ ] Tests: internal/commands/lane_integration_test.go
+- [ ] Tests: internal/commands/lane_relayfault_test.go
 
 ## 3. Clonado privado
 
@@ -120,11 +119,11 @@
 - [ ] 3.2 Hacer que los planes de `create`, `open` y `lane open` clonen, cambien de rama y lean la rama en la carpeta privada antes de publicar.
   - **Rama:** la entrega el ejecutor por un observador en el contexto, no `CurrentBranch` sobre `repositories/`.
   - **`ObserveForOpen`:** pasa a `os.Lstat`.
-  - **Origen local:** lo comprueba `internal/commands` a través de `sys/local`. Un origen relativo se resuelve contra la carpeta actual y llega absoluto al plan, y uno dentro de `workspaces/` da `workspace.plan_failed`. Es local una ruta, `file://` o un texto cuyo primer `:` va después de un `/`. Una ruta que no existe se resuelve por su ancestro más cercano. `yoby init --from` también resuelve un origen relativo contra la carpeta actual.
+  - **Origen local:** lo comprueba `internal/commands` a través de `sys/local`. Un origen relativo se resuelve contra la carpeta actual y llega absoluto al plan, y uno dentro de `workspaces/` da `workspace.plan_failed`. Es local una ruta, `file://` o un texto cuyo primer `:` va después de un `/`. Una ruta que no existe se resuelve por su ancestro más cercano. `yoby init [url]` también resuelve un origen relativo contra la carpeta actual.
   - **Probar:**
     - los escenarios de `Rama inicial`, `Sin workspaces a medio crear`, `Clonado fallido al abrir` y los nuevos de `Clonado aislado del contenedor`;
     - `Origen local dentro de un workspace`, también a través de un enlace;
-    - un origen local relativo, que sigue funcionando, también en `yoby init --from`;
+    - un origen local relativo, que sigue funcionando, también en `yoby init [url]`;
     - `file://`, una ruta que no existe dentro de `workspaces/` y un `:` después de `/`.
 - [ ] Tests: internal/workspace/create_test.go
 - [ ] Tests: internal/workspace/open_test.go
@@ -137,6 +136,7 @@
 - [ ] Tests: internal/workspace/checkout_test.go
 - [ ] 3.4 Extender `archtest`, con 3.2 ya hecha.
   - **Aristas:** ya registradas en 1.2 y 1.4. El control de `os/exec` ya existente cubre `gitrelay` sin cambios.
+  - **Regla de lecturas en el target:** la del diseño (AST, funciones de `os` y `filepath` prohibidas en los archivos de lanes, salvo las funciones de estructura que nombra).
   - **Regla nueva:** el permiso del ejecutor del target solo se da en los archivos de clonado, identidad y catálogo que nombra el test.
   - **Se verifica** con el test en verde y fallando si se agrega un uso a propósito.
 - [ ] Tests: internal/archtest/archtest_test.go

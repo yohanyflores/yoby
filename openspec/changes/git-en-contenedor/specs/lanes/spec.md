@@ -96,7 +96,7 @@ La identidad de autor y de committer de los commits de integración SHALL resolv
 - **THEN** el resumen se obtiene y las refs, el índice, el checkout y la configuración de `api` quedan iguales
 
 ### Requirement: Precedencia de errores de la integración
-Si hay varios problemas, el código de `lane apply` SHALL ser el del primero en este orden: uso del CLI, Docker o imagen no disponibles o incompatibles, lane inexistente o incompleta, repo no disponible, base, trabajo en curso en la lane y luego en el destino, destino, cambios no soportados, historia ambigua, identidad, conflicto y, con `--strict`, destino adelantado. Dentro de un mismo nivel, SHALL decidir el primer repo en el orden del proyecto.
+Si hay varios problemas, el código de `lane apply` SHALL ser el del primero en este orden: uso del CLI, Docker, imagen o contenedor de Git no disponibles o incompatibles, lane inexistente o incompleta, repo no disponible, base, trabajo en curso en la lane y luego en el destino, destino, cambios no soportados, historia ambigua, identidad, conflicto y, con `--strict`, destino adelantado. Dentro de un mismo nivel, SHALL decidir el primer repo en el orden del proyecto.
 
 #### Scenario: Varios problemas a la vez
 - **WHEN** `api` tiene un conflicto y `shared` tiene trabajo sin commit en su destino
