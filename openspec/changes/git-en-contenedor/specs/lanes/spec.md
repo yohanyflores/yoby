@@ -20,7 +20,7 @@
 - **THEN** el comando falla con código 1 y `experience.image_missing`, sugiere `yoby open <ws>` y no descarga ninguna imagen
 
 ### Requirement: Fallo del contenedor de Git
-Si el contenedor de Git falla a mitad de un comando de lanes, el comando MUST fallar con código 1 y `lane.git_container_failed`, y MUST NOT informarlo como un estado de los repos. En `lane apply`, si ya integró algún repo, SHALL seguir las reglas de la integración parcial e indicar que la causa fue el contenedor de Git.
+Si el contenedor de Git falla a mitad de un comando de lanes, el comando MUST fallar con código 1 y `lane.git_container_failed`, y MUST NOT informarlo como un estado de los repos. En `lane apply`, si ya integró algún repo, SHALL seguir las reglas de la integración parcial e indicar que la causa fue el contenedor de Git. Si avanzó un repo y no pudo verificarlo, SHALL indicarlo sin verificar.
 
 #### Scenario: Contenedor de Git caído a mitad de la consulta
 - **WHEN** el contenedor de Git termina mientras `lane list <ws>` consulta el segundo repo
@@ -29,6 +29,10 @@ Si el contenedor de Git falla a mitad de un comando de lanes, el comando MUST fa
 #### Scenario: Contenedor de Git caído después de integrar un repo
 - **WHEN** `lane apply` integró `api` y el contenedor de Git termina antes de integrar `shared`
 - **THEN** el resultado indica `api` integrado y `shared` pendiente, con el código de la integración parcial y la causa en el contenedor de Git
+
+#### Scenario: Contenedor de Git caído al verificar la integración
+- **WHEN** `lane apply` avanzó la rama de `api`, su primer repo, y el contenedor de Git termina antes de verificarla
+- **THEN** el comando falla con código 1 y `lane.git_container_failed`, indica `api` sin verificar y sugiere revisarlo con `lane diff`
 
 ### Requirement: Identidad de la integración con Git aislado
 La identidad de autor y de committer de los commits de integración SHALL resolverse como lo haría Git en el target para ese repo: primero la configuración del repo y después la configuración global del usuario en el target. De esa configuración global SHALL aplicarse solo la identidad: nombre y correo de `user`, `author` y `committer`. Sin identidad en ninguna de las dos, MUST fallar con `lane.identity_missing` y no deducirla del sistema.

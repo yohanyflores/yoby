@@ -16,8 +16,20 @@ Lo que hay hoy y que este cambio toca:
   - `worktreeCheckoutMissing` y `CheckTargetCollisions` (con `collectUntrackedUnderDir`) recorren el checkout. `detectInProgressOps` lee el gitdir.
   - `WriteIndexTree` copia `.git/index` a un temporal del target. `readAnchoredIndexBytes` lo lee para calcular su hash. `CommitTreeWithMessage` escribe el mensaje en un temporal y lo pasa con `-F`.
   - `openAnchoredRepo`, `anchoredDir` (`/proc/self/fd/<fd>`) y `allowedGitDirs` en `MergeFFOnly`, que usan `EvalSymlinks` sobre la ruta que informa Git.
-  - Comprobaciones que siguen enlaces o leen carpetas sin anclar: `os.Stat(repoDir)` y `ReadDir` sobre `lanes/<lane>` y `repositories/<repo>/.git` (`commands/lane.go`, `commands/lane_integration.go`).
-- **Lo que el ADR sí permite y se queda en el target:** las lecturas ancladas de `internal/workspace/repo_format.go` y `checkout.go` (a las que se agrega un tope), los `lstat` de identidad sin seguir enlaces (`statCheckoutPair`, `verifyRepoCheckoutIdentity`) y los pasos `Anchored*` de la estructura.
+  - `EvalSymlinks` sobre rutas que informa Git o que están dentro del workspace:
+    - `canonicalLocalPath` en `verifyRepoCheckoutIdentity` (`sys/local/lane_integrate.go`), sobre `TopLevel`, `GitDir` y `CommonDir`;
+    - `canonicalHostPath` (`commands/lane.go`) en `verifyExpectedMainRepo`, `observeSingleRepoForIntegration` (sobre `wt.Path`) y `toWorkspaceWorktrees`;
+    - `canonicalLanesDir`, que resuelve `lanes/`;
+    - `canonicalPath` de `sys/local/executor.go`;
+    - los de `repositories/` y `lanes/` en `commands/workspace_experience.go`.
+  - Lecturas sin anclar, por ruta y en varios pasos:
+    - `os.Stat(repoDir)` y los `os.Lstat` de `repoDir/.git`, `lanes/<lane>` y `lanes/<lane>/<repo>` (`commands/lane.go`, `commands/lane_integration.go`);
+    - `statCheckoutPair`, que hace un `Lstat` por ruta;
+    - los `ReadDir` sobre `repositories/` (`listObservedRepoDirs`) y `lanes/<lane>` (`observeLaneDirEntries`).
+- **Lo que el ADR sí permite y se queda en el target:**
+  - las lecturas ancladas de `internal/workspace/repo_format.go` y `checkout.go`, a las que se agrega un tope;
+  - los pasos `Anchored*` de la estructura;
+  - el `EvalSymlinks` de la raíz de yoby, que es del usuario.
 - **El clonado** son pasos del plan (`GitCloneStep`, `GitSwitchBranchStep`) que escriben directo en `repositories/<nombre>`, desde `create.go`, `open.go` y `lane open`. `commands/workspace.go` lee la rama con `CurrentBranch` después de aplicar el plan, y `ObserveForOpen` usa `os.Stat`.
 
 ## Objetivos y límites del diseño
@@ -57,20 +69,30 @@ Lo que hay hoy y que este cambio toca:
 - `ReadIndexHash` (el hash de `.git/index`, que hoy calcula `readAnchoredIndexBytes`) y `WriteIndexTree` (copia el índice a `/tmp` del contenedor y devuelve el OID del árbol) quedan como dos operaciones separadas.
 - `allowedGitDirs` usa la ruta de `rev-parse` y su `EvalSymlinks`, los dos calculados en el relevo.
 - Se quitan `openAnchoredRepo`, `anchoredDir` y el gitdir por `/proc/self/fd/3`.
-- **En el target**, `os.Stat(repoDir)` pasa a `os.Lstat`. Los `ReadDir` sobre `lanes/<lane>` y `repositories/<repo>/.git` pasan a lecturas ancladas o al relevo.
+
+**Lo que queda en el target:**
+- **Rutas:** `EvalSymlinks(rootDir)` se calcula una sola vez, al cargar el contexto del comando. De esa raíz salen la carpeta del workspace, los montajes del relevo, la etiqueta `yoby.root` y toda ruta con la que se compara una salida de Git.
+- **Comparación como texto:** las rutas de `rev-parse` y de `worktree list` se comparan con `filepath.Clean` contra esas rutas.
+- **Lo que se quita:** `canonicalLocalPath`, `canonicalHostPath`, `canonicalLanesDir`, `canonicalPath` y los `EvalSymlinks` de `workspace_experience.go`. Las fuentes de montaje que informa Docker también se comparan con `filepath.Clean`.
+- **Lecturas ancladas de la estructura:** un solo observador en `internal/workspace`, sobre `openAnchored` de `checkout.go`.
+  - Abre la carpeta del workspace desde el descriptor de la raíz, componente por componente con `O_NOFOLLOW`.
+  - Responde, con `fstatat(AT_SYMLINK_NOFOLLOW)` y `ReadDir` sobre el descriptor, por `repositories/`, `repositories/<repo>`, su `.git`, `lanes/`, `lanes/<lane>` y `lanes/<lane>/<repo>`.
+  - Lo usan `statCheckoutPair`, `listObservedRepoDirs`, `observeLaneDirEntries` y los `Stat`/`Lstat` de `lane.go` y `lane_integration.go`. Así el par repo/`.git` se lee desde el mismo descriptor, sin una carrera entre dos rutas.
 
 **El test `R3-A2`** de `executor_test.go` pasa a probar el rechazo antes y después de la operación. Que un `.git` redirigido no escriba en otro repo se prueba en 5.1, con Docker.
 
 ### El protocolo
 
 - **Marco:** 4 bytes de tamaño y un JSON. Un mensaje de más de 64 MiB se rechaza y cierra la sesión.
-- **Saludo:** versión del protocolo e identidad. Si la versión no coincide, la sesión falla.
+- **Saludo:** versión del protocolo, identidad y las rutas montadas.
+  - Si la versión no coincide, la sesión falla.
+  - El relevo comprueba que, dentro del contenedor, `EvalSymlinks` de cada ruta montada es la misma ruta. Si no lo es, porque la imagen tiene un enlace en el camino, la sesión falla con `ErrRelay` y el mensaje nombra la ruta.
 - **Operaciones:**
   - `git`: directorio, argumentos, entorno extra y stdin opcional. Responde stdout, stderr y código de salida. Si el directorio no existe en el contenedor, responde un error de directorio ausente, no `ErrRelay`, y el repo figura como no disponible.
   - `proc.start`, `proc.write`, `proc.read`, `proc.close_stdin`, `proc.wait` (devuelve el resto de stdout, stderr y el código) y `proc.kill`, para `update-ref --stdin`. Mientras un proceso está abierto se pueden enviar otras operaciones, como las de `checkUnderPrepare`.
   - Las operaciones sobre archivos, por su nombre, incluidos `worktree.pin` y `worktree.release`.
 - **Ejecución:** sin shell y con `Setpgid`. Una gorutina lee stdin: con EOF, mata los grupos de todos los hijos con SIGKILL y termina. El `--init` del contenedor recoge lo que quede.
-- **`HOME`:** el relevo lo crea con `os.MkdirTemp("/tmp", ".yoby-relay-home-*")` (`0700`) y lo pasa a sus hijos. Escribe la identidad del saludo con `git config --file`, más `user.useConfigOnly=true`.
+- **`HOME`:** el relevo lo crea con `os.MkdirTemp("/tmp", ".yoby-relay-home-*")` (`0700`) y lo pasa a sus hijos. Escribe la identidad del saludo con `git config --file`, más `user.useConfigOnly=true`. Al salir, también con EOF, lo borra, porque en los testscripts el relevo corre en el target.
 
 ### Arranque del contenedor
 
@@ -89,10 +111,10 @@ docker run -i --rm --pull never --init --network none
 - **El binario:** `filepath.EvalSymlinks(os.Executable())`. Funciona porque el launcher es estático (`CGO_ENABLED=0`).
 - **Montajes:**
   - Cada valor de `--mount` se arma con `encoding/csv`.
-  - `repositories/` y `lanes/` se montan solo si existen, según `os.Lstat`.
+  - `repositories/` y `lanes/` se montan solo si existen, según el observador anclado de la estructura, con las rutas que salen de la raíz resuelta.
   - Se rechaza una ruta de workspace bajo `/proc`, `/sys`, `/dev` u `/opt/yoby`. Docker ordena los montajes por profundidad, así que una raíz bajo `/tmp` queda sobre el tmpfs (verificado en la ronda 2).
 - **Etiquetas:**
-  - `yoby.relay=1`, `yoby.root` (hash de la raíz) y `yoby.workspace`.
+  - `yoby.relay=1`, `yoby.root` (hash de la raíz con sus enlaces resueltos) y `yoby.workspace`.
   - `yoby.pid` y `yoby.pid_start`: el campo 22 de `/proc/<pid>/stat`, contado después del último `)`.
   - `yoby.pid_ns`: el inodo de `/proc/self/ns/pid`.
 - **Limpieza de respaldo:** al abrir una sesión, yoby elimina con `docker rm -f` los relevos de la misma raíz, el mismo workspace y el mismo espacio de PID cuyo PID no existe o arrancó en otro momento. Ignora `No such container` y `removal … in progress`.
@@ -121,8 +143,14 @@ sequenceDiagram
 - **`attach --lane`:** cierra la sesión antes de `PlanLaneAttach`.
 - **Errores:** `ErrRelay` llega hasta `mapLaneError`, que lo traduce a `docker.unavailable` si el daemon no responde, o a `lane.git_container_failed` si no. `lane.git_incompatible` deja de nombrar el Git del target. Hoy hay puntos que tragan o reclasifican ese error y pasan a dejarlo pasar:
   - En la observación: `markRepoUnavailableOrFatal`, `observeSingleRepoForListIntegration`, los tres `gitResolveCommit` de `observeSingleRepoForIntegration`, `observeLaneRepos`, `verifyExpectedMainRepo`, `GitCheckCommitIdentity` y `worktreeCheckoutMissing`.
-  - En las mutaciones: `lane.open_failed` de `lane open`, `lane.close_failed` de `lane close`, y `PrecheckError` y `PublishError` de `lane_integrate.go`.
-  - En `lane apply`, si ya integró algún repo, conserva el código y el detalle de la integración parcial, con la causa.
+  - En la observación también: los `workspace.observe_failed` de `lane.go` cuyas lecturas pasan al relevo.
+  - En las mutaciones: `lane.open_failed` de `lane open` y `lane.close_failed` de `lane close`. Si `lane close` ya detuvo la sesión o retiró worktrees, conserva su detalle parcial.
+  - En `lane_integrate.go`:
+    - `PrecheckError` y `PublishError`;
+    - los `return err` sin envolver de `runGitLaneIntegrateStep`, que hoy terminan en `lane.apply_failed` (`lane_integration.go`), pasan por `mapLaneError` cuando no hay repos integrados;
+    - después de un `merge --ff-only` o un CAS que terminan bien, si el relevo muere al verificar, `buildPublishError` recibe hoy la causa `nil`. Pasa a recibir el `ErrRelay` de `post.*Err`.
+  - Al portar `UpdateRefCASIfHead` y `VerifyHeadLocked` (`sys/git/integrate.go`), un `ErrRelay` no se descarta porque haya `detail`.
+  - En `lane apply`, si ya integró algún repo, conserva el código y el detalle de la integración parcial, con la causa. Si el relevo muere al verificar la publicación de un repo, ese repo figura sin verificar.
 
 ### La imagen de las lanes
 
@@ -142,6 +170,9 @@ sequenceDiagram
   - `signal_test.go` deja de usar `ext::sleep 30` y pasa a un `ssh` falso en su `PATH` que duerme.
 - **Clonado:** con `-c protocol.ext.allow=never`.
 - **Origen local:** lo comprueba `internal/commands`, a través de `sys/local`, antes de planificar, porque los planes son puros. Un origen relativo se resuelve contra la carpeta actual del proceso, como hoy lo resolvía Git, y se pasa absoluto al plan. Uno dentro de `<raíz>/workspaces/`, también por enlaces, falla con `workspace.plan_failed`.
+  - **Qué es local:** una ruta, `file://`, o un texto cuyo primer `:` va después de un `/`. Es la regla de Git, que solo trata como `host:ruta` un `:` anterior a toda `/`.
+  - **Ruta que no existe:** se resuelve su ancestro más cercano que exista y se le agrega el resto.
+  - **`yoby init --from`:** su origen relativo también se resuelve contra la carpeta actual (`commands/catalog.go`), porque Git ya no corre en ella.
 - **La identidad global** se lee con `git config --global --null --get-regexp '^(user|author|committer)\.(name|email)$'` desde `/`, con ese entorno. Por clave vale la última coincidencia, y el código 1 cuenta como "sin identidad".
 
 ### Clonado privado
@@ -161,7 +192,8 @@ sequenceDiagram
 ### Tests
 
 - **Unitarios de `commands`:** las dependencias del comando reciben un abridor de sesiones, y los tests inyectan uno que corre el servidor del relevo en el proceso, sobre tuberías.
-- **`cli_test.go`** (`package cli`): `newLaneCmd` recibe sus manejadores, como `newExperienceCmd`, y el test inyecta los que usan esas dependencias. No se exportan ganchos de `commands`.
+- **`cli_test.go`** (`package cli`): `newLaneCmd` recibe sus manejadores, como `newExperienceCmd`, y el test inyecta manejadores falsos para probar los flags, el reinicio entre ejecuciones y el JSON. No se exportan ganchos de `commands`. El relevo en el proceso se prueba en los tests de `commands`.
+- **`archtest`:** las aristas de `gitrelay` se registran al crear el paquete (1.2 y 1.4), porque `archtest` falla con cualquier paquete sin registrar.
 - **Testscripts:** `fakedocker relevo` (en `e2e_test.go`) agrega un `run` que comprueba los flags y los montajes, y ejecuta `<binario> <subcomando-oculto>` en el target. Con las mismas rutas no hace falta traducir nada. No hay ninguna variable ni flag de producción que evite el contenedor.
 - **Integración:** con Docker real, bajo `YOBY_INTEGRATION=1`.
 
@@ -170,7 +202,7 @@ sequenceDiagram
 - **[Unos 300 ms por comando]** → Un relevo por comando. La TUI (H8) mantendrá uno vivo.
 - **[Bug de Docker 29 con imágenes locales retaggeadas (roadmap)]** → Ahora también rompe `lane list`, `diff` y `apply` con `experience.image_missing` después de reconstruir `:dev`. El mensaje indica cómo recuperarla, y el bug sigue pendiente en el roadmap.
 - **[Workspaces sin experiencia registrada]** → Usan la imagen de su contenedor. Sin contenedor, las lanes piden `yoby open`. Con la copia local de `main` (Git 2.47.3), fallan con `lane.git_incompatible`.
-- **[Rutas del workspace que la imagen restringe]** → Una raíz bajo `/root` o bajo un enlace de la imagen (`/var/run`) puede no ser accesible con el UID del dueño. El relevo falla con `lane.git_container_failed`, que nombra la ruta.
+- **[Rutas del workspace que la imagen restringe]** → Una raíz bajo `/root` puede no ser accesible con el UID del dueño, y una bajo un enlace de la imagen (`/var/run`) no pasa la comprobación del saludo. En los dos casos, el relevo falla con `lane.git_container_failed`, que nombra la ruta, en vez de dar un "no coincide" falso.
 - **[Tope de 64 MiB por mensaje]** → Una salida de Git más grande, como un `diff-tree` enorme, hace fallar el comando con `lane.git_container_failed`, en vez de cortarla en silencio.
 - **[Binario del relevo en un target remoto]** → Hasta H4, los comandos de lanes siguen rechazando un target remoto con `target.remote_unsupported`. La versión del protocolo en el saludo protege el día en que el relevo venga de `user/bin/`.
 - **[El contenedor puede devolver resultados falsos]** → Aceptado: ya puede escribir los repos directamente. El ADR-0021 protege el target, no la integridad de los repos.

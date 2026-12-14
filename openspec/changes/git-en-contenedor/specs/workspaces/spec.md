@@ -36,7 +36,7 @@ El contenedor de Git SHALL usar la imagen del workspace, sin red y con el usuari
 
 #### Scenario: Workspace sin repositories
 - **WHEN** a `api-fix` le falta `repositories/` y el usuario ejecuta `lane list`
-- **THEN** el contenedor de Git arranca sin montar `repositories/`, y la integración de cada lane figura `desconocida`
+- **THEN** el contenedor de Git arranca sin montar `repositories/`, `repositories/` sigue sin existir y la lista no tiene lanes
 
 #### Scenario: Sin restos al terminar
 - **WHEN** termina `lane apply`, bien o con error
