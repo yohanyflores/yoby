@@ -1,0 +1,167 @@
+# Tareas
+
+## 0. Revisión
+
+- [ ] 0.1 El revisor revisa la propuesta, las deltas de `lanes`, `workspaces` y `experiencia`, el diseño y el ADR-0021 contra el código de L1 y L2 y contra el spike del 2026-12-13, anotado en `handoff.md`. Registra su dictamen en `handoff.md`. Se verifica con los hallazgos altos y medios cerrados antes de implementar.
+
+## 1. Relevo y ejecutor de Git
+
+- [ ] 1.1 En `internal/sys/git`, agregar el ejecutor en el contexto y endurecer el Git del target.
+  - **Ejecutor:** la interfaz, el ejecutor del target con un permiso explícito en el contexto, y error sin ejecutor sobre un repo expuesto.
+  - **Errores:** `ErrRelay` y `ExitError{Code int}`, con `exitCodeOf` sobre `ExitError`. `%w` en `ResolveCommit`, `ResolveTree` y el resto de `sys/git`.
+  - **Git del target:** `cmd.Dir = "/"` cuando no hay directorio, quitar del entorno las variables del diseño (incluida `GIT_ALLOW_PROTOCOL`) y clonar con `-c protocol.ext.allow=never`.
+  - **Probar:**
+    - los tests actuales siguen en verde con el ejecutor del target;
+    - error sin ejecutor;
+    - `ExitError` con `isAllowedExit`;
+    - `errors.Is(err, ErrRelay)` a través de `ResolveCommit` e `IsCommitAncestor`;
+    - `check-ref-format` con `GIT_DIR` en el entorno no lo usa;
+    - un `ext::` con `GIT_ALLOW_PROTOCOL=ext` en el entorno no se ejecuta.
+- [ ] Tests: internal/sys/git/git_test.go
+- [ ] Tests: internal/sys/git/runner_test.go
+- [ ] 1.2 Implementar en `internal/sys/gitrelay` el protocolo, el servidor y el cliente.
+  - **Protocolo:** marco con 4 bytes de tamaño y JSON, tope de 64 MiB, y saludo con la versión y la identidad.
+  - **Operaciones:**
+    - `git`, con un error propio de directorio ausente;
+    - `proc.start`, `proc.write`, `proc.read`, `proc.close_stdin`, `proc.wait` y `proc.kill`, con otras operaciones permitidas mientras un proceso sigue abierto;
+    - las operaciones sobre archivos, por su nombre, con *handles* que se liberan con `worktree.release` o al final de la sesión.
+  - **Ejecución:** sin shell y con `Setpgid`. Una gorutina lee stdin y, con EOF, mata los grupos de los hijos y termina.
+  - **`HOME`:** creado con `os.MkdirTemp` en `/tmp` (`0700`), con la identidad escrita por `git config --file` y `user.useConfigOnly=true`.
+  - **Errores:** el cliente devuelve `git.ExitError` y envuelve todo fallo de proceso o de protocolo en `git.ErrRelay`.
+  - **Probar en proceso:**
+    - argumentos con espacios, NUL y comillas que no se interpretan;
+    - un mensaje demasiado grande, rechazado;
+    - otra versión de protocolo, rechazada;
+    - stdin, un código de salida distinto de cero y un directorio ausente;
+    - el ciclo completo de `update-ref --stdin`: `start`, `prepare`, otra operación `git` en medio, `abort` o `commit`, cierre de stdin, y `wait` con stdout, stderr y código;
+    - EOF con un hijo ocupado (`sleep`), que mata al hijo;
+    - un *handle* liberado al cerrar la sesión;
+    - un valor de identidad con `]`, `"` y saltos de línea, guardado tal cual;
+    - la identidad local por encima de la global;
+    - `ErrRelay` cuando el servidor muere.
+- [ ] Tests: internal/sys/gitrelay/relay_test.go
+- [ ] 1.3 Mover a `internal/sys/git`, como operaciones con nombre que corren en el relevo, todo lo que el diseño saca del target.
+  - **Qué se mueve:** `resolveWorktreeAdminDir` (con `repoDir` y `O_NOFOLLOW`), `pinWorktreeIdentity` (con *handle*), `undoGitWorktreeAdd`, `worktreeCheckoutMissing`, `CheckTargetCollisions` (con `collectUntrackedUnderDir`), `detectInProgressOps`, `ReadIndexHash` y `WriteIndexTree`, separadas, y el `EvalSymlinks` de `allowedGitDirs`.
+  - **Confinamiento:** el `gitdir:` debe quedar bajo `repositories/<repo>/.git/worktrees/`.
+  - **`commit-tree`:** `CommitTreeWithMessage` pasa el mensaje por stdin.
+  - **Lo que se quita:** `openAnchoredRepo`, `anchoredDir` y `/proc/self/fd/3` de `integrate.go` y de `lane_integrate.go`.
+  - **En el target:** `os.Stat(repoDir)` pasa a `os.Lstat`, y los `ReadDir` de `lanes/<lane>` y `repositories/<repo>/.git`, a lecturas ancladas o al relevo.
+  - **Probar:**
+    - que la revalidación, la publicación, el *lock* recuperado y las operaciones en curso de L2 se comportan igual;
+    - `R3-A2` acotado al rechazo antes y después de la operación;
+    - un `gitdir:` que apunta a otro repo o fuera de las raíces no se lee ni se borra;
+    - `WriteIndexTree` sobre el índice copiado devuelve el árbol real, y `ReadIndexHash`, el hash del índice.
+- [ ] Tests: internal/sys/git/repofiles_test.go
+- [ ] Tests: internal/sys/local/executor_test.go
+- [ ] 1.4 Implementar en `internal/sys/docker` los argumentos del relevo y, en `internal/sys/local`, la sesión y el servidor expuesto.
+  - **Arranque:** los flags del diseño, `--mount` armado con `encoding/csv`, `repositories/` y `lanes/` solo si existen, el binario resuelto con `EvalSymlinks` y las etiquetas, con `pid_start` leído desde el último `)`.
+  - **Rutas rechazadas:** una ruta de workspace bajo `/proc`, `/sys`, `/dev` u `/opt/yoby`.
+  - **Limpieza:** por raíz, workspace y espacio de PID, si el PID no existe o arrancó en otro momento. Ignora `No such container` y `removal … in progress`.
+  - **Clasificación:** `docker.unavailable` frente a `ErrRelay`.
+  - **Probar:**
+    - los argumentos exactos, con una ruta con comas, espacios y comillas, otra sin `lanes/` y otra sin `repositories/`;
+    - un `stat` cuyo nombre de proceso lleva `)` y espacios;
+    - que la limpieza no toca un relevo con el PID vivo, de otra raíz o de otro espacio de PID, y sí uno con el PID reutilizado.
+- [ ] Tests: internal/sys/docker/docker_test.go
+- [ ] Tests: internal/sys/local/relay_test.go
+
+## 2. Lanes sobre el relevo
+
+- [ ] 2.1 Leer en el target la identidad global con el ejecutor del target, desde `/`, con el entorno limpio y `--null` (`user`, `author` y `committer`, nombre y correo; vale la última por clave; el código 1 cuenta como vacío), y pasarla en el saludo. Probar los tres escenarios de identidad de la delta de `lanes`, un valor con salto de línea, sin config global y `lane.identity_missing` sin identidad en ningún lado.
+- [ ] Tests: internal/commands/lane_integration_test.go
+- [ ] 2.2 Resolver la imagen de las lanes como dice el diseño. `lane open` usa la de `open`. Los demás solo miran el Docker local: el registro y, si no hay, el contenedor observado con `observeWorkspaceContainers`. No hacen `pull` ni `observeExperienceVersions`, y exigen la capacidad de worktrees relativos. Probar los escenarios de imagen de la delta de `lanes`, el de `experiencia`, un contenedor ajeno y que `lane open` reutiliza la imagen del workspace.
+- [ ] Tests: internal/commands/lane_test.go
+- [ ] 2.3 Abrir la sesión en `internal/commands` para `lane open`, `list`, `diff`, `apply` y `close` y para `attach --lane`.
+  - **Orden:** después del candado, si lo hay. `lane open` prepara los clones y crea `lanes/` antes, y cierra la sesión apenas crea los worktrees. `attach --lane` la cierra antes de `PlanLaneAttach`.
+  - **Dependencias:** agregar a las de cada comando un abridor de sesiones; los tests inyectan uno que corre el relevo en el proceso.
+  - **Lo que se quita:** `gitCheckRelative` y el texto de `lane.git_incompatible` que culpa al Git del target.
+  - **Errores:** `ErrRelay` llega hasta `mapLaneError` desde todos los puntos que lista el diseño. En `lane apply` con algún repo ya integrado, conserva la integración parcial.
+  - **Probar:**
+    - cada escenario nuevo y modificado de la delta de `lanes`, con la precedencia;
+    - Git 2.47 en el target con la imagen compatible;
+    - la sesión cerrada antes de conectar;
+    - un relevo que muere a mitad de `list`, `open`, `close` y `apply`, antes y después de integrar un repo.
+- [ ] Tests: internal/commands/lane_test.go
+- [ ] Tests: internal/commands/lane_integration_test.go
+
+## 3. Clonado privado
+
+- [ ] 3.1 Agregar `PrepareClonesStep` y `PublishRepoStep` a `internal/plan` y su efecto en el ejecutor.
+  - **Anclaje:** desde el descriptor de la raíz con `O_DIRECTORY|O_NOFOLLOW`. `PrepareClonesStep` crea y limpia `.yoby/clones/` (`0700`) antes de clonar.
+  - **Publicación:** `unix.Renameat2(…, unix.RENAME_NOREPLACE)` hacia `repositories/`. Si falla, se borra la carpeta privada.
+  - **Reversión:** el *undo* de la publicación devuelve el repo a la carpeta privada solo si conserva el inodo publicado. La reversión de `create` retira `.yoby/clones/`.
+  - **Probar:**
+    - la publicación;
+    - un destino ocupado por una carpeta y otro por un enlace, que se conservan;
+    - un `.yoby` reemplazado por un enlace antes de clonar;
+    - el *undo* con el repo intacto y con el repo reemplazado.
+- [ ] Tests: internal/plan/plan_test.go
+- [ ] Tests: internal/sys/local/executor_test.go
+- [ ] 3.2 Hacer que los planes de `create`, `open` y `lane open` clonen, cambien de rama y lean la rama en la carpeta privada antes de publicar.
+  - **Rama:** la entrega el ejecutor por un observador en el contexto, no `CurrentBranch` sobre `repositories/`.
+  - **`ObserveForOpen`:** pasa a `os.Lstat`.
+  - **Origen local:** lo comprueba `internal/commands` a través de `sys/local`. Un origen relativo se resuelve contra la carpeta actual y llega absoluto al plan, y uno dentro de `workspaces/` da `workspace.plan_failed`.
+  - **Probar:**
+    - los escenarios de `Rama inicial`, `Sin workspaces a medio crear`, `Clonado fallido al abrir` y los nuevos de `Clonado aislado del contenedor`;
+    - `Origen local dentro de un workspace`, también a través de un enlace;
+    - un origen local relativo, que sigue funcionando.
+- [ ] Tests: internal/workspace/create_test.go
+- [ ] Tests: internal/workspace/open_test.go
+- [ ] Tests: internal/commands/workspace_test.go
+- [ ] Tests: internal/commands/open_test.go
+- [ ] Tests: internal/commands/lane_test.go
+- [ ] 3.3 Acotar con `io.LimitReader` las lecturas de `.git/config` y `gitdir` en `internal/workspace/repo_format.go` y la de `Checkout.ReadFile` en `checkout.go`. Probar archivos más grandes que el tope.
+- [ ] Tests: internal/workspace/repo_format_test.go
+- [ ] Tests: internal/workspace/checkout_test.go
+- [ ] 3.4 Extender `archtest`, con 3.2 ya hecha.
+  - **Aristas nuevas:** `internal/sys/gitrelay` → `internal/sys/git` e `internal/sys/local` → `internal/sys/gitrelay`. El control de `os/exec` ya existente cubre `gitrelay` sin cambios.
+  - **Regla nueva:** el permiso del ejecutor del target solo se da en los archivos de clonado, identidad y catálogo que nombra el test.
+  - **Se verifica** con el test en verde y fallando si se agrega un uso a propósito.
+- [ ] Tests: internal/archtest/archtest_test.go
+
+## 4. CLI y scripts
+
+- [ ] 4.1 Registrar el subcomando oculto del relevo en `internal/cli`, a través de `internal/commands` y `sys/local`, sin listarlo en la ayuda.
+  - **`newLaneCmd`:** recibe sus manejadores, como `newExperienceCmd`, y `cli_test.go` inyecta los que corren el relevo en el proceso para `lane list` y `lane diff`.
+  - **`fakedocker relevo`:** agregar este modo en `e2e_test.go`. Comprueba los flags y los montajes de `run` y ejecuta el binario con el subcomando en el target. Responde también a la limpieza (`ps` y `rm`).
+  - **Scripts:** adaptar los de lanes y de `workspace create`.
+  - **`signal_test.go`:** reemplazar `ext::sleep 30` y `GIT_ALLOW_PROTOCOL` por un `ssh` falso en su `PATH` que duerme.
+  - **Sin vía de escape:** no hay ninguna variable ni flag de producción que evite el contenedor.
+  - **Se verifica** con los scripts y `signal_test.go` en verde, y con la ayuda sin el subcomando.
+- [ ] Tests: internal/cli/cli_test.go
+- [ ] Tests: internal/cli/e2e_test.go
+- [ ] Tests: internal/cli/signal_test.go
+- [ ] Tests: internal/cli/testdata/script/lanes.txtar
+- [ ] Tests: internal/cli/testdata/script/lane-integracion.txtar
+- [ ] Tests: internal/cli/testdata/script/workspace-create.txtar
+
+## 5. Integración de punta a punta
+
+- [ ] 5.1 Con el Docker real, bajo `YOBY_INTEGRATION=1`, probar con marcadores fuera de lo montado los escenarios de `Git de yoby sobre los repositorios expuestos`:
+  - un filtro plantado con `lane apply`;
+  - un driver con `lane diff`;
+  - el `.git` de una lane redirigido con `lane list`;
+  - un registro redirigido al deshacer un `lane open` fallido, sin escribir en otro repo.
+
+  Probar también:
+  - los montajes exactos, con y sin `lanes/`;
+  - que no quedan relevos al terminar, ni después de matar yoby con SIGKILL mientras el relevo ejecuta una operación;
+  - que una consulta simultánea no borra el relevo de otra;
+  - el dueño de los archivos escritos;
+  - un workspace bajo `/tmp`.
+
+  Agregar los workspaces nuevos a `allTestWS`.
+- [ ] Tests: internal/cli/testdata/integration-open/git-aislado.txtar
+- [ ] Tests: internal/cli/open_integration_test.go
+- [ ] 5.2 Volver a pasar la suite de lanes de punta a punta y `open-clonado` con el relevo. Medir el tiempo de `lane list` y de `lane apply` y anotarlo en el handoff.
+- [ ] Tests: internal/cli/testdata/integration-open/lanes.txtar
+- [ ] Tests: internal/cli/testdata/integration-open/open-clonado.txtar
+- [ ] 5.3 Ejecutar `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, el control de `gofmt` del repositorio, la suite de integración optativa y `mise exec -- openspec validate git-en-contenedor --strict`. Anotar los resultados en el handoff.
+
+## 6. Cierre
+
+- [ ] 6.1 Pasar el ADR-0021 a `Aceptado`. Agregarlo a la lista de `AGENTS.md` §1, al índice y a los invariantes (§4) de `docs/ARCHITECTURE.md`, y describir el relevo en los flujos de lanes y de `open`. Se verifica con la revisión de los tres documentos.
+- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

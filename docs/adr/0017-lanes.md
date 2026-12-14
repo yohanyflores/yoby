@@ -1,6 +1,6 @@
 # ADR-0017: Lanes dentro de un workspace
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0021](0021-git-del-workspace-en-un-contenedor-desechable.md)
 - **Fecha:** 2026-12-10
 
 ## Contexto
