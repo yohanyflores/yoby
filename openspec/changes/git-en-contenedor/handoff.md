@@ -7,7 +7,7 @@
 
 ## Roles
 - **Planificador:** Claude Code/Opus 5.5
-- **Implementador:** pendiente de asignar
+- **Implementador:** Antigravity/Gemini 4 Neon (asignado por el usuario el 2026-12-15)
 - **Revisor:** Antigravity/Gemini 4 Neon (reemplazó a OpenCode/GPT-6.3 Astra).
 
 ## Próximo paso
@@ -55,4 +55,4 @@ implementador: tarea 1.1
 - Lista permitida + pausa de Compose (incompleta); `docker exec` al workspace (no sirve apagado ni es confiable) o por llamada (lento); montar en `/workspace/...` con traducción de rutas (rompe operandos y worktrees externos); clonar en contenedor desechable (sin red ni agente).
 
 ## Preguntas para el usuario
-- ¿Qué agente hace de implementador?
+- ¿Quién revisa las tareas de implementación? El revisor asignado es el mismo agente que implementa.
