@@ -208,9 +208,10 @@ sequenceDiagram
     - **Archivos:** `commands/lane*.go`, `commands/workspace_experience.go`, `sys/local/lane_integrate.go` y `sys/local/worktree_steps.go`, donde pasan los pasos de worktrees de `sys/local`.
     - **Lista blanca, no lista negra.** En esos archivos:
       - **Importaciones prohibidas:** `syscall`, `golang.org/x/sys/unix`, `io/ioutil` y `os/exec`.
-      - **De `os`:** solo se usan los símbolos que el test enumera, que no reciben rutas: `Getuid`, `Getgid`, `Getpid`, `Getenv`, `LookupEnv`, `UserHomeDir`, `Stdin`, `Stdout`, `Stderr`, `ErrNotExist`, `ErrExist`, `IsNotExist`, `IsExist` y los tipos `File`, `FileInfo` y `FileMode`. Cualquier otro símbolo de `os`, incluido uno que agregue una versión futura de Go, hace fallar el test.
+      - **De `os`:** solo se usan los símbolos que el test enumera, que no reciben rutas: `Getuid`, `Getgid`, `Getpid`, `Getenv`, `LookupEnv`, `UserHomeDir`, `TempDir`, `Stdin`, `Stdout`, `Stderr`, `ErrNotExist`, `ErrExist`, `IsNotExist`, `IsExist`, las constantes `Mode*` y los tipos `File`, `FileInfo` y `FileMode`. Cualquier otro símbolo de `os`, incluido uno que agregue una versión futura de Go, hace fallar el test.
       - **De `path/filepath`:** se prohíben `EvalSymlinks`, `Walk`, `WalkDir` y `Glob`. El resto solo opera sobre texto.
-      - **De `io/fs`:** se prohíben `ReadDir`, `ReadFile`, `Stat`, `Sub`, `Glob` y `WalkDir`.
+      - **De `io/fs`:** se prohíben `ReadDir`, `ReadFile`, `Stat`, `Lstat`, `ReadLink`, `Sub`, `Glob` y `WalkDir`.
+      - **Cómo se identifica el paquete:** por su ruta de importación, no por el nombre local, así que un alias no lo esconde. Se rechazan los *dot imports* (`import . "os"`). No se revisan los `_test.go`.
 
       En los dos archivos de `sys/local`, toda operación sobre archivos va por el relevo. En `commands`, va por el observador anclado o por el relevo.
     - **Excepción por función**, con los símbolos de `os` y `filepath` necesarios, solo dentro de las funciones que nombra el test:

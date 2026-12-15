@@ -2,7 +2,7 @@
 
 ## 0. Revisión
 
-- [ ] 0.1 El revisor revisa la propuesta, las deltas de `lanes`, `workspaces` y `experiencia`, el diseño y el ADR-0021 contra el código de L1 y L2 y contra el spike del 2026-12-13, anotado en `handoff.md`. Registra su dictamen en `handoff.md`. Se verifica con los hallazgos altos y medios cerrados antes de implementar.
+- [x] 0.1 El revisor revisa la propuesta, las deltas de `lanes`, `workspaces` y `experiencia`, el diseño y el ADR-0021 contra el código de L1 y L2 y contra el spike del 2026-12-13, anotado en `handoff.md`. Registra su dictamen en `handoff.md`. Se verifica con los hallazgos altos y medios cerrados antes de implementar.
 
 ## 1. Relevo y ejecutor de Git
 
