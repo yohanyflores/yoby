@@ -1337,3 +1337,332 @@ func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
 		}
 	})
 }
+
+func TestLaneSymlinkRootAndAnchoredObservation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("raíz de yoby enlazada: lanes, integración y contenedor con ruta sin resolver", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+
+		// Crear un enlace simbólico apuntando a la raíz real de yoby y configurarlo en targets/laptop.toml.
+		realRoot, err := filepath.EvalSymlinks(fx.rootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		realRoot = filepath.Clean(realRoot)
+		linkBase, err := os.MkdirTemp("", "yb-link-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(linkBase) })
+		linkRoot := filepath.Join(linkBase, "root-link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatal(err)
+		}
+		writeCatalog(t, fx, map[string]string{
+			"targets/laptop.toml": fmt.Sprintf("id = \"laptop\"\nroot = %q\n", linkRoot),
+		})
+
+		// Contenedor creado con la raíz enlazada SIN resolver: debe seguir siendo propio.
+		linkWsDir := filepath.Join(linkRoot, "workspaces", "api-fix")
+		wsID := mustCatalogID(t, "api-fix")
+		projID := mustCatalogID(t, "api")
+		readyContainer := local.ContainerInfo{
+			ID:      "cid-sym-root",
+			ImageID: testExperienceID,
+			Running: true,
+			Health:  workspace.HealthHealthy,
+			Labels:  workspace.ProjectContainerLabels(wsID, projID, deps.ownerUID),
+			Mounts: []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(linkWsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				{Type: "bind", Source: filepath.Join(linkWsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+			},
+		}
+		deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			return []local.ContainerInfo{readyContainer}, nil
+		}
+
+		openRes, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{
+			Workspace: "api-fix",
+			Lane:      "symroot",
+		}, deps)
+		if err != nil {
+			t.Fatalf("laneOpenAt con raíz enlazada: %v", err)
+		}
+		wantAPIWT := filepath.Join(realRoot, "workspaces", "api-fix", "lanes", "symroot", "api")
+		if len(openRes.Worktrees) != 2 || openRes.Worktrees[0].Path != wantAPIWT {
+			t.Fatalf("worktrees = %+v, quería ruta resuelta %q", openRes.Worktrees, wantAPIWT)
+		}
+
+		// Commit en el worktree de api, verificar list, diff, apply, attach y close a través de linkRoot.
+		if err := os.WriteFile(filepath.Join(wantAPIWT, "feat.txt"), []byte("hola\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, wantAPIWT, "add", "feat.txt")
+		runGitTest(t, wantAPIWT, "commit", "-m", "feat sobre raíz enlazada")
+
+		listRes, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("laneListAt con raíz enlazada: %v", err)
+		}
+		if len(listRes.Lanes) != 1 || listRes.Lanes[0].Name != "symroot" || listRes.Lanes[0].Integration != workspace.LaneListIntegrationPending {
+			t.Fatalf("laneListAt inesperado: %+v", listRes.Lanes)
+		}
+
+		diffRes, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "symroot"}, deps)
+		if err != nil {
+			t.Fatalf("laneDiffAt con raíz enlazada: %v", err)
+		}
+		if len(diffRes.Repos) != 2 || diffRes.Repos[0].Status != workspace.LaneDiffPending {
+			t.Fatalf("laneDiffAt inesperado: %+v", diffRes.Repos)
+		}
+
+		applyRes, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "symroot",
+		}, deps)
+		if err != nil {
+			t.Fatalf("laneApplyAt con raíz enlazada: %v", err)
+		}
+		if len(applyRes.Applied) != 1 || applyRes.Applied[0].Repository != "api" {
+			t.Fatalf("laneApplyAt inesperado: %+v", applyRes)
+		}
+
+		if _, err := attachLaneAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{
+			Workspace: "api-fix",
+			Lane:      "symroot",
+		}, deps); err != nil {
+			t.Fatalf("attachLaneAt con raíz enlazada: %v", err)
+		}
+
+		if _, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{
+			Workspace: "api-fix",
+			Lane:      "symroot",
+		}, deps); err != nil {
+			t.Fatalf("laneCloseAt con raíz enlazada: %v", err)
+		}
+	})
+
+	t.Run("lanes/<lane> reemplazado por enlace simbólico no se sigue", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+
+		outside := t.TempDir()
+		sentinel := filepath.Join(outside, "sentinel.txt")
+		if err := os.WriteFile(sentinel, []byte("intacto\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		laneLink := filepath.Join(fx.wsDir, "lanes", "sym-lane")
+		if err := os.Symlink(outside, laneLink); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "sym-lane"}, deps)
+		requireCode(t, err, "lane.path_conflict", CategoryGeneral)
+
+		_, err = laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "sym-lane"}, deps)
+		requireCode(t, err, "lane.path_conflict", CategoryGeneral)
+
+		diffRes, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "sym-lane"}, deps)
+		if err != nil {
+			t.Fatalf("laneDiffAt: %v", err)
+		}
+		if diffRes.Repos[0].Status != workspace.LaneDiffBlocked || diffRes.Repos[0].Code != "lane.incomplete" {
+			t.Fatalf("diff esperaba lane.incomplete para lanes/<lane> symlink: %+v", diffRes.Repos[0])
+		}
+
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "sym-lane"}, deps)
+		requireCode(t, err, "lane.incomplete", CategoryGeneral)
+
+		if data, rErr := os.ReadFile(sentinel); rErr != nil || string(data) != "intacto\n" {
+			t.Fatalf("el directorio externo del enlace fue alterado: data=%q err=%v", data, rErr)
+		}
+	})
+
+	t.Run("B1-M7: repositories/<repo> o .git enlazados se tratan como repo no disponible (sin workspace.symlink)", func(t *testing.T) {
+		for _, kind := range []string{"repo-symlink", "git-symlink"} {
+			t.Run(kind, func(t *testing.T) {
+				// Helper que sustituye repositories/shared o repositories/shared/.git por un enlace externo.
+				replaceSharedWithSymlink := func(t *testing.T, sharedDir string) (outsideRepo, outsideHead string) {
+					t.Helper()
+					outsideRepo = filepath.Join(t.TempDir(), "external-repo")
+					outsideHead = initTestRepo(t, outsideRepo, "main")
+					if kind == "repo-symlink" {
+						if err := os.RemoveAll(sharedDir); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(outsideRepo, sharedDir); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						sharedGit := filepath.Join(sharedDir, ".git")
+						if err := os.RemoveAll(sharedGit); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(filepath.Join(outsideRepo, ".git"), sharedGit); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return outsideRepo, outsideHead
+				}
+
+				assertExternalUntouched := func(t *testing.T, outsideRepo, outsideHead string) {
+					t.Helper()
+					if gotHead := runGitTest(t, outsideRepo, "rev-parse", "HEAD"); gotHead != outsideHead {
+						t.Fatalf("el repo externo fue modificado: %q vs %q", gotHead, outsideHead)
+					}
+					if out := runGitTest(t, outsideRepo, "branch", "--list", "lane/*"); out != "" {
+						t.Fatalf("se crearon ramas de lane en el repo externo: %q", out)
+					}
+				}
+
+				// 1. lane open (creación nueva): no sigue el enlace ni da workspace.symlink;
+				// falla como repo no disponible (lane.base_not_found en shared).
+				t.Run("lane open", func(t *testing.T) {
+					fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+					configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+					outsideRepo, outsideHead := replaceSharedWithSymlink(t, sharedDir)
+
+					_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "sym-new"}, deps)
+					cmdErr := requireCode(t, err, "lane.base_not_found", CategoryGeneral)
+					if !strings.Contains(cmdErr.Message, "shared") {
+						t.Errorf("el mensaje debía mencionar shared: %q", cmdErr.Message)
+					}
+					assertExternalUntouched(t, outsideRepo, outsideHead)
+				})
+
+				// 2. lane list: con una lane abierta, no falla con workspace.symlink;
+				// lista la lane como incompleta con shared en MissingRepositories e integración desconocida.
+				t.Run("lane list", func(t *testing.T) {
+					fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+					configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+					if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "sym-list"}, deps); err != nil {
+						t.Fatalf("laneOpenAt previo: %v", err)
+					}
+					outsideRepo, outsideHead := replaceSharedWithSymlink(t, sharedDir)
+
+					listRes, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, deps)
+					if err != nil {
+						t.Fatalf("laneListAt no debía fallar (ni con workspace.symlink): %v", err)
+					}
+					if len(listRes.Lanes) != 1 || listRes.Lanes[0].Name != "sym-list" {
+						t.Fatalf("lanes = %+v, esperaba [sym-list]", listRes.Lanes)
+					}
+					if listRes.Lanes[0].Status != "incomplete" {
+						t.Errorf("status = %q, quería incomplete", listRes.Lanes[0].Status)
+					}
+					if !slices.Equal(listRes.Lanes[0].MissingRepositories, []string{"shared"}) {
+						t.Errorf("missing_repositories = %v, quería [shared]", listRes.Lanes[0].MissingRepositories)
+					}
+					if listRes.Lanes[0].Integration != workspace.LaneListIntegrationUnknown {
+						t.Errorf("integration = %q, quería %q", listRes.Lanes[0].Integration, workspace.LaneListIntegrationUnknown)
+					}
+					assertExternalUntouched(t, outsideRepo, outsideHead)
+				})
+
+				// 3. lane close: sin workspace.symlink; ante una lane abierta con lanes/<lane>/shared
+				// en disco y shared no disponible rechaza con lane.path_conflict y conserva todo.
+				t.Run("lane close", func(t *testing.T) {
+					fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+					configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+					if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "sym-close"}, deps); err != nil {
+						t.Fatalf("laneOpenAt previo: %v", err)
+					}
+					outsideRepo, outsideHead := replaceSharedWithSymlink(t, sharedDir)
+
+					_, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "sym-close"}, deps)
+					requireCode(t, err, "lane.path_conflict", CategoryGeneral)
+					if _, statErr := os.Stat(filepath.Join(fx.wsDir, "lanes", "sym-close", "api")); statErr != nil {
+						t.Fatalf("el worktree de api debía conservarse: %v", statErr)
+					}
+					assertExternalUntouched(t, outsideRepo, outsideHead)
+				})
+
+				// 4. attach --lane: sin workspace.symlink; rechaza con lane.incomplete
+				// (si falta la carpeta de shared) o lane.path_conflict (si sigue en disco sin registrar).
+				t.Run("attach --lane", func(t *testing.T) {
+					fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+					configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+					if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "sym-attach"}, deps); err != nil {
+						t.Fatalf("laneOpenAt previo: %v", err)
+					}
+					outsideRepo, outsideHead := replaceSharedWithSymlink(t, sharedDir)
+
+					// Con lanes/sym-attach/shared presente en disco sin repo que lo registre -> lane.path_conflict.
+					_, err := attachLaneAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "sym-attach"}, deps)
+					requireCode(t, err, "lane.path_conflict", CategoryGeneral)
+
+					// Si además se retiró lanes/sym-attach/shared -> lane.incomplete (igual que repo ausente).
+					if err := os.RemoveAll(filepath.Join(fx.wsDir, "lanes", "sym-attach", "shared")); err != nil {
+						t.Fatal(err)
+					}
+					_, err = attachLaneAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "sym-attach"}, deps)
+					requireCode(t, err, "lane.incomplete", CategoryGeneral)
+					assertExternalUntouched(t, outsideRepo, outsideHead)
+				})
+
+				// 5. diff y apply siguen dando lane.repo_unavailable por repo.
+				t.Run("lane diff y apply", func(t *testing.T) {
+					fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+					configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+					outsideRepo, outsideHead := replaceSharedWithSymlink(t, sharedDir)
+
+					diffRes, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "sym-int"}, deps)
+					if err != nil {
+						t.Fatalf("laneDiffAt: %v", err)
+					}
+					if diffRes.Repos[1].Status != workspace.LaneDiffBlocked || diffRes.Repos[1].Code != "lane.repo_unavailable" {
+						t.Fatalf("shared debía quedar lane.repo_unavailable: %+v", diffRes.Repos[1])
+					}
+					_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "sym-int"}, deps)
+					requireCode(t, err, "lane.repo_unavailable", CategoryGeneral)
+					assertExternalUntouched(t, outsideRepo, outsideHead)
+				})
+			})
+		}
+	})
+
+	t.Run("TopLevel informado a través de un enlace no coincide ni se resuelve en el target", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "symtop"}, deps); err != nil {
+			t.Fatalf("laneOpenAt: %v", err)
+		}
+
+		// Alias symlink que con EvalSymlinks resolvería al mismo directorio que sharedDir,
+		// pero sin EvalSymlinks en el target no coincide con filepath.Clean(repoDir).
+		aliasShared := filepath.Join(t.TempDir(), "shared-alias")
+		if err := os.Symlink(sharedDir, aliasShared); err != nil {
+			t.Fatal(err)
+		}
+		resolvedShared, err := filepath.EvalSymlinks(sharedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedShared = filepath.Clean(resolvedShared)
+
+		deps.gitInspectPaths = func(c context.Context, dir string) (local.WorktreeGitPaths, error) {
+			p, err := local.GitInspectWorktreeGitPaths(c, dir)
+			if err != nil {
+				return p, err
+			}
+			if filepath.Clean(dir) == resolvedShared {
+				p.TopLevel = aliasShared
+			}
+			return p, nil
+		}
+
+		diffRes, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "symtop"}, deps)
+		if err != nil {
+			t.Fatalf("laneDiffAt: %v", err)
+		}
+		if diffRes.Repos[1].Status != workspace.LaneDiffBlocked || diffRes.Repos[1].Code != "lane.repo_unavailable" {
+			t.Fatalf("TopLevel enlazado debía rechazarse como lane.repo_unavailable: %+v", diffRes.Repos[1])
+		}
+
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "symtop"}, deps)
+		requireCode(t, err, "lane.repo_unavailable", CategoryGeneral)
+	})
+}

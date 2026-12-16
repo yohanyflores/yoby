@@ -207,6 +207,9 @@ func withLaneDefaults(deps openDeps) openDeps {
 	if deps.gitInspectPaths == nil {
 		deps.gitInspectPaths = local.GitInspectWorktreeGitPaths
 	}
+	if deps.gitWorktreeMissing == nil {
+		deps.gitWorktreeMissing = local.GitWorktreeCheckoutMissing
+	}
 	if deps.readyWaitTimeout == 0 {
 		deps.readyWaitTimeout = 65 * time.Second
 	}
@@ -317,18 +320,51 @@ func mapLaneError(err error) error {
 	return WrapError(CategoryGeneral, "lane.error", err.Error(), err)
 }
 
-func canonicalLanesDir(wsDir string) string {
-	lanes := filepath.Join(wsDir, "lanes")
-	if resolved, err := filepath.EvalSymlinks(lanes); err == nil {
+func resolveStructurePath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
 		return filepath.Clean(resolved)
 	}
-	if resolvedWs, err := filepath.EvalSymlinks(wsDir); err == nil {
-		return filepath.Join(filepath.Clean(resolvedWs), "lanes")
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
 	}
-	return filepath.Clean(lanes)
 }
 
-func listObservedRepoDirs(wsDir string, proj catalog.Project) ([]string, map[string]bool, error) {
+type workspaceStructurePaths struct {
+	wsDir    string
+	reposDir string
+	lanesDir string
+}
+
+func resolveWorkspaceStructurePaths(rawWsDir string) workspaceStructurePaths {
+	resolvedWs := resolveStructurePath(rawWsDir)
+	return workspaceStructurePaths{
+		wsDir:    resolvedWs,
+		reposDir: resolveStructurePath(filepath.Join(resolvedWs, "repositories")),
+		lanesDir: resolveStructurePath(filepath.Join(resolvedWs, "lanes")),
+	}
+}
+
+func canonicalLanesDir(wsDir string) string {
+	return resolveStructurePath(filepath.Join(wsDir, "lanes"))
+}
+
+func listObservedRepoDirs(obs workspace.AnchoredObserver, proj catalog.Project) ([]string, map[string]bool, error) {
 	declared := make(map[string]bool, len(proj.Repositories()))
 	var ordered []string
 	seen := map[string]bool{}
@@ -337,132 +373,46 @@ func listObservedRepoDirs(wsDir string, proj catalog.Project) ([]string, map[str
 		ordered = append(ordered, r.Name())
 		seen[r.Name()] = true
 	}
-	reposDir := filepath.Join(wsDir, "repositories")
-	entries, err := os.ReadDir(reposDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, fmt.Errorf("no se pudo leer %s: %w", reposDir, err)
+	entries, err := obs.ListRepos()
+	if err != nil {
+		return nil, nil, err
 	}
 	var extras []string
 	for _, e := range entries {
-		if !e.IsDir() || seen[e.Name()] {
+		if !e.IsDir || e.IsSymlink || seen[e.Name] {
 			continue
 		}
-		extras = append(extras, e.Name())
+		extras = append(extras, e.Name)
 	}
 	slices.Sort(extras)
 	return append(ordered, extras...), declared, nil
 }
 
-func observeLaneDirEntries(wsDir string, lane catalog.ID) (exists, isDir bool, entries []workspace.LaneDirEntry, err error) {
-	laneDir := workspace.LaneDir(wsDir, lane)
-	info, statErr := os.Lstat(laneDir)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return false, false, nil, nil
-	}
-	if statErr != nil {
-		return false, false, nil, statErr
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return true, false, nil, nil
-	}
-	dirEntries, readErr := os.ReadDir(laneDir)
-	if readErr != nil {
-		return true, true, nil, readErr
-	}
-	out := make([]workspace.LaneDirEntry, 0, len(dirEntries))
-	for _, e := range dirEntries {
-		out = append(out, workspace.LaneDirEntry{
-			Name: e.Name(),
-			Path: filepath.Join(laneDir, e.Name()),
-		})
-	}
-	slices.SortFunc(out, func(a, b workspace.LaneDirEntry) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return true, true, out, nil
+func observeLaneDirEntries(obs workspace.AnchoredObserver, lane catalog.ID) (exists, isDir bool, entries []workspace.LaneDirEntry, err error) {
+	return obs.ListLaneEntries(lane.String())
 }
 
-func canonicalHostPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(p)
-}
-
-func worktreeCheckoutMissing(ctx context.Context, deps openDeps, wtPath, repoDir string, prunable bool, wsDir, canonLanes string) bool {
+func worktreeCheckoutMissing(ctx context.Context, deps openDeps, wtPath, repoDir string, prunable bool, wsDir, canonLanes string) (bool, error) {
 	if prunable {
-		return true
+		return true, nil
 	}
 	if _, _, inHost := workspace.SplitHostLaneWorktreePath(wtPath, wsDir, canonLanes); !inHost {
-		return false
+		return false, nil
 	}
-	info, err := os.Lstat(wtPath)
-	if err != nil || !info.IsDir() {
-		return true
+	missingFn := deps.gitWorktreeMissing
+	if missingFn == nil {
+		missingFn = local.GitWorktreeCheckoutMissing
 	}
-	gitPtrPath := filepath.Join(wtPath, ".git")
-	gitInfo, err := os.Lstat(gitPtrPath)
-	if err != nil || !gitInfo.Mode().IsRegular() {
-		return true
-	}
-	// Consultar a Git en solo lectura con su propia semántica de gitfile,
-	// commondir y toplevel (evita aceptar rutas normalizadas inexistentes o
-	// registros con commondir roto que Git rechazaría con código 128).
-	inspectPaths := deps.gitInspectPaths
-	if inspectPaths == nil {
-		inspectPaths = local.GitInspectWorktreeGitPaths
-	}
-	paths, err := inspectPaths(ctx, wtPath)
-	if err != nil {
-		return true
-	}
-	if canonicalHostPath(paths.TopLevel) != canonicalHostPath(wtPath) {
-		return true
-	}
-	target := paths.GitDir
-	targetInfo, err := os.Stat(target)
-	if err != nil || !targetInfo.IsDir() {
-		return true
-	}
-	gitdirMetaPath := filepath.Join(target, "gitdir")
-	if gitdirMeta, err := os.Lstat(gitdirMetaPath); err != nil || !gitdirMeta.Mode().IsRegular() {
-		return true
-	}
-	if repoDir != "" {
-		wantCommon := canonicalHostPath(filepath.Join(repoDir, ".git"))
-		if canonicalHostPath(paths.CommonDir) != wantCommon {
-			return true
-		}
-		wantRoot := canonicalHostPath(filepath.Join(repoDir, ".git", "worktrees"))
-		resolvedTarget := canonicalHostPath(target)
-		if filepath.Dir(resolvedTarget) != wantRoot || resolvedTarget == wantRoot {
-			return true
-		}
-	}
-	// Comprobar el enlace de vuelta `<admin>/gitdir` -> exactamente `wtPath/.git`
-	// para rechazar un gitfile redirigido al registro de otro worktree.
-	backRaw, err := os.ReadFile(gitdirMetaPath)
-	if err != nil {
-		return true
-	}
-	backLine := strings.TrimRight(string(backRaw), "\r\n")
-	if backLine == "" || strings.ContainsAny(backLine, "\r\n") {
-		return true
-	}
-	backPath := backLine
-	if !filepath.IsAbs(backPath) {
-		backPath = filepath.Join(target, backPath)
-	}
-	backInfo, err := os.Lstat(backPath)
-	if err != nil || !backInfo.Mode().IsRegular() || !os.SameFile(gitInfo, backInfo) {
-		return true
-	}
-	return false
+	return missingFn(ctx, repoDir, wtPath)
 }
 
-func toWorkspaceWorktrees(ctx context.Context, deps openDeps, entries []local.WorktreeEntry, repoDir, wsDir, canonLanes string) []workspace.LaneWorktreeEntry {
+func toWorkspaceWorktrees(ctx context.Context, deps openDeps, entries []local.WorktreeEntry, repoDir, wsDir, canonLanes string) ([]workspace.LaneWorktreeEntry, error) {
 	out := make([]workspace.LaneWorktreeEntry, 0, len(entries))
 	for _, e := range entries {
+		missing, err := worktreeCheckoutMissing(ctx, deps, e.Path, repoDir, e.Prunable, wsDir, canonLanes)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, workspace.LaneWorktreeEntry{
 			Path:           e.Path,
 			HEAD:           e.HEAD,
@@ -473,14 +423,40 @@ func toWorkspaceWorktrees(ctx context.Context, deps openDeps, entries []local.Wo
 			LockedReason:   e.LockedReason,
 			Prunable:       e.Prunable,
 			PrunableReason: e.PrunableReason,
-			Missing:        worktreeCheckoutMissing(ctx, deps, e.Path, repoDir, e.Prunable, wsDir, canonLanes),
+			Missing:        missing,
 		})
 	}
-	return out
+	return out, nil
 }
 
-func observeLaneRepos(ctx context.Context, deps openDeps, wsDir string, proj catalog.Project, lane catalog.ID, from string, needBase bool) ([]workspace.LaneRepoObservation, error) {
-	names, declared, err := listObservedRepoDirs(wsDir, proj)
+// observeMainRepoAvailable comprueba mediante el observador anclado (O_NOFOLLOW)
+// que `repositories/<name>` y `repositories/<name>/.git` existen como
+// directorios reales. Si faltan o son enlaces simbólicos, devuelve (false, nil)
+// para tratarlos como repositorio no disponible (igual que un clon ausente, sin
+// seguir enlaces ni emitir workspace.symlink).
+func observeMainRepoAvailable(obs workspace.AnchoredObserver, name string) (bool, error) {
+	st, err := obs.StatRepo(name)
+	if err != nil {
+		return false, err
+	}
+	if !st.Exists || st.IsSymlink || !st.IsDir {
+		return false, nil
+	}
+	gitSt, err := obs.StatRepoGit(name)
+	if err != nil {
+		if errors.Is(err, workspace.ErrCheckoutSymlink) || errors.Is(err, workspace.ErrCheckoutNotDir) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !gitSt.Exists || gitSt.IsSymlink || !gitSt.IsDir {
+		return false, nil
+	}
+	return true, nil
+}
+
+func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructurePaths, obs workspace.AnchoredObserver, proj catalog.Project, lane catalog.ID, from string, needBase bool) ([]workspace.LaneRepoObservation, error) {
+	names, declared, err := listObservedRepoDirs(obs, proj)
 	if err != nil {
 		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
@@ -488,13 +464,15 @@ func observeLaneRepos(ctx context.Context, deps openDeps, wsDir string, proj cat
 	if repos := proj.Repositories(); len(repos) > 0 {
 		primaryName = repos[0].Name()
 	}
-	canonLanes := canonicalLanesDir(wsDir)
 	expectedRef := workspace.LaneFullRef(lane)
 	out := make([]workspace.LaneRepoObservation, 0, len(names))
 	for _, name := range names {
-		repoDir := filepath.Join(wsDir, "repositories", name)
-		info, statErr := os.Stat(repoDir)
-		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+		repoDir := filepath.Join(paths.reposDir, name)
+		avail, statErr := observeMainRepoAvailable(obs, name)
+		if statErr != nil {
+			return nil, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
+		}
+		if !avail {
 			if declared[name] {
 				out = append(out, workspace.LaneRepoObservation{
 					Name:      name,
@@ -505,56 +483,53 @@ func observeLaneRepos(ctx context.Context, deps openDeps, wsDir string, proj cat
 			}
 			continue
 		}
-		if statErr != nil {
-			return nil, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
-		}
-		// Si no es un repositorio git (p. ej. una carpeta ajena en repositories/), omitir si no está declarado.
-		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) && !declared[name] {
-			continue
-		}
 		wts, err := deps.gitListWorktrees(ctx, repoDir)
 		if err != nil {
 			return nil, mapLaneError(err)
 		}
-		obs := workspace.LaneRepoObservation{
+		wsWorktrees, err := toWorkspaceWorktrees(ctx, deps, wts, repoDir, paths.wsDir, paths.lanesDir)
+		if err != nil {
+			return nil, mapLaneError(err)
+		}
+		repoObs := workspace.LaneRepoObservation{
 			Name:      name,
 			RepoDir:   repoDir,
 			IsPrimary: name == primaryName,
 			Declared:  declared[name],
-			Worktrees: toWorkspaceWorktrees(ctx, deps, wts, repoDir, wsDir, canonLanes),
+			Worktrees: wsWorktrees,
 		}
 		if declared[name] {
 			oid, exists, err := deps.gitLookupRef(ctx, repoDir, expectedRef)
 			if err != nil {
 				return nil, mapLaneError(err)
 			}
-			obs.LaneBranchExists = exists
-			obs.LaneBranchOID = oid
+			repoObs.LaneBranchExists = exists
+			repoObs.LaneBranchOID = oid
 
 			_, prefixExists, err := deps.gitLookupRef(ctx, repoDir, "refs/heads/lane")
 			if err != nil {
 				return nil, mapLaneError(err)
 			}
-			obs.LanePrefixRefExists = prefixExists
+			repoObs.LanePrefixRefExists = prefixExists
 
 			if needBase {
 				rev := "HEAD"
-				if obs.IsPrimary && from != "" {
+				if repoObs.IsPrimary && from != "" {
 					rev = from
 				}
-				obs.BaseRev = rev
+				repoObs.BaseRev = rev
 				commitOID, revErr := deps.gitResolveCommit(ctx, repoDir, rev)
 				if revErr != nil {
-					if errors.Is(revErr, local.ErrGitIncompatible) {
+					if errors.Is(revErr, local.ErrGitIncompatible) || errors.Is(revErr, local.ErrGitRelay) {
 						return nil, mapLaneError(revErr)
 					}
-					obs.BaseMissing = true
+					repoObs.BaseMissing = true
 				} else {
-					obs.BaseCommit = commitOID
+					repoObs.BaseCommit = commitOID
 				}
 			}
 		}
-		out = append(out, obs)
+		out = append(out, repoObs)
 	}
 	return out, nil
 }
@@ -892,19 +867,21 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 
 	// Preflight de Git ANTES de sincronizar perfil, confirmar registro, arrancar Compose o ejecutar mise.
 	planLane := func() (workspace.LaneOpenPlanResult, error) {
-		repos, err := observeLaneRepos(ctx, deps, lc.wsDir, lc.proj, laneID, opts.From, !opts.Resume)
+		paths := resolveWorkspaceStructurePaths(lc.wsDir)
+		wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+		repos, err := observeLaneRepos(ctx, deps, paths, wsObs, lc.proj, laneID, opts.From, !opts.Resume)
 		if err != nil {
 			return workspace.LaneOpenPlanResult{}, err
 		}
-		dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+		dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(wsObs, laneID)
 		if err != nil {
 			return workspace.LaneOpenPlanResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 		}
 		res, err := workspace.PlanLaneOpen(workspace.LaneOpenPlanInput{
 			RootDir:           lc.resolvedTarget.RootDir,
 			WorkspaceID:       lc.wsID,
-			WorkspaceDir:      lc.wsDir,
-			CanonicalLanesDir: canonicalLanesDir(lc.wsDir),
+			WorkspaceDir:      paths.wsDir,
+			CanonicalLanesDir: paths.lanesDir,
 			Project:           lc.proj,
 			Lane:              laneID,
 			From:              opts.From,
@@ -1233,19 +1210,21 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 	}
 
 	// Validar que la lane exista y siga completa en las ramas esperadas.
-	repos, err := observeLaneRepos(ctx, deps, lc.wsDir, lc.proj, laneID, "", false)
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	repos, err := observeLaneRepos(ctx, deps, paths, wsObs, lc.proj, laneID, "", false)
 	if err != nil {
 		return AttachResult{}, err
 	}
-	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(wsObs, laneID)
 	if err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 	if _, err := workspace.ValidateLaneForAttach(workspace.LaneOpenPlanInput{
 		RootDir:           lc.resolvedTarget.RootDir,
 		WorkspaceID:       lc.wsID,
-		WorkspaceDir:      lc.wsDir,
-		CanonicalLanesDir: canonicalLanesDir(lc.wsDir),
+		WorkspaceDir:      paths.wsDir,
+		CanonicalLanesDir: paths.lanesDir,
 		Project:           lc.proj,
 		Lane:              laneID,
 		Repos:             repos,
@@ -1291,25 +1270,27 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 		return LaneListResult{}, err
 	}
 
-	names, declared, err := listObservedRepoDirs(lc.wsDir, lc.proj)
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	names, declared, err := listObservedRepoDirs(wsObs, lc.proj)
 	if err != nil {
 		return LaneListResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
-	canonLanes := canonicalLanesDir(lc.wsDir)
 	var repos []workspace.LaneRepoObservation
 	for _, name := range names {
-		repoDir := filepath.Join(lc.wsDir, "repositories", name)
-		info, statErr := os.Stat(repoDir)
-		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
-			continue
-		}
+		repoDir := filepath.Join(paths.reposDir, name)
+		avail, statErr := observeMainRepoAvailable(wsObs, name)
 		if statErr != nil {
 			return LaneListResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
 		}
-		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+		if !avail {
 			continue
 		}
 		wts, err := deps.gitListWorktrees(ctx, repoDir)
+		if err != nil {
+			return LaneListResult{}, mapLaneError(err)
+		}
+		wsWorktrees, err := toWorkspaceWorktrees(ctx, deps, wts, repoDir, paths.wsDir, paths.lanesDir)
 		if err != nil {
 			return LaneListResult{}, mapLaneError(err)
 		}
@@ -1317,16 +1298,16 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 			Name:      name,
 			RepoDir:   repoDir,
 			Declared:  declared[name],
-			Worktrees: toWorkspaceWorktrees(ctx, deps, wts, repoDir, lc.wsDir, canonLanes),
+			Worktrees: wsWorktrees,
 		})
 	}
 	lanes := workspace.BuildLaneList(workspace.LaneListInput{
-		WorkspaceDir:      lc.wsDir,
-		CanonicalLanesDir: canonLanes,
+		WorkspaceDir:      paths.wsDir,
+		CanonicalLanesDir: paths.lanesDir,
 		Project:           lc.proj,
 		Repos:             repos,
 	})
-	lanes, err = observeLaneListIntegration(ctx, deps, lc.wsDir, lanes)
+	lanes, err = observeLaneListIntegration(ctx, deps, paths, wsObs, lanes)
 	if err != nil {
 		return LaneListResult{}, err
 	}
@@ -1338,24 +1319,22 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 }
 
 func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext, laneID catalog.ID) (workspace.LaneClosePlanResult, []LaneCloseWorktree, error) {
-	names, _, err := listObservedRepoDirs(lc.wsDir, lc.proj)
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	names, _, err := listObservedRepoDirs(wsObs, lc.proj)
 	if err != nil {
 		return workspace.LaneClosePlanResult{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
-	canonLanes := canonicalLanesDir(lc.wsDir)
 	var closeObs []workspace.LaneCloseObservation
 	var observedWorktrees []LaneCloseWorktree
 
 	for _, name := range names {
-		repoDir := filepath.Join(lc.wsDir, "repositories", name)
-		info, statErr := os.Stat(repoDir)
-		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && !info.IsDir()) {
-			continue
-		}
+		repoDir := filepath.Join(paths.reposDir, name)
+		avail, statErr := observeMainRepoAvailable(wsObs, name)
 		if statErr != nil {
 			return workspace.LaneClosePlanResult{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", statErr.Error(), statErr)
 		}
-		if _, gitErr := os.Lstat(filepath.Join(repoDir, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+		if !avail {
 			continue
 		}
 		wts, err := deps.gitListWorktrees(ctx, repoDir)
@@ -1363,12 +1342,15 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 			return workspace.LaneClosePlanResult{}, nil, mapLaneError(err)
 		}
 		for _, wt := range wts {
-			laneName, _, ok := workspace.SplitLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
+			laneName, _, ok := workspace.SplitLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
 			if !ok || laneName != laneID.String() {
 				continue
 			}
-			hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
-			missing := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, lc.wsDir, canonLanes)
+			hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
+			missing, missErr := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, paths.wsDir, paths.lanesDir)
+			if missErr != nil {
+				return workspace.LaneClosePlanResult{}, nil, mapLaneError(missErr)
+			}
 			var wsStatus workspace.LaneWorktreeStatus
 			// Solo invocar git status sobre checkouts existentes dentro de la ruta
 			// esperada del workspace en el host; cualquier ruta ajena o ausente la
@@ -1412,15 +1394,15 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 		}
 	}
 
-	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(lc.wsDir, laneID)
+	dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(wsObs, laneID)
 	if err != nil {
 		return workspace.LaneClosePlanResult{}, observedWorktrees, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 	res, err := workspace.PlanLaneClose(workspace.LaneClosePlanInput{
 		RootDir:           lc.resolvedTarget.RootDir,
 		WorkspaceID:       lc.wsID,
-		WorkspaceDir:      lc.wsDir,
-		CanonicalLanesDir: canonLanes,
+		WorkspaceDir:      paths.wsDir,
+		CanonicalLanesDir: paths.lanesDir,
 		Project:           lc.proj,
 		Lane:              laneID,
 		Worktrees:         closeObs,
@@ -1601,7 +1583,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 	}
 
 	// Fase 3: retirar cada worktree en su turno, revalidando ruta, rama y estado justo antes de retirar.
-	canonLanes := canonicalLanesDir(lc.wsDir)
+	closePaths := resolveWorkspaceStructurePaths(lc.wsDir)
 	expectedRef := workspace.LaneFullRef(laneID)
 	expectedBranch := workspace.LaneBranch(laneID)
 	removed := []LaneCloseWorktree{}
@@ -1631,13 +1613,23 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		var matched *local.WorktreeEntry
 		for idx := range wts {
 			wt := &wts[idx]
-			laneName, rel, ok := workspace.SplitHostLaneWorktreePath(wt.Path, lc.wsDir, canonLanes)
+			laneName, rel, ok := workspace.SplitHostLaneWorktreePath(wt.Path, closePaths.wsDir, closePaths.lanesDir)
 			if ok && laneName == laneID.String() && rel == target.Repository {
 				matched = wt
 				break
 			}
 		}
-		if matched == nil || worktreeCheckoutMissing(ctx, deps, matched.Path, target.RepoDir, matched.Prunable, lc.wsDir, canonLanes) {
+		var matchedMissing bool
+		if matched != nil {
+			var missErr error
+			matchedMissing, missErr = worktreeCheckoutMissing(ctx, deps, matched.Path, target.RepoDir, matched.Prunable, closePaths.wsDir, closePaths.lanesDir)
+			if missErr != nil {
+				partial := makePartial(nil)
+				return partial, WrapError(CategoryGeneral, "lane.close_failed",
+					fmt.Sprintf("falló la comprobación del checkout de %s antes de retirarlo: %v", target.Repository, missErr), missErr).WithDetails(partial)
+			}
+		}
+		if matched == nil || matchedMissing {
 			partial := makePartial(nil)
 			return partial, NewError(CategoryGeneral, "lane.incomplete",
 				fmt.Sprintf("el worktree de %s en %s desapareció o quedó ausente antes de retirarlo; revísalo manualmente sin podarlo automáticamente", target.Repository, target.WorktreeDir)).WithDetails(partial)

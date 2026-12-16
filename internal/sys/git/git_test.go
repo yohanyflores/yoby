@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+func testTargetCtx() context.Context {
+	return WithRunner(AllowTargetExecution(context.Background()), TargetRunner())
+}
+
 func isolateGitConfig(t *testing.T, withIdentity bool) {
 	t.Helper()
 
@@ -74,7 +78,7 @@ func gitOutput(t *testing.T, dir string, args ...string) string {
 
 func TestInitAndCommitFiles(t *testing.T) {
 	isolateGitConfig(t, true)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	repo := filepath.Join(t.TempDir(), "catalog")
 	if err := Init(ctx, repo); err != nil {
@@ -100,7 +104,7 @@ func TestInitAndCommitFiles(t *testing.T) {
 
 func TestCommitFilesOnlyLeavesUserChangesUntouched(t *testing.T) {
 	isolateGitConfig(t, true)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	repo := filepath.Join(t.TempDir(), "catalog")
 	if err := Init(ctx, repo); err != nil {
@@ -153,7 +157,7 @@ func TestCommitFilesOnlyLeavesUserChangesUntouched(t *testing.T) {
 
 func TestClone(t *testing.T) {
 	isolateGitConfig(t, true)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	src := filepath.Join(t.TempDir(), "src")
 	if err := Init(ctx, src); err != nil {
@@ -204,7 +208,7 @@ func TestCommitMissingIdentityGivesFriendlyError(t *testing.T) {
 				_ = f.Close()
 			}
 
-			ctx := context.Background()
+			ctx := testTargetCtx()
 			repo := filepath.Join(t.TempDir(), "catalog")
 			if err := Init(ctx, repo); err != nil {
 				t.Fatalf("Init falló: %v", err)
@@ -266,7 +270,7 @@ func TestCloneErrorDoesNotLeakCredentials(t *testing.T) {
 	isolateGitConfig(t, true)
 
 	// Puerto 9 (discard) cerrado: el clonado falla sin salir a la red.
-	err := Clone(context.Background(), "https://usuario:s3cr3t-token@127.0.0.1:9/repo.git", filepath.Join(t.TempDir(), "dst"))
+	err := Clone(testTargetCtx(), "https://usuario:s3cr3t-token@127.0.0.1:9/repo.git", filepath.Join(t.TempDir(), "dst"))
 	if err == nil {
 		t.Fatal("esperaba error al clonar de un puerto cerrado")
 	}
@@ -281,7 +285,7 @@ func TestCloneErrorDoesNotLeakQueryToken(t *testing.T) {
 	isolateGitConfig(t, true)
 
 	// Puerto 9 (discard) cerrado: el clonado falla sin salir a la red.
-	err := Clone(context.Background(), "https://127.0.0.1:9/repo.git?access_token=s3cr3t-token", filepath.Join(t.TempDir(), "dst"))
+	err := Clone(testTargetCtx(), "https://127.0.0.1:9/repo.git?access_token=s3cr3t-token", filepath.Join(t.TempDir(), "dst"))
 	if err == nil {
 		t.Fatal("esperaba error al clonar de un puerto cerrado")
 	}
@@ -294,7 +298,7 @@ func TestCloneErrorDoesNotLeakQueryToken(t *testing.T) {
 // registrar y el índice intacto si un hook rechaza el commit.
 func TestCommitFilesIndex(t *testing.T) {
 	isolateGitConfig(t, true)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 	newRepo := func(t *testing.T) string {
 		t.Helper()
 		repo := filepath.Join(t.TempDir(), "catalog")
@@ -471,7 +475,7 @@ func TestParseVersionAndSupport(t *testing.T) {
 }
 
 func TestWorktreeObservationAndOperations(t *testing.T) {
-	ctx := context.Background()
+	ctx := testTargetCtx()
 	v, err := CheckRelativeWorktreesSupport(ctx)
 	if err != nil {
 		t.Skipf("el Git del entorno no admite worktrees relativos (%v)", err)
@@ -776,7 +780,7 @@ exit 128
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", fakeBin)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	if _, err := CheckRelativeWorktreesSupport(ctx); !errors.Is(err, ErrIncompatible) {
 		t.Fatalf("CheckRelativeWorktreesSupport = %v, esperaba ErrIncompatible", err)
@@ -927,7 +931,7 @@ func assertRepoSnapshotUnchanged(t *testing.T, repo string, before repoSnapshot,
 
 func TestLanePreflightBaseReflogOriginHeadHomonymousTagAndRoot(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	repo := initLaneTestRepo(t, "develop")
 	rootCommit := commitFilesMap(t, repo, map[string]string{"a.txt": "root\n"}, "commit raíz")
@@ -1025,7 +1029,7 @@ func TestLanePreflightBaseReflogOriginHeadHomonymousTagAndRoot(t *testing.T) {
 
 func TestLaneMarks(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	t.Run("párrafo propio, recreada, incorporada por merge y marcas A1 A2 X", func(t *testing.T) {
 		repo := initLaneTestRepo(t, "develop")
@@ -1139,7 +1143,7 @@ func TestLaneMarks(t *testing.T) {
 
 func TestLaneMergeTreeRenamesConflictsAndSpaces(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	t.Run("renombre contra borrado con merge.renames=false y diff.renames=false", func(t *testing.T) {
 		repo := initLaneTestRepo(t, "develop")
@@ -1303,7 +1307,7 @@ func TestLaneMergeTreeRenamesConflictsAndSpaces(t *testing.T) {
 
 func TestLaneVirtualTargetAndMergeHistories(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	t.Run("merges cruzados con dos bases y un borrado en el destino", func(t *testing.T) {
 		repo := initLaneTestRepo(t, "develop")
@@ -1546,7 +1550,7 @@ func TestLaneVirtualTargetAndMergeHistories(t *testing.T) {
 
 func TestLaneAmbiguityReproductions(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	t.Run("una integración incorporada y otra no (directo, ronda 5)", func(t *testing.T) {
 		repo := initLaneTestRepo(t, "develop")
@@ -1900,7 +1904,7 @@ func TestLaneAmbiguityReproductions(t *testing.T) {
 
 func TestLaneGitlinksCollisionsAndIdentity(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	t.Run("gitlinks agregados, movidos y agregado-y-quitado", func(t *testing.T) {
 		repo := initLaneTestRepo(t, "develop")
@@ -2076,7 +2080,7 @@ func TestLaneGitlinksCollisionsAndIdentity(t *testing.T) {
 
 func TestLaneReadsAndVirtualTargetHaveNoSideEffectsAndNeedNoUserIdentity(t *testing.T) {
 	isolateGitConfig(t, false)
-	ctx := context.Background()
+	ctx := testTargetCtx()
 
 	repo := initLaneTestRepo(t, "develop")
 	b := commitFilesMap(t, repo, map[string]string{

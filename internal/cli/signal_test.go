@@ -55,6 +55,13 @@ func TestWorkspaceCreateSIGTERMRunsCleanupAndStopsAgent(t *testing.T) {
 		t.Fatalf("ssh-keygen falló: %v\n%s", err, out)
 	}
 
+	// Fake ssh en binDir (primero en PATH) que duerme durante el clonado para
+	// interceptar con SIGTERM sin usar el protocolo ext:: ni GIT_ALLOW_PROTOCOL.
+	fakeSSHPath := filepath.Join(binDir, "ssh")
+	if err := os.WriteFile(fakeSSHPath, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	baseEnv := []string{
 		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + homeDir,
@@ -62,7 +69,6 @@ func TestWorkspaceCreateSIGTERMRunsCleanupAndStopsAgent(t *testing.T) {
 		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"TMPDIR=" + tmpDir,
-		"GIT_ALLOW_PROTOCOL=ext:file",
 	}
 
 	runYoby := func(args ...string) {
@@ -78,12 +84,13 @@ func TestWorkspaceCreateSIGTERMRunsCleanupAndStopsAgent(t *testing.T) {
 	runYoby("target", "add", "laptop", "--root", shortRoot, "--this-machine")
 	runYoby("identity", "add", "cliente", "--key", "~/.ssh/cliente")
 
-	// Proyecto con un repositorio lento (ext::sleep 30) para interceptar con SIGTERM durante el clonado.
+	// Proyecto con un repositorio SSH servido por el ssh falso que duerme para
+	// interceptar con SIGTERM durante el clonado.
 	projDir := filepath.Join(xdgDir, "yoby", "catalog", "projects", "lento")
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	projToml := "id = \"lento\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = \"ext::sleep 30\"\n"
+	projToml := "id = \"lento\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = \"ssh://git@127.0.0.1/lento.git\"\n"
 	if err := os.WriteFile(filepath.Join(projDir, "project.toml"), []byte(projToml), 0o644); err != nil {
 		t.Fatal(err)
 	}

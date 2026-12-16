@@ -6,7 +6,7 @@
 
 ## 1. Relevo y ejecutor de Git
 
-- [ ] 1.1 En `internal/sys/git`, agregar el ejecutor en el contexto y endurecer el Git del target.
+- [x] 1.1 En `internal/sys/git`, agregar el ejecutor en el contexto y endurecer el Git del target.
   - **Ejecutor:** la interfaz, el ejecutor del target con un permiso explícito en el contexto, y error sin ejecutor sobre un repo expuesto.
   - **Errores:** `ErrRelay` y `ExitError{Code int}`, con `exitCodeOf` sobre `ExitError`. `%w` en `ResolveCommit`, `ResolveTree` y el resto de `sys/git`.
   - **Git del target:** `cmd.Dir = "/"` cuando no hay directorio, quitar del entorno las variables del diseño (incluida `GIT_ALLOW_PROTOCOL`) y clonar con `-c protocol.ext.allow=never`.
@@ -17,9 +17,9 @@
     - `errors.Is(err, ErrRelay)` a través de `ResolveCommit` e `IsCommitAncestor`;
     - `check-ref-format` con `GIT_DIR` en el entorno no lo usa;
     - un `ext::` con `GIT_ALLOW_PROTOCOL=ext` en el entorno no se ejecuta.
-- [ ] Tests: internal/sys/git/git_test.go
-- [ ] Tests: internal/sys/git/runner_test.go
-- [ ] 1.2 Implementar en `internal/sys/gitrelay` el protocolo, el servidor y el cliente.
+- [x] Tests: internal/sys/git/git_test.go
+- [x] Tests: internal/sys/git/runner_test.go
+- [x] 1.2 Implementar en `internal/sys/gitrelay` el protocolo, el servidor y el cliente.
   - **Protocolo:** marco con 4 bytes de tamaño y JSON, tope de 64 MiB, y saludo con la versión y la identidad.
   - **Operaciones:**
     - `git`, con un error propio de directorio ausente;
@@ -44,8 +44,8 @@
     - una ruta montada que pasa por un enlace, rechazada en el saludo;
     - el `HOME` borrado al terminar;
     - `ErrRelay` cuando el servidor muere.
-- [ ] Tests: internal/sys/gitrelay/relay_test.go
-- [ ] 1.3 Mover a `internal/sys/git`, como operaciones con nombre que corren en el relevo, todo lo que el diseño saca del target.
+- [x] Tests: internal/sys/gitrelay/relay_test.go
+- [x] 1.3 Mover a `internal/sys/git`, como operaciones con nombre que corren en el relevo, todo lo que el diseño saca del target.
   - **Qué se mueve:** `resolveWorktreeAdminDir` (con `repoDir` y `O_NOFOLLOW`), `pinWorktreeIdentity` (con *handle*), `undoGitWorktreeAdd`, `worktreeCheckoutMissing`, `CheckTargetCollisions` (con `collectUntrackedUnderDir`), `detectInProgressOps`, `ReadIndexHash` y `WriteIndexTree`, separadas, y el `EvalSymlinks` de `allowedGitDirs`.
   - **Confinamiento:** el `gitdir:` debe quedar bajo `repositories/<repo>/.git/worktrees/`.
   - **`commit-tree`:** `CommitTreeWithMessage` pasa el mensaje por stdin.
@@ -65,11 +65,11 @@
     - un `lanes/<lane>` o un `repositories/<repo>/.git` reemplazados por un enlace, que no se siguen;
     - un contenedor del workspace creado con la raíz enlazada sin resolver, que sigue siendo propio;
     - un `TopLevel` informado a través de un enlace, que no coincide y no se resuelve en el target.
-- [ ] Tests: internal/sys/git/repofiles_test.go
-- [ ] Tests: internal/workspace/checkout_test.go
-- [ ] Tests: internal/commands/lane_test.go
-- [ ] Tests: internal/sys/local/executor_test.go
-- [ ] 1.4 Implementar en `internal/sys/docker` los argumentos del relevo y, en `internal/sys/local`, la sesión y el servidor expuesto.
+- [x] Tests: internal/sys/git/repofiles_test.go
+- [x] Tests: internal/workspace/checkout_test.go
+- [x] Tests: internal/commands/lane_test.go
+- [x] Tests: internal/sys/local/executor_test.go
+- [x] 1.4 Implementar en `internal/sys/docker` los argumentos del relevo y, en `internal/sys/local`, la sesión y el servidor expuesto.
   - **Arranque:** los flags del diseño, `--mount` armado con `encoding/csv`, `repositories/` y `lanes/` solo si existen, el binario resuelto con `EvalSymlinks` y las etiquetas, con `pid_start` leído desde el último `)` y `yoby.root` como hash de la raíz resuelta.
   - **`archtest`:** registrar la arista `internal/sys/local` → `internal/sys/gitrelay`.
   - **Qué montar:** lo decide `commands` con el observador y se lo pasa a `sys/local`, que no importa `internal/workspace`.
@@ -80,8 +80,8 @@
     - los argumentos exactos, con una ruta con comas, espacios y comillas, otra sin `lanes/` y otra sin `repositories/`;
     - un `stat` cuyo nombre de proceso lleva `)` y espacios;
     - que la limpieza no toca un relevo con el PID vivo, de otra raíz o de otro espacio de PID, y sí uno con el PID reutilizado.
-- [ ] Tests: internal/sys/docker/docker_test.go
-- [ ] Tests: internal/sys/local/relay_test.go
+- [x] Tests: internal/sys/docker/docker_test.go
+- [x] Tests: internal/sys/local/relay_test.go
 
 ## 2. Lanes sobre el relevo
 
@@ -92,11 +92,14 @@
 - [ ] 2.3 Abrir la sesión en `internal/commands` para `lane open`, `list`, `diff`, `apply` y `close` y para `attach --lane`.
   - **Orden:** después del candado, si lo hay. `lane open` prepara los clones y crea `lanes/` antes, y cierra la sesión apenas crea los worktrees. `attach --lane` la cierra antes de `PlanLaneAttach`.
   - **Dependencias:** agregar a las de cada comando un abridor de sesiones; los tests inyectan uno que corre el relevo en el proceso.
-  - **Lo que se quita:** `gitCheckRelative` y el texto de `lane.git_incompatible` que culpa al Git del target.
+  - **Lo que se quita:**
+    - `gitCheckRelative` y el texto de `lane.git_incompatible` que culpa al Git del target;
+    - el puente `ensureLaneGitRunner` de `sys/local/git.go` y el ejecutor del target como `RepoFileRunner` (con `targetPins`), que quedan solo en `_test.go` si hacen falta. Después, `AllowTargetExecution` solo aparece en el clonado, la identidad y el catálogo.
   - **Errores:** se aplica la regla de `ErrRelay` del diseño. Sus puntos conocidos son una guía, y el control es el test de fallo del relevo.
   - **Probar:**
     - cada escenario nuevo y modificado de la delta de `lanes`, con la precedencia;
     - Git 2.47 en el target con la imagen compatible;
+    - `R3-A2` de `executor_test.go` recupera, con el relevo en el proceso, la aserción de que un `.git` redirigido no escribe en la copia externa;
     - la sesión cerrada antes de conectar;
     - **test de fallo del relevo**, con N, los escenarios y el criterio del diseño (Tests → Controles mecánicos): `list`, `diff`, `apply` con uno y dos repos y con recuperación del *lock*, `close` con sesión y dos repos, `open` nuevo, `open --resume` y `attach --lane`, matando el relevo en cada mensaje k de 1 a N, más un caso de corte durante la limpieza.
 - [ ] Tests: internal/commands/lane_test.go

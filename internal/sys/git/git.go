@@ -1,18 +1,14 @@
 package git
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
-	"time"
 	"unicode/utf8"
 )
 
@@ -58,7 +54,7 @@ var ErrMissingIdentity = errors.New(
 // entorno o configuración global/sistema del usuario, sin leer el .git/config
 // del directorio de trabajo actual.
 func CheckIdentity(ctx context.Context) error {
-	return ensureIdentity(ctx, os.TempDir())
+	return ensureIdentity(ctx, "")
 }
 
 // CheckIdentityIn verifica si git tiene configurados user.name y user.email
@@ -93,12 +89,11 @@ func CloneWithEnv(ctx context.Context, url, dir string, extraEnv map[string]stri
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("git clone: el directorio destino no puede estar vacío")
 	}
-	if _, err := runGitWithOpts(ctx, "", extraEnv, hasTerminal, nil, "clone", "--", url, dir); err != nil {
-		msg := fmt.Sprintf("git clone %s: %v", RedactCredentials(url), err)
+	if _, err := runGitWithOpts(ctx, "", extraEnv, hasTerminal, nil, "-c", "protocol.ext.allow=never", "clone", "--", url, dir); err != nil {
 		if extraEnv["GIT_SSH_COMMAND"] != "" && isSSHConnectionFailure(err.Error()) {
-			msg += " (nota: el clonado de yoby usa una configuración SSH aislada por perfil y no lee ~/.ssh/config)"
+			return fmt.Errorf("git clone %s: %w (nota: el clonado de yoby usa una configuración SSH aislada por perfil y no lee ~/.ssh/config)", RedactCredentials(url), err)
 		}
-		return errors.New(msg)
+		return fmt.Errorf("git clone %s: %w", RedactCredentials(url), err)
 	}
 	return nil
 }
@@ -121,7 +116,10 @@ func CheckBranchName(ctx context.Context, branch string) error {
 		return fmt.Errorf("nombre de rama inválido %q: no puede empezar con '-'", branch)
 	}
 	if _, err := runGit(ctx, "", "check-ref-format", "--branch", branch); err != nil {
-		return fmt.Errorf("nombre de rama inválido %q", branch)
+		if errors.Is(err, ErrTargetNotAllowed) || errors.Is(err, ErrRelay) || ctx.Err() != nil {
+			return fmt.Errorf("git check-ref-format: %w", err)
+		}
+		return fmt.Errorf("nombre de rama inválido %q: %w", branch, err)
 	}
 	return nil
 }
@@ -143,6 +141,8 @@ func SwitchBranch(ctx context.Context, dir, branch string) error {
 			return fmt.Errorf("git switch %s: %w", branch, swErr)
 		}
 		return nil
+	} else if errors.Is(err, ErrTargetNotAllowed) || errors.Is(err, ErrRelay) || ctx.Err() != nil {
+		return fmt.Errorf("git show-ref: %w", err)
 	}
 
 	if _, err := runGit(ctx, dir, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+branch); err == nil {
@@ -150,6 +150,8 @@ func SwitchBranch(ctx context.Context, dir, branch string) error {
 			return fmt.Errorf("git switch -c %s --track origin/%s: %w", branch, branch, swErr)
 		}
 		return nil
+	} else if errors.Is(err, ErrTargetNotAllowed) || errors.Is(err, ErrRelay) || ctx.Err() != nil {
+		return fmt.Errorf("git show-ref: %w", err)
 	}
 
 	if _, swErr := runGit(ctx, dir, "switch", "-c", branch); swErr != nil {
@@ -163,6 +165,9 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	out, err := runGit(ctx, dir, "symbolic-ref", "--short", "HEAD")
 	if err == nil {
 		return strings.TrimSpace(out), nil
+	}
+	if errors.Is(err, ErrTargetNotAllowed) || errors.Is(err, ErrRelay) || ctx.Err() != nil {
+		return "", fmt.Errorf("git symbolic-ref HEAD en %s: %w", dir, err)
 	}
 	out, err = runGit(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
@@ -243,11 +248,11 @@ func CommitFiles(ctx context.Context, dir string, files []string, message string
 	commitArgs := append([]string{"commit", "--only", "-m", message, "--"}, files...)
 	if _, err := runGit(stageCtx, dir, commitArgs...); err != nil {
 		commitErr := fmt.Errorf("git commit: %w", err)
-		if isIdentityError(err) {
+		if !errors.Is(err, ErrRelay) && !errors.Is(err, ErrTargetNotAllowed) && isIdentityError(err) {
 			commitErr = ErrMissingIdentity
 		}
 		if restoreErr := restore(); restoreErr != nil {
-			return fmt.Errorf("%w (y no se pudo restaurar el índice: %v)", commitErr, restoreErr)
+			return fmt.Errorf("%w (y no se pudo restaurar el índice: %w)", commitErr, restoreErr)
 		}
 		return commitErr
 	}
@@ -272,9 +277,17 @@ func restoreIndex(ctx context.Context, dir string, files []string, prevIndex str
 }
 
 func ensureIdentity(ctx context.Context, dir string) error {
-	hasName := strings.TrimSpace(gitConfigGet(ctx, dir, "user.name")) != "" ||
+	name, err := gitConfigGet(ctx, dir, "user.name")
+	if err != nil {
+		return err
+	}
+	email, err := gitConfigGet(ctx, dir, "user.email")
+	if err != nil {
+		return err
+	}
+	hasName := name != "" ||
 		(strings.TrimSpace(os.Getenv("GIT_AUTHOR_NAME")) != "" && strings.TrimSpace(os.Getenv("GIT_COMMITTER_NAME")) != "")
-	hasEmail := strings.TrimSpace(gitConfigGet(ctx, dir, "user.email")) != "" ||
+	hasEmail := email != "" ||
 		strings.TrimSpace(os.Getenv("EMAIL")) != "" ||
 		(strings.TrimSpace(os.Getenv("GIT_AUTHOR_EMAIL")) != "" && strings.TrimSpace(os.Getenv("GIT_COMMITTER_EMAIL")) != "")
 
@@ -284,12 +297,16 @@ func ensureIdentity(ctx context.Context, dir string) error {
 	return nil
 }
 
-func gitConfigGet(ctx context.Context, dir, key string) string {
+func gitConfigGet(ctx context.Context, dir, key string) (string, error) {
 	out, err := runGit(ctx, dir, "config", "--get", key)
 	if err != nil {
-		return ""
+		if allowed, ferr := isAllowedExit(ctx, err, "git config --get", 1); allowed {
+			return "", nil
+		} else {
+			return "", ferr
+		}
 	}
-	return strings.TrimSpace(out)
+	return strings.TrimSpace(out), nil
 }
 
 func isIdentityError(err error) bool {
@@ -312,111 +329,20 @@ func isSSHConnectionFailure(msg string) bool {
 		strings.Contains(lower, "could not read from remote repository")
 }
 
-type anchoredGitDirKey struct{}
-
-// WithAnchoredGitDir adjunta al contexto un descriptor abierto del directorio
-// `.git` (sin seguir enlaces) para que los subcomandos de Git operen sobre ese
-// gitdir anclado (`--git-dir=/proc/self/fd/3 --work-tree=.`) sin redescubrir
-// `.git` por nombre en disco (R3-A2).
-func WithAnchoredGitDir(ctx context.Context, gitDir *os.File) context.Context {
-	if gitDir == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, anchoredGitDirKey{}, gitDir)
-}
-
-func anchoredGitDirFromContext(ctx context.Context) *os.File {
-	if ctx == nil {
-		return nil
-	}
-	f, _ := ctx.Value(anchoredGitDirKey{}).(*os.File)
-	return f
-}
-
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return runGitWithOpts(ctx, dir, nil, false, nil, args...)
 }
 
-// runGitWithOpts ejecuta git. Sin terminal, stdin (si no es nil) es su entrada
-// estándar; con terminal, la entrada es la del proceso.
+// runGitWithOpts ejecuta git en el target (clonado, catálogo, identidad, validación
+// de ramas). Requiere permiso explícito en el contexto vía AllowTargetExecution.
+// Sin terminal, stdin (si no es nil) es su entrada estándar; con terminal, la
+// entrada es la del proceso.
 func runGitWithOpts(ctx context.Context, dir string, extraEnv map[string]string, hasTerminal bool, stdin []byte, args ...string) (string, error) {
-	anchoredGitDir := anchoredGitDirFromContext(ctx)
-	fullArgs := args
-	if anchoredGitDir != nil {
-		fullArgs = make([]string, 0, 2+len(args))
-		fullArgs = append(fullArgs, "--git-dir=/proc/self/fd/3", "--work-tree=.")
-		fullArgs = append(fullArgs, args...)
-	}
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	if anchoredGitDir != nil {
-		cmd.ExtraFiles = []*os.File{anchoredGitDir}
-	}
-	if dir != "" {
-		cmd.Dir = dir
-	}
-
-	overrides := map[string]string{
-		"SSH_ASKPASS_REQUIRE": "never",
-	}
-	if !hasTerminal {
-		overrides["GIT_TERMINAL_PROMPT"] = "0"
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		cmd.Stdin = nil
-		if stdin != nil {
-			cmd.Stdin = bytes.NewReader(stdin)
-		}
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			// Con Setsid, git lidera su propio grupo de procesos: matar todo el árbol (git + ssh/ext).
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
-		}
-	} else {
-		cmd.Stdin = os.Stdin
-	}
-	cmd.WaitDelay = 2 * time.Second
-	for k, v := range extraEnv {
-		overrides[k] = v
-	}
-	cmd.Env = mergeEnv(os.Environ(), overrides)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout.String(), fmt.Errorf("operación interrumpida: %w", ctxErr)
-		}
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = strings.TrimSpace(stdout.String())
-		}
-		// La salida de git puede repetir la URL con sus credenciales.
-		detail = RedactCredentials(detail)
-		if detail != "" {
-			return stdout.String(), fmt.Errorf("%w: %s", err, detail)
-		}
-		return stdout.String(), err
-	}
-	return stdout.String(), nil
-}
-
-func mergeEnv(base []string, overrides map[string]string) []string {
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok {
-			if _, skip := overrides[key]; skip {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
+	return TargetRunner().Run(ctx, RunOptions{
+		Dir:         dir,
+		Args:        args,
+		ExtraEnv:    extraEnv,
+		Stdin:       stdin,
+		HasTerminal: hasTerminal,
+	})
 }

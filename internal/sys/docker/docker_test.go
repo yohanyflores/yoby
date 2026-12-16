@@ -2,12 +2,14 @@ package docker
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1011,4 +1013,429 @@ func TestRunEphemeralArgsReadOnlyMount(t *testing.T) {
 	if !slices.Equal(args, want) {
 		t.Fatalf("argumentos = %q, se esperaba %q", args, want)
 	}
+}
+
+func TestRelayRunArgs(t *testing.T) {
+	rootHash := RelayRootHash("/tmp/real-root")
+
+	t.Run("argumentos exactos con ruta con comas, espacios y comillas", func(t *testing.T) {
+		wsBase := `/tmp/mi, "raíz" rara/workspaces/api-fix`
+		reposDir := wsBase + `/repositories`
+		lanesDir := wsBase + `/lanes`
+		binPath := `/usr/local/bin/yoby, "static"`
+
+		args, err := RelayRunArgs(RelayRunOptions{
+			Image:           "sha256:exp123",
+			Workspace:       "api-fix",
+			WorkspaceDir:    wsBase,
+			RootHash:        rootHash,
+			UID:             1000,
+			GID:             1001,
+			RepositoriesDir: reposDir,
+			LanesDir:        lanesDir,
+			BinaryPath:      binPath,
+			PID:             4242,
+			PIDStart:        "987654321",
+			PIDNS:           "4026531836",
+			ContainerName:   "yoby-relay-api-fix-abc123",
+		})
+		if err != nil {
+			t.Fatalf("RelayRunArgs: %v", err)
+		}
+
+		want := []string{
+			"run",
+			"-i",
+			"--rm",
+			"--pull", "never",
+			"--init",
+			"--network", "none",
+			"--user", "1000:1001",
+			"--read-only",
+			"--tmpfs", "/tmp",
+			"--cap-drop", "ALL",
+			"--security-opt", "no-new-privileges",
+			"--mount", `type=bind,"src=/tmp/mi, ""raíz"" rara/workspaces/api-fix/repositories","dst=/tmp/mi, ""raíz"" rara/workspaces/api-fix/repositories"`,
+			"--mount", `type=bind,"src=/tmp/mi, ""raíz"" rara/workspaces/api-fix/lanes","dst=/tmp/mi, ""raíz"" rara/workspaces/api-fix/lanes"`,
+			"--mount", `type=bind,"src=/usr/local/bin/yoby, ""static""",dst=/opt/yoby/yoby-relay,readonly`,
+			"-e", "GIT_CONFIG_NOSYSTEM=1",
+			"-e", "LC_ALL=C",
+			"-e", "GIT_TERMINAL_PROMPT=0",
+			"--label", "yoby.pid=4242",
+			"--label", "yoby.pid_ns=4026531836",
+			"--label", "yoby.pid_start=987654321",
+			"--label", "yoby.relay=1",
+			"--label", "yoby.root=" + rootHash,
+			"--label", "yoby.workspace=api-fix",
+			"--name", "yoby-relay-api-fix-abc123",
+			"--entrypoint", "/opt/yoby/yoby-relay",
+			"sha256:exp123",
+			RelayHiddenSubcommand,
+		}
+		if !slices.Equal(args, want) {
+			t.Fatalf("argumentos difieren:\nobtuvo: %q\nquería: %q", args, want)
+		}
+
+		// Verificar que encoding/csv decodifica cada --mount de vuelta a las rutas exactas.
+		var mountVals []string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--mount" {
+				mountVals = append(mountVals, args[i+1])
+			}
+		}
+		if len(mountVals) != 3 {
+			t.Fatalf("esperaba 3 --mount, obtuvo %d", len(mountVals))
+		}
+		gotRepos, err := csv.NewReader(strings.NewReader(mountVals[0])).Read()
+		if err != nil || !slices.Equal(gotRepos, []string{"type=bind", "src=" + reposDir, "dst=" + reposDir}) {
+			t.Fatalf("CSV repositories = (%q, %v)", gotRepos, err)
+		}
+		gotLanes, err := csv.NewReader(strings.NewReader(mountVals[1])).Read()
+		if err != nil || !slices.Equal(gotLanes, []string{"type=bind", "src=" + lanesDir, "dst=" + lanesDir}) {
+			t.Fatalf("CSV lanes = (%q, %v)", gotLanes, err)
+		}
+		gotBin, err := csv.NewReader(strings.NewReader(mountVals[2])).Read()
+		if err != nil || !slices.Equal(gotBin, []string{"type=bind", "src=" + binPath, "dst=" + RelayBinaryMountPath, "readonly"}) {
+			t.Fatalf("CSV binary = (%q, %v)", gotBin, err)
+		}
+	})
+
+	t.Run("sin lanes/", func(t *testing.T) {
+		args, err := RelayRunArgs(RelayRunOptions{
+			Image:           "img",
+			Workspace:       "ws",
+			WorkspaceDir:    "/home/u/ws",
+			RootHash:        rootHash,
+			UID:             1000,
+			GID:             1000,
+			RepositoriesDir: "/home/u/ws/repositories",
+			BinaryPath:      "/usr/local/bin/yoby",
+			PID:             10,
+			PIDStart:        "100",
+			PIDNS:           "200",
+			ContainerName:   "yoby-relay-ws-1",
+		})
+		if err != nil {
+			t.Fatalf("RelayRunArgs sin lanes: %v", err)
+		}
+		var mounts []string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--mount" {
+				mounts = append(mounts, args[i+1])
+			}
+		}
+		wantMounts := []string{
+			"type=bind,src=/home/u/ws/repositories,dst=/home/u/ws/repositories",
+			"type=bind,src=/usr/local/bin/yoby,dst=/opt/yoby/yoby-relay,readonly",
+		}
+		if !slices.Equal(mounts, wantMounts) {
+			t.Fatalf("montajes sin lanes = %q, quería %q", mounts, wantMounts)
+		}
+	})
+
+	t.Run("sin repositories/", func(t *testing.T) {
+		args, err := RelayRunArgs(RelayRunOptions{
+			Image:         "img",
+			Workspace:     "ws",
+			WorkspaceDir:  "/home/u/ws",
+			RootHash:      rootHash,
+			UID:           1000,
+			GID:           1000,
+			LanesDir:      "/home/u/ws/lanes",
+			BinaryPath:    "/usr/local/bin/yoby",
+			PID:           10,
+			PIDStart:      "100",
+			PIDNS:         "200",
+			ContainerName: "yoby-relay-ws-2",
+		})
+		if err != nil {
+			t.Fatalf("RelayRunArgs sin repositories: %v", err)
+		}
+		var mounts []string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--mount" {
+				mounts = append(mounts, args[i+1])
+			}
+		}
+		wantMounts := []string{
+			"type=bind,src=/home/u/ws/lanes,dst=/home/u/ws/lanes",
+			"type=bind,src=/usr/local/bin/yoby,dst=/opt/yoby/yoby-relay,readonly",
+		}
+		if !slices.Equal(mounts, wantMounts) {
+			t.Fatalf("montajes sin repositories = %q, quería %q", mounts, wantMounts)
+		}
+	})
+
+	t.Run("rechaza rutas de workspace bajo /proc, /sys, /dev y /opt/yoby", func(t *testing.T) {
+		rejected := []string{
+			"/proc",
+			"/proc/self/ws",
+			"/sys",
+			"/sys/fs/ws",
+			"/dev",
+			"/dev/shm/ws",
+			"/opt/yoby",
+			"/opt/yoby/ws",
+			"/",
+		}
+		for _, bad := range rejected {
+			_, err := RelayRunArgs(RelayRunOptions{
+				Image:        "img",
+				Workspace:    "ws",
+				WorkspaceDir: bad,
+				RootHash:     rootHash,
+				UID:          1000,
+				GID:          1000,
+				BinaryPath:   "/usr/local/bin/yoby",
+				PID:          10,
+				PIDStart:     "100",
+				PIDNS:        "200",
+			})
+			if err == nil {
+				t.Errorf("esperaba rechazo para WorkspaceDir=%q", bad)
+			}
+		}
+		// Rutas válidas con prefijos parecidos o bajo /tmp deben aceptarse.
+		for _, okPath := range []string{"/dev-projects/ws", "/tmp/yoby/ws", "/opt/yoby2/ws"} {
+			if err := ValidateRelayWorkspacePath(okPath); err != nil {
+				t.Errorf("ValidateRelayWorkspacePath(%q) = %v, esperaba nil", okPath, err)
+			}
+		}
+	})
+}
+
+func TestParseProcStatStartTime(t *testing.T) {
+	// Nombre de proceso con paréntesis de cierre y espacios.
+	raw := "930914 (mi ) proceso (raro) con espacios) S 1 2 3 4 5 4194304 98 0 0 0 0 0 0 0 16 -4 1 0 173153443 8986624 622 18446744073709551615\n"
+	got, err := ParseProcStatStartTime(raw)
+	if err != nil {
+		t.Fatalf("ParseProcStatStartTime: %v", err)
+	}
+	if got != "173153443" {
+		t.Fatalf("starttime = %q, quería 173153443", got)
+	}
+
+	if _, err := ParseProcStatStartTime("sin parentesis"); err == nil {
+		t.Error("esperaba error sin ')'")
+	}
+	if _, err := ParseProcStatStartTime("1 (short) S 1 2 3"); err == nil {
+		t.Error("esperaba error con campos insuficientes")
+	}
+
+	// Verificar lectura real sobre /proc del proceso actual.
+	selfStart, err := ReadProcPIDStartTime(os.Getpid())
+	if err != nil {
+		t.Fatalf("ReadProcPIDStartTime(self): %v", err)
+	}
+	if _, err := strconv.ParseUint(selfStart, 10, 64); err != nil {
+		t.Fatalf("selfStart inválido %q: %v", selfStart, err)
+	}
+	selfNS, err := ReadSelfPIDNamespace()
+	if err != nil {
+		t.Fatalf("ReadSelfPIDNamespace: %v", err)
+	}
+	if _, err := strconv.ParseUint(selfNS, 10, 64); err != nil {
+		t.Fatalf("selfNS inválido %q: %v", selfNS, err)
+	}
+}
+
+func TestListAndRemoveRelayContainers(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ListRelayContainers parsea pestañas y pasa filtros", func(t *testing.T) {
+		dir := fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_STDOUT", "cid-1\t1\trootA\tws1\t111\t999\t4026\ncid-2\t1\trootA\tws1\t222\t888\t4026\n")
+		got, err := ListRelayContainers(ctx, RelayFilter{
+			RootHash:  "rootA",
+			Workspace: "ws1",
+			PIDNS:     "4026",
+		})
+		if err != nil {
+			t.Fatalf("ListRelayContainers: %v", err)
+		}
+		if len(got) != 2 || got[0].ID != "cid-1" || got[0].PID != "111" || got[0].PIDStart != "999" || got[1].ID != "cid-2" {
+			t.Fatalf("resultado inesperado: %+v", got)
+		}
+		args := fakeArgs(t, dir)
+		if !slices.Contains(args, "label=yoby.relay=1") ||
+			!slices.Contains(args, "label=yoby.root=rootA") ||
+			!slices.Contains(args, "label=yoby.workspace=ws1") ||
+			!slices.Contains(args, "label=yoby.pid_ns=4026") {
+			t.Fatalf("faltan filtros esperados en docker ps: %q", args)
+		}
+	})
+
+	t.Run("RemoveRelayContainer ignora No such container y removal in progress", func(t *testing.T) {
+		for _, stderrMsg := range []string{
+			"Error response from daemon: No such container: dead-1\n",
+			"Error response from daemon: removal of container dead-2 is already in progress\n",
+		} {
+			dir := fakeDocker(t)
+			t.Setenv("FAKE_DOCKER_EXIT", "1")
+			t.Setenv("FAKE_DOCKER_STDERR", stderrMsg)
+			if err := RemoveRelayContainer(ctx, "dead-1"); err != nil {
+				t.Fatalf("debía ignorar %q, obtuvo: %v", stderrMsg, err)
+			}
+			if got, want := fakeArgs(t, dir), []string{"rm", "-f", "--", "dead-1"}; !slices.Equal(got, want) {
+				t.Fatalf("args rm = %q, quería %q", got, want)
+			}
+		}
+	})
+
+	t.Run("RemoveRelayContainer con daemon caído devuelve ErrUnavailable", func(t *testing.T) {
+		fakeDocker(t)
+		t.Setenv("FAKE_DOCKER_EXIT", "1")
+		t.Setenv("FAKE_DOCKER_STDERR", "failed to connect to the docker API at unix:///var/run/docker.sock\n")
+		err := RemoveRelayContainer(ctx, "cid-x")
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("esperaba ErrUnavailable, obtuvo: %v", err)
+		}
+	})
+}
+
+func TestStartRelaySurvivesContextCancelAndStopRemovesStuckContainer(t *testing.T) {
+	rootHash := RelayRootHash("/tmp/real-root")
+	baseOpts := RelayRunOptions{
+		Image:         "sha256:exp",
+		Workspace:     "ws",
+		WorkspaceDir:  "/tmp/real-root/workspaces/ws",
+		RootHash:      rootHash,
+		UID:           1000,
+		GID:           1000,
+		BinaryPath:    "/usr/local/bin/yoby",
+		PID:           10,
+		PIDStart:      "100",
+		PIDNS:         "200",
+		ContainerName: "yoby-relay-ws-test",
+	}
+
+	t.Run("B1-A2: StartRelay corre en su propia sesión y sobrevive a la cancelación de ctx", func(t *testing.T) {
+		dir := t.TempDir()
+		script := `#!/bin/sh
+echo "READY"
+while IFS= read -r line; do
+  printf 'ECHO:%s\n' "$line"
+done
+`
+		if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		proc, err := StartRelay(ctx, baseOpts)
+		if err != nil {
+			t.Fatalf("StartRelay: %v", err)
+		}
+		defer func() { _ = proc.Stop(2 * time.Second) }()
+
+		// Comprobar que el proceso arrancó en su propia sesión (Setsid: SID == PID).
+		pgid, err := syscall.Getpgid(proc.cmd.Process.Pid)
+		if err != nil {
+			t.Fatalf("Getpgid: %v", err)
+		}
+		if pgid != proc.cmd.Process.Pid {
+			t.Errorf("pgid del relevo = %d, quería su propio PID %d (Setsid)", pgid, proc.cmd.Process.Pid)
+		}
+
+		// Esperar "READY\n" y luego cancelar ctx.
+		buf := make([]byte, 64)
+		n, err := proc.Stdout().Read(buf)
+		if err != nil || !strings.Contains(string(buf[:n]), "READY") {
+			t.Fatalf("esperaba READY, obtuvo (%q, %v)", string(buf[:n]), err)
+		}
+		cancel()
+
+		// El proceso sigue vivo y responde después de cancelar ctx.
+		if _, err := proc.Stdin().Write([]byte("after-cancel\n")); err != nil {
+			t.Fatalf("escribir en stdin tras cancelar ctx: %v", err)
+		}
+		n, err = proc.Stdout().Read(buf)
+		if err != nil || !strings.Contains(string(buf[:n]), "ECHO:after-cancel") {
+			t.Fatalf("el relevo debía seguir respondiendo tras cancelar ctx: (%q, %v)", string(buf[:n]), err)
+		}
+
+		if err := proc.Stop(2 * time.Second); err != nil {
+			t.Fatalf("Stop limpio tras EOF: %v", err)
+		}
+	})
+
+	t.Run("B1-M5: si Stop vence el plazo, mata el cliente y ejecuta docker rm -f con el nombre", func(t *testing.T) {
+		dir := t.TempDir()
+		rmArgsFile := filepath.Join(dir, "rm.args")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "rm" ]; then
+  printf '%%s\n' "$@" > %q
+  exit 0
+fi
+# Simular un docker run colgado que ignora EOF en stdin.
+exec /bin/sleep 30
+`, rmArgsFile)
+		if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		opts := baseOpts
+		opts.ContainerName = "yoby-relay-ws-stuck"
+		proc, err := StartRelay(ctx, opts)
+		if err != nil {
+			t.Fatalf("StartRelay: %v", err)
+		}
+		// Cancelar ctx antes de Stop para confirmar que el rm -f usa WithoutCancel.
+		cancel()
+
+		_ = proc.Stop(50 * time.Millisecond)
+
+		raw, err := os.ReadFile(rmArgsFile)
+		if err != nil {
+			t.Fatalf("Stop no invocó docker rm -f tras vencer el plazo: %v", err)
+		}
+		got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		want := []string{"rm", "-f", "--", "yoby-relay-ws-stuck"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("args de docker rm = %q, quería %q", got, want)
+		}
+	})
+
+	t.Run("B1-B6: looksLikeDaemonError y ClassifyFailure reconocen el prefijo 'docker: ' de docker run", func(t *testing.T) {
+		if !looksLikeDaemonError("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?.\n") {
+			t.Error("debía reconocer 'docker: Cannot connect to the Docker daemon...'")
+		}
+		if !looksLikeDaemonError("docker: failed to connect to the docker API at unix:///var/run/docker.sock\n") {
+			t.Error("debía reconocer 'docker: failed to connect to the docker API...'")
+		}
+		if looksLikeDaemonError("docker: Error response from daemon: No such image: x\n") {
+			t.Error("no debía clasificar 'docker: Error response from daemon' como daemon no disponible")
+		}
+
+		// Con `docker info` colgado y timeout corto en probeDaemon, ClassifyFailure
+		// debe devolver ErrUnavailable directamente por stderr con prefijo `docker: `.
+		oldTimeout := daemonProbeTimeout
+		daemonProbeTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { daemonProbeTimeout = oldTimeout })
+
+		dir := t.TempDir()
+		script := `#!/bin/sh
+if [ "$1" = "info" ]; then
+  exec /bin/sleep 5
+fi
+echo "docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?." >&2
+exit 125
+`
+		if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+
+		proc, err := StartRelay(context.Background(), baseOpts)
+		if err != nil {
+			t.Fatalf("StartRelay: %v", err)
+		}
+		gotErr := proc.ClassifyFailure(context.Background(), errors.New("EOF"))
+		if !errors.Is(gotErr, ErrUnavailable) {
+			t.Fatalf("ClassifyFailure = %v, esperaba ErrUnavailable", gotErr)
+		}
+	})
 }

@@ -2,7 +2,9 @@
 # falla con código 1, explica la causa sin detalles internos del plan, dice que no quedó
 # nada creado y deja la ubicación como estaba.
 chmod 755 $WORK/hooks/pre-commit
-env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=$WORK/hooks
+cp $WORK/gitconfig $WORK/gitconfig-hook
+exec git config --file $WORK/gitconfig-hook core.hooksPath $WORK/hooks
+env GIT_CONFIG_GLOBAL=$WORK/gitconfig-hook
 exitcode 1 yoby init
 ! stdout .
 stderr 'no se pudo crear el primer commit del catálogo'
@@ -25,7 +27,7 @@ exists $XDG_CONFIG_HOME/yoby/catalog
 ! exists $XDG_CONFIG_HOME/yoby/catalog/.git
 
 # Tras corregir el problema (sin el hook), el reintento funciona.
-env GIT_CONFIG_COUNT=0
+env GIT_CONFIG_GLOBAL=$WORK/gitconfig
 exec yoby init
 stdout 'Catálogo inicializado'
 exec yoby catalog validate

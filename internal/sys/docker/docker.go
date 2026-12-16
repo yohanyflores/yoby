@@ -309,6 +309,7 @@ func runDockerEnv(ctx context.Context, env []string, args ...string) (string, st
 // y envuelve el diagnóstico según su versión (ver ComposeUp).
 func looksLikeDaemonError(stderr string) bool {
 	line := primaryDiagnostic(stderr)
+	line = strings.TrimPrefix(line, "docker: ")
 	for _, prefix := range daemonErrorPrefixes {
 		if strings.HasPrefix(line, prefix) {
 			return true

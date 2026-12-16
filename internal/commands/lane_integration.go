@@ -467,54 +467,57 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 // (sin enlaces simbólicos), contiene su propio `.git/` y su toplevel y gitdir de
 // Git coinciden con la ruta esperada del workspace, devolviendo sus identidades
 // `dev:ino` ancladas para verificarlas al ejecutar cada paso (A3).
-func verifyExpectedMainRepo(ctx context.Context, deps openDeps, repoDir string) (ok bool, repoID, gitDirID, reason string, err error) {
-	info, statErr := os.Lstat(repoDir)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return false, "", "", "el clon no existe en repositories/", nil
-	}
+func verifyExpectedMainRepo(ctx context.Context, deps openDeps, obs workspace.AnchoredObserver, repoName, repoDir string) (ok bool, repoID, gitDirID, reason string, err error) {
+	info, statErr := obs.StatRepo(repoName)
 	if statErr != nil {
 		return false, "", "", statErr.Error(), nil
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if !info.Exists {
+		return false, "", "", "el clon no existe en repositories/", nil
+	}
+	if info.IsSymlink {
 		return false, "", "", "la ruta en repositories/ es un enlace simbólico", nil
 	}
-	if !info.IsDir() {
+	if !info.IsDir {
 		return false, "", "", "la ruta en repositories/ no es un directorio", nil
 	}
-	if st, hasStat := info.Sys().(*syscall.Stat_t); hasStat {
-		repoID = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
-	}
+	repoID = info.DevIno
 
 	gitEntry := filepath.Join(repoDir, ".git")
-	ginfo, gstatErr := os.Lstat(gitEntry)
-	if errors.Is(gstatErr, os.ErrNotExist) {
-		return false, "", "", "no contiene un repositorio Git (.git ausente)", nil
-	}
+	ginfo, gstatErr := obs.StatRepoGit(repoName)
 	if gstatErr != nil {
+		if errors.Is(gstatErr, workspace.ErrCheckoutSymlink) {
+			return false, "", "", "la ruta en repositories/ es un enlace simbólico", nil
+		}
+		if errors.Is(gstatErr, workspace.ErrCheckoutNotDir) {
+			return false, "", "", "la ruta en repositories/ no es un directorio", nil
+		}
 		return false, "", "", gstatErr.Error(), nil
 	}
-	if ginfo.Mode()&os.ModeSymlink != 0 {
+	if !ginfo.Exists {
+		return false, "", "", "no contiene un repositorio Git (.git ausente)", nil
+	}
+	if ginfo.IsSymlink {
 		return false, "", "", ".git es un enlace simbólico", nil
 	}
-	if !ginfo.IsDir() {
+	if !ginfo.IsDir {
 		return false, "", "", ".git no es el directorio de un clon principal", nil
 	}
-	if gst, hasStat := ginfo.Sys().(*syscall.Stat_t); hasStat {
-		gitDirID = fmt.Sprintf("%d:%d", gst.Dev, gst.Ino)
-	}
+	gitDirID = ginfo.DevIno
 
 	paths, inspErr := deps.gitInspectPaths(ctx, repoDir)
 	if inspErr != nil {
-		if errors.Is(inspErr, local.ErrGitIncompatible) {
+		if errors.Is(inspErr, local.ErrGitIncompatible) || errors.Is(inspErr, local.ErrGitRelay) {
 			return false, "", "", "", mapLaneError(inspErr)
 		}
 		return false, "", "", fmt.Sprintf("no se pudo inspeccionar el repositorio Git: %v", inspErr), nil
 	}
-	if canonicalHostPath(paths.TopLevel) != canonicalHostPath(repoDir) {
+	cleanRepoDir := filepath.Clean(repoDir)
+	if filepath.Clean(paths.TopLevel) != cleanRepoDir {
 		return false, "", "", fmt.Sprintf("el toplevel de Git (%s) no coincide con %s", paths.TopLevel, repoDir), nil
 	}
-	wantGitDir := canonicalHostPath(gitEntry)
-	if canonicalHostPath(paths.GitDir) != wantGitDir || canonicalHostPath(paths.CommonDir) != wantGitDir {
+	wantGitDir := filepath.Clean(gitEntry)
+	if filepath.Clean(paths.GitDir) != wantGitDir || filepath.Clean(paths.CommonDir) != wantGitDir {
 		return false, "", "", fmt.Sprintf("el directorio Git (%s) no coincide con %s", paths.GitDir, gitEntry), nil
 	}
 	return true, repoID, gitDirID, "", nil
@@ -524,7 +527,7 @@ func markRepoUnavailableOrFatal(ctx context.Context, obs *workspace.LaneIntegrat
 	if err == nil {
 		return false, nil
 	}
-	if errors.Is(err, local.ErrGitIncompatible) || ctx.Err() != nil {
+	if errors.Is(err, local.ErrGitIncompatible) || errors.Is(err, local.ErrGitRelay) || ctx.Err() != nil {
 		return false, mapLaneError(err)
 	}
 	obs.RepoUnavailable = true
@@ -542,10 +545,11 @@ func isBaseErrorCodeCmd(code string) bool {
 
 func observeReposForIntegration(ctx context.Context, deps openDeps, wsDir string, proj catalog.Project, laneID catalog.ID, baseOverrides map[string]string, forApply bool) ([]workspace.LaneIntegrationRepoObservation, error) {
 	repos := proj.Repositories()
-	canonLanes := canonicalLanesDir(wsDir)
+	paths := resolveWorkspaceStructurePaths(wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
 	out := make([]workspace.LaneIntegrationRepoObservation, 0, len(repos))
 	for i, r := range repos {
-		obs, err := observeSingleRepoForIntegration(ctx, deps, wsDir, canonLanes, r.Name(), i == 0, laneID, baseOverrides, forApply)
+		obs, err := observeSingleRepoForIntegration(ctx, deps, paths, wsObs, r.Name(), i == 0, laneID, baseOverrides, forApply)
 		if err != nil {
 			return nil, err
 		}
@@ -554,8 +558,8 @@ func observeReposForIntegration(ctx context.Context, deps openDeps, wsDir string
 	return out, nil
 }
 
-func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, canonLanes, repoName string, isPrimary bool, laneID catalog.ID, baseOverrides map[string]string, forApply bool) (workspace.LaneIntegrationRepoObservation, error) {
-	repoDir := filepath.Join(wsDir, "repositories", repoName)
+func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName string, isPrimary bool, laneID catalog.ID, baseOverrides map[string]string, forApply bool) (workspace.LaneIntegrationRepoObservation, error) {
+	repoDir := filepath.Join(paths.reposDir, repoName)
 	expectedBranch := workspace.LaneBranch(laneID)
 	expectedFullRef := workspace.LaneFullRef(laneID)
 
@@ -565,7 +569,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 		IsPrimary:  isPrimary,
 	}
 
-	ok, repoID, gitDirID, reason, err := verifyExpectedMainRepo(ctx, deps, repoDir)
+	ok, repoID, gitDirID, reason, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir)
 	if err != nil {
 		return obs, err
 	}
@@ -578,32 +582,35 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 	obs.GitDirIdentity = gitDirID
 
 	// M1: comprobar la ruta esperada de la lane sin seguir enlaces simbólicos.
-	laneDir := workspace.LaneDir(wsDir, laneID)
-	if linfo, lerr := os.Lstat(laneDir); lerr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
-			obs.WorktreeIncomplete = true
-			obs.WorktreeIncompleteReason = fmt.Sprintf("la ruta de la lane %s es un enlace simbólico o no es un directorio", laneDir)
-			return obs, nil
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
+	laneDir := filepath.Join(paths.lanesDir, laneID.String())
+	if linfo, lerr := wsObs.StatLane(laneID.String()); lerr != nil {
 		obs.WorktreeIncomplete = true
 		obs.WorktreeIncompleteReason = fmt.Sprintf("no se pudo inspeccionar la ruta de la lane %s: %v", laneDir, lerr)
+		return obs, nil
+	} else if linfo.Exists && (linfo.IsSymlink || !linfo.IsDir) {
+		obs.WorktreeIncomplete = true
+		obs.WorktreeIncompleteReason = fmt.Sprintf("la ruta de la lane %s es un enlace simbólico o no es un directorio", laneDir)
 		return obs, nil
 	}
 
 	expectedWTPath := filepath.Join(laneDir, repoName)
 	expectedWTExistsAsDir := false
-	if winfo, werr := os.Lstat(expectedWTPath); werr == nil {
-		if winfo.Mode()&os.ModeSymlink != 0 || !winfo.IsDir() {
+	if winfo, werr := wsObs.StatLaneRepo(laneID.String(), repoName); werr != nil {
+		if errors.Is(werr, workspace.ErrCheckoutSymlink) || errors.Is(werr, workspace.ErrCheckoutNotDir) {
+			obs.WorktreeIncomplete = true
+			obs.WorktreeIncompleteReason = fmt.Sprintf("la ruta de la lane %s es un enlace simbólico o no es un directorio", laneDir)
+			return obs, nil
+		}
+		obs.WorktreeIncomplete = true
+		obs.WorktreeIncompleteReason = fmt.Sprintf("no se pudo inspeccionar el worktree %s: %v", expectedWTPath, werr)
+		return obs, nil
+	} else if winfo.Exists {
+		if winfo.IsSymlink || !winfo.IsDir {
 			obs.WorktreeIncomplete = true
 			obs.WorktreeIncompleteReason = fmt.Sprintf("la ruta del worktree %s es un enlace simbólico o no es un directorio", expectedWTPath)
 			return obs, nil
 		}
 		expectedWTExistsAsDir = true
-	} else if !errors.Is(werr, os.ErrNotExist) {
-		obs.WorktreeIncomplete = true
-		obs.WorktreeIncompleteReason = fmt.Sprintf("no se pudo inspeccionar el worktree %s: %v", expectedWTPath, werr)
-		return obs, nil
 	}
 
 	// Inspeccionar los worktrees registrados para detectar lanes abiertas o alteradas,
@@ -614,14 +621,14 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 	} else if unavail {
 		return obs, nil
 	}
-	canonRepoDir := canonicalHostPath(repoDir)
+	cleanRepoDir := filepath.Clean(repoDir)
 	var openWTPath string
 	var matchedWTCount int
 	for _, wt := range wts {
-		if canonicalHostPath(wt.Path) == canonRepoDir {
+		if filepath.Clean(wt.Path) == cleanRepoDir {
 			continue
 		}
-		ln, _, isLaneWT := workspace.SplitLaneWorktreePath(wt.Path, wsDir, canonLanes)
+		ln, _, isLaneWT := workspace.SplitLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
 		isTargetLanePath := isLaneWT && ln == laneID.String()
 		isTargetLaneBranch := !wt.Detached && wt.Branch == expectedFullRef
 		if !isTargetLanePath && !isTargetLaneBranch {
@@ -633,8 +640,13 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 			obs.WorktreeIncompleteReason = fmt.Sprintf("la rama %s está abierta en un worktree fuera de la ruta esperada (%s)", expectedBranch, wt.Path)
 			continue
 		}
-		hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, wsDir, canonLanes)
-		missing := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, wsDir, canonLanes)
+		hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
+		missing, missErr := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, paths.wsDir, paths.lanesDir)
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar el checkout del worktree", missErr); fatal != nil {
+			return obs, fatal
+		} else if unavail {
+			return obs, nil
+		}
 		switch {
 		case matchedWTCount > 1:
 			obs.WorktreeIncomplete = true
@@ -1050,7 +1062,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 		}
 
 		if idErr := local.GitCheckCommitIdentity(ctx, repoDir); idErr != nil {
-			if errors.Is(idErr, local.ErrGitIncompatible) || ctx.Err() != nil {
+			if errors.Is(idErr, local.ErrGitIncompatible) || errors.Is(idErr, local.ErrGitRelay) || ctx.Err() != nil {
 				return obs, mapLaneError(idErr)
 			}
 			obs.IdentityMissing = true
@@ -1062,7 +1074,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, wsDir, 
 
 // observeLaneListIntegration consulta el estado de integración por commits de
 // cada lane abierta para `yoby lane list`, sin `merge-tree` ni Docker.
-func observeLaneListIntegration(ctx context.Context, deps openDeps, wsDir string, lanes []workspace.LaneSummary) ([]workspace.LaneSummary, error) {
+func observeLaneListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, lanes []workspace.LaneSummary) ([]workspace.LaneSummary, error) {
 	if len(lanes) == 0 {
 		return lanes, nil
 	}
@@ -1088,7 +1100,7 @@ func observeLaneListIntegration(ctx context.Context, deps openDeps, wsDir string
 		expectedFullRef := "refs/heads/" + expectedBranch
 
 		for _, repoName := range repoNames {
-			in, err := observeSingleRepoForListIntegration(ctx, deps, wsDir, repoName, lane.Name, expectedBranch, expectedFullRef)
+			in, err := observeSingleRepoForListIntegration(ctx, deps, paths, wsObs, repoName, lane.Name, expectedBranch, expectedFullRef)
 			if err != nil {
 				return nil, err
 			}
@@ -1099,9 +1111,9 @@ func observeLaneListIntegration(ctx context.Context, deps openDeps, wsDir string
 	return workspace.ApplyLaneListIntegration(lanes, byLane), nil
 }
 
-func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsDir, repoName, laneName, expectedBranch, expectedFullRef string) (workspace.LaneListRepoIntegrationInput, error) {
-	repoDir := filepath.Join(wsDir, "repositories", repoName)
-	ok, _, _, _, err := verifyExpectedMainRepo(ctx, deps, repoDir)
+func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName, laneName, expectedBranch, expectedFullRef string) (workspace.LaneListRepoIntegrationInput, error) {
+	repoDir := filepath.Join(paths.reposDir, repoName)
+	ok, _, _, _, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir)
 	if err != nil {
 		return workspace.LaneListRepoIntegrationInput{}, err
 	}
@@ -1109,9 +1121,13 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 		return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
 	}
 
+	isFatal := func(e error) bool {
+		return errors.Is(e, local.ErrGitIncompatible) || errors.Is(e, local.ErrGitRelay)
+	}
+
 	laneTipOID, hasBranch, err := deps.gitLookupRef(ctx, repoDir, expectedFullRef)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
@@ -1124,7 +1140,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 	var targetOID string
 	headRef, headSym, err := local.GitReadHeadSymbolicRef(ctx, repoDir)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
@@ -1132,7 +1148,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 	if headSym {
 		oid, exists, err := deps.gitLookupRef(ctx, repoDir, headRef)
 		if err != nil {
-			if errors.Is(err, local.ErrGitIncompatible) {
+			if isFatal(err) {
 				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 			}
 			return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
@@ -1144,7 +1160,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 	} else {
 		oid, err := deps.gitResolveCommit(ctx, repoDir, "HEAD")
 		if err != nil {
-			if errors.Is(err, local.ErrGitIncompatible) {
+			if isFatal(err) {
 				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 			}
 			return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
@@ -1156,7 +1172,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 	var baseOID string
 	regRaw, regFound, err := local.GitReadLaneBase(ctx, repoDir, expectedBranch)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return workspace.LaneListRepoIntegrationInput{HasLaneBranch: true, LaneTipOID: laneTipOID}, nil
@@ -1164,13 +1180,13 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 	if regFound {
 		if oid, resErr := deps.gitResolveCommit(ctx, repoDir, regRaw); resErr == nil {
 			baseOID = oid
-		} else if errors.Is(resErr, local.ErrGitIncompatible) {
+		} else if isFatal(resErr) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(resErr)
 		}
 	} else {
 		reflogOID, reflogFound, err := local.GitReadBranchCreationBase(ctx, repoDir, expectedFullRef)
 		if err != nil {
-			if errors.Is(err, local.ErrGitIncompatible) {
+			if isFatal(err) {
 				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 			}
 			return workspace.LaneListRepoIntegrationInput{HasLaneBranch: true, LaneTipOID: laneTipOID}, nil
@@ -1178,7 +1194,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 		if reflogFound {
 			if oid, resErr := deps.gitResolveCommit(ctx, repoDir, reflogOID); resErr == nil {
 				baseOID = oid
-			} else if errors.Is(resErr, local.ErrGitIncompatible) {
+			} else if isFatal(resErr) {
 				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(resErr)
 			}
 		}
@@ -1195,7 +1211,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 
 	baseAncLane, err := local.GitIsAncestor(ctx, repoDir, baseOID, laneTipOID)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return in, nil
@@ -1207,7 +1223,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 
 	laneInTarget, err := local.GitIsAncestor(ctx, repoDir, laneTipOID, targetOID)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return in, nil
@@ -1219,7 +1235,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, wsD
 
 	rawMarks, err := local.GitListLaneMarks(ctx, repoDir, targetOID, baseOID, laneName)
 	if err != nil {
-		if errors.Is(err, local.ErrGitIncompatible) {
+		if isFatal(err) {
 			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
 		}
 		return in, nil

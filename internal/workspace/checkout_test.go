@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -173,5 +175,156 @@ func TestCheckoutReadFileAnchored(t *testing.T) {
 	checkoutStepHook = nil
 	if _, err := c.ReadFile("a/b/script.sh"); !errors.Is(err, ErrCheckoutSymlink) {
 		t.Errorf("después del reemplazo: %v", err)
+	}
+}
+
+func TestAnchoredObserver(t *testing.T) {
+	wsDir := t.TempDir()
+	reposDir := filepath.Join(wsDir, "repositories")
+	lanesDir := filepath.Join(wsDir, "lanes")
+	obs := NewAnchoredObserver(reposDir, lanesDir)
+
+	// Carpetas ausentes: existen=false sin error, listados vacíos y stats ausentes.
+	if exists, err := obs.ReposDirExists(); err != nil || exists {
+		t.Fatalf("ReposDirExists ausente = (%v, %v), quería (false, nil)", exists, err)
+	}
+	if exists, err := obs.LanesDirExists(); err != nil || exists {
+		t.Fatalf("LanesDirExists ausente = (%v, %v), quería (false, nil)", exists, err)
+	}
+	if list, err := obs.ListRepos(); err != nil || len(list) != 0 {
+		t.Fatalf("ListRepos ausente = (%v, %v), quería vacío", list, err)
+	}
+	if exists, isDir, entries, err := obs.ListLaneEntries("fix"); err != nil || exists || isDir || len(entries) != 0 {
+		t.Fatalf("ListLaneEntries ausente = (%v, %v, %v, %v)", exists, isDir, entries, err)
+	}
+
+	// Crear repositories/api/.git, un symlink en repositories/symrepo y un symlink en repositories/badgit/.git.
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outside, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(reposDir, "api", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(reposDir, "badgit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, ".git"), filepath.Join(reposDir, "badgit", ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(reposDir, "symrepo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reposDir, "note.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if exists, err := obs.ReposDirExists(); err != nil || !exists {
+		t.Fatalf("ReposDirExists presente = (%v, %v), quería (true, nil)", exists, err)
+	}
+
+	listed, err := obs.ListRepos()
+	if err != nil {
+		t.Fatalf("ListRepos: %v", err)
+	}
+	byName := map[string]AnchoredDirEntry{}
+	for _, e := range listed {
+		byName[e.Name] = e
+	}
+	if !byName["api"].IsDir || byName["api"].IsSymlink {
+		t.Errorf("api en ListRepos = %+v, quería IsDir=true, IsSymlink=false", byName["api"])
+	}
+	if byName["symrepo"].IsDir || !byName["symrepo"].IsSymlink {
+		t.Errorf("symrepo en ListRepos = %+v, quería IsDir=false, IsSymlink=true", byName["symrepo"])
+	}
+	if byName["note.txt"].IsDir || byName["note.txt"].IsSymlink {
+		t.Errorf("note.txt en ListRepos = %+v, quería archivo regular", byName["note.txt"])
+	}
+
+	// DevIno de repositories/api y repositories/api/.git coincide con syscall.Lstat.
+	apiSt, err := obs.StatRepo("api")
+	if err != nil || !apiSt.Exists || !apiSt.IsDir || apiSt.IsSymlink {
+		t.Fatalf("StatRepo(api) = (%+v, %v)", apiSt, err)
+	}
+	var sysAPI syscall.Stat_t
+	if err := syscall.Lstat(filepath.Join(reposDir, "api"), &sysAPI); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%d:%d", sysAPI.Dev, sysAPI.Ino); apiSt.DevIno != want {
+		t.Errorf("StatRepo(api).DevIno = %q, quería %q", apiSt.DevIno, want)
+	}
+
+	gitSt, err := obs.StatRepoGit("api")
+	if err != nil || !gitSt.Exists || !gitSt.IsDir || gitSt.IsSymlink {
+		t.Fatalf("StatRepoGit(api) = (%+v, %v)", gitSt, err)
+	}
+	var sysGit syscall.Stat_t
+	if err := syscall.Lstat(filepath.Join(reposDir, "api", ".git"), &sysGit); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%d:%d", sysGit.Dev, sysGit.Ino); gitSt.DevIno != want {
+		t.Errorf("StatRepoGit(api).DevIno = %q, quería %q", gitSt.DevIno, want)
+	}
+
+	// Enlaces en repositories/symrepo y repositories/badgit/.git nunca se siguen.
+	symRepoSt, err := obs.StatRepo("symrepo")
+	if err != nil || !symRepoSt.Exists || !symRepoSt.IsSymlink || symRepoSt.IsDir {
+		t.Fatalf("StatRepo(symrepo) = (%+v, %v), quería enlace sin seguir", symRepoSt, err)
+	}
+	if _, err := obs.StatRepoGit("symrepo"); !errors.Is(err, ErrCheckoutSymlink) {
+		t.Fatalf("StatRepoGit(symrepo) = %v, quería ErrCheckoutSymlink", err)
+	}
+	badGitSt, err := obs.StatRepoGit("badgit")
+	if err != nil || !badGitSt.Exists || !badGitSt.IsSymlink || badGitSt.IsDir {
+		t.Fatalf("StatRepoGit(badgit) = (%+v, %v), quería .git enlace sin seguir", badGitSt, err)
+	}
+
+	// Lanes: una lane real, una lane symlink y un worktree symlink dentro de lane real.
+	if err := os.MkdirAll(filepath.Join(lanesDir, "real-lane", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(lanesDir, "real-lane", "sym-wt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(lanesDir, "sym-lane")); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := obs.LanesDirExists(); err != nil || !exists {
+		t.Fatalf("LanesDirExists presente = (%v, %v), quería (true, nil)", exists, err)
+	}
+
+	exists, isDir, entries, err := obs.ListLaneEntries("real-lane")
+	if err != nil || !exists || !isDir || len(entries) != 2 {
+		t.Fatalf("ListLaneEntries(real-lane) = (%v, %v, %+v, %v)", exists, isDir, entries, err)
+	}
+	if entries[0].Name != "api" || entries[1].Name != "sym-wt" {
+		t.Errorf("entries ordenadas inesperadas: %+v", entries)
+	}
+	wtSymSt, err := obs.StatLaneRepo("real-lane", "sym-wt")
+	if err != nil || !wtSymSt.Exists || !wtSymSt.IsSymlink || wtSymSt.IsDir {
+		t.Fatalf("StatLaneRepo(real-lane, sym-wt) = (%+v, %v)", wtSymSt, err)
+	}
+
+	symLaneSt, err := obs.StatLane("sym-lane")
+	if err != nil || !symLaneSt.Exists || !symLaneSt.IsSymlink || symLaneSt.IsDir {
+		t.Fatalf("StatLane(sym-lane) = (%+v, %v)", symLaneSt, err)
+	}
+	symExists, symIsDir, symEntries, err := obs.ListLaneEntries("sym-lane")
+	if err != nil || !symExists || symIsDir || len(symEntries) != 0 {
+		t.Fatalf("ListLaneEntries(sym-lane) = (%v, %v, %+v, %v), quería (true, false, nil, nil)", symExists, symIsDir, symEntries, err)
+	}
+	if _, err := obs.StatLaneRepo("sym-lane", "api"); !errors.Is(err, ErrCheckoutSymlink) {
+		t.Fatalf("StatLaneRepo(sym-lane, api) = %v, quería ErrCheckoutSymlink", err)
+	}
+
+	// Si lanes/ misma es reemplazada por un enlace simbólico, LanesDirExists devuelve ErrCheckoutSymlink.
+	if err := os.RemoveAll(lanesDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, lanesDir); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := obs.LanesDirExists(); exists || !errors.Is(err, ErrCheckoutSymlink) {
+		t.Fatalf("LanesDirExists con lanes/ symlink = (%v, %v), quería (false, ErrCheckoutSymlink)", exists, err)
 	}
 }

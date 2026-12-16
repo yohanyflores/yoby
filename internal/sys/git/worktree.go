@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -104,7 +103,12 @@ func runGitSafe(ctx context.Context, dir string, args ...string) (string, error)
 
 // runGitSafeWithOpts comparte las mismas anulaciones de seguridad que
 // runGitSafe, permitiendo inyectar entorno adicional y entrada estándar.
+// Exige un ejecutor explícito en el contexto (repositorios expuestos, ADR-0021).
 func runGitSafeWithOpts(ctx context.Context, dir string, extraEnv map[string]string, stdin []byte, args ...string) (string, error) {
+	r, err := exposedRunner(ctx)
+	if err != nil {
+		return "", err
+	}
 	safe := make([]string, 0, 14+len(args))
 	safe = append(safe,
 		"-c", "core.hooksPath=/dev/null",
@@ -116,7 +120,12 @@ func runGitSafeWithOpts(ctx context.Context, dir string, extraEnv map[string]str
 		"-c", "protocol.ext.allow=never",
 	)
 	safe = append(safe, args...)
-	return runGitWithOpts(ctx, dir, extraEnv, false, stdin, safe...)
+	return r.Run(ctx, RunOptions{
+		Dir:      dir,
+		Args:     safe,
+		ExtraEnv: extraEnv,
+		Stdin:    stdin,
+	})
 }
 
 // ListWorktrees ejecuta `git worktree list --porcelain -z` en repoDir.
@@ -191,10 +200,10 @@ func ResolveCommit(ctx context.Context, repoDir, rev string) (string, error) {
 	out, err := runGitSafe(ctx, repoDir, "--no-optional-locks", "rev-parse", "--verify", "--end-of-options", rev+"^{commit}")
 	if err != nil {
 		classified := classifyGitError("git rev-parse", err)
-		if errors.Is(classified, ErrIncompatible) || ctx.Err() != nil {
+		if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) || errors.Is(classified, ErrIncompatible) || ctx.Err() != nil {
 			return "", classified
 		}
-		return "", fmt.Errorf("%w: %s (%v)", ErrRevisionNotFound, rev, err)
+		return "", fmt.Errorf("%w: %s (%w)", ErrRevisionNotFound, rev, err)
 	}
 	oid := strings.TrimSpace(out)
 	if oid == "" {
@@ -290,11 +299,8 @@ func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeSta
 	st := parseStatusPorcelainV1Z(statusOut)
 	st.IndexFlagFiles = parseIndexFlagFilesZ(lsOut)
 
-	// Comprobar operaciones de Git en curso (merge, rebase, bisect, cherry-pick, revert).
-	if anchoredGitDir := anchoredGitDirFromContext(ctx); anchoredGitDir != nil {
-		st.InProgressOps = detectInProgressOps(fmt.Sprintf("/proc/self/fd/%d", anchoredGitDir.Fd()))
-		return st, nil
-	}
+	// Comprobar operaciones de Git en curso (merge, rebase, bisect, cherry-pick, revert)
+	// dentro del ejecutor (relevo), sin leer gitDir en el target.
 	gitDirOut, err := runGitSafe(ctx, worktreeDir, "--no-optional-locks", "rev-parse", "--git-dir")
 	if err != nil {
 		return WorktreeStatus{}, classifyGitError("git rev-parse --git-dir", err)
@@ -303,7 +309,15 @@ func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeSta
 	if !filepath.IsAbs(gitDir) {
 		gitDir = filepath.Join(worktreeDir, gitDir)
 	}
-	st.InProgressOps = detectInProgressOps(gitDir)
+	fr, err := repoFileRunner(ctx)
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("detectar operaciones en curso", err)
+	}
+	ops, err := fr.DetectInProgressOps(ctx, filepath.Clean(gitDir))
+	if err != nil {
+		return WorktreeStatus{}, classifyGitError("detectar operaciones en curso", err)
+	}
+	st.InProgressOps = ops
 	return st, nil
 }
 
@@ -344,36 +358,6 @@ func parseIndexFlagFilesZ(out string) []string {
 		}
 	}
 	return flagged
-}
-
-func detectInProgressOps(gitDir string) []string {
-	var ops []string
-	exists := func(name string) bool {
-		_, err := os.Lstat(filepath.Join(gitDir, name))
-		return err == nil
-	}
-	if exists("MERGE_HEAD") {
-		ops = append(ops, "merge")
-	}
-	if exists("rebase-merge") || exists("rebase-apply") {
-		ops = append(ops, "rebase")
-	}
-	if exists("BISECT_LOG") || exists("BISECT_START") {
-		ops = append(ops, "bisect")
-	}
-	hasCherryOrRevert := false
-	if exists("CHERRY_PICK_HEAD") {
-		ops = append(ops, "cherry-pick")
-		hasCherryOrRevert = true
-	}
-	if exists("REVERT_HEAD") {
-		ops = append(ops, "revert")
-		hasCherryOrRevert = true
-	}
-	if !hasCherryOrRevert && (exists("sequencer/todo") || exists("sequencer/head") || exists("sequencer/opts") || exists("sequencer")) {
-		ops = append(ops, "sequencer")
-	}
-	return ops
 }
 
 // WorktreeAddOptions describe los parámetros para crear o reabrir un worktree.
@@ -521,13 +505,17 @@ func ListTrackedFiles(ctx context.Context, worktreeDir string) ([]TrackedEntry, 
 
 // classifyGitError reconoce errores de Git antiguo al observar un repositorio
 // que usa `extensions.relativeWorktrees` y los envuelve en ErrIncompatible.
+// Nunca reclasifica ErrRelay ni errores de ejecutor/permiso.
 func classifyGitError(op string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrRelay) || errors.Is(err, ErrMissingRunner) || errors.Is(err, ErrTargetNotAllowed) {
+		return fmt.Errorf("%s: %w", op, err)
+	}
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "unknown repository extension") && strings.Contains(lower, "relativeworktrees") {
-		return fmt.Errorf("%w: %s: %v", ErrIncompatible, op, err)
+		return fmt.Errorf("%w: %s: %w", ErrIncompatible, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }

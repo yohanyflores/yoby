@@ -114,6 +114,7 @@ type openDeps struct {
 	gitLookupRef         func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
 	gitInspectStatus     func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
 	gitInspectPaths      func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
+	gitWorktreeMissing   func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
 	agentIsAlive         func(ctx context.Context, socketPath string) bool
 	executable           func() (string, error)
 	ownerUID             int
@@ -146,6 +147,7 @@ func defaultOpenDeps() openDeps {
 		gitLookupRef:         local.GitLookupRef,
 		gitInspectStatus:     local.GitInspectWorktreeStatus,
 		gitInspectPaths:      local.GitInspectWorktreeGitPaths,
+		gitWorktreeMissing:   local.GitWorktreeCheckoutMissing,
 		agentIsAlive:         local.AgentIsAlive,
 		executable:           os.Executable,
 		ownerUID:             os.Getuid(),

@@ -1,22 +1,15 @@
 package git
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 )
 
 // LaneBaseConfigKey devuelve la clave de configuración de Git donde yoby
@@ -73,9 +66,9 @@ var virtualTargetEnv = map[string]string{
 }
 
 func exitCodeOf(err error) (int, bool) {
-	var ee *exec.ExitError
+	var ee *ExitError
 	if errors.As(err, &ee) {
-		return ee.ExitCode(), true
+		return ee.Code, true
 	}
 	return 0, false
 }
@@ -85,7 +78,7 @@ func isAllowedExit(ctx context.Context, err error, op string, allowedCode int) (
 		return false, classifyGitError(op, err)
 	}
 	classified := classifyGitError(op, err)
-	if errors.Is(classified, ErrIncompatible) {
+	if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) || errors.Is(classified, ErrIncompatible) {
 		return false, classified
 	}
 	if code, ok := exitCodeOf(err); ok && code == allowedCode {
@@ -169,8 +162,8 @@ func UnsetLaneBase(ctx context.Context, repoDir, branch string) error {
 }
 
 // CommitTreeWithMessage crea un commit en repoDir con el árbol treeOID, el
-// padre parentOID y el mensaje escrito en un archivo temporal (`-F`), usando
-// la identidad configurada del usuario y `runGitSafe`.
+// padre parentOID y el mensaje pasado por stdin, usando la identidad
+// configurada del usuario y `runGitSafe`.
 func CommitTreeWithMessage(ctx context.Context, repoDir, treeOID, parentOID, message string) (string, error) {
 	if strings.TrimSpace(repoDir) == "" {
 		return "", errors.New("git commit-tree: el directorio no puede estar vacío")
@@ -181,27 +174,14 @@ func CommitTreeWithMessage(ctx context.Context, repoDir, treeOID, parentOID, mes
 	if strings.TrimSpace(message) == "" {
 		return "", errors.New("git commit-tree: el mensaje no puede estar vacío")
 	}
-	tmp, err := os.CreateTemp("", "yoby-lane-msg-*")
-	if err != nil {
-		return "", fmt.Errorf("crear archivo temporal para mensaje de commit: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if _, err := tmp.WriteString(message); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("escribir mensaje de commit temporal: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("cerrar mensaje de commit temporal: %w", err)
-	}
 
-	out, err := runGitSafe(ctx, repoDir, "commit-tree", treeOID, "-p", parentOID, "-F", tmpPath)
+	out, err := runGitSafeWithOpts(ctx, repoDir, nil, []byte(message), "commit-tree", treeOID, "-p", parentOID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", classifyGitError("git commit-tree", err)
 		}
 		classified := classifyGitError("git commit-tree", err)
-		if errors.Is(classified, ErrIncompatible) {
+		if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) || errors.Is(classified, ErrIncompatible) {
 			return "", classified
 		}
 		if isCommitIdentityError(err) {
@@ -420,20 +400,31 @@ func MergeFFOnly(ctx context.Context, repoDir, commitOID string) error {
 	if !isHexOID(commitOID) {
 		return fmt.Errorf("git merge: OID inválido %q", commitOID)
 	}
+	if _, err := exposedRunner(ctx); err != nil {
+		return classifyGitError("git merge --ff-only", err)
+	}
 	var allowedGitDirs []string
-	if anchoredGitDirFromContext(ctx) != nil {
-		allowedGitDirs = []string{"/proc/self/fd/3"}
-	} else if paths, err := InspectWorktreeGitPaths(ctx, repoDir); err == nil && strings.TrimSpace(paths.GitDir) != "" {
-		allowedGitDirs = append(allowedGitDirs, filepath.Clean(paths.GitDir))
-		if resolved, rErr := filepath.EvalSymlinks(paths.GitDir); rErr == nil {
-			resolved = filepath.Clean(resolved)
-			if resolved != allowedGitDirs[0] {
-				allowedGitDirs = append(allowedGitDirs, resolved)
+	if fr, ok := RunnerFromContext(ctx).(RepoFileRunner); ok {
+		dirs, err := fr.AllowedGitDirs(ctx, repoDir)
+		if err != nil {
+			if errors.Is(err, ErrRelay) || errors.Is(err, ErrMissingRunner) || errors.Is(err, ErrTargetNotAllowed) {
+				return err
 			}
+		} else {
+			allowedGitDirs = dirs
 		}
+	} else if paths, err := InspectWorktreeGitPaths(ctx, repoDir); err != nil {
+		if errors.Is(err, ErrRelay) || errors.Is(err, ErrMissingRunner) || errors.Is(err, ErrTargetNotAllowed) {
+			return err
+		}
+	} else if strings.TrimSpace(paths.GitDir) != "" {
+		allowedGitDirs = []string{filepath.Clean(paths.GitDir)}
 	}
 	if _, err := runGitSafeWithOpts(ctx, repoDir, map[string]string{"LC_ALL": "C"}, nil, "merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", "--end-of-options", commitOID); err != nil {
 		classified := classifyGitError("git merge --ff-only", err)
+		if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) {
+			return classified
+		}
 		if lockedRef, ok := extractLockedRef(err.Error(), allowedGitDirs...); ok {
 			return &RefLockError{Ref: lockedRef, Cause: classified}
 		}
@@ -460,6 +451,53 @@ func UpdateRefCAS(ctx context.Context, repoDir, fullRef, newOID, oldOID string) 
 	return nil
 }
 
+type procLineReader struct {
+	ctx  context.Context
+	proc Proc
+	buf  bytes.Buffer
+}
+
+func (r *procLineReader) ReadLine() (string, error) {
+	for {
+		if idx := bytes.IndexByte(r.buf.Bytes(), '\n'); idx >= 0 {
+			return string(r.buf.Next(idx + 1)), nil
+		}
+		chunk, err := r.proc.Read(r.ctx)
+		if len(chunk) > 0 {
+			r.buf.Write(chunk)
+		}
+		if err != nil {
+			if idx := bytes.IndexByte(r.buf.Bytes(), '\n'); idx >= 0 {
+				return string(r.buf.Next(idx + 1)), nil
+			}
+			rem := r.buf.String()
+			r.buf.Reset()
+			return rem, err
+		}
+	}
+}
+
+func (r *procLineReader) Buffered() string {
+	return r.buf.String()
+}
+
+func formatProcWaitError(op string, waitRes ProcWaitResult, waitErr error) error {
+	if errors.Is(waitErr, ErrRelay) || errors.Is(waitErr, ErrMissingRunner) || errors.Is(waitErr, ErrTargetNotAllowed) {
+		return fmt.Errorf("%s: %w", op, waitErr)
+	}
+	detail := RedactCredentials(strings.TrimSpace(waitRes.Stderr))
+	if waitErr != nil {
+		if detail != "" && !strings.Contains(waitErr.Error(), detail) {
+			return fmt.Errorf("%s: %s: %w", op, detail, waitErr)
+		}
+		return classifyGitError(op, waitErr)
+	}
+	if detail != "" {
+		return fmt.Errorf("%s: %s", op, detail)
+	}
+	return nil
+}
+
 // UpdateRefCASIfHead actualiza de forma condicional `fullRef` de oldOID a newOID
 // mediante una transacción de `git update-ref --no-deref --stdin` (`start` /
 // `update` / `prepare`), comprobando bajo `prepare` (con el bloqueo de la ref y
@@ -476,12 +514,11 @@ func UpdateRefCASIfHead(ctx context.Context, repoDir, fullRef, newOID, oldOID st
 		return fmt.Errorf("git update-ref: OIDs inválidos (new=%q, old=%q)", newOID, oldOID)
 	}
 
-	anchoredGitDir := anchoredGitDirFromContext(ctx)
-	args := make([]string, 0, 20)
-	if anchoredGitDir != nil {
-		args = append(args, "--git-dir=/proc/self/fd/3", "--work-tree=.")
+	runner, err := exposedRunner(ctx)
+	if err != nil {
+		return classifyGitError("git update-ref", err)
 	}
-	args = append(args,
+	args := []string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.sshCommand=false",
@@ -490,63 +527,47 @@ func UpdateRefCASIfHead(ctx context.Context, repoDir, fullRef, newOID, oldOID st
 		"-c", "diff.external=",
 		"-c", "protocol.ext.allow=never",
 		"update-ref", "--no-deref", "--stdin",
-	)
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = repoDir
-	if anchoredGitDir != nil {
-		cmd.ExtraFiles = []*os.File{anchoredGitDir}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		return cmd.Process.Kill()
-	}
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = mergeEnv(os.Environ(), map[string]string{
-		"SSH_ASKPASS_REQUIRE": "never",
-		"GIT_TERMINAL_PROMPT": "0",
-		"LC_ALL":              "C",
+	proc, err := runner.StartProc(ctx, ProcOptions{
+		Dir:      repoDir,
+		Args:     args,
+		ExtraEnv: map[string]string{"LC_ALL": "C"},
 	})
-
-	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("git update-ref: abrir stdin: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("git update-ref: abrir stdout: %w", err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
 		return classifyGitError("git update-ref", err)
 	}
 
 	abortAndWait := func(reason error) error {
-		_, _ = io.WriteString(stdin, "abort\n")
-		_ = stdin.Close()
-		_ = cmd.Wait()
+		if errors.Is(reason, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return reason
+		}
+		if wErr := proc.Write(ctx, []byte("abort\n")); errors.Is(wErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return fmt.Errorf("git update-ref: %w", wErr)
+		}
+		if cErr := proc.CloseStdin(ctx); errors.Is(cErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return fmt.Errorf("git update-ref: %w", cErr)
+		}
+		if _, wErr := proc.Wait(ctx); errors.Is(wErr, ErrRelay) {
+			return fmt.Errorf("git update-ref: %w", wErr)
+		}
 		return reason
 	}
 
-	reader := bufio.NewReader(stdout)
+	reader := &procLineReader{ctx: ctx, proc: proc}
 	expectReply := func(want string) error {
-		line, rErr := reader.ReadString('\n')
+		line, rErr := reader.ReadLine()
 		if rErr != nil {
-			_ = stdin.Close()
-			waitErr := cmd.Wait()
-			detail := strings.TrimSpace(stderr.String())
-			if detail != "" {
-				return fmt.Errorf("git update-ref: %s", RedactCredentials(detail))
+			if errors.Is(rErr, ErrRelay) {
+				_ = proc.Kill(ctx)
+				return fmt.Errorf("git update-ref: %w", rErr)
 			}
-			if waitErr != nil {
-				return classifyGitError("git update-ref", waitErr)
+			_ = proc.CloseStdin(ctx)
+			waitRes, waitErr := proc.Wait(ctx)
+			if err := formatProcWaitError("git update-ref", waitRes, waitErr); err != nil {
+				return err
 			}
 			return fmt.Errorf("git update-ref: respuesta incompleta esperando %q: %w", want, rErr)
 		}
@@ -558,7 +579,7 @@ func UpdateRefCASIfHead(ctx context.Context, repoDir, fullRef, newOID, oldOID st
 	}
 
 	tx := fmt.Sprintf("start\nupdate %s %s %s\nprepare\n", fullRef, newOID, oldOID)
-	if _, err := io.WriteString(stdin, tx); err != nil {
+	if err := proc.Write(ctx, []byte(tx)); err != nil {
 		return abortAndWait(fmt.Errorf("git update-ref: enviar prepare: %w", err))
 	}
 	if err := expectReply("start: ok"); err != nil {
@@ -584,27 +605,26 @@ func UpdateRefCASIfHead(ctx context.Context, repoDir, fullRef, newOID, oldOID st
 		}
 	}
 
-	if _, err := io.WriteString(stdin, "commit\n"); err != nil {
+	if err := proc.Write(ctx, []byte("commit\n")); err != nil {
 		return abortAndWait(fmt.Errorf("git update-ref: enviar commit: %w", err))
 	}
 	if err := expectReply("commit: ok"); err != nil {
 		return err
 	}
-	closeErr := stdin.Close()
-	trailing, _ := io.ReadAll(reader)
-	waitErr := cmd.Wait()
+	closeErr := proc.CloseStdin(ctx)
+	waitRes, waitErr := proc.Wait(ctx)
+	if errors.Is(waitErr, ErrRelay) {
+		return formatProcWaitError("git update-ref", waitRes, waitErr)
+	}
 	if closeErr != nil {
 		return fmt.Errorf("git update-ref: cerrar stdin tras commit: %w", closeErr)
 	}
 	if waitErr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			return fmt.Errorf("git update-ref: %s", RedactCredentials(detail))
-		}
-		return classifyGitError("git update-ref", waitErr)
+		return formatProcWaitError("git update-ref", waitRes, waitErr)
 	}
-	if strings.TrimSpace(string(trailing)) != "" {
-		return fmt.Errorf("git update-ref: salida inesperada tras commit: %q", strings.TrimSpace(string(trailing)))
+	trailing := reader.Buffered() + waitRes.Stdout
+	if strings.TrimSpace(trailing) != "" {
+		return fmt.Errorf("git update-ref: salida inesperada tras commit: %q", strings.TrimSpace(trailing))
 	}
 	return nil
 }
@@ -623,12 +643,11 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 		return "", false, fmt.Errorf("git update-ref verify: OID inválido %q", expectedOID)
 	}
 
-	anchoredGitDir := anchoredGitDirFromContext(ctx)
-	args := make([]string, 0, 20)
-	if anchoredGitDir != nil {
-		args = append(args, "--git-dir=/proc/self/fd/3", "--work-tree=.")
+	runner, err := exposedRunner(ctx)
+	if err != nil {
+		return "", false, classifyGitError("git update-ref verify", err)
 	}
-	args = append(args,
+	args := []string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.sshCommand=false",
@@ -637,63 +656,47 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 		"-c", "diff.external=",
 		"-c", "protocol.ext.allow=never",
 		"update-ref", "--stdin",
-	)
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = repoDir
-	if anchoredGitDir != nil {
-		cmd.ExtraFiles = []*os.File{anchoredGitDir}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		return cmd.Process.Kill()
-	}
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = mergeEnv(os.Environ(), map[string]string{
-		"SSH_ASKPASS_REQUIRE": "never",
-		"GIT_TERMINAL_PROMPT": "0",
-		"LC_ALL":              "C",
+	proc, err := runner.StartProc(ctx, ProcOptions{
+		Dir:      repoDir,
+		Args:     args,
+		ExtraEnv: map[string]string{"LC_ALL": "C"},
 	})
-
-	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return "", false, fmt.Errorf("git update-ref verify: abrir stdin: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return "", false, fmt.Errorf("git update-ref verify: abrir stdout: %w", err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
 		return "", false, classifyGitError("git update-ref verify", err)
 	}
 
 	abortAndWait := func(reason error) error {
-		_, _ = io.WriteString(stdin, "abort\n")
-		_ = stdin.Close()
-		_ = cmd.Wait()
+		if errors.Is(reason, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return reason
+		}
+		if wErr := proc.Write(ctx, []byte("abort\n")); errors.Is(wErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return fmt.Errorf("git update-ref verify: %w", wErr)
+		}
+		if cErr := proc.CloseStdin(ctx); errors.Is(cErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return fmt.Errorf("git update-ref verify: %w", cErr)
+		}
+		if _, wErr := proc.Wait(ctx); errors.Is(wErr, ErrRelay) {
+			return fmt.Errorf("git update-ref verify: %w", wErr)
+		}
 		return reason
 	}
 
-	reader := bufio.NewReader(stdout)
+	reader := &procLineReader{ctx: ctx, proc: proc}
 	expectReply := func(want string) error {
-		line, rErr := reader.ReadString('\n')
+		line, rErr := reader.ReadLine()
 		if rErr != nil {
-			_ = stdin.Close()
-			waitErr := cmd.Wait()
-			detail := strings.TrimSpace(stderr.String())
-			if detail != "" {
-				return fmt.Errorf("git update-ref verify: %s", RedactCredentials(detail))
+			if errors.Is(rErr, ErrRelay) {
+				_ = proc.Kill(ctx)
+				return fmt.Errorf("git update-ref verify: %w", rErr)
 			}
-			if waitErr != nil {
-				return classifyGitError("git update-ref verify", waitErr)
+			_ = proc.CloseStdin(ctx)
+			waitRes, waitErr := proc.Wait(ctx)
+			if err := formatProcWaitError("git update-ref verify", waitRes, waitErr); err != nil {
+				return err
 			}
 			return fmt.Errorf("git update-ref verify: respuesta incompleta esperando %q: %w", want, rErr)
 		}
@@ -705,7 +708,7 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 	}
 
 	tx := fmt.Sprintf("start\nverify HEAD %s\nprepare\n", expectedOID)
-	if _, err := io.WriteString(stdin, tx); err != nil {
+	if err := proc.Write(ctx, []byte(tx)); err != nil {
 		return "", false, abortAndWait(fmt.Errorf("git update-ref verify: enviar prepare: %w", err))
 	}
 	if err := expectReply("start: ok"); err != nil {
@@ -719,9 +722,17 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 	// la lectura simbólica de HEAD y las comprobaciones de `checkUnderPrepare`
 	// se ejecutan mientras esos bloqueos siguen activos.
 	headRef, headSym, headErr := ReadHeadSymbolicRef(ctx, repoDir)
+	if errors.Is(headErr, ErrRelay) {
+		_ = proc.Kill(ctx)
+		return "", false, fmt.Errorf("git update-ref verify: leer HEAD bajo prepare: %w", headErr)
+	}
 	var chkErr error
 	if headErr == nil && checkUnderPrepare != nil {
 		chkErr = checkUnderPrepare(ctx)
+		if errors.Is(chkErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			return "", false, chkErr
+		}
 	}
 
 	// Abortar siempre la transacción sin escribir nada y exigir confirmación
@@ -729,41 +740,50 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 	// `git update-ref --stdin` no murió ni soltó los bloqueos antes de terminar
 	// las comprobaciones (R5-A2).
 	var abortErr error
-	if _, wErr := io.WriteString(stdin, "abort\n"); wErr != nil {
-		_ = stdin.Close()
-		_ = cmd.Wait()
-		abortErr = fmt.Errorf("git update-ref verify: enviar abort: %w", wErr)
-	} else {
-		line, rErr := reader.ReadString('\n')
-		closeErr := stdin.Close()
-		var trailing []byte
-		if rErr == nil {
-			trailing, _ = io.ReadAll(reader)
+	if wErr := proc.Write(ctx, []byte("abort\n")); wErr != nil {
+		if errors.Is(wErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			abortErr = fmt.Errorf("git update-ref verify: enviar abort: %w", wErr)
+		} else {
+			_ = proc.CloseStdin(ctx)
+			_, waitErr := proc.Wait(ctx)
+			if errors.Is(waitErr, ErrRelay) {
+				abortErr = fmt.Errorf("git update-ref verify: %w", waitErr)
+			} else {
+				abortErr = fmt.Errorf("git update-ref verify: enviar abort: %w", wErr)
+			}
 		}
-		waitErr := cmd.Wait()
-		switch {
-		case rErr != nil:
-			detail := strings.TrimSpace(stderr.String())
-			if detail != "" {
-				abortErr = fmt.Errorf("git update-ref verify: %s", RedactCredentials(detail))
-			} else if waitErr != nil {
-				abortErr = classifyGitError("git update-ref verify", waitErr)
-			} else {
-				abortErr = fmt.Errorf("git update-ref verify: no se confirmó abort: ok: %w", rErr)
+	} else {
+		line, rErr := reader.ReadLine()
+		if errors.Is(rErr, ErrRelay) {
+			_ = proc.Kill(ctx)
+			abortErr = fmt.Errorf("git update-ref verify: %w", rErr)
+		} else {
+			closeErr := proc.CloseStdin(ctx)
+			waitRes, waitErr := proc.Wait(ctx)
+			trailing := reader.Buffered() + waitRes.Stdout
+			switch {
+			case rErr != nil:
+				if err := formatProcWaitError("git update-ref verify", waitRes, waitErr); err != nil {
+					abortErr = err
+				} else {
+					abortErr = fmt.Errorf("git update-ref verify: no se confirmó abort: ok: %w", rErr)
+				}
+			case strings.TrimSpace(line) != "abort: ok":
+				if errors.Is(waitErr, ErrRelay) {
+					abortErr = fmt.Errorf("git update-ref verify: %w", waitErr)
+				} else {
+					abortErr = fmt.Errorf("git update-ref verify: respuesta inesperada tras abort %q (se esperaba \"abort: ok\")", strings.TrimSpace(line))
+				}
+			case errors.Is(waitErr, ErrRelay):
+				abortErr = formatProcWaitError("git update-ref verify", waitRes, waitErr)
+			case closeErr != nil:
+				abortErr = fmt.Errorf("git update-ref verify: cerrar stdin tras abort: %w", closeErr)
+			case waitErr != nil:
+				abortErr = formatProcWaitError("git update-ref verify", waitRes, waitErr)
+			case strings.TrimSpace(trailing) != "":
+				abortErr = fmt.Errorf("git update-ref verify: salida inesperada tras abort: %q", strings.TrimSpace(trailing))
 			}
-		case strings.TrimSpace(line) != "abort: ok":
-			abortErr = fmt.Errorf("git update-ref verify: respuesta inesperada tras abort %q (se esperaba \"abort: ok\")", strings.TrimSpace(line))
-		case closeErr != nil:
-			abortErr = fmt.Errorf("git update-ref verify: cerrar stdin tras abort: %w", closeErr)
-		case waitErr != nil:
-			detail := strings.TrimSpace(stderr.String())
-			if detail != "" {
-				abortErr = fmt.Errorf("git update-ref verify: %s", RedactCredentials(detail))
-			} else {
-				abortErr = classifyGitError("git update-ref verify", waitErr)
-			}
-		case strings.TrimSpace(string(trailing)) != "":
-			abortErr = fmt.Errorf("git update-ref verify: salida inesperada tras abort: %q", strings.TrimSpace(string(trailing)))
 		}
 	}
 
@@ -863,10 +883,10 @@ func ResolveTree(ctx context.Context, repoDir, rev string) (string, error) {
 	out, err := runGitSafe(ctx, repoDir, "--no-optional-locks", "rev-parse", "--verify", "--end-of-options", rev+"^{tree}")
 	if err != nil {
 		classified := classifyGitError("git rev-parse", err)
-		if errors.Is(classified, ErrIncompatible) || ctx.Err() != nil {
+		if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) || errors.Is(classified, ErrIncompatible) || ctx.Err() != nil {
 			return "", classified
 		}
-		return "", fmt.Errorf("%w: %s (%v)", ErrRevisionNotFound, rev, err)
+		return "", fmt.Errorf("%w: %s (%w)", ErrRevisionNotFound, rev, err)
 	}
 	oid := strings.TrimSpace(out)
 	if !isHexOID(oid) {
@@ -876,73 +896,17 @@ func ResolveTree(ctx context.Context, repoDir, rev string) (string, error) {
 }
 
 // WriteIndexTree calcula el OID del árbol actual del índice (`git write-tree`)
-// sobre una copia privada del archivo de índice (`GIT_INDEX_FILE`), para nunca
-// reescribir ni actualizar cache-tree en `.git/index` del repositorio real.
+// sobre una copia privada del archivo de índice (`GIT_INDEX_FILE`) dentro del
+// ejecutor (relevo), para nunca reescribir `.git/index` del repositorio real.
 func WriteIndexTree(ctx context.Context, repoDir string) (string, error) {
 	if strings.TrimSpace(repoDir) == "" {
 		return "", errors.New("git write-tree: el directorio no puede estar vacío")
 	}
-
-	var (
-		rawIdx  []byte
-		readErr error
-		idxDesc string
-	)
-	if anchoredGitDir := anchoredGitDirFromContext(ctx); anchoredGitDir != nil {
-		idxDesc = "<gitdir-anclado>/index"
-		fd, openErr := syscall.Openat(int(anchoredGitDir.Fd()), "index", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if openErr != nil {
-			if errors.Is(openErr, syscall.ENOENT) {
-				readErr = os.ErrNotExist
-			} else {
-				readErr = openErr
-			}
-		} else {
-			f := os.NewFile(uintptr(fd), idxDesc)
-			rawIdx, readErr = io.ReadAll(f)
-			_ = f.Close()
-		}
-	} else {
-		indexPath := ""
-		gitEntry := filepath.Join(repoDir, ".git")
-		if info, err := os.Lstat(gitEntry); err == nil && info.IsDir() {
-			indexPath = filepath.Join(gitEntry, "index")
-		} else {
-			paths, err := InspectWorktreeGitPaths(ctx, repoDir)
-			if err != nil {
-				return "", err
-			}
-			indexPath = filepath.Join(paths.GitDir, "index")
-		}
-		idxDesc = indexPath
-		rawIdx, readErr = os.ReadFile(indexPath)
-	}
-
-	tmpDir, err := os.MkdirTemp("", "yoby-index-*")
-	if err != nil {
-		return "", fmt.Errorf("git write-tree: crear directorio temporal para índice: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	tmpIndex := filepath.Join(tmpDir, "index")
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return "", fmt.Errorf("git write-tree: leer índice %s: %w", idxDesc, readErr)
-	}
-	if readErr == nil {
-		if err := os.WriteFile(tmpIndex, rawIdx, 0o600); err != nil {
-			return "", fmt.Errorf("git write-tree: copiar índice temporal: %w", err)
-		}
-	}
-
-	out, err := runGitSafeWithOpts(ctx, repoDir, map[string]string{"GIT_INDEX_FILE": tmpIndex}, nil, "--no-optional-locks", "write-tree")
+	fr, err := repoFileRunner(ctx)
 	if err != nil {
 		return "", classifyGitError("git write-tree", err)
 	}
-	oid := strings.TrimSpace(out)
-	if !isHexOID(oid) {
-		return "", fmt.Errorf("git write-tree: salida inesperada %q", out)
-	}
-	return oid, nil
+	return fr.WriteIndexTree(ctx, repoDir)
 }
 
 // IsAncestor informa si ancestorOID es ancestro de descendantOID
@@ -1232,7 +1196,7 @@ func CheckCommitIdentity(ctx context.Context, repoDir string) error {
 				return classifyGitError("git var "+v, err)
 			}
 			classified := classifyGitError("git var "+v, err)
-			if errors.Is(classified, ErrIncompatible) {
+			if errors.Is(classified, ErrRelay) || errors.Is(classified, ErrMissingRunner) || errors.Is(classified, ErrTargetNotAllowed) || errors.Is(classified, ErrIncompatible) {
 				return classified
 			}
 			if isCommitIdentityError(err) {
@@ -1551,96 +1515,16 @@ func FindGitlinks(ctx context.Context, repoDir, targetOID, treeOID string) ([]st
 	return links, nil
 }
 
-// CheckTargetCollisions comprueba en disco, para cada ruta agregada o cambiada
-// de tipo entre targetOID y treeOID, si la ruta o alguno de sus directorios
-// padres colisiona con una entrada que targetOID no rastrea. Un padre que ya
-// existe como directorio real es compatible.
+// CheckTargetCollisions comprueba en el ejecutor (relevo), para cada ruta
+// agregada o cambiada de tipo entre targetOID y treeOID, si la ruta o alguno
+// de sus directorios padres colisiona con una entrada que targetOID no rastrea.
+// Un padre que ya existe como directorio real es compatible.
 func CheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
-	entries, err := diffTreeRaw(ctx, repoDir, targetOID, treeOID)
+	fr, err := repoFileRunner(ctx)
 	if err != nil {
-		return nil, err
+		return nil, classifyGitError("git check collisions", err)
 	}
-	var candidates []string
-	for _, e := range entries {
-		if e.status == "A" || e.status == "T" {
-			candidates = append(candidates, e.path)
-		}
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-
-	trackedFiles, trackedDirs, err := listTreeTrackedPaths(ctx, repoDir, targetOID)
-	if err != nil {
-		return nil, err
-	}
-
-	collisionSet := map[string]bool{}
-	for _, rel := range candidates {
-		// Comprobar todos los directorios padres desde el más externo hacia adentro.
-		parts := strings.Split(rel, "/")
-		skipLeaf := false
-		for depth := 1; depth < len(parts); depth++ {
-			parent := strings.Join(parts[:depth], "/")
-			info, lerr := os.Lstat(filepath.Join(repoDir, filepath.FromSlash(parent)))
-			if errors.Is(lerr, fs.ErrNotExist) {
-				skipLeaf = true
-				break
-			}
-			if lerr != nil {
-				return nil, fmt.Errorf("comprobar colisión en %s: %w", parent, lerr)
-			}
-			if info.IsDir() {
-				// Un padre que ya existe como directorio real es compatible.
-				continue
-			}
-			if trackedFiles[parent] {
-				// Archivo rastreado por el destino que será reemplazado por directorio.
-				skipLeaf = true
-				break
-			}
-			collisionSet[parent] = true
-			skipLeaf = true
-			break
-		}
-		if skipLeaf {
-			continue
-		}
-
-		// Comprobar la propia ruta en disco.
-		full := filepath.Join(repoDir, filepath.FromSlash(rel))
-		info, lerr := os.Lstat(full)
-		if errors.Is(lerr, fs.ErrNotExist) {
-			continue
-		}
-		if lerr != nil {
-			return nil, fmt.Errorf("comprobar colisión en %s: %w", rel, lerr)
-		}
-		if !info.IsDir() {
-			if !trackedFiles[rel] {
-				collisionSet[rel] = true
-			}
-			continue
-		}
-		// La ruta en disco es un directorio mientras el árbol final espera un archivo/enlace.
-		if !trackedDirs[rel] {
-			collisionSet[rel] = true
-			continue
-		}
-		if err := collectUntrackedUnderDir(repoDir, rel, trackedFiles, trackedDirs, collisionSet); err != nil {
-			return nil, err
-		}
-	}
-
-	if len(collisionSet) == 0 {
-		return nil, nil
-	}
-	collisions := make([]string, 0, len(collisionSet))
-	for p := range collisionSet {
-		collisions = append(collisions, p)
-	}
-	slices.Sort(collisions)
-	return collisions, nil
+	return fr.CheckTargetCollisions(ctx, repoDir, targetOID, treeOID)
 }
 
 func listTreeTrackedPaths(ctx context.Context, repoDir, treeish string) (files map[string]bool, dirs map[string]bool, err error) {
@@ -1666,28 +1550,4 @@ func listTreeTrackedPaths(ctx context.Context, repoDir, treeish string) (files m
 		}
 	}
 	return files, dirs, nil
-}
-
-func collectUntrackedUnderDir(repoDir, relDir string, trackedFiles, trackedDirs, out map[string]bool) error {
-	entries, err := os.ReadDir(filepath.Join(repoDir, filepath.FromSlash(relDir)))
-	if err != nil {
-		return fmt.Errorf("leer directorio %s: %w", relDir, err)
-	}
-	for _, entry := range entries {
-		childRel := relDir + "/" + entry.Name()
-		if entry.Type()&fs.ModeDir != 0 {
-			if !trackedDirs[childRel] {
-				out[childRel] = true
-				continue
-			}
-			if err := collectUntrackedUnderDir(repoDir, childRel, trackedFiles, trackedDirs, out); err != nil {
-				return err
-			}
-			continue
-		}
-		if !trackedFiles[childRel] {
-			out[childRel] = true
-		}
-	}
-	return nil
 }

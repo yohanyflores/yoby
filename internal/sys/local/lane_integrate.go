@@ -1,15 +1,10 @@
 package local
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/git"
@@ -109,222 +104,72 @@ type postIntegrateState struct {
 	closeIdentityErr    error
 }
 
-func formatDevIno(info os.FileInfo) (string, error) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", errors.New("no se pudo leer la identidad dev:ino del directorio")
-	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino), nil
-}
-
-func canonicalLocalPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(p)
-}
-
-func statCheckoutPair(repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
-	parentInfo, err := os.Lstat(filepath.Dir(repoDir))
-	if err != nil {
-		return "", "", fmt.Errorf("no se puede inspeccionar el directorio padre de %s: %w", repoDir, err)
-	}
-	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
-		return "", "", fmt.Errorf("el directorio padre de %s es un enlace simbólico o no es un directorio", repoDir)
-	}
-
-	repoInfo, err := os.Lstat(repoDir)
-	if err != nil {
-		return "", "", fmt.Errorf("no se puede acceder al repositorio %s: %w", repoDir, err)
-	}
-	if repoInfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", fmt.Errorf("el repositorio %s fue reemplazado por un enlace simbólico", repoDir)
-	}
-	if !repoInfo.IsDir() {
-		return "", "", fmt.Errorf("la ruta del repositorio %s no es un directorio", repoDir)
-	}
-	gotRepoID, err := formatDevIno(repoInfo)
-	if err != nil {
-		return "", "", err
-	}
-	if wantRepoID != "" && gotRepoID != wantRepoID {
-		return "", "", fmt.Errorf("el checkout %s cambió de identidad (%s != %s)", repoDir, gotRepoID, wantRepoID)
-	}
-
-	gitEntry := filepath.Join(repoDir, ".git")
-	gitInfo, err := os.Lstat(gitEntry)
-	if err != nil {
-		return "", "", fmt.Errorf("no se puede acceder a %s: %w", gitEntry, err)
-	}
-	if gitInfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", fmt.Errorf("%s es un enlace simbólico", gitEntry)
-	}
-	if !gitInfo.IsDir() {
-		return "", "", fmt.Errorf("%s no es el directorio de un clon principal", gitEntry)
-	}
-	gotGitDirID, err := formatDevIno(gitInfo)
-	if err != nil {
-		return "", "", err
-	}
-	if wantGitDirID != "" && gotGitDirID != wantGitDirID {
-		return "", "", fmt.Errorf("el directorio .git de %s cambió de identidad (%s != %s)", repoDir, gotGitDirID, wantGitDirID)
-	}
-	return gotRepoID, gotGitDirID, nil
-}
-
-// verifyRepoCheckoutIdentity comprueba que repoDir y repoDir/.git son directorios
-// reales (sin enlaces simbólicos), conservan su identidad dev:ino anclada y
-// coinciden con el toplevel/gitdir/commondir que informa Git, revalidando las
-// identidades al terminar de consultar las rutas (R3-A2).
-func verifyRepoCheckoutIdentity(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
-	gotRepoID, gotGitDirID, err := statCheckoutPair(repoDir, wantRepoID, wantGitDirID)
-	if err != nil {
-		return "", "", err
-	}
-
-	gitEntry := filepath.Join(repoDir, ".git")
-	paths, err := git.InspectWorktreeGitPaths(ctx, repoDir)
-	if err != nil {
-		return "", "", fmt.Errorf("no se pudo inspeccionar el repositorio Git %s: %w", repoDir, err)
-	}
-	if canonicalLocalPath(paths.TopLevel) != canonicalLocalPath(repoDir) {
-		return "", "", fmt.Errorf("el toplevel de Git (%s) no coincide con %s", paths.TopLevel, repoDir)
-	}
-	wantGitCanonical := canonicalLocalPath(gitEntry)
-	if canonicalLocalPath(paths.GitDir) != wantGitCanonical || canonicalLocalPath(paths.CommonDir) != wantGitCanonical {
-		return "", "", fmt.Errorf("el directorio Git (%s) no coincide con %s", paths.GitDir, gitEntry)
-	}
-
-	// Revalidar las identidades en disco tras `rev-parse` para atrapar reemplazos
-	// intercalados al volver de consultar las rutas (R3-A2).
-	if _, _, err := statCheckoutPair(repoDir, gotRepoID, gotGitDirID); err != nil {
-		return "", "", err
-	}
-	return gotRepoID, gotGitDirID, nil
-}
-
-// openAnchoredRepo abre descriptores de directorio sin seguir enlaces (`O_NOFOLLOW`)
-// sobre repoDir y su `.git`, comprobando que sus inodos coinciden con la identidad
-// observada (R2-A2, R3-A2). Las operaciones de Git se ejecutan sobre
-// `/proc/self/fd/<repoFD>` con el gitdir anclado vía `git.WithAnchoredGitDir`
-// (`--git-dir=/proc/self/fd/3 --work-tree=.`) para no seguir reemplazos de ruta
-// ni de `.git`.
-func openAnchoredRepo(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (repoFD int, gitDirFile *os.File, repoID, gitDirID string, err error) {
-	repoFD = -1
-	repoID, gitDirID, err = verifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
-	if err != nil {
-		return -1, nil, "", "", err
-	}
-	repoFD, err = syscall.Open(repoDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, nil, "", "", fmt.Errorf("no se pudo anclar el checkout %s: %w", repoDir, err)
-	}
-	var repoSt syscall.Stat_t
-	if fErr := syscall.Fstat(repoFD, &repoSt); fErr != nil {
-		_ = syscall.Close(repoFD)
-		return -1, nil, "", "", fmt.Errorf("fstat sobre %s: %w", repoDir, fErr)
-	}
-	if got := fmt.Sprintf("%d:%d", repoSt.Dev, repoSt.Ino); got != repoID {
-		_ = syscall.Close(repoFD)
-		return -1, nil, "", "", fmt.Errorf("el checkout %s cambió al anclarlo (%s != %s)", repoDir, got, repoID)
-	}
-	gitFD, err := syscall.Openat(repoFD, ".git", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		_ = syscall.Close(repoFD)
-		return -1, nil, "", "", fmt.Errorf("no se pudo anclar %s/.git: %w", repoDir, err)
-	}
-	var gitSt syscall.Stat_t
-	if fErr := syscall.Fstat(gitFD, &gitSt); fErr != nil {
-		_ = syscall.Close(gitFD)
-		_ = syscall.Close(repoFD)
-		return -1, nil, "", "", fmt.Errorf("fstat sobre %s/.git: %w", repoDir, fErr)
-	}
-	if got := fmt.Sprintf("%d:%d", gitSt.Dev, gitSt.Ino); got != gitDirID {
-		_ = syscall.Close(gitFD)
-		_ = syscall.Close(repoFD)
-		return -1, nil, "", "", fmt.Errorf("el directorio .git de %s cambió al anclarlo (%s != %s)", repoDir, got, gitDirID)
-	}
-	gitDirFile = os.NewFile(uintptr(gitFD), filepath.Join(repoDir, ".git"))
-	return repoFD, gitDirFile, repoID, gitDirID, nil
-}
-
-func readAnchoredIndexBytes(gitDirFile *os.File) ([]byte, bool, error) {
-	if gitDirFile == nil {
-		return nil, false, nil
-	}
-	fd, err := syscall.Openat(int(gitDirFile.Fd()), "index", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	f := os.NewFile(uintptr(fd), "<gitdir-anclado>/index")
-	data, readErr := io.ReadAll(f)
-	_ = f.Close()
-	if readErr != nil {
-		return nil, false, readErr
-	}
-	return data, true, nil
-}
-
-func inspectPostIntegrateState(rawCtx, anchoredCtx context.Context, gitDirFile *os.File, repoDir, anchoredDir, expectedRef, wantHeadOID, wantRepoID, wantGitDirID string) postIntegrateState {
+func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHeadOID, wantRepoID, wantGitDirID string) postIntegrateState {
 	var p postIntegrateState
-	_, _, p.identityErr = verifyRepoCheckoutIdentity(rawCtx, repoDir, wantRepoID, wantGitDirID)
-	p.headRef, p.headSym, p.headErr = git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir)
-	p.expectedOID, p.expectedExists, p.expectedErr = git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
+	_, _, p.identityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
+	p.headRef, p.headSym, p.headErr = git.ReadHeadSymbolicRef(ctx, repoDir)
+	p.expectedOID, p.expectedExists, p.expectedErr = git.LookupRef(ctx, repoDir, expectedRef)
 	if p.headErr == nil && p.headSym && p.headRef != "" {
-		p.actualOID, p.actualExists, p.actualErr = git.LookupRef(anchoredCtx, anchoredDir, p.headRef)
+		p.actualOID, p.actualExists, p.actualErr = git.LookupRef(ctx, repoDir, p.headRef)
 	} else {
-		p.actualOID, p.actualErr = git.ResolveCommit(anchoredCtx, anchoredDir, "HEAD")
+		p.actualOID, p.actualErr = git.ResolveCommit(ctx, repoDir, "HEAD")
 		p.actualExists = p.actualErr == nil && p.actualOID != ""
 	}
-	p.indexTree, p.indexErr = git.WriteIndexTree(anchoredCtx, anchoredDir)
-	p.status, p.statusErr = git.InspectWorktreeStatus(anchoredCtx, anchoredDir)
+	p.indexTree, p.indexErr = git.WriteIndexTree(ctx, repoDir)
+	p.status, p.statusErr = git.InspectWorktreeStatus(ctx, repoDir)
 
 	// Revalidar de forma coherente identidad, rama final, su OID, la rama
 	// esperada y el índice al final para detectar escrituras o cambios de rama
 	// concurrentes sin mezclar lecturas de momentos distintos (A2, R2-M1).
-	_, _, p.finalIdentityErr = verifyRepoCheckoutIdentity(rawCtx, repoDir, wantRepoID, wantGitDirID)
-	p.finalHeadRef, p.finalHeadSym, p.finalHeadErr = git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir)
-	p.finalExpectedOID, p.finalExpectedExists, p.finalExpectedErr = git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
+	_, _, p.finalIdentityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
+	p.finalHeadRef, p.finalHeadSym, p.finalHeadErr = git.ReadHeadSymbolicRef(ctx, repoDir)
+	p.finalExpectedOID, p.finalExpectedExists, p.finalExpectedErr = git.LookupRef(ctx, repoDir, expectedRef)
 	if p.finalHeadErr == nil && p.finalHeadSym && p.finalHeadRef != "" {
-		p.finalActualOID, p.finalActualExists, p.finalActualErr = git.LookupRef(anchoredCtx, anchoredDir, p.finalHeadRef)
+		p.finalActualOID, p.finalActualExists, p.finalActualErr = git.LookupRef(ctx, repoDir, p.finalHeadRef)
 	} else {
-		p.finalActualOID, p.finalActualErr = git.ResolveCommit(anchoredCtx, anchoredDir, "HEAD")
+		p.finalActualOID, p.finalActualErr = git.ResolveCommit(ctx, repoDir, "HEAD")
 		p.finalActualExists = p.finalActualErr == nil && p.finalActualOID != ""
 	}
-	p.finalIndexTree, p.finalIndexErr = git.WriteIndexTree(anchoredCtx, anchoredDir)
+	p.finalIndexTree, p.finalIndexErr = git.WriteIndexTree(ctx, repoDir)
 
 	// Cierre atómico de la instantánea: verificar `HEAD` con `git update-ref --stdin`
 	// (`start` / `verify HEAD <wantHeadOID>` / `prepare`), y bajo esos bloqueos
 	// (`HEAD.lock` y `<branch>.lock`) revalidar rama simbólica, identidad, rama
 	// esperada, árbol del índice y limpieza del árbol de trabajo (en ese orden,
-	// con `git status` como última lectura de subproceso, antes de comprobar en
-	// memoria que los bytes de `.git/index` y el par `dev:ino` no cambiaron)
-	// exigiendo `abort: ok` y salida 0 (R3-A3, R4-A2, R5-A1, R5-A2, R6-A1).
+	// con `git status` como última lectura de subproceso, antes de comprobar que
+	// el hash de `.git/index` y el par `dev:ino` no cambiaron) exigiendo `abort: ok`
+	// y salida 0 (R3-A3, R4-A2, R5-A1, R5-A2, R6-A1).
 	callbackRan := false
-	checkUnderPrepare := func(_ context.Context) error {
+	checkUnderPrepare := func(chkCtx context.Context) error {
 		callbackRan = true
-		idxBefore, idxBeforeEx, idxBeforeErr := readAnchoredIndexBytes(gitDirFile)
-		_, _, p.closeIdentityErr = verifyRepoCheckoutIdentity(rawCtx, repoDir, wantRepoID, wantGitDirID)
-		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
-		p.closeIndexTree, p.closeIndexErr = git.WriteIndexTree(anchoredCtx, anchoredDir)
-		p.closeStatus, p.closeStatusErr = git.InspectWorktreeStatus(anchoredCtx, anchoredDir)
-		idxAfter, idxAfterEx, idxAfterErr := readAnchoredIndexBytes(gitDirFile)
-		if idxBeforeErr != nil || idxAfterErr != nil || idxBeforeEx != idxAfterEx || !bytes.Equal(idxBefore, idxAfter) {
+		idxBefore, idxBeforeEx, idxBeforeErr := git.ReadIndexHash(chkCtx, repoDir)
+		_, _, p.closeIdentityErr = git.VerifyRepoCheckoutIdentity(chkCtx, repoDir, wantRepoID, wantGitDirID)
+		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(chkCtx, repoDir, expectedRef)
+		p.closeIndexTree, p.closeIndexErr = git.WriteIndexTree(chkCtx, repoDir)
+		p.closeStatus, p.closeStatusErr = git.InspectWorktreeStatus(chkCtx, repoDir)
+		idxAfter, idxAfterEx, idxAfterErr := git.ReadIndexHash(chkCtx, repoDir)
+		switch {
+		case errors.Is(idxBeforeErr, git.ErrRelay):
+			p.closeIndexTree = ""
+			p.closeIndexErr = idxBeforeErr
+			return idxBeforeErr
+		case errors.Is(idxAfterErr, git.ErrRelay):
+			p.closeIndexTree = ""
+			p.closeIndexErr = idxAfterErr
+			return idxAfterErr
+		case idxBeforeErr != nil || idxAfterErr != nil || idxBeforeEx != idxAfterEx || idxBefore != idxAfter:
 			p.closeIndexTree = ""
 			p.closeIndexErr = errors.New("el archivo de índice cambió durante la verificación de cierre")
 		}
 		if p.closeIdentityErr == nil {
-			if _, _, sErr := statCheckoutPair(repoDir, wantRepoID, wantGitDirID); sErr != nil {
+			if _, _, sErr := git.StatCheckoutPair(chkCtx, repoDir, wantRepoID, wantGitDirID); sErr != nil {
 				p.closeIdentityErr = sErr
 			}
 		}
 		return nil
 	}
 	if wantHeadOID != "" {
-		ref, sym, vErr := git.VerifyHeadLocked(anchoredCtx, anchoredDir, wantHeadOID, checkUnderPrepare)
+		ref, sym, vErr := git.VerifyHeadLocked(ctx, repoDir, wantHeadOID, checkUnderPrepare)
 		if vErr == nil {
 			p.closeHeadVerified = true
 			p.closeChecked = true
@@ -345,56 +190,72 @@ func inspectPostIntegrateState(rawCtx, anchoredCtx context.Context, gitDirFile *
 			p.closeIndexErr = vErr
 			p.closeStatus = git.WorktreeStatus{}
 			p.closeStatusErr = vErr
-			if obsOID, oErr := git.ResolveCommit(anchoredCtx, anchoredDir, "HEAD"); oErr == nil && obsOID != "" {
-				if dRef, dSym, dErr := git.VerifyHeadLocked(anchoredCtx, anchoredDir, obsOID, nil); dErr == nil {
-					p.closeHeadRef = dRef
-					p.closeHeadSym = dSym
-					p.closeHeadErr = nil
-					p.closeHeadOID = obsOID
-					p.closeHeadOIDErr = nil
-				} else {
-					r1, s1, e1 := git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir)
-					oid2, e2 := git.ResolveCommit(anchoredCtx, anchoredDir, "HEAD")
-					r2, s2, e3 := git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir)
-					if e1 == nil && e3 == nil && r1 == r2 && s1 == s2 {
-						p.closeHeadRef = r2
-						p.closeHeadSym = s2
+			if !errors.Is(vErr, git.ErrRelay) {
+				if obsOID, oErr := git.ResolveCommit(ctx, repoDir, "HEAD"); oErr == nil && obsOID != "" {
+					if dRef, dSym, dErr := git.VerifyHeadLocked(ctx, repoDir, obsOID, nil); dErr == nil {
+						p.closeHeadRef = dRef
+						p.closeHeadSym = dSym
 						p.closeHeadErr = nil
-						if e2 == nil {
-							p.closeHeadOID = oid2
-							p.closeHeadOIDErr = nil
+						p.closeHeadOID = obsOID
+						p.closeHeadOIDErr = nil
+					} else {
+						r1, s1, e1 := git.ReadHeadSymbolicRef(ctx, repoDir)
+						oid2, e2 := git.ResolveCommit(ctx, repoDir, "HEAD")
+						r2, s2, e3 := git.ReadHeadSymbolicRef(ctx, repoDir)
+						if e1 == nil && e3 == nil && r1 == r2 && s1 == s2 {
+							p.closeHeadRef = r2
+							p.closeHeadSym = s2
+							p.closeHeadErr = nil
+							if e2 == nil {
+								p.closeHeadOID = oid2
+								p.closeHeadOIDErr = nil
+							}
+						} else if e3 == nil {
+							p.closeHeadRef = r2
+							p.closeHeadSym = s2
+							p.closeHeadErr = nil
+							p.closeHeadOID = ""
+							p.closeHeadOIDErr = errors.New("HEAD cambió durante la lectura diagnóstica")
 						}
-					} else if e3 == nil {
-						p.closeHeadRef = r2
-						p.closeHeadSym = s2
+					}
+				} else {
+					// HEAD no resuelve a ningún commit (p. ej. rama esperada borrada sin
+					// cambiar HEAD): leer la referencia simbólica igualmente y omitir el
+					// OID actual no verificable en lugar de caer al OID anterior (R6-M2).
+					if r, s, e := git.ReadHeadSymbolicRef(ctx, repoDir); e == nil {
+						p.closeHeadRef = r
+						p.closeHeadSym = s
 						p.closeHeadErr = nil
 						p.closeHeadOID = ""
-						p.closeHeadOIDErr = errors.New("HEAD cambió durante la lectura diagnóstica")
+						if oErr != nil {
+							p.closeHeadOIDErr = oErr
+						} else {
+							p.closeHeadOIDErr = errors.New("HEAD no apunta a un commit verificable")
+						}
 					}
 				}
-			} else {
-				// HEAD no resuelve a ningún commit (p. ej. rama esperada borrada sin
-				// cambiar HEAD): leer la referencia simbólica igualmente y omitir el
-				// OID actual no verificable en lugar de caer al OID anterior (R6-M2).
-				if r, s, e := git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir); e == nil {
-					p.closeHeadRef = r
-					p.closeHeadSym = s
-					p.closeHeadErr = nil
-					p.closeHeadOID = ""
-					if oErr != nil {
-						p.closeHeadOIDErr = oErr
-					} else {
-						p.closeHeadOIDErr = errors.New("HEAD no apunta a un commit verificable")
-					}
-				}
+				p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(ctx, repoDir, expectedRef)
+				_, _, p.closeIdentityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
 			}
-			p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
-			_, _, p.closeIdentityErr = verifyRepoCheckoutIdentity(rawCtx, repoDir, wantRepoID, wantGitDirID)
 		}
 	} else {
-		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
+		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(ctx, repoDir, expectedRef)
 	}
 	return p
+}
+
+func (p postIntegrateState) firstRelayErr() error {
+	for _, err := range []error{
+		p.identityErr, p.headErr, p.expectedErr, p.actualErr, p.indexErr, p.statusErr,
+		p.finalIdentityErr, p.finalHeadErr, p.finalExpectedErr, p.finalActualErr, p.finalIndexErr,
+		p.closeVerifyErr, p.closeHeadErr, p.closeHeadOIDErr, p.closeExpectedErr,
+		p.closeIndexErr, p.closeStatusErr, p.closeIdentityErr,
+	} {
+		if errors.Is(err, git.ErrRelay) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p postIntegrateState) matchesExpected(expectedRef, newCommit, wantTree string) (bool, string) {
@@ -534,6 +395,7 @@ func (p postIntegrateState) divergedBetweenChecks() bool {
 }
 
 func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) error {
+	ctx = ensureLaneGitRunner(ctx)
 	if strings.TrimSpace(s.RepoDir) == "" || strings.TrimSpace(s.TargetBranch) == "" ||
 		strings.TrimSpace(s.ExpectedCommit) == "" || strings.TrimSpace(s.ExpectedIndexTree) == "" ||
 		strings.TrimSpace(s.TreeOID) == "" || strings.TrimSpace(s.Message) == "" {
@@ -541,10 +403,13 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 	}
 	expectedRef := "refs/heads/" + s.TargetBranch
 
-	// 1. Antes: anclar el checkout y `.git` por descriptor (sin seguir symlinks)
+	// 1. Antes: comprobar la identidad del checkout y `.git` dentro del relevo
 	// y revalidar todo el estado sin efectos (A3, R2-A2, R3-A2).
-	repoFD, gitDirFile, repoID, gitDirID, idErr := openAnchoredRepo(ctx, s.RepoDir, s.ExpectedRepoIdentity, s.ExpectedGitDirIdentity)
+	repoID, gitDirID, idErr := git.VerifyRepoCheckoutIdentity(ctx, s.RepoDir, s.ExpectedRepoIdentity, s.ExpectedGitDirIdentity)
 	if idErr != nil {
+		if errors.Is(idErr, git.ErrRelay) {
+			return idErr
+		}
 		return &LaneIntegratePrecheckError{
 			Code:    "lane.repo_unavailable",
 			RepoDir: s.RepoDir,
@@ -552,14 +417,8 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			Cause:   idErr,
 		}
 	}
-	defer func() {
-		_ = gitDirFile.Close()
-		_ = syscall.Close(repoFD)
-	}()
-	anchoredDir := fmt.Sprintf("/proc/self/fd/%d", repoFD)
-	anchoredCtx := git.WithAnchoredGitDir(ctx, gitDirFile)
 
-	headRef, headSym, err := git.ReadHeadSymbolicRef(anchoredCtx, anchoredDir)
+	headRef, headSym, err := git.ReadHeadSymbolicRef(ctx, s.RepoDir)
 	if err != nil {
 		return err
 	}
@@ -578,7 +437,7 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			Message: fmt.Sprintf("HEAD de %s cambió a la rama %q; se esperaba %q", s.RepoDir, actual, s.TargetBranch),
 		}
 	}
-	branchOID, exists, err := git.LookupRef(anchoredCtx, anchoredDir, expectedRef)
+	branchOID, exists, err := git.LookupRef(ctx, s.RepoDir, expectedRef)
 	if err != nil {
 		return err
 	}
@@ -589,7 +448,7 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			Message: fmt.Sprintf("la rama %s de %s cambió de %s a %s antes de avanzar", s.TargetBranch, s.RepoDir, s.ExpectedCommit, branchOID),
 		}
 	}
-	st, err := git.InspectWorktreeStatus(anchoredCtx, anchoredDir)
+	st, err := git.InspectWorktreeStatus(ctx, s.RepoDir)
 	if err != nil {
 		return err
 	}
@@ -600,7 +459,7 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			Message: fmt.Sprintf("el destino %s tiene trabajo sin commit u operaciones en curso antes de avanzar: %s", s.RepoDir, describeTargetDirty(st)),
 		}
 	}
-	indexTree, err := git.WriteIndexTree(anchoredCtx, anchoredDir)
+	indexTree, err := git.WriteIndexTree(ctx, s.RepoDir)
 	if err != nil {
 		return err
 	}
@@ -611,7 +470,7 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			Message: fmt.Sprintf("el árbol del índice de %s cambió de %s a %s antes de avanzar", s.RepoDir, s.ExpectedIndexTree, indexTree),
 		}
 	}
-	collisions, err := git.CheckTargetCollisions(anchoredCtx, anchoredDir, s.ExpectedCommit, s.TreeOID)
+	collisions, err := git.CheckTargetCollisions(ctx, s.RepoDir, s.ExpectedCommit, s.TreeOID)
 	if err != nil {
 		return err
 	}
@@ -624,8 +483,11 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 		}
 	}
 
-	// Confirmar justo antes de `commit-tree` que la ruta en disco sigue anclada al mismo checkout.
-	if _, _, idErr := verifyRepoCheckoutIdentity(ctx, s.RepoDir, repoID, gitDirID); idErr != nil {
+	// Confirmar justo antes de `commit-tree` que el checkout conserva su identidad.
+	if _, _, idErr := git.VerifyRepoCheckoutIdentity(ctx, s.RepoDir, repoID, gitDirID); idErr != nil {
+		if errors.Is(idErr, git.ErrRelay) {
+			return idErr
+		}
 		return &LaneIntegratePrecheckError{
 			Code:    "lane.repo_unavailable",
 			RepoDir: s.RepoDir,
@@ -634,12 +496,15 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 		}
 	}
 
-	// 2a. Crear el commit de integración sobre el descriptor y gitdir anclados (solo escribe un objeto sin ref).
+	// 2a. Crear el commit de integración (solo escribe un objeto sin ref).
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	newCommit, err := git.CommitTreeWithMessage(anchoredCtx, anchoredDir, s.TreeOID, s.ExpectedCommit, s.Message)
+	newCommit, err := git.CommitTreeWithMessage(ctx, s.RepoDir, s.TreeOID, s.ExpectedCommit, s.Message)
 	if err != nil {
+		if errors.Is(err, git.ErrRelay) {
+			return err
+		}
 		code := "lane.target_dirty"
 		if errors.Is(err, git.ErrMissingIdentity) {
 			code = "lane.identity_missing"
@@ -653,9 +518,11 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 	}
 
 	// Revalidar la identidad del checkout al volver de `commit-tree`, ANTES de
-	// invocar `merge --ff-only`, para no escribir en otro clon si se sustituyó
-	// la ruta o `.git` durante `commit-tree` (R2-A2, R3-A2).
-	if _, _, idErr := verifyRepoCheckoutIdentity(ctx, s.RepoDir, repoID, gitDirID); idErr != nil {
+	// invocar `merge --ff-only`, para no avanzar si se sustituyó la ruta o `.git` (R2-A2, R3-A2).
+	if _, _, idErr := git.VerifyRepoCheckoutIdentity(ctx, s.RepoDir, repoID, gitDirID); idErr != nil {
+		if errors.Is(idErr, git.ErrRelay) {
+			return idErr
+		}
 		return &LaneIntegratePrecheckError{
 			Code:    "lane.repo_unavailable",
 			RepoDir: s.RepoDir,
@@ -664,16 +531,21 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 		}
 	}
 
-	// 2b. Avanzar el checkout y gitdir anclados sin cancelar a mitad y verificar siempre el estado posterior.
+	// 2b. Avanzar el checkout sin cancelar a mitad y verificar siempre el estado posterior.
 	advCtx := context.WithoutCancel(ctx)
-	advAnchoredCtx := git.WithAnchoredGitDir(advCtx, gitDirFile)
-	mergeErr := git.MergeFFOnly(advAnchoredCtx, anchoredDir, newCommit)
+	mergeErr := git.MergeFFOnly(advCtx, s.RepoDir, newCommit)
+	if errors.Is(mergeErr, git.ErrRelay) {
+		return mergeErr
+	}
 
 	wantPostOID := newCommit
 	if mergeErr != nil {
 		wantPostOID = s.ExpectedCommit
 	}
-	post := inspectPostIntegrateState(advCtx, advAnchoredCtx, gitDirFile, s.RepoDir, anchoredDir, expectedRef, wantPostOID, repoID, gitDirID)
+	post := inspectPostIntegrateState(advCtx, s.RepoDir, expectedRef, wantPostOID, repoID, gitDirID)
+	if relayErr := post.firstRelayErr(); relayErr != nil {
+		return relayErr
+	}
 	if mergeErr == nil {
 		if ok, _ := post.matchesExpected(expectedRef, newCommit, s.TreeOID); ok {
 			reportVerifiedCommit(ctx, s.RepoDir, newCommit)
@@ -712,37 +584,49 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 		post.closeStatusErr == nil && len(post.closeStatus.InProgressOps) == 0 && len(post.closeStatus.IndexFlagFiles) == 0 &&
 		(s.TreeOID != s.ExpectedIndexTree || (post.statusErr == nil && post.status.CleanIgnoringIgnored() && post.closeStatus.CleanIgnoringIgnored()))
 	if canRecoverLock {
-		checkUnderCASPrepare := func(_ context.Context) error {
-			idxBefore, idxBeforeEx, idxBeforeErr := readAnchoredIndexBytes(gitDirFile)
-			if _, _, err := verifyRepoCheckoutIdentity(advCtx, s.RepoDir, repoID, gitDirID); err != nil {
+		checkUnderCASPrepare := func(chkCtx context.Context) error {
+			idxBefore, idxBeforeEx, idxBeforeErr := git.ReadIndexHash(chkCtx, s.RepoDir)
+			if errors.Is(idxBeforeErr, git.ErrRelay) {
+				return idxBeforeErr
+			}
+			if _, _, err := git.VerifyRepoCheckoutIdentity(chkCtx, s.RepoDir, repoID, gitDirID); err != nil {
 				return err
 			}
-			curIdx, idxErr := git.WriteIndexTree(advAnchoredCtx, anchoredDir)
+			curIdx, idxErr := git.WriteIndexTree(chkCtx, s.RepoDir)
 			if idxErr != nil {
 				return fmt.Errorf("revalidar índice bajo prepare: %w", idxErr)
 			}
 			if curIdx != s.TreeOID {
 				return fmt.Errorf("el árbol del índice cambió a %s bajo prepare (se esperaba %s)", curIdx, s.TreeOID)
 			}
-			curSt, stErr := git.InspectWorktreeStatus(advAnchoredCtx, anchoredDir)
+			curSt, stErr := git.InspectWorktreeStatus(chkCtx, s.RepoDir)
 			if stErr != nil {
 				return fmt.Errorf("revalidar estado bajo prepare: %w", stErr)
 			}
 			if len(curSt.InProgressOps) > 0 || len(curSt.IndexFlagFiles) > 0 || (s.TreeOID == s.ExpectedIndexTree && !curSt.CleanIgnoringIgnored()) {
 				return fmt.Errorf("el checkout cambió bajo prepare: %s", describeTargetDirty(curSt))
 			}
-			idxAfter, idxAfterEx, idxAfterErr := readAnchoredIndexBytes(gitDirFile)
-			if idxBeforeErr != nil || idxAfterErr != nil || idxBeforeEx != idxAfterEx || !bytes.Equal(idxBefore, idxAfter) {
+			idxAfter, idxAfterEx, idxAfterErr := git.ReadIndexHash(chkCtx, s.RepoDir)
+			if errors.Is(idxAfterErr, git.ErrRelay) {
+				return idxAfterErr
+			}
+			if idxBeforeErr != nil || idxAfterErr != nil || idxBeforeEx != idxAfterEx || idxBefore != idxAfter {
 				return errors.New("el archivo de índice cambió bajo prepare antes de commit")
 			}
-			if _, _, err := statCheckoutPair(s.RepoDir, repoID, gitDirID); err != nil {
+			if _, _, err := git.StatCheckoutPair(chkCtx, s.RepoDir, repoID, gitDirID); err != nil {
 				return err
 			}
 			return nil
 		}
-		if _, _, idErr := verifyRepoCheckoutIdentity(advCtx, s.RepoDir, repoID, gitDirID); idErr == nil {
-			casErr := git.UpdateRefCASIfHead(advAnchoredCtx, anchoredDir, expectedRef, newCommit, s.ExpectedCommit, checkUnderCASPrepare)
-			post = inspectPostIntegrateState(advCtx, advAnchoredCtx, gitDirFile, s.RepoDir, anchoredDir, expectedRef, newCommit, repoID, gitDirID)
+		if _, _, idErr := git.VerifyRepoCheckoutIdentity(advCtx, s.RepoDir, repoID, gitDirID); idErr == nil {
+			casErr := git.UpdateRefCASIfHead(advCtx, s.RepoDir, expectedRef, newCommit, s.ExpectedCommit, checkUnderCASPrepare)
+			if errors.Is(casErr, git.ErrRelay) {
+				return casErr
+			}
+			post = inspectPostIntegrateState(advCtx, s.RepoDir, expectedRef, newCommit, repoID, gitDirID)
+			if relayErr := post.firstRelayErr(); relayErr != nil {
+				return relayErr
+			}
 			if casErr == nil {
 				if ok, _ := post.matchesExpected(expectedRef, newCommit, s.TreeOID); ok {
 					reportVerifiedCommit(ctx, s.RepoDir, newCommit)
@@ -753,6 +637,9 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 				cause = casErr
 			}
 		} else {
+			if errors.Is(idErr, git.ErrRelay) {
+				return idErr
+			}
 			cause = idErr
 		}
 	}
