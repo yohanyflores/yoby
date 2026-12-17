@@ -170,32 +170,43 @@
 
 ## 5. Integración de punta a punta
 
-- [ ] 5.1 Con el Docker real, bajo `YOBY_INTEGRATION=1`, probar con marcadores fuera de lo montado los escenarios de `Git de yoby sobre los repositorios expuestos`:
+> **Lanes congeladas (decisión del usuario, 2026-12-17):** las lanes siguen en el código y funcionando, pero no se invierte más en ellas hasta retomarlas. Las pruebas de lanes con Docker real que tenía esta sección pasan a "Diferido", al final.
+
+- [x] 5.1 Acelerar el test de fallo del relevo (`TestLaneRelayFaultMechanicalControl`) como dice el diseño ("Test de fallo del relevo").
+  - **Medir antes y después:** los 15 tests más lentos del repo con `go test -count=1 -json ./...`, y el tiempo de cada paquete. Anotar ambas tablas en el handoff. Si aparece otro test lento fuera de este, anotarlo y no tocarlo: lo decide el planificador.
+  - **Modo por defecto:** una sola ejecución base por escenario, que registra la secuencia de mensajes del relevo. Se corta solo en los k representativos que se eligen a partir de ella, en los dos modos (antes y después de reenviar).
+  - **Modo exhaustivo,** con `YOBY_EXHAUSTIVE=1`: el comportamiento actual, con k de 1 a N y N estable.
+  - **Se mantienen en los dos modos:**
+    - `lane.partial_apply` en `lane apply`;
+    - la recuperación del *lock*;
+    - el caso aparte de corte durante la limpieza;
+    - cero relevos vivos;
+    - que cada modo corte al menos una vez.
+  - **Probar:**
+    - que el conjunto de k representativos incluye cada tipo de mensaje de la ejecución base;
+    - con `-overlay`, que una mutación conocida falla por aserción en el modo por defecto. Por ejemplo, que `lane apply` no reconozca un `merge` que avanzó la rama tras un corte después de reenviar.
+- [x] Tests: internal/commands/lane_relayfault_test.go
+- [x] 5.2 Con el Docker real, bajo `YOBY_INTEGRATION=1`, volver a pasar `open-clonado` con el clonado privado: el clon se hace en `.yoby/clones` y se publica en `repositories/`, con el dueño correcto, también con el workspace bajo `/tmp`.
+- [x] Tests: internal/cli/testdata/integration-open/open-clonado.txtar
+- [x] 5.3 Ejecutar `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, el control de `gofmt` del repositorio, la suite de integración optativa y `mise exec -- openspec validate git-en-contenedor --strict`. Correr una vez el test de fallo del relevo con `YOBY_EXHAUSTIVE=1`. Anotar los resultados en el handoff. Si falla un script de lanes de la suite de integración (`integration-open/lanes.txtar`), anotarlo en el handoff y detenerse: lo decide el planificador.
+
+### Diferido: lanes congeladas
+
+No son tareas de este cambio. Es lo primero que se hace al retomar las lanes:
+
+- Con el Docker real, bajo `YOBY_INTEGRATION=1`, probar con marcadores fuera de lo montado los escenarios de `Git de yoby sobre los repositorios expuestos`, en `integration-open/git-aislado.txtar`:
   - un filtro plantado con `lane apply`;
   - un driver con `lane diff`;
   - el `.git` de una lane redirigido con `lane list`;
-  - un registro redirigido al deshacer un `lane open` fallido, sin escribir en otro repo;
-  - un `repositories/<repo>/.git` que apunta a un repo fuera de lo montado, con `lane apply`, sin escribir en ese repo (lo que `R3-A2` ya no puede probar en el proceso).
-
-  Probar también:
-  - los montajes exactos, con y sin `lanes/`;
-  - que no quedan relevos al terminar, ni después de matar yoby con SIGKILL mientras el relevo ejecuta una operación;
-  - que una consulta simultánea no borra el relevo de otra;
-  - el dueño de los archivos escritos;
-  - un workspace bajo `/tmp`.
-
-  Agregar los workspaces nuevos a `allTestWS`.
-- [ ] Tests: internal/cli/testdata/integration-open/git-aislado.txtar
-- [ ] Tests: internal/cli/open_integration_test.go
-- [ ] 5.2 Volver a pasar la suite de lanes de punta a punta y `open-clonado` con el relevo. Medir el tiempo de `lane list` y de `lane apply` y anotarlo en el handoff.
-- [ ] Tests: internal/cli/testdata/integration-open/lanes.txtar
-- [ ] Tests: internal/cli/testdata/integration-open/open-clonado.txtar
-- [ ] 5.3 Ejecutar `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, el control de `gofmt` del repositorio, la suite de integración optativa y `mise exec -- openspec validate git-en-contenedor --strict`. Anotar los resultados en el handoff.
+  - un registro redirigido al deshacer un `lane open` fallido;
+  - un `repositories/<repo>/.git` que apunta fuera de lo montado, con `lane apply` (lo que `R3-A2` no puede probar en el proceso).
+- Los montajes exactos del relevo, con y sin `lanes/`; que no queden relevos tras un SIGKILL ni una consulta simultánea, y el dueño de los archivos escritos por el relevo.
+- Medir el tiempo de `lane list` y de `lane apply` con el relevo.
 
 ## 6. Cierre
 
-- [ ] 6.1 Pasar el ADR-0021 a `Aceptado`. Agregarlo a la lista de `AGENTS.md` §1, al índice y a los invariantes (§4) de `docs/ARCHITECTURE.md`, y describir el relevo en los flujos de lanes y de `open`. Se verifica con la revisión de los tres documentos.
-- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] 6.1 Pasar el ADR-0021 a `Aceptado`. Agregarlo a la lista de `AGENTS.md` §1, al índice y a los invariantes (§4) de `docs/ARCHITECTURE.md`, y describir el relevo en los flujos de lanes y de `open`. Se verifica con la revisión de los tres documentos.
+- [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
 - [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
 - [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

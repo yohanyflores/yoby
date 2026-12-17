@@ -85,7 +85,7 @@ Lo que hay hoy y que este cambio toca:
 
   `sys/local` no importa `internal/workspace` (ADR-0009).
 
-**El test `R3-A2`** de `executor_test.go` pasa a probar el rechazo antes y después de la operación. Que un `.git` redirigido no escriba en otro repo se prueba en 5.1, con Docker.
+**El test `R3-A2`** de `executor_test.go` pasa a probar el rechazo antes y después de la operación. Que un `.git` redirigido no escriba en otro repo se probará con Docker al retomar las lanes: con las lanes congeladas, quedó diferido (`tasks.md`, "Diferido").
 
 ### El protocolo
 
@@ -240,7 +240,10 @@ sequenceDiagram
     - **N estable:** la cantidad de `proc.read` depende de los tiempos, así que N cambia entre ejecuciones. El proxy registra si el corte ocurrió. Una ejecución que terminó antes de llegar a k no cuenta como fallo: se repite, y N es el máximo observado.
     - **N:** todos los mensajes del protocolo hasta que el comando decide su resultado, es decir cada `git`, cada `proc.*`, cada operación sobre archivos y `worktree.pin`.
     - **Limpieza:** `worktree.release` y el cierre de la sesión no entran en N. Un caso aparte mata el relevo durante la limpieza de una ejecución correcta y espera el mismo resultado correcto, sin relevos que queden vivos.
-    - **Escenarios**, cada uno con k entre 1 y N:
+    - **Dos modos.** El barrido completo, con cada k de 1 a N, crea cientos de workspaces con Git real por escenario, y la suite de `commands` llegó a 358 s. Por eso hay dos modos:
+      - **Por defecto:** una sola ejecución base, que registra la secuencia de mensajes (operación y, en `git`, el subcomando). Se corta en el k=1, en el último y en el primero de cada tipo de mensaje. Los `proc.read` repetidos no se cortan: su cantidad depende de los tiempos, y cortar uno posterior no prueba nada distinto. Los k se eligen de forma mecánica, a partir de la ejecución base, y no con una lista escrita a mano. Cada k elegido se corta por su tipo y su número de aparición en la base, no por su posición absoluta: la cantidad de `proc.read` varía entre ejecuciones y correría las posiciones siguientes. Si el último mensaje es un `proc.read` repetido, el último elegido es el anterior que no lo sea.
+      - **Exhaustivo,** con `YOBY_EXHAUSTIVE=1`: k de 1 a N con N estable, como se describe arriba. Se corre al cerrar un cambio que toque el relevo o los comandos de lanes.
+    - **Escenarios,** en los dos modos:
       - `lane list` con lanes abiertas y cerradas;
       - `lane diff`;
       - `lane apply` con uno y con dos repos;

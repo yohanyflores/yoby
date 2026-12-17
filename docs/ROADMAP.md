@@ -52,9 +52,17 @@ flowchart LR
 | **L1 · Lanes** | `lane open`, `lane list`, `lane close` y `attach --lane` desde el CLI: un worktree relativo por repo del workspace en `lanes/<nombre>/` (`/workspace/lanes`), una sesión de zellij aislada por lane (usando la configuración y el layout de zellij), apertura en la terminal configurada (ventana propia con clase del workspace y título de la lane) o `--here`, y compatibilidad de experiencia | [0017](adr/0017-lanes.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-11-lanes/)) |
 | **L2 · Integración de lanes** | Base registrada al abrir cada lane, `lane diff` (resumen por repo y conflictos predichos sin tocar ningún checkout, con la lane abierta o cerrada), `lane apply` (un commit por repo sobre la rama actual de la lane principal, marcado con `Yoby-Lane`, con aviso o `--strict` si el destino avanzó y reintento tras un fallo parcial). El borrado de las ramas integradas (`lane close --prune`) queda fuera | [0017](adr/0017-lanes.md), [0020](adr/0020-integracion-de-lanes.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-13-lane-integration/)) |
 | **H9 · Git seguro en el target** | Política para la configuración local de los repos, que el contenedor puede escribir y que hace que Git ejecute comandos en el target (filtros, *merge drivers*, `textconv`, `gpg.program`, `.git` o `commondir` redirigidos), aplicada a todo el Git que yoby corre sobre esos repos (L1, L2 y lo que siga). Comparar una lista de configuración permitida con correr Git en un contenedor desechable. Parte de la investigación y el spike de L2 (`f3c228a`) | Por escribir | Pendiente |
-| **L2b · Publicación de lanes** | `lane push`: publicar una lane como rama propia en el remoto (modelo B), un push por repo cambiado contra su base registrada, sin abrir el PR | [0020](adr/0020-integracion-de-lanes.md) | Pendiente |
-| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | [0017](adr/0017-lanes.md) | Pendiente |
-| **H8 · TUI** | Bubble Tea sobre la capa de comandos, incluido el tablero de lanes sobre `lane list --json` | 0002 | Pendiente |
+| **L2b · Publicación de lanes** | `lane push`: publicar una lane como rama propia en el remoto (modelo B), un push por repo cambiado contra su base registrada, sin abrir el PR | [0020](adr/0020-integracion-de-lanes.md) | Congelado (ver [Lanes congeladas](#lanes-congeladas)) |
+| **L3 · Estado de los agentes** | Qué hace cada agente (trabajando, esperando, terminó) por hooks, y detección por procesos para los agentes sin hooks, sin importar quién los lanzó | [0017](adr/0017-lanes.md) | Congelado (ver [Lanes congeladas](#lanes-congeladas)) |
+| **H8 · TUI** | Bubble Tea sobre la capa de comandos. El tablero de lanes sobre `lane list --json` queda congelado con las lanes | 0002 | Pendiente |
+
+### Lanes congeladas
+
+Decisión del usuario del 2026-12-17: las lanes no son necesarias por ahora y su costo frenaba la base. Se termina H9 y después se sigue con la base (H3e, H4, H5, `workspace stop`/`delete`, etc.).
+
+- L1 y L2 siguen en el código y funcionando, y sus tests siguen corriendo: un cambio de la base que las rompa las arregla.
+- No se invierte más en ellas: L2b, L3 y el tablero de lanes de H8 esperan a que se retomen.
+- Al retomarlas, lo primero son las pruebas de lanes con Docker real que H9 dejó diferidas (`tasks.md` de `git-en-contenedor`, "Diferido").
 
 ### Notas para hitos concretos
 

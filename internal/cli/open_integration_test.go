@@ -86,6 +86,7 @@ func TestIntegrationOpen(t *testing.T) {
 	wsOpen := runPrefix + "-fix"
 	wsAjeno := runPrefix + "-ajeno"
 	wsClon := runPrefix + "-clon"
+	wsClonTmp := runPrefix + "-clontmp"
 	wsRec := runPrefix + "-rec"
 	wsPTY := runPrefix + "-pty"
 	wsCapas := runPrefix + "-capas"
@@ -97,7 +98,7 @@ func TestIntegrationOpen(t *testing.T) {
 	wsImport := runPrefix + "-import"
 	wsLanes := runPrefix + "-lanes"
 	wsLanePTY := runPrefix + "-lanepty"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY}
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -174,6 +175,14 @@ func TestIntegrationOpen(t *testing.T) {
 				env.Defer(func() { _ = os.RemoveAll(shortBase) })
 				shortRoot := filepath.Join(shortBase, "r")
 
+				// Raíz bajo /tmp, sea cual sea TMPDIR: en el contenedor, /tmp es un
+				// tmpfs y el montaje del workspace queda encima (open-clonado).
+				tmpBase, err := os.MkdirTemp("/tmp", "yb-ct-*")
+				if err != nil {
+					return err
+				}
+				env.Defer(func() { _ = os.RemoveAll(tmpBase) })
+
 				gitCfgPath := filepath.Join(env.WorkDir, "gitconfig")
 				gitCfg := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
 				if err := os.WriteFile(gitCfgPath, []byte(gitCfg), 0o600); err != nil {
@@ -183,7 +192,7 @@ func TestIntegrationOpen(t *testing.T) {
 				isolatedBinDir := filepath.Join(env.WorkDir, "bin")
 				pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{
 					yobyBin:       binPath,
-					extraBinaries: []string{"docker", "bash", "stat", "id", "wc", "readlink"},
+					extraBinaries: []string{"docker", "bash", "stat", "id", "wc", "readlink", "find"},
 				})
 				if err != nil {
 					return err
@@ -223,6 +232,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"GIT_CONFIG_GLOBAL="+gitCfgPath,
 					"GIT_CONFIG_NOSYSTEM=1",
 					"YOBY_TEST_ROOT="+shortRoot,
+					"YOBY_TEST_TMP_ROOT="+filepath.Join(tmpBase, "r"),
 					"YOBY_MOD_ROOT="+modRoot,
 					"YOBY_BUILD_SCRIPT="+buildScript,
 					"IT_RUN_PREFIX="+runPrefix,
@@ -231,6 +241,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_OPEN="+wsOpen,
 					"IT_WS_AJENO="+wsAjeno,
 					"IT_WS_CLON="+wsClon,
+					"IT_WS_CLON_TMP="+wsClonTmp,
 					"IT_WS_REC="+wsRec,
 					"IT_WS_CAPAS="+wsCapas,
 					"IT_WS_CAPAS2="+wsCapas2,

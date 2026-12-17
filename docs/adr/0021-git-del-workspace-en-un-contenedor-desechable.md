@@ -1,6 +1,6 @@
 # ADR-0021: Git del workspace en un contenedor desechable
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-13
 
 ## Contexto

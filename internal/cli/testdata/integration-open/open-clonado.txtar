@@ -1,6 +1,15 @@
 # Escenarios de estructura y clonado al abrir:
 # Carpeta del workspace borrada, Contenido existente, Repositorio existente y Repositorio agregado.
+# Clonado privado (ADR-0021): el clon se hace en .yoby/clones y se publica en
+# repositories/<nombre>; .yoby/clones queda en 0700 y vacía, y lo publicado es
+# del usuario que corre yoby. Al final, lo mismo con la raíz bajo /tmp.
 trackws $IT_WS_CLON
+trackws $IT_WS_CLON_TMP
+
+# Canal de experiencia local para el catálogo aparte de la raíz bajo /tmp,
+# copiado antes de que yoby escriba el target en local.toml.
+exec mkdir -m 700 -p $WORK/xdg-tmp/yoby
+exec cp $XDG_CONFIG_HOME/yoby/local.toml $WORK/xdg-tmp/yoby/local.toml
 
 exec mkdir -p $WORK/repos/api $WORK/repos/docs
 cp readme-api.txt $WORK/repos/api/README.md
@@ -36,6 +45,14 @@ exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/mise
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/services
 exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api branch --show-current
 stdout '^feat-clon$'
+exec stat -c '%a' $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/.yoby/clones
+stdout '^700$'
+exec find $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/.yoby/clones/. -mindepth 1
+! stdout .
+exec find $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api ! -uid $YOBY_HOST_UID
+! stdout .
+exec stat -c '%u' $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api/README.md
+stdout '^'$YOBY_HOST_UID'$'
 
 # Escenario: Contenido existente + Repositorio existente en otra rama con cambios sin commitear.
 cp keep.txt $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/sandbox/keep.txt
@@ -50,12 +67,41 @@ exec sed -i s|__WORK__|$WORK|g $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/p
 exec yoby open $IT_WS_CLON --json
 stdout '"cloned_repositories":\["docs"\]'
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/docs/DOCS.md
+exec stat -c '%a' $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/.yoby/clones
+stdout '^700$'
+exec find $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/.yoby/clones/. -mindepth 1
+! stdout .
+exec find $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/docs ! -uid $YOBY_HOST_UID
+! stdout .
 
 # sandbox/ y api/ siguen intactos en otra-rama y con dirty.txt.
 cmp $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/sandbox/keep.txt keep.txt
 exec git -C $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api branch --show-current
 stdout '^otra-rama$'
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CLON/repositories/api/dirty.txt
+
+# Raíz bajo /tmp: en el contenedor, /tmp es un tmpfs y el montaje del workspace
+# queda encima. Un catálogo aparte, porque una máquina tiene un solo target.
+env XDG_CONFIG_HOME=$WORK/xdg-tmp
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_TMP_ROOT
+exec yoby workspace create $IT_WS_CLON_TMP --project $IT_PROJ --branch feat-tmp
+exec rm -rf $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP
+exec yoby open $IT_WS_CLON_TMP --json
+stdout '"cloned_repositories":\["api"\]'
+exists $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/repositories/api/README.md
+exec git -C $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/repositories/api branch --show-current
+stdout '^feat-tmp$'
+exec stat -c '%a' $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/.yoby/clones
+stdout '^700$'
+exec find $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/.yoby/clones/. -mindepth 1
+! stdout .
+exec find $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/repositories/api ! -uid $YOBY_HOST_UID
+! stdout .
+exec stat -c '%u' $YOBY_TEST_TMP_ROOT/workspaces/$IT_WS_CLON_TMP/repositories/api/README.md
+stdout '^'$YOBY_HOST_UID'$'
 
 -- readme-api.txt --
 api

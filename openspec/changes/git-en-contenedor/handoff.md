@@ -1,9 +1,9 @@
 # Handoff: git-en-contenedor
 
 ## Estado
-- **Tarea:** Bloque 3 APROBADO en la re-revisión 6. `B3R6-B1` (un comentario) lo corrigió el planificador. Bloques 2 y 3 listos para commitear, a la espera de la autorización del usuario.
+- **Tarea:** 6.1 y el checklist de archivo hechos por el planificador, a pedido del usuario; la revisión de los tres documentos la hace el usuario sobre el diff. Falta: commit de la sección 5 y 6.1, `Roadmap` (H9 a archivado) y archivar, con autorización del usuario.
 - **Agente y fecha:** Claude Code/Opus 5.5:planificador, 2026-12-17
-- **Rama:** `main`; bloque 1 en `3a91af9`; bloque 2 (aprobado) y bloque 3 (aprobado) sin commitear.
+- **Rama:** `main`; bloque 1 en `3a91af9`; bloques 2 y 3 en `2df98f4`; sección 5 y 6.1 sin commitear.
 
 ## Roles
 - **Planificador:** Claude Code/Opus 5.5
@@ -11,9 +11,190 @@
 - **Revisor:** de la planificación (0.1) y de la re-revisión del bloque 2, Antigravity/Gemini 4 Neon (en 0.1 reemplazó a OpenCode/GPT-6.3 Astra). Re-revisión del bloque 3: OpenCode/GPT-6.3 Astra. De las tareas de implementación, otro agente distinto del implementador según el usuario elija en cada tarea.
 
 ## Próximo paso
-usuario: autorizar el commit de los bloques 2 y 3. Planificador: planificar la sección 5 según lo que decida el usuario sobre las lanes y el test lento.
+usuario: revisar el diff de 6.1 y autorizar commit y archivo. Al archivar: H9 a `✅ Archivado` en `docs/ROADMAP.md` (con ADR-0021) y marcar la casilla `Roadmap` de `tasks.md`.
+
+## Sección 6 · 6.1 y checklist (Claude Code/Opus 5.5:planificador, 2026-12-17)
+- **ADR-0021** pasa a `Aceptado`. El ADR-0017 ya figuraba `Reemplazado en parte`. El ADR-0020 no cambia: su riesgo «hasta H9» queda como contexto histórico.
+- **`AGENTS.md` §1:** se agregó el enlace al ADR-0021. En §4 entra una sola trampa transversal: las rutas de `go test -overlay` salen de `go list -f '{{.Dir}}'`, porque este repo se abre por más de una ruta y con otra la mutación no se aplica.
+- **`docs/ARCHITECTURE.md`:**
+  - el estado (ADR-0001 a 0021, y las lanes congeladas);
+  - el relevo en el diagrama y en los componentes;
+  - `internal/sys/gitrelay` y las responsabilidades nuevas de `sys/local`, `sys/docker`, `sys/git` y `archtest`;
+  - los invariantes: clonado privado, «Git sobre repos expuestos», Git >= 2.48 solo en la imagen y lanes con Docker;
+  - el flujo de `open` (clonado privado y publicación sin reemplazo) y el de lanes (sesión del relevo);
+  - la fila del ADR-0021.
+- **Hallazgos durables:** las decisiones están en el ADR-0021, y las trampas de módulo, en tests (`B3*`, `S5-B1`). No hay más trampas transversales que la del overlay.
 
 ## Hallazgos
+### Sección 5 · Revisión (OpenCode/GPT-6.3 Astra, 2026-12-17): APROBADO
+- **Verificación** en `main` contra `2df98f4`, en serie, `TMPDIR=/tmp`: pasaron `go test -count=1 -timeout=30m -run 'TestLaneRelayFaultMechanicalControl|TestRelayFaultRepresentativeKs' ./internal/commands/` (102,3 s), `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin salida). Con Docker 29.10.0 pasó `TMPDIR=/var/tmp YOBY_INTEGRATION=1 go test -count=1 -timeout=40m -run 'TestIntegrationOpen/scripts/open-clonado$' ./internal/cli/` (72,7 s).
+- **5.1** · `internal/commands/lane_relayfault_test.go:193–224,250–255,327–429,938–984,1001–1017,1268–1350`. Una base; k=1, primero de cada tipo y último elegible, sin `proc.read` repetidos. `TestS5CutIdentity` por overlay comprobó que, con 0, 2 o 9 lecturas extra, `killWhen` elige exactamente el mensaje de la base (operación, directorio y argumentos), incluido el segundo `git status`. Por comparación con `2df98f4`, el exhaustivo conserva el máximo de tres bases, k absolutos de 1 a N y cinco intentos. Ambos conservan los dos cortes, `wantPartial` por modo, recuperación del *lock* con CAS, fallo si nunca se corta, limpieza y cero relevos vivos (`:470–473,494–503,797–859,944,973,986–1012,1043–1118`).
+- **Mutación de producción** · `internal/commands/lane_integration.go:395`, `isUnverified := errors.As(applyErr, &unvErr) && false` con `go test -overlay` (usar la ruta de `go list -f '{{.Dir}}'`, aquí distinta de la ruta física). En `lane apply` con un repo, después de reenviar, el modo por defecto cortó 28/28 y falló por aserción ya en k=72, primer `git merge`: «api figura pendiente pero avanzó» y «no figura integrado ni sin verificar» (`lane_relayfault_test.go:587,595,1017`).
+- **5.2** · `internal/cli/testdata/integration-open/open-clonado.txtar:6–12,36–55,67–75,83–104`: modo `0700`, ausencia de entradas, UID de todo lo publicado en `api` y `docs`, reapertura de `api` en `feat-tmp` con raíz independiente bajo `/tmp`. `internal/cli/open_integration_test.go:89–105,178–184,201–210,235–244,299–301`: ambos workspaces registrados y limpieza diferida. `inotify` confirmó creación y eliminación de `/tmp/yb-ct-1662254257`; ningún `/tmp/yb-ct-*` antes ni después.
+- **5.3** · `tasks.md:191` cubierto por `handoff.md:40–69,116`: build, suite Go, vet, formato, integración (incluido `lanes`; `mise-import` pasó al repetirlo tras el fallo DNS), validación estricta y exhaustivo de 349,9 s en 5.1. No repetí el exhaustivo.
+- **`S5-B1` · Bajo, no bloqueante** · `internal/cli/testdata/integration-open/open-clonado.txtar:48–51,70–73,97–100`. Los controles de modo y contenido no exigen que `clones` sea un directorio. **Reproducción:** en un temporal, con un archivo regular no vacío llamado `clones` en `0700`, `stat -c '%a' clones` imprimió `700` y `find clones -mindepth 1` terminó con 0 sin salida. Los controles sí rechazan un directorio en `0755` o con una entrada oculta. **Propuesta:** usar `find …/.yoby/clones/. -mindepth 1` en los tres puntos; comprobé que falla con el archivo regular.
+- **Decisión del planificador (Claude Code/Opus 5.5, 2026-12-17):** `S5-B1` corregido por el planificador en `open-clonado.txtar:50,72,99` (`find …/.yoby/clones/. -mindepth 1`), como propuso el revisor. Comprobado a mano: con un archivo, `find` falla con «Not a directory»; con una carpeta vacía, sale 0. `TMPDIR=/var/tmp YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/open-clonado$' ./internal/cli/` pasa. La sección 5 queda cerrada.
+
+### Sección 5 · 5.2 y 5.3 (Claude Code/Opus 5.5:implementador, 2026-12-17): DETENIDO en 5.3 por `mise-import`
+- **5.2, `open-clonado` con Docker real:** hecha y en verde.
+  - **Cambios en el script** (`internal/cli/testdata/integration-open/open-clonado.txtar`):
+    - Después de cada `open` que clona (`:48–55` para `api`, `:70–75` para `docs`), comprueba que:
+      - `.yoby/clones` está en `0700` (`stat -c '%a'`) y vacía (`find … -mindepth 1` sin salida);
+      - todo lo publicado en `repositories/<nombre>` es de `$YOBY_HOST_UID` (`find … ! -uid` sin salida, y `stat -c '%u'` del `README.md`).
+      - Los pasos y las comprobaciones que ya tenía el script no cambian.
+    - **Raíz bajo `/tmp`** (`:78–103`): un catálogo aparte en `$WORK/xdg-tmp`, porque una máquina tiene un solo `this_target`. Su `local.toml` se copia del original antes del primer `yoby init` (`:9–12`). Luego un target con `--root $YOBY_TEST_TMP_ROOT` (`:89`) y el workspace `$IT_WS_CLON_TMP`, que se borra y se reabre con `open`. Comprueba lo mismo, más la rama `feat-tmp`.
+  - **Cambios en el arnés** (`internal/cli/open_integration_test.go`):
+    - `wsClonTmp` y su entrada en `allTestWS` (`:89`, `:101`); `IT_WS_CLON_TMP` (`:244`).
+    - `YOBY_TEST_TMP_ROOT` (`:235`) en `os.MkdirTemp("/tmp", "yb-ct-*")` (`:180`), que se borra al terminar el script. Así la raíz bajo `/tmp` no depende de `TMPDIR`.
+    - `find` en el `PATH` aislado (`:195`).
+  - **Resultado:**
+    - Solo (`YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/open-clonado$' ./internal/cli/`, `TMPDIR=/tmp`): pasa (21.9 s el script, 45 s en total).
+    - En la suite completa también pasa.
+- **5.3, verificación final** (fuera del sandbox, en serie):
+  - `CGO_ENABLED=0 go build ./...` (1 s), `go vet ./...` (1 s) y `gofmt -l` (sin salida): correcto.
+  - `go test -count=1 -timeout=30m ./...` con `TMPDIR=/tmp`: pasa en 123 s (`commands` 117.1 s, `sys/local` 45.7 s, `identity` 39.6 s, `cli` 37.1 s).
+  - **Suite de integración** (`YOBY_INTEGRATION=1 go test -count=1 -timeout=60m ./internal/cli/...`): **FALLA**, 991 s.
+    - **`TMPDIR=/var/tmp`, y no `/tmp`:** es lo que pide `requireIntegrationTempSpace` (`open_integration_test.go`). Los agentes llenan un `/tmp` en tmpfs de unos 8 GB, y aquí `/tmp` es un tmpfs de 7.7 GB con 5.8 GB libres. La raíz bajo `/tmp` de `open-clonado` la sigue cubriendo `YOBY_TEST_TMP_ROOT`.
+    - **Pasan:**
+      - `TestIntegrationExperienceUID` y `TestIntegrationSSHIsolation`;
+      - de `TestIntegrationOpen`: `open`, `experience-upgrade`, `agentes`, `open-recreate`, `capas`, `experiencia`, `lanes`, `open-clonado`, `open-devcontainer-ajeno`, `pty_here_and_attach_detach` y `pty_lane_session_and_attach`;
+      - `TestIntegrationGuards`.
+      - Sin el bug de Docker 29 (`experience.image_missing`) en `open-recreate` ni en `experiencia`.
+    - **Falla `TestIntegrationOpen/scripts/mise-import`** en `mise-import.txtar:49`, `exec yoby project lock $IT_PROJ --json`. No es un script de lanes ni el bug conocido de Docker 29, así que me detuve como pide el prompt. Salida:
+      ```
+      {"error":{"code":"mise.lock_failed","message":"mise no pudo resolver las herramientas de projects/itb2bfb0d3-api/mise.toml:
+      mise WARN  mise-versions endpoint=version_list tool=actionlint outcome=failed status=0 fallback=true error=\"error sending request\"
+      mise WARN  Remote versions cannot be fetched for rhysd/actionlint: failed to read GitHub releases of rhysd/actionlint from mise-versions.jdx.dev (error sending request: client error (Connect): dns error: error resolving DNS: failed to lookup address information: Try again), and from api.github.com after it: error sending request: client error (Connect): dns error: error resolving DNS: failed to lookup address information: Try again
+      mise ERROR cannot lock actionlint@1.7.4: unable to fetch versions for aqua:rhysd/actionlint: … dns error: error resolving DNS: failed to lookup address information: Try again
+      mise ERROR Version: 2026.12.1 linux-x64 (2026-12-02)
+      …
+      Sin GITHUB_TOKEN, GitHub limita las consultas sin autenticar; si el diagnóstico lo menciona, defínelo y vuelve a intentarlo."}}
+      ```
+    - **Diagnóstico, sin cambiar nada:**
+      - La causa es DNS: dentro del contenedor del lock, mise no resolvió `mise-versions.jdx.dev` ni `api.github.com` (`Try again`, `EAI_AGAIN`). No es un rechazo de GitHub ni un fallo de yoby.
+      - Al terminar, el host resolvía ambos nombres (`getent hosts`, 15:17).
+      - Los pasos anteriores del script pasaron, entre ellos `import-mise` y el `mise.lock_missing` esperado.
+      - Parece transitorio, y ningún archivo de este cambio toca `project lock` ni la red del contenedor. No lo repetí, porque el prompt pide detenerse.
+  - **`YOBY_EXHAUSTIVE=1`** no se repitió. Pasó en la 5.1 (349.9 s), y desde esa corrida no cambió ningún `.go` en `internal/commands` ni en `internal/sys` (`find -newer` sobre su log, sin resultados).
+  - **`mise exec -- openspec validate git-en-contenedor --strict`:** no se corrió, porque me detuve tras la falla de la integración.
+- **Tareas:** 5.2 y su línea de tests `[x]`. 5.3 queda `[ ]`.
+- **Para decidir (planificador):** si se repite solo `mise-import` (`YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/mise-import$' ./internal/cli/`, con `TMPDIR=/var/tmp`) y, si pasa, se completa la 5.3 con `openspec validate`.
+- **Decisión del planificador (Claude Code/Opus 5.5, 2026-12-17):** la falla de `mise-import` fue transitoria. El planificador repitió solo ese script, fuera del sandbox (`TMPDIR=/var/tmp YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/mise-import$' ./internal/cli/`): pasa (`ok … 80.2 s`). `mise exec -- openspec validate git-en-contenedor --strict`: válido. Con eso, toda la suite de integración pasó, y la 5.3 queda `[x]`.
+
+### Sección 5 · 5.1 (Claude Code/Opus 5.5:implementador, 2026-12-17)
+- **Qué cambió** (todo en `internal/commands/lane_relayfault_test.go`; ningún archivo de producción):
+  - **Secuencia de la ejecución base:**
+    - `relaySeq` (`:354`) registra el tipo de cada mensaje contado. `faultRun.config` (`:327`) lo conecta con `relayFaultConfig.trace`, que se llama antes de decidir el corte (`:212`).
+    - `relayMsgKind` (`:374`) da el tipo: la operación y, en `git`, el subcomando, que es el primer argumento que no es una opción ni el valor de un `-c`.
+  - **Elección de los k:** `representativeKs` (`:412`) elige, desde la secuencia, el primero de cada tipo (con él, k = 1) y el último. Un `proc.read` repetido nunca se elige.
+  - **Modos** (`:932`):
+    - **Por defecto:** una ejecución base y los k de `representativeKs` (`:983`).
+    - **Exhaustivo, con `YOBY_EXHAUSTIVE=1`:** las 3 ejecuciones sin corte para fijar N (`:969`) y k de 1 a N. Es el comportamiento anterior, sin cambios.
+  - **Se mantiene en los dos modos:**
+    - los dos cortes por k, con los reintentos cuando la ejecución termina antes de llegar (`maxAttemptsPerK`);
+    - `wantPartial` y la recuperación del *lock* (`checkBase` exige `UpdateRefCASIfHead` en k = 0);
+    - el caso aparte de corte durante la limpieza;
+    - `assertNoActiveServers`;
+    - el fallo si un modo no corta nunca.
+    - En el modo por defecto, `t.Logf` (`:1040`) registra por escenario N, cuántos k cortó y cuáles, con su tipo y aparición.
+- **Dos puntos que el diseño no fija, a revisar:**
+  - **El modo por defecto corta el mensaje elegido por su tipo y su número de aparición en la base, no por su posición absoluta** (`faultRun.kind`/`occurrence`, `:310`; `relayOccurrence`, `:393`; `relayFaultConfig.killWhen`, `:111`, `:214`; `:1008`).
+    - La primera versión cortaba en la posición k absoluta. En `lane apply`, la cantidad de `proc.read` varía entre ejecuciones y corre las posiciones siguientes. El 1.º `repo.read_index_hash` (k = 92 en la base), por ejemplo, cayó en `repo.verify_checkout_identity`.
+    - Repetir hasta acertar el tipo no alcanzó: en `lane apply con 2 repos` quedaban hasta 5 de 29 k sin cortar en su tipo tras 5 intentos, y el test pasó de 81 a 99 s.
+    - Con tipo y aparición, cada k elegido cortó al primer intento, en los dos modos de corte (tabla de abajo). En la base es el mismo mensaje que el k absoluto. Los reintentos se conservan para una ejecución que termina antes de llegar.
+    - El modo exhaustivo sigue con la posición absoluta.
+  - **Si el último mensaje es un `proc.read` repetido**, el "último" es el anterior que no lo sea. En los escenarios actuales no ocurre: el último siempre es otro tipo.
+- **Tests del mecanismo:** `TestRelayFaultRepresentativeKs` (`:1268`).
+  - Tipo de un mensaje `git`: con `-c`, con una opción antes del subcomando y sin subcomando. Un `proc.start` no lleva subcomando.
+  - Tres secuencias sintéticas. Exige k = 1, cada tipo presente, el último, un orden creciente sin repetidos y a lo sumo un `proc.read` (el primero). Una de las secuencias termina en `proc.read` repetidos.
+  - `relayOccurrence` para varios k.
+- **k por escenario, modo por defecto:** los dos modos de corte cortaron todos los k representativos, sin ninguno sin alcanzar.
+
+  | Escenario | N base | k cortados |
+  | :--- | ---: | ---: |
+  | `lane list` | 21 | 9 |
+  | `lane diff` | 43 | 12 |
+  | `lane apply` con 1 repo | 105 | 28 |
+  | `lane apply` con 2 repos | 161 | 29 |
+  | `lane apply` con recuperación del *lock* | 157 | 29 |
+  | `lane close` | 38 | 7 |
+  | `lane open` nuevo | 38 | 8 |
+  | `lane open --resume` | 26 | 7 |
+  | `attach --lane` | 10 | 5 |
+
+  Por ejemplo, en `lane apply` con 2 repos: el 1.º de cada uno de 28 tipos, entre ellos `git merge` (k = 81), `proc.start`, `proc.write` y `proc.read` del `update-ref --stdin`, `repo.read_index_hash` y `repo.stat_checkout_pair`, más el último (k = 161, 2.º `proc.wait`).
+- **Mutación** (`go test -overlay`, árbol intacto): `internal/commands/lane_integration.go:395`, `isUnverified := errors.As(applyErr, &unvErr) && false`. Con eso, `lane apply` no reconoce un repo cuya rama pudo avanzar tras el corte, y lo da como pendiente.
+  - En el modo por defecto fallaron por aserción los tres escenarios de `lane apply`, en los dos modos de corte: 34 errores en `lane_relayfault_test.go:587` («figura pendiente pero avanzó») y `:595` («avanzó … pero no figura integrado ni sin verificar»), llamados desde `:1017`.
+  - Entre ellos, el corte después de reenviar el 1.º `git merge` (k = 72 con un repo, k = 81 con dos), que es el `merge` que avanzó la rama.
+- **Modo exhaustivo,** una vez (`YOBY_EXHAUSTIVE=1 go test -count=1 -run TestLaneRelayFaultMechanicalControl ./internal/commands/`): pasa en 349.9 s. Todos los k de 1 a N cortaron en los nueve escenarios y los dos modos.
+- **Medición** (fuera del sandbox, `TMPDIR=/tmp`, `go test -count=1 -json ./...`; `TLRFMC` = `TestLaneRelayFaultMechanicalControl`). Los subtests de cada escenario corren en paralelo, así que sus tiempos se solapan; el tiempo real lo da el del paquete. Corrido solo, el test tarda 81 s en el modo por defecto (no se midió solo antes del cambio).
+  - **15 tests más lentos, antes** (s):
+
+    | s | Paquete | Test |
+    | ---: | :--- | :--- |
+    | 375.1 | `internal/commands` | `TLRFMC`/lane apply con 2 repos |
+    | 358.8 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock |
+    | 271.1 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock/cortes/después de reenviar |
+    | 258.3 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock/cortes/antes de reenviar |
+    | 255.5 | `internal/commands` | `TLRFMC`/lane apply con 1 repo |
+    | 228.8 | `internal/commands` | `TLRFMC`/lane apply con 1 repo/cortes/antes de reenviar |
+    | 228.2 | `internal/commands` | `TLRFMC`/lane apply con 1 repo/cortes/después de reenviar |
+    | 205.0 | `internal/commands` | `TLRFMC`/lane apply con 2 repos/cortes/antes de reenviar |
+    | 203.7 | `internal/commands` | `TLRFMC`/lane apply con 2 repos/cortes/después de reenviar |
+    | 198.9 | `internal/commands` | `TLRFMC`/lane list con lanes abiertas y cerradas |
+    | 198.8 | `internal/commands` | `TLRFMC`/lane open --resume |
+    | 198.8 | `internal/commands` | `TLRFMC`/lane close con sesión activa y 2 repos |
+    | 198.7 | `internal/commands` | `TLRFMC`/attach --lane |
+    | 197.7 | `internal/commands` | `TLRFMC`/lane diff |
+    | 196.7 | `internal/commands` | `TLRFMC`/lane open nuevo |
+
+  - **15 tests más lentos, después** (s):
+
+    | s | Paquete | Test |
+    | ---: | :--- | :--- |
+    | 126.7 | `internal/commands` | `TLRFMC`/lane apply con 2 repos |
+    | 121.7 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock |
+    | 104.5 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock/cortes/después de reenviar |
+    | 104.1 | `internal/commands` | `TLRFMC`/lane apply con recuperación del lock/cortes/antes de reenviar |
+    | 101.9 | `internal/commands` | `TLRFMC`/lane apply con 1 repo |
+    | 95.7 | `internal/commands` | `TLRFMC`/lane apply con 1 repo/cortes/después de reenviar |
+    | 95.0 | `internal/commands` | `TLRFMC`/lane apply con 1 repo/cortes/antes de reenviar |
+    | 84.6 | `internal/commands` | `TLRFMC`/lane apply con 2 repos/cortes/antes de reenviar |
+    | 84.2 | `internal/commands` | `TLRFMC`/lane apply con 2 repos/cortes/después de reenviar |
+    | 64.0 | `internal/commands` | `TLRFMC`/lane list con lanes abiertas y cerradas |
+    | 63.6 | `internal/commands` | `TLRFMC`/lane open --resume |
+    | 63.5 | `internal/commands` | `TLRFMC`/lane close con sesión activa y 2 repos |
+    | 63.5 | `internal/commands` | `TLRFMC`/attach --lane |
+    | 63.1 | `internal/commands` | `TLRFMC`/lane open nuevo |
+    | 63.1 | `internal/commands` | `TLRFMC`/lane diff |
+
+  - **Paquetes** (s; los demás, menos de 5 s en las dos mediciones):
+
+    | Paquete | Antes | Después |
+    | :--- | ---: | ---: |
+    | `internal/commands` | 463.8 | 226.3 |
+    | `internal/sys/local` | 51.1 | 39.7 |
+    | `internal/cli` | 49.5 | 28.0 |
+    | `internal/identity` | 37.2 | 30.3 |
+    | `internal/sys/git` | 32.7 | 26.2 |
+    | `internal/workspace` | 29.9 | 21.4 |
+    | `internal/sys/gitrelay` | 12.6 | 6.4 |
+    | `internal/sys/docker` | 7.4 | 5.3 |
+    | `internal/archtest` | 5.4 | 7.7 |
+    | `internal/catalog` | 4.3 | 6.6 |
+    | **suma** | 699.6 | 403.0 |
+  - **Tests lentos fuera del relevo** (no se tocaron; los decide el planificador), antes → después: `TestIdentityAgentScenarios` (`internal/identity`) 37.1 → 30.3 s; `TestLaneDiffAndApplyCommands` (`internal/commands`) 28.5 → 26.9 s; `TestLaneHistoryScenariosWithRealGit` (`internal/workspace`) 28.2 → 20.2 s; `TestGitLaneIntegrateStep` (`internal/sys/local`) 27.3 → 22.9 s; `TestExecutorGitWorktreeAddUndoAndRemove` (`internal/sys/local`) 16.3 → 11.9 s.
+- **Verificación** (fuera del sandbox, `TMPDIR=/tmp`, en serie):
+  - `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `gofmt -l` (sin salida): correcto.
+  - `go test -count=1 -timeout=30m ./...`: pasa (`commands` 117.0 s, `cli` 30.9 s, `sys/local` 35.1 s).
+  - `go test -race -timeout=30m ./internal/commands/...`: pasa (156.4 s).
+- **Tareas:** 5.1 y su línea de tests `[x]`.
+- **Decisiones del planificador (Claude Code/Opus 5.5, 2026-12-17):**
+  - **Se acepta cortar por tipo y aparición** en el modo por defecto. Es el mismo mensaje que el k absoluto de la base, pero no se corre cuando cambia la cantidad de `proc.read`, y cada k cortó al primer intento. El modo exhaustivo sigue con la posición absoluta. `design.md` lo recoge en "Dos modos".
+  - **Se acepta la regla del último mensaje cuando es un `proc.read` repetido.**
+  - **Los tests lentos fuera del relevo** (entre 12 y 30 s cada uno) no se tocan: ninguno domina un paquete, y `go test ./...` ya queda limitado por `commands`. Si `commands` sigue molestando, el próximo paso es armar el workspace de cada ejecución copiando una plantilla, como propuso el planificador. No entra en H9.
+  - **Sin revisión propia para 5.1:** cambia solo un test y la mutación ya muestra que el modo por defecto detecta la recuperación rota. Se revisa junto con 5.2 y 5.3.
+
 ### Bloque 3 · Re-revisión 6 (OpenCode/GPT-6.3 Astra, 2026-12-17): APROBADO
 - **Verificación acotada:** shell local de `main` (`3a91af9`), Linux amd64, Go 1.27.5, Git 2.56.1, `TMPDIR=/tmp`, en serie. Pasaron `go test -count=1 -timeout=30m ./internal/workspace/... ./internal/cli/...`, `go test -count=1 -timeout=30m -run 'Origin|Create|Open|Init' ./internal/commands/...`, `CGO_ENABLED=0 go build ./...`, `go vet ./...` y `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin salida). Pruebas extra y mutaciones solo por overlay en `/tmp`. SHA-256 del diff salvo este handoff y de los archivos sin rastrear idénticos a los iniciales; índice sin cambios.
 - **Cerrados y verificados:**
@@ -537,6 +718,8 @@ Suite completa en verde fuera del sandbox; dentro fallan los tests que crean en 
 - Con `runGitSafe` en target se ejecutaron *clean*, *smudge*, `filter.<n>.process` y *merge driver*; en contenedor desechable nada corre en target. `commit-tree` no dispara `gpg.program`. Copia local `main` (Git 2.47.3) pendiente fuera de H9.
 
 ## Decisiones menores
+- Lanes congeladas (decisión del usuario, 2026-12-17): siguen en el código y funcionando; no se invierte más en ellas hasta retomarlas. H9 cierra sin las pruebas de lanes con Docker real (`tasks.md`, "Diferido"). `docs/ROADMAP.md` marca L2b y L3 como congelados.
+- Tests lentos (decisión del usuario, 2026-12-17): el test de fallo del relevo corre por defecto solo en los k representativos. El barrido completo queda con `YOBY_EXHAUSTIVE=1` (`design.md`, "Test de fallo del relevo"). Para trabajar se puede usar `go test ./...` con caché; `-count=1` queda para la verificación que se anota en el handoff.
 - Límite conocido (`B3R4-B2`): si `lane open` falla en el pin de un worktree recién creado y además se cancela la consulta al daemon, el mensaje informa los fallos de limpieza registrados, pero no ese worktree, que solo figuraba en la causa clasificada.
 - 4.1 · `workspace-create.txtar` comprueba `.yoby/clones` (0700 y vacía) con un comando nuevo del harness, `privdir` (`e2e_test.go`), porque el `PATH` aislado no trae `stat`. Agrega un origen relativo (`--repo repos/api.git` desde `$WORK`) y uno dentro de `workspaces/` (`workspace.plan_failed`). La ayuda sin el subcomando ya la cubre `cli_test.go`; vía de escape: ninguna variable de entorno de producción (solo `XDG_*` y las de identidad de Git) ni flag de lanes evita el contenedor.
 - 3.4 · Las reglas viven en `internal/archtest/target_access_test.go` (línea agregada a tasks.md). Excepciones por función con exactamente los símbolos que usan; el test falla si una excepción permite un símbolo que su función no usa. `canonicalLanesDir` figura con lista vacía (no necesita ninguno: delega en `resolveStructurePath`, que es "la resolución de `repositories/` y `lanes/`").
