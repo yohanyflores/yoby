@@ -202,7 +202,7 @@ func writeResponseFrame(w io.Writer, op string, resp Response) error {
 	if len(payload) > MaxFrameSize {
 		return writeFrame(w, Response{
 			OK:        false,
-			ErrorKind: ErrorKindOpError,
+			ErrorKind: ErrorKindProtocol,
 			Error:     fmt.Sprintf("la respuesta de %s (%d bytes) supera el límite de %d bytes", op, len(payload), MaxFrameSize),
 		})
 	}

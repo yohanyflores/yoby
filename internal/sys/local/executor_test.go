@@ -5,18 +5,50 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/git"
 )
+
+func newInProcessRelayCtx(t *testing.T, id GitRelayIdentity) context.Context {
+	t.Helper()
+	srvInR, srvInW := io.Pipe()
+	srvOutR, srvOutW := io.Pipe()
+	srvDone := make(chan error, 1)
+	go func() {
+		err := ServeGitRelay(context.Background(), srvInR, srvOutW)
+		_ = srvOutW.Close()
+		_ = srvInR.Close()
+		srvDone <- err
+	}()
+	sess, err := DialGitRelay(context.Background(), srvOutR, srvInW, id, nil, func() error {
+		_ = srvOutR.Close()
+		select {
+		case <-srvDone:
+		case <-time.After(5 * time.Second):
+		}
+		return nil
+	})
+	if err != nil {
+		_ = srvInW.Close()
+		_ = srvOutR.Close()
+		<-srvDone
+		t.Fatalf("DialGitRelay en test: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess.WithContext(context.Background())
+}
 
 func setupIsolatedGit(t *testing.T) {
 	t.Helper()
@@ -266,6 +298,37 @@ func TestExecutorReportsRollbackFailureWithCauseAndPath(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "fallo.txt") || !strings.Contains(msg, unremovableChild) {
 		t.Errorf("el error %q debe incluir la causa original y la ruta que no se pudo limpiar", msg)
+	}
+}
+
+// B2-B2: un ErrRelay en la limpieza de la reversión no se pierde detrás de la
+// causa, y errors.As sigue encontrando primero la causa.
+func TestRollbackErrorUnwrapsCauseThenFailures(t *testing.T) {
+	cause := &StepError{Index: 1, Err: errors.New("git worktree add falló")}
+	rb := &RollbackError{
+		Cause: cause,
+		Failures: []RollbackFailure{
+			{Path: "/ws/lanes/x/api", Err: errors.New("sin permiso")},
+			{Path: "/ws/lanes/x/shared", Err: fmt.Errorf("deshacer worktree add: %w", git.ErrRelay)},
+			{Path: "/ws/lanes/x/nil"},
+		},
+	}
+	var err error = fmt.Errorf("aplicar plan: %w", rb)
+
+	if !errors.Is(err, ErrGitRelay) {
+		t.Fatalf("errors.Is(ErrGitRelay) debía ver el fallo de la limpieza: %v", err)
+	}
+	var stepErr *StepError
+	if !errors.As(err, &stepErr) || stepErr != cause {
+		t.Fatalf("errors.As debía devolver la causa, obtuvo %v", stepErr)
+	}
+	if got := rb.Unwrap(); len(got) != 3 || got[0] != cause {
+		t.Fatalf("Unwrap debía devolver la causa primero y los 2 fallos con error, obtuvo %v", got)
+	}
+
+	sinRelay := &RollbackError{Cause: cause, Failures: []RollbackFailure{{Err: errors.New("sin permiso")}}}
+	if errors.Is(sinRelay, ErrGitRelay) {
+		t.Fatal("sin ErrRelay en la causa ni en los fallos, errors.Is no debía verlo")
 	}
 }
 
@@ -1479,11 +1542,32 @@ func TestStatAnchoredDetectsSwapBeforeRead(t *testing.T) {
 	}
 }
 
-func TestExecutorGitWorktreeAddUndoAndRemove(t *testing.T) {
-	ctx := context.Background()
-	if _, err := GitCheckRelativeWorktreesSupport(ctx); err != nil {
-		t.Skipf("Git del entorno no admite worktrees relativos: %v", err)
+// requireHostGitRelativeWorktrees salta el test si el Git del entorno, que
+// hace de relevo en el proceso, no admite worktrees relativos (>= 2.48).
+func requireHostGitRelativeWorktrees(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command("git", "--version").Output()
+	if err != nil {
+		t.Skipf("git no disponible en el entorno: %v", err)
 	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 3 {
+		t.Skipf("salida de git --version inesperada: %q", string(out))
+	}
+	parts := strings.Split(fields[2], ".")
+	if len(parts) < 2 {
+		t.Skipf("versión de git inesperada: %q", fields[2])
+	}
+	major, _ := strconv.Atoi(parts[0])
+	minor, _ := strconv.Atoi(parts[1])
+	if major < 2 || (major == 2 && minor < 48) {
+		t.Skipf("Git del entorno (%s) no admite worktrees relativos", fields[2])
+	}
+}
+
+func TestExecutorGitWorktreeAddUndoAndRemove(t *testing.T) {
+	requireHostGitRelativeWorktrees(t)
+	ctx := newInProcessRelayCtx(t, GitRelayIdentity{UserName: "Tester", UserEmail: "t@example.test"})
 
 	initRepo := func(t *testing.T, dir string) string {
 		t.Helper()
@@ -2322,10 +2406,8 @@ func TestExecutorAttachLiveOnlyUsesIndexZeroAndEnv(t *testing.T) {
 
 func TestGitWorktreeAddRecordBase(t *testing.T) {
 	setupIsolatedGit(t)
-	ctx := context.Background()
-	if _, err := GitCheckRelativeWorktreesSupport(ctx); err != nil {
-		t.Skipf("el Git del entorno no admite worktrees relativos (%v)", err)
-	}
+	requireHostGitRelativeWorktrees(t)
+	ctx := newInProcessRelayCtx(t, GitRelayIdentity{UserName: "Yoby Test", UserEmail: "yoby@example.com"})
 
 	initRepo := func(t *testing.T, dir string) (string, string) {
 		t.Helper()
@@ -2499,7 +2581,11 @@ exec %q "$@"
 
 func TestGitLaneIntegrateStep(t *testing.T) {
 	setupIsolatedGit(t)
-	ctx := context.Background()
+	id, err := ReadGlobalGitIdentity(context.Background())
+	if err != nil {
+		t.Fatalf("ReadGlobalGitIdentity: %v", err)
+	}
+	ctx := newInProcessRelayCtx(t, id)
 
 	type integrateFixture struct {
 		repo      string

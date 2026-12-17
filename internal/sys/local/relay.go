@@ -83,6 +83,26 @@ func ServeGitRelay(ctx context.Context, in io.Reader, out io.Writer) error {
 	return gitrelay.Serve(ctx, in, out, gitrelay.ServerConfig{})
 }
 
+// DialGitRelay abre una GitRelaySession sobre tuberías in/out ya conectadas a
+// un servidor de relevo (`ServeGitRelay`).
+//
+// Solo para tests: se exporta para que los tests de `internal/commands` corran
+// el relevo en el proceso. Ningún código de producción la usa; en producción el
+// relevo siempre se abre con OpenGitRelaySession, en un contenedor (ADR-0021).
+func DialGitRelay(ctx context.Context, in io.Reader, out io.WriteCloser, identity GitRelayIdentity, mountPaths []string, extraClose func() error) (*GitRelaySession, error) {
+	client, err := gitrelay.Dial(ctx, in, out, gitrelay.HelloConfig{
+		Identity:   identity,
+		MountPaths: mountPaths,
+	}, extraClose)
+	if err != nil {
+		return nil, err
+	}
+	return &GitRelaySession{
+		client:      client,
+		probeDaemon: func(context.Context) error { return nil },
+	}, nil
+}
+
 // GitRelaySession mantiene viva la sesión del relevo Git durante las fases de
 // Git de un comando y la cierra limpiamente al terminar.
 type GitRelaySession struct {

@@ -85,11 +85,12 @@
 
 ## 2. Lanes sobre el relevo
 
-- [ ] 2.1 Leer en el target la identidad global con el ejecutor del target, desde `/`, con el entorno limpio y `--null` (`user`, `author` y `committer`, nombre y correo; vale la última por clave; el código 1 cuenta como vacío), y pasarla en el saludo. Probar los tres escenarios de identidad de la delta de `lanes`, un valor con salto de línea, sin config global y `lane.identity_missing` sin identidad en ningún lado.
-- [ ] Tests: internal/commands/lane_integration_test.go
-- [ ] 2.2 Resolver la imagen de las lanes como dice el diseño. `lane open` usa la de `open`. Los demás solo miran el Docker local: el registro y, si no hay, el contenedor observado con `observeWorkspaceContainers`. No hacen `pull` ni `observeExperienceVersions`, y exigen la capacidad de worktrees relativos. Probar los escenarios de imagen de la delta de `lanes`, el de `experiencia`, un contenedor ajeno y que `lane open` reutiliza la imagen del workspace.
-- [ ] Tests: internal/commands/lane_test.go
-- [ ] 2.3 Abrir la sesión en `internal/commands` para `lane open`, `list`, `diff`, `apply` y `close` y para `attach --lane`.
+- [x] 2.1 Leer en el target la identidad global con el ejecutor del target, desde `/`, con el entorno limpio y `--null` (`user`, `author` y `committer`, nombre y correo; vale la última por clave; el código 1 cuenta como vacío), y pasarla en el saludo. Probar los tres escenarios de identidad de la delta de `lanes`, un valor con salto de línea, sin config global y `lane.identity_missing` sin identidad en ningún lado.
+- [x] Tests: internal/commands/lane_integration_test.go
+- **Con 4.1:** 2.2 y 2.3 adelantan de 4.1 lo que necesitan los tests de `internal/cli` que rompen, para cerrar cada tarea con `go test ./...` en verde: `newLaneCmd` con manejadores falsos en `cli_test.go`, el subcomando oculto del relevo, `fakedocker relevo` en `e2e_test.go` y los scripts `lanes.txtar` y `lane-integracion.txtar`. Lo adelantado se marca en 4.1.
+- [x] 2.2 Resolver la imagen de las lanes como dice el diseño. `lane open` usa la de `open`. Los demás solo miran el Docker local: el registro y, si no hay, el contenedor observado con `observeWorkspaceContainers`. No hacen `pull` ni `observeExperienceVersions`, y exigen la capacidad de worktrees relativos. Probar los escenarios de imagen de la delta de `lanes`, el de `experiencia`, un contenedor ajeno y que `lane open` reutiliza la imagen del workspace.
+- [x] Tests: internal/commands/lane_test.go
+- [x] 2.3 Abrir la sesión en `internal/commands` para `lane open`, `list`, `diff`, `apply` y `close` y para `attach --lane`.
   - **Orden:** después del candado, si lo hay. `lane open` prepara los clones y crea `lanes/` antes, y cierra la sesión apenas crea los worktrees. `attach --lane` la cierra antes de `PlanLaneAttach`.
   - **Dependencias:** agregar a las de cada comando un abridor de sesiones; los tests inyectan uno que corre el relevo en el proceso.
   - **Lo que se quita:**
@@ -99,27 +100,31 @@
   - **Probar:**
     - cada escenario nuevo y modificado de la delta de `lanes`, con la precedencia;
     - Git 2.47 en el target con la imagen compatible;
-    - `R3-A2` de `executor_test.go` recupera, con el relevo en el proceso, la aserción de que un `.git` redirigido no escribe en la copia externa;
+    - `R3-A2` de `executor_test.go`, con el relevo en el proceso, prueba el rechazo antes y después de la operación. Que un `.git` redirigido no escriba en otro repo no se puede probar en el proceso, porque el relevo comparte el espacio de montajes del host: se prueba en 5.1, con Docker;
     - la sesión cerrada antes de conectar;
     - **test de fallo del relevo**, con N, los escenarios y el criterio del diseño (Tests → Controles mecánicos): `list`, `diff`, `apply` con uno y dos repos y con recuperación del *lock*, `close` con sesión y dos repos, `open` nuevo, `open --resume` y `attach --lane`, matando el relevo en cada mensaje k de 1 a N, más un caso de corte durante la limpieza.
-- [ ] Tests: internal/commands/lane_test.go
-- [ ] Tests: internal/commands/lane_integration_test.go
-- [ ] Tests: internal/commands/lane_relayfault_test.go
+- [x] Tests: internal/commands/lane_test.go
+- [x] Tests: internal/commands/lane_integration_test.go
+- [x] Tests: internal/commands/lane_relayfault_test.go
 
 ## 3. Clonado privado
 
-- [ ] 3.1 Agregar `PrepareClonesStep` y `PublishRepoStep` a `internal/plan` y su efecto en el ejecutor.
+- [x] 3.1 Agregar `PrepareClonesStep` y `PublishRepoStep` a `internal/plan` y su efecto en el ejecutor.
   - **Anclaje:** desde el descriptor de la raíz con `O_DIRECTORY|O_NOFOLLOW`. `PrepareClonesStep` crea y limpia `.yoby/clones/` (`0700`) antes de clonar.
   - **Publicación:** `unix.Renameat2(…, unix.RENAME_NOREPLACE)` hacia `repositories/`. Si falla, se borra la carpeta privada.
-  - **Reversión:** el *undo* de la publicación devuelve el repo a la carpeta privada solo si conserva el inodo publicado. La reversión de `create` retira `.yoby/clones/`.
+  - **Reversión:** el *undo* de la publicación retira el repo a `.yoby/retirados/`, fuera de `.yoby/clones/`, solo si conserva el inodo del clon, y lo borra ahí. Una entrada ajena se repone o queda en `.yoby/retirados/`, que nada barre (`B3R-A1`). La reversión de `create` retira `.yoby/clones/`.
   - **Probar:**
     - la publicación;
     - un destino ocupado por una carpeta y otro por un enlace, que se conservan;
     - un `.yoby` reemplazado por un enlace antes de clonar;
-    - el *undo* con el repo intacto y con el repo reemplazado.
-- [ ] Tests: internal/plan/plan_test.go
-- [ ] Tests: internal/sys/local/executor_test.go
-- [ ] 3.2 Hacer que los planes de `create`, `open` y `lane open` clonen, cambien de rama y lean la rama en la carpeta privada antes de publicar.
+    - el *undo* con el repo intacto y con el repo reemplazado;
+    - una entrada ajena que no se puede reponer sobrevive a una segunda aplicación del mismo plan de `open`;
+    - sin `.yoby/retirados/` utilizable, el *undo* no retira nada;
+    - el `MkdirStep` exclusivo cuando la carpeta aparece entre la observación y el `Mkdir` (`B3R-B1`).
+- [x] Tests: internal/plan/plan_test.go
+- [x] Tests: internal/sys/local/executor_test.go
+- [x] Tests: internal/sys/local/clones_test.go
+- [x] 3.2 Hacer que los planes de `create`, `open` y `lane open` clonen y cambien de rama en la carpeta privada antes de publicar. La rama se lee ahí, antes de publicar, solo donde hay quien la consuma: hoy, `create`, que la informa (`B3-M4`).
   - **Rama:** la entrega el ejecutor por un observador en el contexto, no `CurrentBranch` sobre `repositories/`.
   - **`ObserveForOpen`:** pasa a `os.Lstat`.
   - **Origen local:** lo comprueba `internal/commands` a través de `sys/local`. Un origen relativo se resuelve contra la carpeta actual y llega absoluto al plan, y uno dentro de `workspaces/` da `workspace.plan_failed`. Es local una ruta, `file://` o un texto cuyo primer `:` va después de un `/`. Una ruta que no existe se resuelve por su ancestro más cercano. `yoby init [url]` también resuelve un origen relativo contra la carpeta actual.
@@ -128,38 +133,40 @@
     - `Origen local dentro de un workspace`, también a través de un enlace;
     - un origen local relativo, que sigue funcionando, también en `yoby init [url]`;
     - `file://`, una ruta que no existe dentro de `workspaces/` y un `:` después de `/`.
-- [ ] Tests: internal/workspace/create_test.go
-- [ ] Tests: internal/workspace/open_test.go
-- [ ] Tests: internal/commands/workspace_test.go
-- [ ] Tests: internal/commands/open_test.go
-- [ ] Tests: internal/commands/lane_test.go
-- [ ] Tests: internal/commands/catalog_test.go
-- [ ] 3.3 Acotar las lecturas de `.git/config` y `gitdir` en `internal/workspace/repo_format.go` y la de `Checkout.ReadFile` en `checkout.go`: leer el tope más un byte y fallar si se supera, sin truncar. Probar archivos más grandes que el tope.
-- [ ] Tests: internal/workspace/repo_format_test.go
-- [ ] Tests: internal/workspace/checkout_test.go
-- [ ] 3.4 Extender `archtest`, con 3.2 ya hecha.
+- [x] Tests: internal/workspace/create_test.go
+- [x] Tests: internal/workspace/open_test.go
+- [x] Tests: internal/commands/workspace_test.go
+- [x] Tests: internal/commands/open_test.go
+- [x] Tests: internal/commands/lane_test.go
+- [x] Tests: internal/commands/catalog_test.go
+- [x] Tests: internal/sys/local/origin_test.go
+- [x] 3.3 Acotar las lecturas de `.git/config` y `gitdir` en `internal/workspace/repo_format.go` y la de `Checkout.ReadFile` en `checkout.go`: leer el tope más un byte y fallar si se supera, sin truncar. Probar archivos más grandes que el tope.
+- [x] Tests: internal/workspace/repo_format_test.go
+- [x] Tests: internal/workspace/checkout_test.go
+- [x] 3.4 Extender `archtest`, con 3.2 ya hecha.
   - **Aristas:** ya registradas en 1.2 y 1.4. El control de `os/exec` ya existente cubre `gitrelay` sin cambios.
   - **Regla de accesos en el target:** la del diseño (AST, con lista blanca de `os`, sin `syscall`, `unix`, `io/ioutil` ni `os/exec`, y sin `EvalSymlinks`, `Walk*`, `Glob` ni las lecturas de `io/fs`, salvo en las funciones que nombra). Antes, mover a `commands/open.go` o a un archivo propio `checkIdentityKeys`, `releaseWorkspaceLock` y `fileDevIno`, y hacer que el observador anclado devuelva el `dev:ino`.
   - **Probar** que la regla falla con un `os.Readlink`, un `os.OpenRoot`, un `os.Stat` dentro de `laneOpenAt`, un `ioutil.ReadFile` y un `syscall.Open` agregados a propósito.
   - **Regla nueva:** el permiso del ejecutor del target solo se da en los archivos de clonado, identidad y catálogo que nombra el test.
   - **Se verifica** con el test en verde y fallando si se agrega un uso a propósito.
-- [ ] Tests: internal/archtest/archtest_test.go
+- [x] Tests: internal/archtest/archtest_test.go
+- [x] Tests: internal/archtest/target_access_test.go
 
 ## 4. CLI y scripts
 
-- [ ] 4.1 Registrar el subcomando oculto del relevo en `internal/cli`, a través de `internal/commands` y `sys/local`, sin listarlo en la ayuda.
-  - **`newLaneCmd`:** recibe sus manejadores, como `newExperienceCmd`, y `cli_test.go` inyecta manejadores falsos para probar los flags, el reinicio entre ejecuciones y el JSON de `lane list`, `lane diff` y `lane apply`. El relevo en el proceso se prueba en `commands` (2.3).
-  - **`fakedocker relevo`:** agregar este modo en `e2e_test.go`. Comprueba los flags y los montajes de `run` y ejecuta el binario con el subcomando en el target. Responde también a la limpieza (`ps` y `rm`).
-  - **Scripts:** adaptar los de lanes y de `workspace create`.
-  - **`signal_test.go`:** reemplazar `ext::sleep 30` y `GIT_ALLOW_PROTOCOL` por un `ssh` falso en su `PATH` que duerme.
+- [x] 4.1 (Adelantado en 2.2/2.3 por `B2-BLQ1`: subcomando oculto `__git-relay`, `newLaneCmd` con manejadores falsos en `cli_test.go`, `fakedocker relevo` en `e2e_test.go` y los scripts `lanes.txtar` y `lane-integracion.txtar`; `signal_test.go` ya adelantado en 1.1. `workspace-create.txtar` se completó en la sección 3: `.yoby/clones` con `privdir`, origen relativo y origen dentro de `workspaces/`.) Registrar el subcomando oculto del relevo en `internal/cli`, a través de `internal/commands` y `sys/local`, sin listarlo en la ayuda.
+  - **`newLaneCmd`:** recibe sus manejadores, como `newExperienceCmd`, y `cli_test.go` inyecta manejadores falsos para probar los flags, el reinicio entre ejecuciones y el JSON de `lane list`, `lane diff` y `lane apply`. El relevo en el proceso se prueba en `commands` (2.3). *(Adelantado en 2.2.)*
+  - **`fakedocker relevo`:** agregar este modo en `e2e_test.go`. Comprueba los flags y los montajes de `run` y ejecuta el binario con el subcomando en el target. Responde también a la limpieza (`ps` y `rm`). *(Adelantado en 2.2.)*
+  - **Scripts:** adaptar los de lanes *(adelantado en 2.2)* y de `workspace create` *(pendiente tras sección 3)*.
+  - **`signal_test.go`:** reemplazar `ext::sleep 30` y `GIT_ALLOW_PROTOCOL` por un `ssh` falso en su `PATH` que duerme. *(Adelantado en 1.1.)*
   - **Sin vía de escape:** no hay ninguna variable ni flag de producción que evite el contenedor.
   - **Se verifica** con los scripts y `signal_test.go` en verde, y con la ayuda sin el subcomando.
-- [ ] Tests: internal/cli/cli_test.go
-- [ ] Tests: internal/cli/e2e_test.go
-- [ ] Tests: internal/cli/signal_test.go
-- [ ] Tests: internal/cli/testdata/script/lanes.txtar
-- [ ] Tests: internal/cli/testdata/script/lane-integracion.txtar
-- [ ] Tests: internal/cli/testdata/script/workspace-create.txtar
+- [x] Tests: internal/cli/cli_test.go
+- [x] Tests: internal/cli/e2e_test.go
+- [x] Tests: internal/cli/signal_test.go
+- [x] Tests: internal/cli/testdata/script/lanes.txtar
+- [x] Tests: internal/cli/testdata/script/lane-integracion.txtar
+- [x] Tests: internal/cli/testdata/script/workspace-create.txtar
 
 ## 5. Integración de punta a punta
 
@@ -167,7 +174,8 @@
   - un filtro plantado con `lane apply`;
   - un driver con `lane diff`;
   - el `.git` de una lane redirigido con `lane list`;
-  - un registro redirigido al deshacer un `lane open` fallido, sin escribir en otro repo.
+  - un registro redirigido al deshacer un `lane open` fallido, sin escribir en otro repo;
+  - un `repositories/<repo>/.git` que apunta a un repo fuera de lo montado, con `lane apply`, sin escribir en ese repo (lo que `R3-A2` ya no puede probar en el proceso).
 
   Probar también:
   - los montajes exactos, con y sin `lanes/`;

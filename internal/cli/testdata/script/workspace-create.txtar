@@ -1,5 +1,6 @@
 # Escenarios de yoby workspace create: creación en máquina actual, estructura,
-# clonado de dos repositorios, resultado en texto y JSON, y no sobrescribir.
+# clonado de dos repositorios en la carpeta privada y su publicación
+# (ADR-0021), orígenes locales, resultado en texto y JSON, y no sobrescribir.
 exec yoby init
 exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
 
@@ -48,6 +49,10 @@ exists $YOBY_TEST_ROOT/workspaces/api-fix/state
 exists $YOBY_TEST_ROOT/workspaces/api-fix/mise
 exists $YOBY_TEST_ROOT/workspaces/api-fix/services
 
+# El clonado pasó por la carpeta privada .yoby/clones/, que queda vacía y
+# con 0700.
+privdir $YOBY_TEST_ROOT/workspaces/api-fix/.yoby/clones
+
 # Resultado en JSON con segundo workspace.
 exec yoby workspace create api-json --project api --json
 stdout '"workspace":"api-json"'
@@ -55,6 +60,22 @@ stdout '"target":"laptop"'
 stdout '"name":"api"'
 stdout '"name":"shared"'
 stdout '"branch":"main"'
+
+# Un origen local relativo se resuelve contra la carpeta actual ($WORK),
+# aunque Git corra desde /.
+exec yoby project create rel --identity cliente --repo repos/api.git
+exec yoby workspace create api-rel --project rel --json
+stdout '"name":"api"'
+stdout '"branch":"main"'
+exists $YOBY_TEST_ROOT/workspaces/api-rel/repositories/api/README.md
+
+# Un origen local dentro de workspaces/ falla antes de ejecutar Git.
+exec yoby project create interno --identity cliente --repo $YOBY_TEST_ROOT/workspaces/api-fix/repositories/api
+exitcode 1 yoby workspace create api-int --project interno
+! exec yoby workspace create api-int --project interno --json
+stdout '"code":"workspace.plan_failed"'
+! exists $YOBY_TEST_ROOT/workspaces/api-int
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-int.toml
 
 # No sobrescribir workspace existente en el catálogo.
 exitcode 1 yoby workspace create api-fix --project api

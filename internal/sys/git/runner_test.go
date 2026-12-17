@@ -156,9 +156,6 @@ func TestTargetRunnerRequiresExplicitPermission(t *testing.T) {
 	if err := CheckIdentity(ctx); !errors.Is(err, ErrTargetNotAllowed) {
 		t.Errorf("CheckIdentity sin permiso = %v, esperaba ErrTargetNotAllowed", err)
 	}
-	if _, err := Version(ctx); !errors.Is(err, ErrTargetNotAllowed) {
-		t.Errorf("Version sin permiso = %v, esperaba ErrTargetNotAllowed", err)
-	}
 
 	// Un repo expuesto con TargetRunner en el contexto pero sin AllowTargetExecution también falla.
 	noPermCtx := WithRunner(ctx, TargetRunner())
@@ -473,4 +470,170 @@ func TestSanitizeTargetGitEnv(t *testing.T) {
 			t.Errorf("sanitizeTargetGitEnv perdió variable conservada %q (got=%v)", kept, got)
 		}
 	}
+}
+
+func TestReadGlobalIdentity(t *testing.T) {
+	t.Run("sin permiso del target rechaza con ErrTargetNotAllowed", func(t *testing.T) {
+		if _, err := ReadGlobalIdentity(context.Background()); !errors.Is(err, ErrTargetNotAllowed) {
+			t.Fatalf("esperaba ErrTargetNotAllowed, obtuvo %v", err)
+		}
+	})
+
+	t.Run("código 1 (sin config global o sin claves) cuenta como vacío", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv("HOME", base)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+		t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(base, "no-existe.gitconfig"))
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		id, err := ReadGlobalIdentity(AllowTargetExecution(context.Background()))
+		if err != nil {
+			t.Fatalf("ReadGlobalIdentity sin config global falló: %v", err)
+		}
+		if id != (GlobalIdentity{}) {
+			t.Fatalf("esperaba identidad vacía, obtuvo %+v", id)
+		}
+
+		// Archivo existente pero solo con claves no identitarias -> código 1 -> vacío.
+		otherCfg := filepath.Join(base, "other.gitconfig")
+		if err := os.WriteFile(otherCfg, []byte("[core]\n\teditor = false\n[user]\n\tsigningkey = ABC\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", otherCfg)
+		id, err = ReadGlobalIdentity(AllowTargetExecution(context.Background()))
+		if err != nil {
+			t.Fatalf("ReadGlobalIdentity sin claves de identidad falló: %v", err)
+		}
+		if id != (GlobalIdentity{}) {
+			t.Fatalf("esperaba identidad vacía, obtuvo %+v", id)
+		}
+	})
+
+	t.Run("lee las 6 claves con --null, última coincidencia, saltos de línea y entorno limpio desde /", func(t *testing.T) {
+		base := t.TempDir()
+		globalCfg := filepath.Join(base, "global.gitconfig")
+		content := `[user]
+	name = Primer Nombre
+	name = "Ana ] \"B\"\nsegunda línea"
+	email = primero@example.test
+	email = ana@example.test
+	signingkey = NO_INCLUIR
+[author]
+	name = Autor Uno
+	name = Autor Final
+	email = author@example.test
+[committer]
+	name = Committer Final
+	email = committer1@example.test
+	email = committer2@example.test
+[core]
+	fsmonitor = /bin/false
+[filter "evil"]
+	clean = /bin/false
+`
+		if err := os.WriteFile(globalCfg, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Repo roto en cwd + variables GIT_DIR/GIT_CONFIG/GIT_CONFIG_PARAMETERS/GIT_CONFIG_COUNT en el entorno:
+		// ReadGlobalIdentity corre desde / y limpia esas variables.
+		brokenRepo := filepath.Join(base, "broken-repo")
+		for _, sub := range []string{".git/objects", ".git/refs"} {
+			if err := os.MkdirAll(filepath.Join(brokenRepo, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(brokenRepo, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(brokenRepo, ".git", "config"), []byte("[user]\n\tname = RepoEvil\n[core\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(brokenRepo)
+
+		t.Setenv("HOME", base)
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_DIR", filepath.Join(brokenRepo, ".git"))
+		t.Setenv("GIT_CONFIG", filepath.Join(brokenRepo, ".git", "config"))
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'user.name=Inyectado'")
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "user.email")
+		t.Setenv("GIT_CONFIG_VALUE_0", "inyectado@evil.test")
+
+		id, err := ReadGlobalIdentity(AllowTargetExecution(context.Background()))
+		if err != nil {
+			t.Fatalf("ReadGlobalIdentity falló: %v", err)
+		}
+		want := GlobalIdentity{
+			UserName:       "Ana ] \"B\"\nsegunda línea",
+			UserEmail:      "ana@example.test",
+			AuthorName:     "Autor Final",
+			AuthorEmail:    "author@example.test",
+			CommitterName:  "Committer Final",
+			CommitterEmail: "committer2@example.test",
+		}
+		if id != want {
+			t.Fatalf("ReadGlobalIdentity:\nobtuvo: %#v\nquería: %#v", id, want)
+		}
+	})
+
+	// B2-A1: con --global, Git no sigue los include salvo con --includes, y la
+	// identidad suele vivir en un archivo incluido (~/.gitconfig.local).
+	t.Run("B2-A1: sigue los include de la config global", func(t *testing.T) {
+		base := t.TempDir()
+		globalCfg := filepath.Join(base, "global.gitconfig")
+		localCfg := filepath.Join(base, "gitconfig.local")
+		nestedCfg := filepath.Join(base, "anidado", "identidad.gitconfig")
+		if err := os.MkdirAll(filepath.Dir(nestedCfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Antes del include: lo pisa el archivo incluido (vale la última).
+		// Después del include: pisa lo incluido.
+		global := "[user]\n\tname = Antes Del Include\n" +
+			"[include]\n\tpath = gitconfig.local\n" +
+			"[committer]\n\temail = despues@example.test\n"
+		local := "[user]\n\tname = Ana Incluida\n\temail = ana@incluida.test\n" +
+			"[include]\n\tpath = anidado/identidad.gitconfig\n"
+		nested := "[author]\n\tname = Autor Anidado\n\temail = autor@anidado.test\n" +
+			"[committer]\n\temail = antes@example.test\n"
+		for path, content := range map[string]string{globalCfg: global, localCfg: local, nestedCfg: nested} {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", base)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		id, err := ReadGlobalIdentity(AllowTargetExecution(context.Background()))
+		if err != nil {
+			t.Fatalf("ReadGlobalIdentity falló: %v", err)
+		}
+		want := GlobalIdentity{
+			UserName:       "Ana Incluida",
+			UserEmail:      "ana@incluida.test",
+			AuthorName:     "Autor Anidado",
+			AuthorEmail:    "autor@anidado.test",
+			CommitterEmail: "despues@example.test",
+		}
+		if id != want {
+			t.Fatalf("ReadGlobalIdentity con include:\nobtuvo: %#v\nquería: %#v", id, want)
+		}
+	})
+
+	t.Run("config global mal formada devuelve error (exit != 1)", func(t *testing.T) {
+		base := t.TempDir()
+		badCfg := filepath.Join(base, "bad.gitconfig")
+		if err := os.WriteFile(badCfg, []byte("[user\n\tname = roto\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", badCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		if _, err := ReadGlobalIdentity(AllowTargetExecution(context.Background())); err == nil {
+			t.Fatal("esperaba error ante configuración global sintácticamente inválida")
+		}
+	})
 }

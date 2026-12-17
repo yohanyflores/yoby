@@ -58,6 +58,22 @@ type LaneIntegratePublishError struct {
 func (e *LaneIntegratePublishError) Error() string { return e.Message }
 func (e *LaneIntegratePublishError) Unwrap() error { return e.Cause }
 
+// LaneIntegrateUnverifiedRelayError indica que el relevo de Git falló durante
+// o después del avance del checkout (`merge --ff-only`, verificación posterior
+// o recuperación CAS), por lo que el repositorio pudo haber avanzado y quedó
+// sin verificar. Desenvuelve a Cause (que envuelve git.ErrRelay).
+type LaneIntegrateUnverifiedRelayError struct {
+	RepoDir       string `json:"repo_dir"`
+	TargetBranch  string `json:"target_branch"`
+	CreatedCommit string `json:"created_commit,omitempty"`
+	Cause         error  `json:"-"`
+}
+
+func (e *LaneIntegrateUnverifiedRelayError) Error() string {
+	return fmt.Sprintf("el contenedor de Git falló al avanzar o verificar %s (%s): %v", e.RepoDir, e.TargetBranch, e.Cause)
+}
+func (e *LaneIntegrateUnverifiedRelayError) Unwrap() error { return e.Cause }
+
 type postIntegrateState struct {
 	identityErr         error
 	headRef             string
@@ -107,30 +123,63 @@ type postIntegrateState struct {
 func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHeadOID, wantRepoID, wantGitDirID string) postIntegrateState {
 	var p postIntegrateState
 	_, _, p.identityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
+	if errors.Is(p.identityErr, git.ErrRelay) {
+		return p
+	}
 	p.headRef, p.headSym, p.headErr = git.ReadHeadSymbolicRef(ctx, repoDir)
+	if errors.Is(p.headErr, git.ErrRelay) {
+		return p
+	}
 	p.expectedOID, p.expectedExists, p.expectedErr = git.LookupRef(ctx, repoDir, expectedRef)
+	if errors.Is(p.expectedErr, git.ErrRelay) {
+		return p
+	}
 	if p.headErr == nil && p.headSym && p.headRef != "" {
 		p.actualOID, p.actualExists, p.actualErr = git.LookupRef(ctx, repoDir, p.headRef)
 	} else {
 		p.actualOID, p.actualErr = git.ResolveCommit(ctx, repoDir, "HEAD")
 		p.actualExists = p.actualErr == nil && p.actualOID != ""
 	}
+	if errors.Is(p.actualErr, git.ErrRelay) {
+		return p
+	}
 	p.indexTree, p.indexErr = git.WriteIndexTree(ctx, repoDir)
+	if errors.Is(p.indexErr, git.ErrRelay) {
+		return p
+	}
 	p.status, p.statusErr = git.InspectWorktreeStatus(ctx, repoDir)
+	if errors.Is(p.statusErr, git.ErrRelay) {
+		return p
+	}
 
 	// Revalidar de forma coherente identidad, rama final, su OID, la rama
 	// esperada y el índice al final para detectar escrituras o cambios de rama
 	// concurrentes sin mezclar lecturas de momentos distintos (A2, R2-M1).
 	_, _, p.finalIdentityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
+	if errors.Is(p.finalIdentityErr, git.ErrRelay) {
+		return p
+	}
 	p.finalHeadRef, p.finalHeadSym, p.finalHeadErr = git.ReadHeadSymbolicRef(ctx, repoDir)
+	if errors.Is(p.finalHeadErr, git.ErrRelay) {
+		return p
+	}
 	p.finalExpectedOID, p.finalExpectedExists, p.finalExpectedErr = git.LookupRef(ctx, repoDir, expectedRef)
+	if errors.Is(p.finalExpectedErr, git.ErrRelay) {
+		return p
+	}
 	if p.finalHeadErr == nil && p.finalHeadSym && p.finalHeadRef != "" {
 		p.finalActualOID, p.finalActualExists, p.finalActualErr = git.LookupRef(ctx, repoDir, p.finalHeadRef)
 	} else {
 		p.finalActualOID, p.finalActualErr = git.ResolveCommit(ctx, repoDir, "HEAD")
 		p.finalActualExists = p.finalActualErr == nil && p.finalActualOID != ""
 	}
+	if errors.Is(p.finalActualErr, git.ErrRelay) {
+		return p
+	}
 	p.finalIndexTree, p.finalIndexErr = git.WriteIndexTree(ctx, repoDir)
+	if errors.Is(p.finalIndexErr, git.ErrRelay) {
+		return p
+	}
 
 	// Cierre atómico de la instantánea: verificar `HEAD` con `git update-ref --stdin`
 	// (`start` / `verify HEAD <wantHeadOID>` / `prepare`), y bajo esos bloqueos
@@ -143,16 +192,29 @@ func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHe
 	checkUnderPrepare := func(chkCtx context.Context) error {
 		callbackRan = true
 		idxBefore, idxBeforeEx, idxBeforeErr := git.ReadIndexHash(chkCtx, repoDir)
-		_, _, p.closeIdentityErr = git.VerifyRepoCheckoutIdentity(chkCtx, repoDir, wantRepoID, wantGitDirID)
-		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(chkCtx, repoDir, expectedRef)
-		p.closeIndexTree, p.closeIndexErr = git.WriteIndexTree(chkCtx, repoDir)
-		p.closeStatus, p.closeStatusErr = git.InspectWorktreeStatus(chkCtx, repoDir)
-		idxAfter, idxAfterEx, idxAfterErr := git.ReadIndexHash(chkCtx, repoDir)
-		switch {
-		case errors.Is(idxBeforeErr, git.ErrRelay):
+		if errors.Is(idxBeforeErr, git.ErrRelay) {
 			p.closeIndexTree = ""
 			p.closeIndexErr = idxBeforeErr
 			return idxBeforeErr
+		}
+		_, _, p.closeIdentityErr = git.VerifyRepoCheckoutIdentity(chkCtx, repoDir, wantRepoID, wantGitDirID)
+		if errors.Is(p.closeIdentityErr, git.ErrRelay) {
+			return p.closeIdentityErr
+		}
+		p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(chkCtx, repoDir, expectedRef)
+		if errors.Is(p.closeExpectedErr, git.ErrRelay) {
+			return p.closeExpectedErr
+		}
+		p.closeIndexTree, p.closeIndexErr = git.WriteIndexTree(chkCtx, repoDir)
+		if errors.Is(p.closeIndexErr, git.ErrRelay) {
+			return p.closeIndexErr
+		}
+		p.closeStatus, p.closeStatusErr = git.InspectWorktreeStatus(chkCtx, repoDir)
+		if errors.Is(p.closeStatusErr, git.ErrRelay) {
+			return p.closeStatusErr
+		}
+		idxAfter, idxAfterEx, idxAfterErr := git.ReadIndexHash(chkCtx, repoDir)
+		switch {
 		case errors.Is(idxAfterErr, git.ErrRelay):
 			p.closeIndexTree = ""
 			p.closeIndexErr = idxAfterErr
@@ -164,6 +226,9 @@ func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHe
 		if p.closeIdentityErr == nil {
 			if _, _, sErr := git.StatCheckoutPair(chkCtx, repoDir, wantRepoID, wantGitDirID); sErr != nil {
 				p.closeIdentityErr = sErr
+				if errors.Is(sErr, git.ErrRelay) {
+					return sErr
+				}
 			}
 		}
 		return nil
@@ -198,10 +263,25 @@ func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHe
 						p.closeHeadErr = nil
 						p.closeHeadOID = obsOID
 						p.closeHeadOIDErr = nil
+					} else if errors.Is(dErr, git.ErrRelay) {
+						p.closeHeadErr = dErr
+						return p
 					} else {
 						r1, s1, e1 := git.ReadHeadSymbolicRef(ctx, repoDir)
+						if errors.Is(e1, git.ErrRelay) {
+							p.closeHeadErr = e1
+							return p
+						}
 						oid2, e2 := git.ResolveCommit(ctx, repoDir, "HEAD")
+						if errors.Is(e2, git.ErrRelay) {
+							p.closeHeadOIDErr = e2
+							return p
+						}
 						r2, s2, e3 := git.ReadHeadSymbolicRef(ctx, repoDir)
+						if errors.Is(e3, git.ErrRelay) {
+							p.closeHeadErr = e3
+							return p
+						}
 						if e1 == nil && e3 == nil && r1 == r2 && s1 == s2 {
 							p.closeHeadRef = r2
 							p.closeHeadSym = s2
@@ -218,6 +298,9 @@ func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHe
 							p.closeHeadOIDErr = errors.New("HEAD cambió durante la lectura diagnóstica")
 						}
 					}
+				} else if errors.Is(oErr, git.ErrRelay) {
+					p.closeHeadOIDErr = oErr
+					return p
 				} else {
 					// HEAD no resuelve a ningún commit (p. ej. rama esperada borrada sin
 					// cambiar HEAD): leer la referencia simbólica igualmente y omitir el
@@ -232,9 +315,15 @@ func inspectPostIntegrateState(ctx context.Context, repoDir, expectedRef, wantHe
 						} else {
 							p.closeHeadOIDErr = errors.New("HEAD no apunta a un commit verificable")
 						}
+					} else if errors.Is(e, git.ErrRelay) {
+						p.closeHeadErr = e
+						return p
 					}
 				}
 				p.closeExpectedOID, p.closeExpectedExists, p.closeExpectedErr = git.LookupRef(ctx, repoDir, expectedRef)
+				if errors.Is(p.closeExpectedErr, git.ErrRelay) {
+					return p
+				}
 				_, _, p.closeIdentityErr = git.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
 			}
 		}
@@ -395,7 +484,6 @@ func (p postIntegrateState) divergedBetweenChecks() bool {
 }
 
 func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) error {
-	ctx = ensureLaneGitRunner(ctx)
 	if strings.TrimSpace(s.RepoDir) == "" || strings.TrimSpace(s.TargetBranch) == "" ||
 		strings.TrimSpace(s.ExpectedCommit) == "" || strings.TrimSpace(s.ExpectedIndexTree) == "" ||
 		strings.TrimSpace(s.TreeOID) == "" || strings.TrimSpace(s.Message) == "" {
@@ -535,7 +623,12 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 	advCtx := context.WithoutCancel(ctx)
 	mergeErr := git.MergeFFOnly(advCtx, s.RepoDir, newCommit)
 	if errors.Is(mergeErr, git.ErrRelay) {
-		return mergeErr
+		return &LaneIntegrateUnverifiedRelayError{
+			RepoDir:       s.RepoDir,
+			TargetBranch:  s.TargetBranch,
+			CreatedCommit: newCommit,
+			Cause:         mergeErr,
+		}
 	}
 
 	wantPostOID := newCommit
@@ -544,7 +637,12 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 	}
 	post := inspectPostIntegrateState(advCtx, s.RepoDir, expectedRef, wantPostOID, repoID, gitDirID)
 	if relayErr := post.firstRelayErr(); relayErr != nil {
-		return relayErr
+		return &LaneIntegrateUnverifiedRelayError{
+			RepoDir:       s.RepoDir,
+			TargetBranch:  s.TargetBranch,
+			CreatedCommit: newCommit,
+			Cause:         relayErr,
+		}
 	}
 	if mergeErr == nil {
 		if ok, _ := post.matchesExpected(expectedRef, newCommit, s.TreeOID); ok {
@@ -621,11 +719,21 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 		if _, _, idErr := git.VerifyRepoCheckoutIdentity(advCtx, s.RepoDir, repoID, gitDirID); idErr == nil {
 			casErr := git.UpdateRefCASIfHead(advCtx, s.RepoDir, expectedRef, newCommit, s.ExpectedCommit, checkUnderCASPrepare)
 			if errors.Is(casErr, git.ErrRelay) {
-				return casErr
+				return &LaneIntegrateUnverifiedRelayError{
+					RepoDir:       s.RepoDir,
+					TargetBranch:  s.TargetBranch,
+					CreatedCommit: newCommit,
+					Cause:         casErr,
+				}
 			}
 			post = inspectPostIntegrateState(advCtx, s.RepoDir, expectedRef, newCommit, repoID, gitDirID)
 			if relayErr := post.firstRelayErr(); relayErr != nil {
-				return relayErr
+				return &LaneIntegrateUnverifiedRelayError{
+					RepoDir:       s.RepoDir,
+					TargetBranch:  s.TargetBranch,
+					CreatedCommit: newCommit,
+					Cause:         relayErr,
+				}
 			}
 			if casErr == nil {
 				if ok, _ := post.matchesExpected(expectedRef, newCommit, s.TreeOID); ok {
@@ -638,7 +746,12 @@ func runGitLaneIntegrateStep(ctx context.Context, s plan.GitLaneIntegrateStep) e
 			}
 		} else {
 			if errors.Is(idErr, git.ErrRelay) {
-				return idErr
+				return &LaneIntegrateUnverifiedRelayError{
+					RepoDir:       s.RepoDir,
+					TargetBranch:  s.TargetBranch,
+					CreatedCommit: newCommit,
+					Cause:         idErr,
+				}
 			}
 			cause = idErr
 		}

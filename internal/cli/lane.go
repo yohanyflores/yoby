@@ -1,27 +1,47 @@
 package cli
 
 import (
+	"context"
+
 	"github.com/spf13/cobra"
 
 	"github.com/yohanyflores/yoby/internal/commands"
 )
 
-func (a *App) newLaneCmd() *cobra.Command {
+type laneHandlers struct {
+	open  func(context.Context, commands.LaneOpenOptions) (commands.LaneOpenResult, error)
+	list  func(context.Context, commands.LaneListOptions) (commands.LaneListResult, error)
+	diff  func(context.Context, commands.LaneDiffOptions) (commands.LaneDiffResult, error)
+	apply func(context.Context, commands.LaneApplyOptions) (commands.LaneApplyResult, error)
+	close func(context.Context, commands.LaneCloseOptions) (commands.LaneCloseResult, error)
+}
+
+func defaultLaneHandlers() laneHandlers {
+	return laneHandlers{
+		open:  commands.LaneOpen,
+		list:  commands.LaneList,
+		diff:  commands.LaneDiff,
+		apply: commands.LaneApply,
+		close: commands.LaneClose,
+	}
+}
+
+func (a *App) newLaneCmd(h laneHandlers) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lane",
 		Short: "Gestiona lanes (worktrees paralelos y sesiones) dentro de un workspace",
 	}
 	cmd.AddCommand(
-		a.newLaneOpenCmd(),
-		a.newLaneListCmd(),
-		a.newLaneDiffCmd(),
-		a.newLaneApplyCmd(),
-		a.newLaneCloseCmd(),
+		a.newLaneOpenCmd(h.open),
+		a.newLaneListCmd(h.list),
+		a.newLaneDiffCmd(h.diff),
+		a.newLaneApplyCmd(h.apply),
+		a.newLaneCloseCmd(h.close),
 	)
 	return cmd
 }
 
-func (a *App) newLaneOpenCmd() *cobra.Command {
+func (a *App) newLaneOpenCmd(execute func(context.Context, commands.LaneOpenOptions) (commands.LaneOpenResult, error)) *cobra.Command {
 	var (
 		from   string
 		resume bool
@@ -41,7 +61,7 @@ func (a *App) newLaneOpenCmd() *cobra.Command {
 					return nil, commands.NewError(commands.CategoryUsage, "cli.usage",
 						"las opciones --resume y --from no se pueden combinar")
 				}
-				return commands.LaneOpen(cmd.Context(), commands.LaneOpenOptions{
+				return execute(cmd.Context(), commands.LaneOpenOptions{
 					Workspace: args[0],
 					Lane:      args[1],
 					From:      from,
@@ -58,14 +78,14 @@ func (a *App) newLaneOpenCmd() *cobra.Command {
 	return cmd
 }
 
-func (a *App) newLaneListCmd() *cobra.Command {
+func (a *App) newLaneListCmd(execute func(context.Context, commands.LaneListOptions) (commands.LaneListResult, error)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list <workspace>",
 		Short: "Lista las lanes registradas en Git para el workspace",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.LaneList(cmd.Context(), commands.LaneListOptions{
+				return execute(cmd.Context(), commands.LaneListOptions{
 					Workspace: args[0],
 				})
 			})
@@ -73,7 +93,7 @@ func (a *App) newLaneListCmd() *cobra.Command {
 	}
 }
 
-func (a *App) newLaneDiffCmd() *cobra.Command {
+func (a *App) newLaneDiffCmd(execute func(context.Context, commands.LaneDiffOptions) (commands.LaneDiffResult, error)) *cobra.Command {
 	var base []string
 	cmd := &cobra.Command{
 		Use:   "diff <workspace> <nombre>",
@@ -81,7 +101,7 @@ func (a *App) newLaneDiffCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.LaneDiff(cmd.Context(), commands.LaneDiffOptions{
+				return execute(cmd.Context(), commands.LaneDiffOptions{
 					Workspace: args[0],
 					Lane:      args[1],
 					Base:      base,
@@ -93,7 +113,7 @@ func (a *App) newLaneDiffCmd() *cobra.Command {
 	return cmd
 }
 
-func (a *App) newLaneApplyCmd() *cobra.Command {
+func (a *App) newLaneApplyCmd(execute func(context.Context, commands.LaneApplyOptions) (commands.LaneApplyResult, error)) *cobra.Command {
 	var (
 		message string
 		strict  bool
@@ -105,7 +125,7 @@ func (a *App) newLaneApplyCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.LaneApply(cmd.Context(), commands.LaneApplyOptions{
+				return execute(cmd.Context(), commands.LaneApplyOptions{
 					Workspace: args[0],
 					Lane:      args[1],
 					Message:   message,
@@ -121,14 +141,14 @@ func (a *App) newLaneApplyCmd() *cobra.Command {
 	return cmd
 }
 
-func (a *App) newLaneCloseCmd() *cobra.Command {
+func (a *App) newLaneCloseCmd(execute func(context.Context, commands.LaneCloseOptions) (commands.LaneCloseResult, error)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "close <workspace> <nombre>",
 		Short: "Detiene la sesión de una lane y retira sus worktrees conservando las ramas",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.LaneClose(cmd.Context(), commands.LaneCloseOptions{
+				return execute(cmd.Context(), commands.LaneCloseOptions{
 					Workspace: args[0],
 					Lane:      args[1],
 				})

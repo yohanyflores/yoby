@@ -52,8 +52,6 @@ type RepoFileRunner interface {
 	VerifyRepoCheckoutIdentity(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (repoID, gitDirID string, err error)
 }
 
-var _ RepoFileRunner = targetRunner{}
-
 func repoFileRunner(ctx context.Context) (RepoFileRunner, error) {
 	r, err := exposedRunner(ctx)
 	if err != nil {
@@ -164,123 +162,7 @@ func VerifyRepoCheckoutIdentity(ctx context.Context, repoDir, wantRepoID, wantGi
 	return fr.VerifyRepoCheckoutIdentity(ctx, repoDir, wantRepoID, wantGitDirID)
 }
 
-// --- Implementación de RepoFileRunner en targetRunner (para tests y puente 1.1–2.2) ---
-
-var (
-	targetPinsMu   sync.Mutex
-	targetPinsNext uint64
-	targetPins     = make(map[uint64]*PinnedWorktree)
-)
-
-func (targetRunner) PinWorktreeIdentity(ctx context.Context, repoDir, worktreeDir string) (uint64, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return 0, ErrTargetNotAllowed
-	}
-	pin, err := PinWorktreeIdentityLocal(repoDir, worktreeDir)
-	if err != nil {
-		return 0, err
-	}
-	targetPinsMu.Lock()
-	targetPinsNext++
-	id := targetPinsNext
-	targetPins[id] = pin
-	targetPinsMu.Unlock()
-	return id, nil
-}
-
-func (targetRunner) ReleaseWorktreePin(ctx context.Context, handle uint64) error {
-	if !isTargetExecutionAllowed(ctx) {
-		return ErrTargetNotAllowed
-	}
-	targetPinsMu.Lock()
-	pin, ok := targetPins[handle]
-	if ok {
-		delete(targetPins, handle)
-	}
-	targetPinsMu.Unlock()
-	if !ok {
-		return nil
-	}
-	return pin.Release()
-}
-
-func (targetRunner) UndoWorktreeAdd(ctx context.Context, opts UndoWorktreeAddOptions) error {
-	if !isTargetExecutionAllowed(ctx) {
-		return ErrTargetNotAllowed
-	}
-	targetPinsMu.Lock()
-	pin, ok := targetPins[opts.PinHandle]
-	targetPinsMu.Unlock()
-	if !ok {
-		return fmt.Errorf("handle de worktree desconocido (%d); se conserva %s y la rama %s", opts.PinHandle, opts.WorktreeDir, opts.Branch)
-	}
-	return UndoWorktreeAddLocal(ctx, opts, pin)
-}
-
-func (targetRunner) WorktreeCheckoutMissing(ctx context.Context, repoDir, worktreeDir string) (bool, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return false, ErrTargetNotAllowed
-	}
-	return WorktreeCheckoutMissingLocal(ctx, repoDir, worktreeDir)
-}
-
-func (targetRunner) PathExistsLstat(ctx context.Context, path string) (bool, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return false, ErrTargetNotAllowed
-	}
-	return PathExistsLstatLocal(path)
-}
-
-func (targetRunner) CheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return nil, ErrTargetNotAllowed
-	}
-	return CheckTargetCollisionsLocal(ctx, repoDir, targetOID, treeOID)
-}
-
-func (targetRunner) DetectInProgressOps(ctx context.Context, gitDir string) ([]string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return nil, ErrTargetNotAllowed
-	}
-	return DetectInProgressOpsLocal(gitDir), nil
-}
-
-func (targetRunner) ReadIndexHash(ctx context.Context, repoDir string) (string, bool, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return "", false, ErrTargetNotAllowed
-	}
-	return ReadIndexHashLocal(ctx, repoDir)
-}
-
-func (targetRunner) WriteIndexTree(ctx context.Context, repoDir string) (string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return "", ErrTargetNotAllowed
-	}
-	return WriteIndexTreeLocal(ctx, repoDir)
-}
-
-func (targetRunner) AllowedGitDirs(ctx context.Context, repoDir string) ([]string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return nil, ErrTargetNotAllowed
-	}
-	return AllowedGitDirsLocal(ctx, repoDir)
-}
-
-func (targetRunner) StatCheckoutPair(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return "", "", ErrTargetNotAllowed
-	}
-	return StatCheckoutPairLocal(repoDir, wantRepoID, wantGitDirID)
-}
-
-func (targetRunner) VerifyRepoCheckoutIdentity(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
-	if !isTargetExecutionAllowed(ctx) {
-		return "", "", ErrTargetNotAllowed
-	}
-	return VerifyRepoCheckoutIdentityLocal(ctx, repoDir, wantRepoID, wantGitDirID)
-}
-
-// --- Implementaciones locales (ejecutadas dentro del relevo o en targetRunner) ---
+// --- Implementaciones locales (ejecutadas dentro del relevo) ---
 
 type inodeIdentity struct {
 	dev uint64

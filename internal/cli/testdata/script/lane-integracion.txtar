@@ -1,6 +1,8 @@
-# Integración de lanes en el CLI (diff y apply) sin Docker:
+# Integración de lanes en el CLI (diff y apply) con relevo en fakedocker:
 # validación de flags (cli.usage, código 2), salida texto y JSON de diff,
 # avisos de apply en texto y JSON, --strict, --base repetible y códigos de error estables.
+
+fakedocker relevo
 
 exec yoby init
 exec yoby target add laptop --this-machine --root $WORK/yoby-root
@@ -9,6 +11,8 @@ exec yoby identity add cliente
 # Preparar dos repositorios reales: api (principal en develop) y shared (auxiliar en work/shared con origin/HEAD=main).
 exec mkdir -p $WORK/yoby-root/workspaces/lane-int-cli/repositories/api
 exec mkdir -p $WORK/yoby-root/workspaces/lane-int-cli/repositories/shared
+exec mkdir -p $WORK/yoby-root/workspaces/lane-int-cli/.yoby
+cp exp.json $WORK/yoby-root/workspaces/lane-int-cli/.yoby/experience.json
 exec chmod 700 $WORK/yoby-root
 
 exec git -C $WORK/yoby-root/workspaces/lane-int-cli/repositories/api init -b develop
@@ -177,3 +181,5 @@ const Extra = "target"
 package shared
 
 const Shared = 1
+-- exp.json --
+{"current":{"id":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}

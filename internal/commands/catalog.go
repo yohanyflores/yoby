@@ -101,7 +101,13 @@ func initCatalogAt(ctx context.Context, catalogDir, url string, applier planAppl
 		return InitResult{Path: catalogDir, Cloned: false}, nil
 	}
 
-	p := catalog.PlanClone(url, catalogDir)
+	// Git corre desde `/`, así que un origen local relativo se resuelve aquí
+	// contra la carpeta actual (ADR-0021).
+	cloneURL, _, _, err := absoluteLocalOrigin(url)
+	if err != nil {
+		return InitResult{}, WrapError(CategoryGeneral, "catalog.clone_failed", err.Error(), err)
+	}
+	p := catalog.PlanClone(cloneURL, catalogDir)
 	if err := applier.Apply(ctx, p); err != nil {
 		cleanupErr := cleanup()
 		return InitResult{}, initFailure("catalog.clone_failed", describeFailedStep(err, "clonar el catálogo desde "+local.RedactCredentials(url)), err, cleanupErr, catalogDir)

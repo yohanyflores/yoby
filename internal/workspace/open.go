@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -70,12 +71,38 @@ func ObserveForOpen(rootDir, workspaceDir string, project catalog.Project) (Open
 		return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar la carpeta %s: %w", workspaceDir, err)
 	}
 
+	// `repositories/` se abre anclado desde la raíz, sin seguir enlaces en
+	// `workspaces/<id>/repositories`, y cada repo se observa sobre ese
+	// descriptor sin seguir el suyo (ADR-0021). Cualquier entrada en el lugar
+	// del repo, también un enlace o un archivo, lo ocupa y no se clona; si no
+	// es un repo, la observación anclada de lanes lo da como no disponible.
+	if !obs.RootExists || !obs.RootIsDir || !obs.WorkspaceExists {
+		return obs, nil
+	}
+	rel, err := filepath.Rel(rootDir, workspaceDir)
+	if err != nil {
+		return OpenObservation{}, fmt.Errorf("la carpeta %s no está en la raíz %s: %w", workspaceDir, rootDir, err)
+	}
+	parts, err := splitRel(filepath.ToSlash(rel))
+	if err != nil {
+		return OpenObservation{}, err
+	}
+	reposDir := filepath.Join(workspaceDir, "repositories")
+	reposFD, err := openAnchored(rootDir, nil, "", append(parts, "repositories"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return obs, nil
+	}
+	if err != nil {
+		return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar %s: %w", reposDir, err)
+	}
+	defer syscall.Close(reposFD)
 	for _, repo := range project.Repositories() {
-		repoDir := filepath.Join(workspaceDir, "repositories", repo.Name())
-		if info, err := os.Stat(repoDir); err == nil && info.IsDir() {
+		entry, err := statAtNoFollow(reposFD, repo.Name())
+		if err != nil {
+			return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar el repositorio %s: %w", filepath.Join(reposDir, repo.Name()), err)
+		}
+		if entry.Exists {
 			obs.ExistingRepos[repo.Name()] = true
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar el repositorio %s: %w", repoDir, err)
 		}
 	}
 
@@ -191,10 +218,14 @@ type cloneInput struct {
 	IdentityKeys []string
 	SSHConfigDir string
 	HomeDir      string
+	RootDir      string
+	Origins      map[string]string
+	CloneNonce   string
 }
 
 // addMissingClones agrega el agente temporal y el clonado de los repositorios
-// que faltan, con un punto de control tras cada uno, y detiene el agente antes
+// que faltan, en la carpeta privada y con su publicación en `repositories/`
+// (ADR-0021), con un punto de control tras cada uno, y detiene el agente antes
 // de levantar el contenedor. Sin repositorios faltantes no agrega nada.
 func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 	repos := in.Project.Repositories()
@@ -218,30 +249,41 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 	if err != nil {
 		return nil, err
 	}
+	origins := make([]string, len(missingIndices))
+	for i, idx := range missingIndices {
+		origin, err := cloneOrigin(repos[idx], in.Origins)
+		if err != nil {
+			return nil, err
+		}
+		origins[i] = origin
+	}
 	p.Add(agentPlan.Plan.Steps...)
 	p.AddAlways(agentPlan.Plan.AlwaysSteps...)
+	p.Add(plan.PrepareClonesStep{Root: in.RootDir, Rel: workspaceRel(in.Workspace.ID())})
 
 	var planned []PlannedRepo
-	for _, idx := range missingIndices {
+	for i, idx := range missingIndices {
 		repo := repos[idx]
-		repoDir := filepath.Join(in.WorkspaceDir, "repositories", repo.Name())
-		p.Add(plan.GitCloneStep{
-			URL: repo.URL(),
-			Dir: repoDir,
-			Env: agentPlan.GitEnv,
-		})
 		isPrimary := idx == 0
-		if isPrimary && in.Workspace.Branch() != "" {
-			p.Add(plan.GitSwitchBranchStep{
-				Dir:    repoDir,
-				Branch: in.Workspace.Branch(),
-			})
+		branch := ""
+		if isPrimary {
+			branch = in.Workspace.Branch()
 		}
+		addPrivateClone(p, privateClone{
+			RootDir:      in.RootDir,
+			WorkspaceID:  in.Workspace.ID(),
+			WorkspaceDir: in.WorkspaceDir,
+			Repo:         repo,
+			Origin:       origins[i],
+			Nonce:        in.CloneNonce,
+			Env:          agentPlan.GitEnv,
+			Branch:       branch,
+		})
 		p.Add(plan.CheckpointStep{Label: "repo:" + repo.Name()})
 		planned = append(planned, PlannedRepo{
 			Name:      repo.Name(),
-			URL:       repo.URL(),
-			Dir:       repoDir,
+			URL:       origins[i],
+			Dir:       filepath.Join(in.WorkspaceDir, "repositories", repo.Name()),
 			IsPrimary: isPrimary,
 		})
 	}

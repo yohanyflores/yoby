@@ -11,7 +11,6 @@ import (
 )
 
 func runGitWorktreeAddStep(ctx context.Context, state *runState, s plan.GitWorktreeAddStep, recordUndo bool) error {
-	ctx = ensureLaneGitRunner(ctx)
 	if s.RecordBase && !s.CreateBranch {
 		return errors.New("git worktree add: record_base solo es válido al crear la rama")
 	}
@@ -74,7 +73,7 @@ func runGitWorktreeAddStep(ctx context.Context, state *runState, s plan.GitWorkt
 				if pinErr != nil {
 					return fmt.Errorf("no se pudo fijar la identidad de %s al crearlo (%w); se conserva el worktree y la rama %s", stepCopy.WorktreeDir, pinErr, stepCopy.Branch)
 				}
-				return git.UndoWorktreeAdd(undoCtx, git.UndoWorktreeAddOptions{
+				err := git.UndoWorktreeAdd(undoCtx, git.UndoWorktreeAddOptions{
 					RepoDir:      stepCopy.RepoDir,
 					WorktreeDir:  stepCopy.WorktreeDir,
 					Branch:       stepCopy.Branch,
@@ -83,6 +82,13 @@ func runGitWorktreeAddStep(ctx context.Context, state *runState, s plan.GitWorkt
 					UnsetBase:    unsetBase,
 					PinHandle:    pinHandle,
 				})
+				if err != nil {
+					// El fallo nombra la rama, que puede haber quedado
+					// aunque se retirara el worktree (spec lanes, "Fallo
+					// en el segundo worktree").
+					return fmt.Errorf("%w (rama %s)", err, stepCopy.Branch)
+				}
+				return nil
 			},
 		})
 	}
@@ -95,7 +101,7 @@ func runGitWorktreeAddStep(ctx context.Context, state *runState, s plan.GitWorkt
 }
 
 func runGitWorktreeRemoveStep(ctx context.Context, s plan.GitWorktreeRemoveStep) error {
-	return git.WorktreeRemove(ensureLaneGitRunner(ctx), s.RepoDir, s.WorktreeDir)
+	return git.WorktreeRemove(ctx, s.RepoDir, s.WorktreeDir)
 }
 
 // reportPartialGitWorktreeAdd comprueba, sin borrar nada y dentro del relevo,

@@ -73,6 +73,28 @@ func TestCheckoutReadFile(t *testing.T) {
 	}
 }
 
+// Checkout.ReadFile lee hasta 4 MiB; un byte más hace fallar la lectura sin
+// truncarla (ADR-0021). El tope va fijo aquí, no como la constante de
+// producción, para que cambiarla haga fallar el test (B3-B2).
+func TestCheckoutReadFileCapped(t *testing.T) {
+	const capBytes = 4 << 20
+	exact := make([]byte, capBytes)
+	for i := range exact {
+		exact[i] = 'a'
+	}
+	_, c, _ := checkoutFixture(t, map[string][]byte{
+		"justo.toml":  exact,
+		"grande.toml": append(append([]byte{}, exact...), 'b'),
+	})
+	if data, err := c.ReadFile("justo.toml"); err != nil || len(data) != capBytes {
+		t.Fatalf("en el tope: %d bytes, %v", len(data), err)
+	}
+	data, err := c.ReadFile("grande.toml")
+	if !errors.Is(err, ErrCheckoutTooLarge) || data != nil {
+		t.Fatalf("un byte más: %d bytes, %v; esperaba ErrCheckoutTooLarge sin datos", len(data), err)
+	}
+}
+
 // La entrada al checkout también se recorre sin seguir enlaces: ni el
 // checkout ni repositories/ ni la carpeta del workspace pueden serlo
 // (revisión de la implementación, hallazgo 4).

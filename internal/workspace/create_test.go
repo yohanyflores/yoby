@@ -133,18 +133,58 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 		t.Errorf("AlwaysSteps incompletos: hasStop=%v hasRemoveSSH=%v", hasStop, hasRemoveSSH)
 	}
 
-	// Solo el principal recibe GitSwitchBranchStep.
-	switchCount := 0
+	// Clonado privado (ADR-0021): preparar .yoby/clones, y por repo clonar
+	// ahí, cambiar de rama solo el principal y publicar sin reemplazar. Nada
+	// de Git apunta a repositories/.
+	var cloneSeq []string
 	for _, s := range res.Plan.Steps {
-		if sw, ok := s.(plan.GitSwitchBranchStep); ok {
-			switchCount++
-			if !strings.HasSuffix(sw.Dir, "/repositories/api") || sw.Branch != "fix-login" {
-				t.Errorf("GitSwitchBranchStep inesperado: %+v", sw)
+		switch st := s.(type) {
+		case plan.PrepareClonesStep:
+			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" {
+				t.Errorf("PrepareClonesStep inesperado: %+v", st)
+			}
+			cloneSeq = append(cloneSeq, "prepare")
+		case plan.GitCloneStep:
+			cloneSeq = append(cloneSeq, "clone "+strings.TrimPrefix(st.Dir, res.WorkspaceDir+"/"))
+		case plan.GitSwitchBranchStep:
+			cloneSeq = append(cloneSeq, "switch "+strings.TrimPrefix(st.Dir, res.WorkspaceDir+"/")+" "+st.Branch)
+		case plan.PublishRepoStep:
+			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" {
+				t.Errorf("PublishRepoStep inesperado: %+v", st)
+			}
+			cloneSeq = append(cloneSeq, "publish "+st.Clone+" "+st.Name)
+		case plan.WriteFileStep:
+			if st.Path == res.CatalogFile && len(cloneSeq) == 0 {
+				t.Error("el registro en el catálogo debe ir después del clonado")
 			}
 		}
 	}
-	if switchCount != 1 {
-		t.Errorf("esperaba 1 GitSwitchBranchStep (solo principal), obtuvo %d", switchCount)
+	wantSeq := []string{
+		"prepare",
+		"clone .yoby/clones/api-clon",
+		"switch .yoby/clones/api-clon fix-login",
+		"publish api-clon api",
+		"clone .yoby/clones/shared-clon",
+		"publish shared-clon shared",
+	}
+	if strings.Join(cloneSeq, "\n") != strings.Join(wantSeq, "\n") {
+		t.Errorf("secuencia de clonado:\n got  %q\n want %q", cloneSeq, wantSeq)
+	}
+	for _, r := range res.Repositories {
+		if r.Dir != filepath.Join(res.WorkspaceDir, "repositories", r.Name) {
+			t.Errorf("PlannedRepo.Dir = %s, esperaba repositories/%s", r.Dir, r.Name)
+		}
+	}
+
+	// La carpeta del workspace se reserva en exclusiva (B3-M1).
+	var exclusive bool
+	for _, s := range res.Plan.Steps {
+		if mk, ok := s.(plan.MkdirStep); ok && mk.Path == res.WorkspaceDir {
+			exclusive = mk.Exclusive
+		}
+	}
+	if !exclusive {
+		t.Errorf("el MkdirStep de %s debe ser exclusivo", res.WorkspaceDir)
 	}
 
 	// lanes/ debe crearse anclada a la raíz del target con permisos 0755.
@@ -253,4 +293,134 @@ func TestPlanCreateUserDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	applyUserDirs(t, res.Plan, resolved.RootDir)
+}
+
+func TestLocalOriginPath(t *testing.T) {
+	cases := []struct {
+		origin string
+		path   string
+		local  bool
+	}{
+		{"/srv/git/api.git", "/srv/git/api.git", true},
+		{"../api", "../api", true},
+		{"api", "api", true},
+		{"file:///srv/git/api.git", "/srv/git/api.git", true},
+		// B3R4-M1: la ruta de un file:// es la decodificada, la que usa Git.
+		{"file:///srv/r%20local/api.git", "/srv/r local/api.git", true},
+		{"file://localhost/srv/r%20local/api.git", "/srv/r local/api.git", true},
+		{"file:///srv/r local/api.git", "/srv/r local/api.git", true},
+		{"file:///srv/a%3Fb%23c%25d", "/srv/a?b#c%d", true},
+		// B3R5-B1: `%23` y `%3F` finales siguen aceptándose.
+		{"file:///srv/api.git%23", "/srv/api.git#", true},
+		{"file:///srv/api.git%3F", "/srv/api.git?", true},
+		{"/srv/r%20local/api.git", "/srv/r%20local/api.git", true},
+		{"./dir:con-dos-puntos", "./dir:con-dos-puntos", true},
+		{"/srv/a:b", "/srv/a:b", true},
+		{"git@github.com:org/api.git", "", false},
+		{"host:ruta/api", "", false},
+		{"https://github.com/org/api.git", "", false},
+		{"ssh://git@host/org/api.git", "", false},
+	}
+	for _, c := range cases {
+		p, local, err := LocalOriginPath(c.origin)
+		if err != nil || p != c.path || local != c.local {
+			t.Errorf("LocalOriginPath(%q) = (%q, %v, %v), esperaba (%q, %v, nil)", c.origin, p, local, err, c.path, c.local)
+		}
+	}
+
+	// Un file:// que no se puede comprobar es un error de plan, no un
+	// origen remoto.
+	for _, origin := range []string{
+		"file://otrohost/srv/api.git",
+		"file://localhost:22/srv/api.git",
+		"file://ana@localhost/srv/api.git",
+		"file://rel/api",
+		"file:///srv/api.git?x=1",
+		"file:///srv/api.git#rama",
+		// B3R5-B1: una `#` o una `?` literales finales también se rechazan.
+		"file:///srv/api.git#",
+		"file:///srv/api.git?",
+		"file://localhost/srv/api.git#",
+		"file://",
+		"file://localhost",
+		"file:///srv/%zz",
+		// B3R5-M1: el error no repite el origen; R5_MARCA no puede aparecer.
+		"file://ana:R5_MARCA@localhost/srv/api.git",
+		"file://R5_MARCA@localhost/srv/api.git",
+		"file://R5_MARCA/srv/api.git",
+		"file://R5_MARCA:22/srv/api.git",
+		"file:///srv/api.git?access_token=R5_MARCA",
+		"file:///srv/api.git#R5_MARCA",
+		"file:///srv/R5_MARCA/%zz",
+		"file://ana:R5_MARCA@localhost/srv/%zz",
+	} {
+		p, local, err := LocalOriginPath(origin)
+		if !errors.Is(err, ErrInvalidFileOrigin) || !local || p != "" {
+			t.Errorf("LocalOriginPath(%q) = (%q, %v, %v), esperaba ErrInvalidFileOrigin", origin, p, local, err)
+			continue
+		}
+		if msg := err.Error(); strings.Contains(msg, "R5_MARCA") || strings.Contains(msg, "ana") || strings.Contains(msg, "/srv/") {
+			t.Errorf("LocalOriginPath(%q): el error repite el origen: %q", origin, msg)
+		}
+	}
+}
+
+func TestPlanCreateOrigins(t *testing.T) {
+	catDir, cat := loadTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	tgtID, _ := catalog.ParseID("laptop")
+	identID, _ := catalog.ParseID("cliente")
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	in := CreatePlanInput{
+		CatalogDir:   catDir,
+		WorkspaceID:  wsID,
+		Project:      cat.Projects()[projID],
+		Target:       resolved,
+		IdentityID:   identID,
+		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+		SSHConfigDir: "/tmp/ssh-1",
+		HomeDir:      "/home/ana",
+		CloneNonce:   "n0nce",
+	}
+	clones := func(res CreatePlanResult) map[string]string {
+		out := map[string]string{}
+		for _, s := range res.Plan.Steps {
+			if c, ok := s.(plan.GitCloneStep); ok {
+				out[filepath.Base(c.Dir)] = c.URL
+			}
+		}
+		return out
+	}
+
+	t.Run("usa el origen resuelto y el nonce", func(t *testing.T) {
+		in := in
+		in.Origins = map[string]string{"api": "/srv/git/api.git"}
+		res, err := PlanCreate(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := clones(res)
+		if got["api-n0nce"] != "/srv/git/api.git" || got["shared-n0nce"] != "git@github.com:org/shared.git" {
+			t.Errorf("orígenes del plan: %v", got)
+		}
+	})
+
+	t.Run("rechaza un file:// con otra autoridad", func(t *testing.T) {
+		in := in
+		in.Origins = map[string]string{"api": "file://rel/api"}
+		if _, err := PlanCreate(in); !errors.Is(err, ErrInvalidFileOrigin) {
+			t.Fatalf("esperaba ErrInvalidFileOrigin, obtuvo %v", err)
+		}
+	})
+
+	for _, origin := range []string{"../api", "dir/x:y"} {
+		t.Run("rechaza el origen local relativo "+origin, func(t *testing.T) {
+			in := in
+			in.Origins = map[string]string{"api": origin}
+			if _, err := PlanCreate(in); !errors.Is(err, ErrRelativeLocalOrigin) {
+				t.Fatalf("esperaba ErrRelativeLocalOrigin, obtuvo %v", err)
+			}
+		})
+	}
 }

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -124,13 +123,24 @@ type LaneAppliedRepo struct {
 	LaneTipOID   string `json:"lane_tip_oid"`
 }
 
+// LaneUnverifiedRepo es un repositorio cuya rama de destino pudo avanzar al
+// commit de integración sin que yoby lo verificara, porque falló el contenedor
+// de Git (ADR-0021).
+type LaneUnverifiedRepo struct {
+	Repository   string `json:"repository"`
+	TargetBranch string `json:"target_branch"`
+	Commit       string `json:"commit,omitempty"`
+}
+
 // LaneApplyResult describe el resultado de `yoby lane apply <ws> <nombre>`
-// (tanto en éxito como en detalles de `lane.partial_apply` / `lane.publish_failed`).
+// (tanto en éxito como en detalles de `lane.partial_apply`, `lane.publish_failed`
+// o fallo del contenedor de Git).
 type LaneApplyResult struct {
 	Workspace    string                           `json:"workspace"`
 	Target       string                           `json:"target"`
 	Lane         string                           `json:"lane"`
 	Applied      []LaneAppliedRepo                `json:"applied"`
+	Unverified   []LaneUnverifiedRepo             `json:"unverified,omitempty"`
 	Pending      []string                         `json:"pending,omitempty"`
 	Skipped      []workspace.LaneApplySkipped     `json:"skipped"`
 	Warnings     []string                         `json:"warnings"`
@@ -243,11 +253,23 @@ func laneDiffAt(ctx context.Context, catalogDir, localFile string, opts LaneDiff
 	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
 		return LaneDiffResult{}, err
 	}
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+
+	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
+	relayImg, err := resolveLaneGitImage(ctx, deps, project, lc.wsDir, lc.wsID, nil, false)
+	if err != nil {
 		return LaneDiffResult{}, err
 	}
 
-	observations, err := observeReposForIntegration(ctx, deps, lc.wsDir, lc.proj, laneID, baseOverrides, false)
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
+	if err != nil {
+		return LaneDiffResult{}, err
+	}
+	defer func() { _ = relaySess.Close() }()
+	relayCtx := relaySess.WithContext(ctx)
+
+	observations, err := observeReposForIntegration(relayCtx, deps, paths, wsObs, lc.proj, laneID, baseOverrides, false, relaySess)
 	if err != nil {
 		return LaneDiffResult{}, err
 	}
@@ -264,7 +286,7 @@ func laneDiffAt(ctx context.Context, catalogDir, localFile string, opts LaneDiff
 			}
 			return LaneDiffResult{}, WrapError(CategoryGeneral, applyErr.Code, msg, err).WithDetails(applyErr)
 		}
-		return LaneDiffResult{}, mapLaneError(err)
+		return LaneDiffResult{}, mapLaneRelayError(ctx, relaySess, err)
 	}
 	return LaneDiffResult{
 		Workspace: lc.wsID.String(),
@@ -301,9 +323,6 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
 		return LaneApplyResult{}, err
 	}
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
-		return LaneApplyResult{}, err
-	}
 
 	// Candado compartido del proyecto Compose (el mismo que lane open / lane close).
 	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
@@ -311,12 +330,23 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 	if err != nil {
 		return LaneApplyResult{}, err
 	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-		_ = lockFile.Close()
-	}()
+	defer releaseWorkspaceLock(lockFile)
 
-	observations, err := observeReposForIntegration(ctx, deps, lc.wsDir, lc.proj, laneID, baseOverrides, true)
+	relayImg, err := resolveLaneGitImage(ctx, deps, project, lc.wsDir, lc.wsID, nil, false)
+	if err != nil {
+		return LaneApplyResult{}, err
+	}
+
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
+	if err != nil {
+		return LaneApplyResult{}, err
+	}
+	defer func() { _ = relaySess.Close() }()
+	relayCtx := relaySess.WithContext(ctx)
+
+	observations, err := observeReposForIntegration(relayCtx, deps, paths, wsObs, lc.proj, laneID, baseOverrides, true, relaySess)
 	if err != nil {
 		return LaneApplyResult{}, err
 	}
@@ -340,7 +370,7 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 		if errors.As(err, &laneErr) && laneErr.Code == "cli.usage" {
 			return LaneApplyResult{}, WrapError(CategoryUsage, "cli.usage", laneErr.Message, err)
 		}
-		return LaneApplyResult{}, mapLaneError(err)
+		return LaneApplyResult{}, mapLaneRelayError(ctx, relaySess, err)
 	}
 
 	applied := make([]LaneAppliedRepo, 0, len(planRes.Targets))
@@ -351,13 +381,67 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 		step := tgt.Step
 
 		var createdCommit string
-		stepCtx := local.WithLaneIntegrateCommitRecorder(ctx, func(_, oid string) {
+		stepCtx := local.WithLaneIntegrateCommitRecorder(relayCtx, func(_, oid string) {
 			createdCommit = strings.TrimSpace(oid)
 		})
 
 		var stepPlan plan.Plan
 		stepPlan.Add(step)
 		if applyErr := deps.targetApplier.Apply(stepCtx, stepPlan); applyErr != nil {
+			// Regla de ErrRelay: comprobar ANTES de clasificar PublishError/PrecheckError.
+			if errors.Is(applyErr, local.ErrGitRelay) || errors.Is(applyErr, local.ErrDockerUnavailable) {
+				classified := relaySess.ClassifyError(ctx, applyErr)
+				var unvErr *local.LaneIntegrateUnverifiedRelayError
+				isUnverified := errors.As(applyErr, &unvErr)
+
+				var unverified []LaneUnverifiedRepo
+				pendingStart := i
+				if isUnverified {
+					unverified = []LaneUnverifiedRepo{{
+						Repository:   tgt.Repository,
+						TargetBranch: tgt.TargetBranch,
+						Commit:       unvErr.CreatedCommit,
+					}}
+					pendingStart = i + 1
+				}
+				pending := make([]string, 0, len(planRes.Targets)-pendingStart)
+				for _, rem := range planRes.Targets[pendingStart:] {
+					pending = append(pending, rem.Repository)
+				}
+				details := LaneApplyResult{
+					Workspace:  lc.wsID.String(),
+					Target:     lc.ws.Target().String(),
+					Lane:       laneID.String(),
+					Applied:    applied,
+					Unverified: unverified,
+					Pending:    pending,
+					Skipped:    skipped,
+					Warnings:   warnings,
+				}
+				causeLabel := fmt.Sprintf("fallo en el contenedor de Git: %v", classified)
+				if errors.Is(classified, local.ErrDockerUnavailable) {
+					causeLabel = fmt.Sprintf("Docker no disponible: %v", classified)
+				}
+				if len(applied) > 0 {
+					msg := formatPartialApplyMessage(tgt.Repository, applied, pending, causeLabel)
+					if isUnverified {
+						msg = fmt.Sprintf("%s; %s quedó sin verificar: revisa su estado con `yoby lane diff %s %s`",
+							msg, tgt.Repository, lc.wsID, laneID)
+					}
+					return LaneApplyResult{}, WrapError(CategoryGeneral, "lane.partial_apply", msg, classified).WithDetails(details)
+				}
+				code := "lane.git_container_failed"
+				if errors.Is(classified, local.ErrDockerUnavailable) {
+					code = "docker.unavailable"
+				}
+				msg := fmt.Sprintf("%s: %s", tgt.Repository, causeLabel)
+				if isUnverified {
+					msg = fmt.Sprintf("%s quedó sin verificar tras %s; revisa su estado con `yoby lane diff %s %s`",
+						tgt.Repository, causeLabel, lc.wsID, laneID)
+				}
+				return LaneApplyResult{}, WrapError(CategoryGeneral, code, msg, classified).WithDetails(details)
+			}
+
 			pending := make([]string, 0, len(planRes.Targets)-i)
 			for _, rem := range planRes.Targets[i:] {
 				pending = append(pending, rem.Repository)
@@ -467,7 +551,7 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 // (sin enlaces simbólicos), contiene su propio `.git/` y su toplevel y gitdir de
 // Git coinciden con la ruta esperada del workspace, devolviendo sus identidades
 // `dev:ino` ancladas para verificarlas al ejecutar cada paso (A3).
-func verifyExpectedMainRepo(ctx context.Context, deps openDeps, obs workspace.AnchoredObserver, repoName, repoDir string) (ok bool, repoID, gitDirID, reason string, err error) {
+func verifyExpectedMainRepo(ctx context.Context, deps openDeps, obs workspace.AnchoredObserver, repoName, repoDir string, relaySess *local.GitRelaySession) (ok bool, repoID, gitDirID, reason string, err error) {
 	info, statErr := obs.StatRepo(repoName)
 	if statErr != nil {
 		return false, "", "", statErr.Error(), nil
@@ -507,8 +591,8 @@ func verifyExpectedMainRepo(ctx context.Context, deps openDeps, obs workspace.An
 
 	paths, inspErr := deps.gitInspectPaths(ctx, repoDir)
 	if inspErr != nil {
-		if errors.Is(inspErr, local.ErrGitIncompatible) || errors.Is(inspErr, local.ErrGitRelay) {
-			return false, "", "", "", mapLaneError(inspErr)
+		if errors.Is(inspErr, local.ErrGitIncompatible) || errors.Is(inspErr, local.ErrGitRelay) || errors.Is(inspErr, local.ErrDockerUnavailable) {
+			return false, "", "", "", mapLaneRelayError(ctx, relaySess, inspErr)
 		}
 		return false, "", "", fmt.Sprintf("no se pudo inspeccionar el repositorio Git: %v", inspErr), nil
 	}
@@ -523,12 +607,12 @@ func verifyExpectedMainRepo(ctx context.Context, deps openDeps, obs workspace.An
 	return true, repoID, gitDirID, "", nil
 }
 
-func markRepoUnavailableOrFatal(ctx context.Context, obs *workspace.LaneIntegrationRepoObservation, detail string, err error) (bool, error) {
+func markRepoUnavailableOrFatal(ctx context.Context, relaySess *local.GitRelaySession, obs *workspace.LaneIntegrationRepoObservation, detail string, err error) (bool, error) {
 	if err == nil {
 		return false, nil
 	}
-	if errors.Is(err, local.ErrGitIncompatible) || errors.Is(err, local.ErrGitRelay) || ctx.Err() != nil {
-		return false, mapLaneError(err)
+	if errors.Is(err, local.ErrGitIncompatible) || errors.Is(err, local.ErrGitRelay) || errors.Is(err, local.ErrDockerUnavailable) || ctx.Err() != nil {
+		return false, mapLaneRelayError(ctx, relaySess, err)
 	}
 	obs.RepoUnavailable = true
 	obs.RepoUnavailableReason = fmt.Sprintf("%s: %v", detail, err)
@@ -543,13 +627,11 @@ func isBaseErrorCodeCmd(code string) bool {
 	return code == "lane.base_not_found" || code == "lane.base_unknown" || code == "lane.base_invalid"
 }
 
-func observeReposForIntegration(ctx context.Context, deps openDeps, wsDir string, proj catalog.Project, laneID catalog.ID, baseOverrides map[string]string, forApply bool) ([]workspace.LaneIntegrationRepoObservation, error) {
+func observeReposForIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, proj catalog.Project, laneID catalog.ID, baseOverrides map[string]string, forApply bool, relaySess *local.GitRelaySession) ([]workspace.LaneIntegrationRepoObservation, error) {
 	repos := proj.Repositories()
-	paths := resolveWorkspaceStructurePaths(wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
 	out := make([]workspace.LaneIntegrationRepoObservation, 0, len(repos))
 	for i, r := range repos {
-		obs, err := observeSingleRepoForIntegration(ctx, deps, paths, wsObs, r.Name(), i == 0, laneID, baseOverrides, forApply)
+		obs, err := observeSingleRepoForIntegration(ctx, deps, paths, wsObs, r.Name(), i == 0, laneID, baseOverrides, forApply, relaySess)
 		if err != nil {
 			return nil, err
 		}
@@ -558,7 +640,7 @@ func observeReposForIntegration(ctx context.Context, deps openDeps, wsDir string
 	return out, nil
 }
 
-func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName string, isPrimary bool, laneID catalog.ID, baseOverrides map[string]string, forApply bool) (workspace.LaneIntegrationRepoObservation, error) {
+func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName string, isPrimary bool, laneID catalog.ID, baseOverrides map[string]string, forApply bool, relaySess *local.GitRelaySession) (workspace.LaneIntegrationRepoObservation, error) {
 	repoDir := filepath.Join(paths.reposDir, repoName)
 	expectedBranch := workspace.LaneBranch(laneID)
 	expectedFullRef := workspace.LaneFullRef(laneID)
@@ -569,7 +651,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		IsPrimary:  isPrimary,
 	}
 
-	ok, repoID, gitDirID, reason, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir)
+	ok, repoID, gitDirID, reason, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir, relaySess)
 	if err != nil {
 		return obs, err
 	}
@@ -616,7 +698,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	// Inspeccionar los worktrees registrados para detectar lanes abiertas o alteradas,
 	// cruzando tanto la ruta esperada como la rama `refs/heads/lane/<nombre>` (M1).
 	wts, err := deps.gitListWorktrees(ctx, repoDir)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron listar los worktrees", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron listar los worktrees", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -642,7 +724,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		}
 		hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
 		missing, missErr := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, paths.wsDir, paths.lanesDir)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar el checkout del worktree", missErr); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar el checkout del worktree", missErr); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -679,7 +761,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	// Rama de la lane en el clon principal.
 	laneTipOID, hasLaneBranch, err := deps.gitLookupRef(ctx, repoDir, expectedFullRef)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo consultar la rama de la lane", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo consultar la rama de la lane", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -691,7 +773,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	}
 	// Verificar que el objeto commit de la punta exista realmente (M4).
 	if _, err := deps.gitResolveCommit(ctx, repoDir, laneTipOID); err != nil {
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "el objeto commit de la punta de la lane no es accesible", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "el objeto commit de la punta de la lane no es accesible", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -703,7 +785,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	if forApply {
 		if obs.LaneWorktreeOpen {
 			st, stErr := deps.gitInspectStatus(ctx, openWTPath)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo inspeccionar el estado del worktree de la lane", stErr); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo inspeccionar el estado del worktree de la lane", stErr); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -711,7 +793,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 			obs.LaneStatus = toWorkspaceWorktreeStatus(st)
 		}
 		tst, tstErr := deps.gitInspectStatus(ctx, repoDir)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo inspeccionar el estado del checkout destino", tstErr); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo inspeccionar el estado del checkout destino", tstErr); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -721,7 +803,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	// Destino actual de repositories/<repo>.
 	headRef, headSym, err := local.GitReadHeadSymbolicRef(ctx, repoDir)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo leer HEAD del destino", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo leer HEAD del destino", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -729,7 +811,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	if headSym {
 		obs.TargetBranch = strings.TrimPrefix(headRef, "refs/heads/")
 		targetOID, exists, err := deps.gitLookupRef(ctx, repoDir, headRef)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo resolver la rama destino", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo resolver la rama destino", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -743,7 +825,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	} else {
 		obs.TargetDetached = true
 		targetOID, err := deps.gitResolveCommit(ctx, repoDir, "HEAD")
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo resolver HEAD del destino", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo resolver HEAD del destino", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -752,7 +834,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	}
 
 	targetTreeOID, err := local.GitResolveTree(ctx, repoDir, obs.TargetOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo resolver el árbol del destino", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo resolver el árbol del destino", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -761,7 +843,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	if !isPrimary {
 		originDef, ok, err := local.GitReadOriginDefaultBranch(ctx, repoDir)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo consultar refs/remotes/origin/HEAD", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo consultar refs/remotes/origin/HEAD", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -783,8 +865,8 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		histIn.BaseFlagRev = baseRev
 		oid, resErr := deps.gitResolveCommit(ctx, repoDir, baseRev)
 		if resErr != nil {
-			if errors.Is(resErr, local.ErrGitIncompatible) || ctx.Err() != nil {
-				return obs, mapLaneError(resErr)
+			if errors.Is(resErr, local.ErrGitIncompatible) || errors.Is(resErr, local.ErrGitRelay) || errors.Is(resErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+				return obs, mapLaneRelayError(ctx, relaySess, resErr)
 			}
 			histIn.BaseFlagMissing = true
 		} else {
@@ -792,7 +874,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		}
 	} else {
 		regRaw, regFound, err := local.GitReadLaneBase(ctx, repoDir, expectedBranch)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo leer la base registrada", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo leer la base registrada", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -801,8 +883,8 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 			histIn.RegisteredBaseSet = true
 			oid, resErr := deps.gitResolveCommit(ctx, repoDir, regRaw)
 			if resErr != nil {
-				if errors.Is(resErr, local.ErrGitIncompatible) || ctx.Err() != nil {
-					return obs, mapLaneError(resErr)
+				if errors.Is(resErr, local.ErrGitIncompatible) || errors.Is(resErr, local.ErrGitRelay) || errors.Is(resErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+					return obs, mapLaneRelayError(ctx, relaySess, resErr)
 				}
 				histIn.RegisteredBaseInvalid = true
 			} else {
@@ -810,7 +892,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 			}
 		} else {
 			reflogOID, reflogFound, err := local.GitReadBranchCreationBase(ctx, repoDir, expectedFullRef)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo leer el reflog de creación", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo leer el reflog de creación", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -819,8 +901,8 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 				histIn.ReflogBaseSet = true
 				oid, resErr := deps.gitResolveCommit(ctx, repoDir, reflogOID)
 				if resErr != nil {
-					if errors.Is(resErr, local.ErrGitIncompatible) || ctx.Err() != nil {
-						return obs, mapLaneError(resErr)
+					if errors.Is(resErr, local.ErrGitIncompatible) || errors.Is(resErr, local.ErrGitRelay) || errors.Is(resErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+						return obs, mapLaneRelayError(ctx, relaySess, resErr)
 					}
 					histIn.ReflogBaseInvalid = true
 				} else {
@@ -838,7 +920,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	// Relaciones de ascendencia y marcas en la historia del destino.
 	baseAncLane, err := local.GitIsAncestor(ctx, repoDir, resolvedBase.Commit, laneTipOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar la ascendencia de la base", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar la ascendencia de la base", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -850,7 +932,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	}
 
 	targetContainsBase, err := local.GitIsAncestor(ctx, repoDir, resolvedBase.Commit, obs.TargetOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar si el destino contiene la base", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar si el destino contiene la base", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -858,7 +940,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	histIn.TargetContainsBase = targetContainsBase
 
 	laneInTarget, err := local.GitIsAncestor(ctx, repoDir, laneTipOID, obs.TargetOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar si la lane está en el destino", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar si la lane está en el destino", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -866,7 +948,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	histIn.LaneIsAncestorOfTarget = laneInTarget
 
 	targetInLane, err := local.GitIsAncestor(ctx, repoDir, obs.TargetOID, laneTipOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar si el destino está en la lane", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar si el destino está en la lane", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -874,7 +956,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	obs.TargetContainedInLane = targetInLane
 
 	rawMarks, err := local.GitListLaneMarks(ctx, repoDir, obs.TargetOID, resolvedBase.Commit, laneID.String())
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron leer las marcas de integración", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron leer las marcas de integración", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -886,7 +968,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 			continue
 		}
 		laneCommitAnc, err := local.GitIsCommitAncestor(ctx, repoDir, m.LaneCommit, laneTipOID)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo validar una marca de integración", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo validar una marca de integración", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -897,7 +979,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 				tipMarkedValid = true
 			}
 			integInLane, err = local.GitIsCommitAncestor(ctx, repoDir, m.IntegrationCommit, laneTipOID)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo comprobar la incorporación de una marca", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo comprobar la incorporación de una marca", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -924,7 +1006,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	// Merge-bases y consultas de ascendencia requeridas por el núcleo puro.
 	mbs, err := local.GitMergeBases(ctx, repoDir, obs.TargetOID, laneTipOID)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron calcular las bases comunes", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron calcular las bases comunes", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -934,7 +1016,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	queries := workspace.RequiredLaneAncestryQueries(resolvedBase.Commit, mbs, pendingLaneCommits)
 	for _, q := range queries {
 		isAnc, err := local.GitIsAncestor(ctx, repoDir, q.Ancestor, q.Descendant)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo consultar la ascendencia en la historia", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo consultar la ascendencia en la historia", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -949,7 +1031,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	analysis := workspace.AnalyzeLaneHistory(histIn)
 	if analysis.ShortCircuit == "" && analysis.Case == workspace.LaneMergeCaseB && !(analysis.Blocked != nil && isBaseErrorCodeCmd(analysis.Blocked.Code)) {
 		merges, err := local.GitListMergeCommits(ctx, repoDir, laneTipOID, analysis.LinearityExcludeOIDs)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron listar los merges del tramo", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron listar los merges del tramo", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -961,7 +1043,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 	// Commits que trae la lane (para `diff` y para el mensaje por defecto de `apply`).
 	commits, err := local.GitListCommits(ctx, repoDir, laneTipOID, analysis.CommitListExcludeOIDs)
-	if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron listar los commits de la lane", err); fatal != nil {
+	if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron listar los commits de la lane", err); fatal != nil {
 		return obs, fatal
 	} else if unavail {
 		return obs, nil
@@ -982,7 +1064,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		mergeTargetOID := obs.TargetOID
 		if analysis.NeedsVirtualTarget {
 			vtOID, err := local.GitCreateVirtualTarget(ctx, repoDir, obs.TargetOID, analysis.VirtualTargetExtraParents)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo construir el destino virtual", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo construir el destino virtual", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -991,7 +1073,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		}
 
 		mt, err := local.GitMergeTree(ctx, repoDir, mergeTargetOID, laneTipOID)
-		if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo calcular merge-tree", err); fatal != nil {
+		if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo calcular merge-tree", err); fatal != nil {
 			return obs, fatal
 		} else if unavail {
 			return obs, nil
@@ -1009,7 +1091,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		} else {
 			obs.FinalTreeOID = mt.TreeOID
 			gitlinks, err := local.GitFindGitlinks(ctx, repoDir, obs.TargetOID, obs.FinalTreeOID)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron inspeccionar submódulos", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron inspeccionar submódulos", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -1018,7 +1100,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 			if obs.FinalTreeOID != obs.TargetTreeOID {
 				changes, err := local.GitDiffTreeNameStatus(ctx, repoDir, obs.TargetOID, obs.FinalTreeOID)
-				if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron calcular los archivos cambiados", err); fatal != nil {
+				if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron calcular los archivos cambiados", err); fatal != nil {
 					return obs, fatal
 				} else if unavail {
 					return obs, nil
@@ -1043,7 +1125,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 	if forApply && !noEffectiveChanges {
 		if isWorkspaceCleanWithoutIgnored(obs.TargetStatus) {
 			idxTree, err := local.GitWriteIndexTree(ctx, repoDir)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudo leer el árbol del índice", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudo leer el árbol del índice", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -1053,7 +1135,7 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 
 		if !obs.HasConflicts && obs.FinalTreeOID != "" && obs.FinalTreeOID != obs.TargetTreeOID {
 			collisions, err := local.GitCheckTargetCollisions(ctx, repoDir, obs.TargetOID, obs.FinalTreeOID)
-			if unavail, fatal := markRepoUnavailableOrFatal(ctx, &obs, "no se pudieron comprobar colisiones en el destino", err); fatal != nil {
+			if unavail, fatal := markRepoUnavailableOrFatal(ctx, relaySess, &obs, "no se pudieron comprobar colisiones en el destino", err); fatal != nil {
 				return obs, fatal
 			} else if unavail {
 				return obs, nil
@@ -1062,8 +1144,8 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 		}
 
 		if idErr := local.GitCheckCommitIdentity(ctx, repoDir); idErr != nil {
-			if errors.Is(idErr, local.ErrGitIncompatible) || errors.Is(idErr, local.ErrGitRelay) || ctx.Err() != nil {
-				return obs, mapLaneError(idErr)
+			if errors.Is(idErr, local.ErrGitIncompatible) || errors.Is(idErr, local.ErrGitRelay) || errors.Is(idErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+				return obs, mapLaneRelayError(ctx, relaySess, idErr)
 			}
 			obs.IdentityMissing = true
 		}
@@ -1073,8 +1155,8 @@ func observeSingleRepoForIntegration(ctx context.Context, deps openDeps, paths w
 }
 
 // observeLaneListIntegration consulta el estado de integración por commits de
-// cada lane abierta para `yoby lane list`, sin `merge-tree` ni Docker.
-func observeLaneListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, lanes []workspace.LaneSummary) ([]workspace.LaneSummary, error) {
+// cada lane abierta para `yoby lane list`, sin `merge-tree` ni arrancar el workspace.
+func observeLaneListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, lanes []workspace.LaneSummary, relaySess *local.GitRelaySession) ([]workspace.LaneSummary, error) {
 	if len(lanes) == 0 {
 		return lanes, nil
 	}
@@ -1100,7 +1182,7 @@ func observeLaneListIntegration(ctx context.Context, deps openDeps, paths worksp
 		expectedFullRef := "refs/heads/" + expectedBranch
 
 		for _, repoName := range repoNames {
-			in, err := observeSingleRepoForListIntegration(ctx, deps, paths, wsObs, repoName, lane.Name, expectedBranch, expectedFullRef)
+			in, err := observeSingleRepoForListIntegration(ctx, deps, paths, wsObs, repoName, lane.Name, expectedBranch, expectedFullRef, relaySess)
 			if err != nil {
 				return nil, err
 			}
@@ -1111,9 +1193,9 @@ func observeLaneListIntegration(ctx context.Context, deps openDeps, paths worksp
 	return workspace.ApplyLaneListIntegration(lanes, byLane), nil
 }
 
-func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName, laneName, expectedBranch, expectedFullRef string) (workspace.LaneListRepoIntegrationInput, error) {
+func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, paths workspaceStructurePaths, wsObs workspace.AnchoredObserver, repoName, laneName, expectedBranch, expectedFullRef string, relaySess *local.GitRelaySession) (workspace.LaneListRepoIntegrationInput, error) {
 	repoDir := filepath.Join(paths.reposDir, repoName)
-	ok, _, _, _, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir)
+	ok, _, _, _, err := verifyExpectedMainRepo(ctx, deps, wsObs, repoName, repoDir, relaySess)
 	if err != nil {
 		return workspace.LaneListRepoIntegrationInput{}, err
 	}
@@ -1122,13 +1204,13 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	}
 
 	isFatal := func(e error) bool {
-		return errors.Is(e, local.ErrGitIncompatible) || errors.Is(e, local.ErrGitRelay)
+		return errors.Is(e, local.ErrGitIncompatible) || errors.Is(e, local.ErrGitRelay) || errors.Is(e, local.ErrDockerUnavailable) || ctx.Err() != nil
 	}
 
 	laneTipOID, hasBranch, err := deps.gitLookupRef(ctx, repoDir, expectedFullRef)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
 	}
@@ -1141,7 +1223,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	headRef, headSym, err := local.GitReadHeadSymbolicRef(ctx, repoDir)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
 	}
@@ -1149,7 +1231,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 		oid, exists, err := deps.gitLookupRef(ctx, repoDir, headRef)
 		if err != nil {
 			if isFatal(err) {
-				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+				return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 			}
 			return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
 		}
@@ -1161,7 +1243,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 		oid, err := deps.gitResolveCommit(ctx, repoDir, "HEAD")
 		if err != nil {
 			if isFatal(err) {
-				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+				return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 			}
 			return workspace.LaneListRepoIntegrationInput{RepoUnavailable: true}, nil
 		}
@@ -1173,7 +1255,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	regRaw, regFound, err := local.GitReadLaneBase(ctx, repoDir, expectedBranch)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return workspace.LaneListRepoIntegrationInput{HasLaneBranch: true, LaneTipOID: laneTipOID}, nil
 	}
@@ -1181,13 +1263,13 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 		if oid, resErr := deps.gitResolveCommit(ctx, repoDir, regRaw); resErr == nil {
 			baseOID = oid
 		} else if isFatal(resErr) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(resErr)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, resErr)
 		}
 	} else {
 		reflogOID, reflogFound, err := local.GitReadBranchCreationBase(ctx, repoDir, expectedFullRef)
 		if err != nil {
 			if isFatal(err) {
-				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+				return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 			}
 			return workspace.LaneListRepoIntegrationInput{HasLaneBranch: true, LaneTipOID: laneTipOID}, nil
 		}
@@ -1195,7 +1277,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 			if oid, resErr := deps.gitResolveCommit(ctx, repoDir, reflogOID); resErr == nil {
 				baseOID = oid
 			} else if isFatal(resErr) {
-				return workspace.LaneListRepoIntegrationInput{}, mapLaneError(resErr)
+				return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, resErr)
 			}
 		}
 	}
@@ -1212,7 +1294,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	baseAncLane, err := local.GitIsAncestor(ctx, repoDir, baseOID, laneTipOID)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return in, nil
 	}
@@ -1224,7 +1306,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	laneInTarget, err := local.GitIsAncestor(ctx, repoDir, laneTipOID, targetOID)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return in, nil
 	}
@@ -1236,7 +1318,7 @@ func observeSingleRepoForListIntegration(ctx context.Context, deps openDeps, pat
 	rawMarks, err := local.GitListLaneMarks(ctx, repoDir, targetOID, baseOID, laneName)
 	if err != nil {
 		if isFatal(err) {
-			return workspace.LaneListRepoIntegrationInput{}, mapLaneError(err)
+			return workspace.LaneListRepoIntegrationInput{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return in, nil
 	}

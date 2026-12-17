@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -175,11 +174,10 @@ func checkLanesMount(ctx context.Context, deps openDeps, container local.Contain
 	if deps.dockerExec == nil {
 		return nil
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
+	wantID, ok := fileDevIno(info)
 	if !ok {
 		return nil
 	}
-	wantID := fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 	gotOut, execErr := deps.dockerExec(ctx, container.ID, workspace.ContainerRemoteUser, "", nil,
 		"stat", "-c", "%d:%i", workspace.ContainerLanesDir)
 	if execErr != nil {
@@ -364,4 +362,103 @@ func anotherExperienceAvailable(ctx context.Context, deps openDeps, channel conf
 	}
 	id, err := deps.dockerInspectImage(ctx, image.Ref)
 	return err == nil && id != current.ID()
+}
+
+type laneGitImage struct {
+	ID     string
+	Ref    string
+	Labels map[string]string
+}
+
+// resolveLaneGitImage resuelve la imagen del contenedor de Git para `lane list`,
+// `diff`, `apply`, `close` y `attach --lane` mirando solo el Docker local:
+//  1. La experiencia registrada en `.yoby/experience.json`, por su ID.
+//  2. Si no hay registro, la imagen del contenedor propio del workspace
+//     observado con `observeWorkspaceContainers`.
+//  3. Si no hay ninguna, `experience.image_missing` sugiriendo `yoby open <ws>`.
+//
+// Nunca descarga imágenes, nunca llama `observeExperienceVersions` y solo exige
+// la capacidad `relative-worktrees`, no el contrato completo del motor.
+func resolveLaneGitImage(
+	ctx context.Context,
+	deps openDeps,
+	project string,
+	wsDir string,
+	wsID catalog.ID,
+	existing *local.ContainerInfo,
+	containersObserved bool,
+) (laneGitImage, error) {
+	if !containersObserved {
+		if err := deps.dockerCheck(ctx); err != nil {
+			if errors.Is(err, local.ErrDockerUnavailable) {
+				return laneGitImage{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+			}
+			return laneGitImage{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		}
+	}
+
+	stored, err := readWorkspaceExperience(wsDir, wsID)
+	if err != nil {
+		return laneGitImage{}, err
+	}
+
+	var (
+		imageID   string
+		imageRef  string
+		hasDigest bool
+	)
+	if cur := stored.Current(); cur.ID() != "" {
+		imageID = cur.ID()
+		imageRef = cur.Ref()
+		hasDigest = cur.Digest() != ""
+	} else {
+		if !containersObserved {
+			containers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
+			if err != nil {
+				return laneGitImage{}, err
+			}
+			existing = pickCurrentContainer(containers)
+		}
+		if existing == nil || strings.TrimSpace(existing.ImageID) == "" {
+			return laneGitImage{}, NewError(CategoryGeneral, "experience.image_missing",
+				fmt.Sprintf("el workspace %s no tiene experiencia registrada ni contenedor; ejecuta `yoby open %s` primero", wsID, wsID))
+		}
+		imageID = existing.ImageID
+		imageRef = existing.ImageID
+		if existing.ImageRef != "" {
+			src := experience.Image{Ref: existing.ImageRef, Local: existing.ImageRef == experience.LocalImageRef}
+			if adopted, adoptErr := experience.ResolveIdentity(existing.ImageID, src, nil); adoptErr == nil && adopted.Digest() != "" {
+				hasDigest = true
+				imageRef = adopted.Ref()
+			}
+		}
+	}
+
+	details, err := deps.dockerImageDetails(ctx, imageID)
+	if err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return laneGitImage{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		if errors.Is(err, local.ErrDockerImageMissing) {
+			if hasDigest {
+				return laneGitImage{}, WrapError(CategoryGeneral, "experience.image_missing",
+					fmt.Sprintf("falta la experiencia %s de %s en Docker; ejecuta `yoby open %s` para recuperarla", imageRef, wsID, wsID), err)
+			}
+			return laneGitImage{}, WrapError(CategoryGeneral, "experience.image_missing",
+				fmt.Sprintf("falta la experiencia %s de %s en Docker; ejecuta `yoby experience upgrade %s`", imageRef, wsID, wsID), err)
+		}
+		return laneGitImage{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	}
+
+	if !experience.SupportsRelativeWorktrees(details.Labels) {
+		return laneGitImage{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+			"la experiencia %s de %s no admite worktrees relativos; ejecuta `yoby experience upgrade %s`",
+			imageRef, wsID, wsID))
+	}
+
+	return laneGitImage{
+		ID:     imageID,
+		Ref:    imageRef,
+		Labels: details.Labels,
+	}, nil
 }

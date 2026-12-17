@@ -175,16 +175,8 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		}
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
 	}
-	for _, k := range expandedKeys {
-		info, statErr := os.Stat(k)
-		if statErr != nil {
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
-				fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, identID), statErr)
-		}
-		if info.IsDir() {
-			return WorkspaceCreateResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-				fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
-		}
+	if err := checkIdentityKeys(identID, expandedKeys); err != nil {
+		return WorkspaceCreateResult{}, err
 	}
 
 	agentAlive := local.AgentIsAlive(ctx, linkPath)
@@ -197,6 +189,13 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	}
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
+
+	// Orígenes de clonado: un local relativo se resuelve contra la carpeta
+	// actual y uno dentro de workspaces/ se rechaza antes de ejecutar Git.
+	origins, err := resolveCloneOrigins(proj.Repositories(), func(string) bool { return true }, resolvedTarget.RootDir)
+	if err != nil {
+		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+	}
 
 	// Fase 2 y 3: armar el plan puro y aplicarlo (con AlwaysSteps y deshacer ante fallo).
 	planRes, err := workspace.PlanCreate(workspace.CreatePlanInput{
@@ -211,6 +210,8 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		IdentityKeys: expandedKeys,
 		SSHConfigDir: sshConfigDir,
 		HomeDir:      homeDir,
+		Origins:      origins,
+		CloneNonce:   randomSuffix(),
 	})
 	if err != nil {
 		switch {
@@ -225,8 +226,13 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		}
 	}
 
+	// La rama de cada repo la lee el ejecutor en la carpeta privada, antes de
+	// publicarlo (ADR-0021).
+	branches := map[string]string{}
+	applyCtx := local.WithClonedBranchObserver(ctx, func(repo, branch string) { branches[repo] = branch })
+
 	var warnings []string
-	if err := applier.Apply(ctx, planRes.Plan); err != nil {
+	if err := applier.Apply(applyCtx, planRes.Plan); err != nil {
 		var cleanErr *local.CleanupError
 		if errors.As(err, &cleanErr) {
 			// El workspace ya quedó creado y commiteado: informar como aviso sin fallar.
@@ -236,7 +242,18 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
 			}
 			if errors.Is(err, local.ErrMissingGitIdentity) {
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "git.identity_missing", local.ErrMissingGitIdentity.Error(), err)
+				msg := local.ErrMissingGitIdentity.Error()
+				// Con fallos de limpieza, el mensaje los informa con la
+				// causa: el workspace puede haber quedado a medias (B3R2-M1).
+				var rbErr *local.RollbackError
+				if errors.As(err, &rbErr) {
+					msg = formatWorkspaceApplyError(err)
+				}
+				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "git.identity_missing", msg, err)
+			}
+			// Otro `create` reservó la carpeta después de observarla libre.
+			if errors.Is(err, local.ErrDirExists) {
+				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.dir_exists", formatWorkspaceApplyError(err), err)
 			}
 			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.create_failed", formatWorkspaceApplyError(err), err)
 		}
@@ -244,14 +261,10 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 
 	repoResults := make([]WorkspaceRepoResult, 0, len(planRes.Repositories))
 	for _, r := range planRes.Repositories {
-		branch, branchErr := local.CurrentBranch(ctx, r.Dir)
-		if branchErr != nil {
-			branch = ""
-		}
 		repoResults = append(repoResults, WorkspaceRepoResult{
 			Name:   r.Name,
 			Path:   r.Dir,
-			Branch: branch,
+			Branch: branches[r.Name],
 		})
 	}
 
@@ -306,17 +319,23 @@ func formatWorkspaceApplyError(err error) string {
 	var rbErr *local.RollbackError
 	if errors.As(err, &rbErr) {
 		cause := formatWorkspaceStepError(rbErr.Cause)
-		parts := make([]string, 0, len(rbErr.Failures))
-		for _, f := range rbErr.Failures {
-			if f.Path != "" {
-				parts = append(parts, fmt.Sprintf("%s (%v)", f.Path, f.Err))
-			} else {
-				parts = append(parts, f.Err.Error())
-			}
-		}
-		return fmt.Sprintf("%s; además falló la limpieza de: %s", cause, strings.Join(parts, "; "))
+		return fmt.Sprintf("%s; además falló la limpieza de: %s", cause, formatRollbackFailures(rbErr))
 	}
 	return formatWorkspaceStepError(err)
+}
+
+// formatRollbackFailures devuelve solo los fallos de la limpieza de rbErr:
+// la ruta y el error de cada uno, separados por "; ".
+func formatRollbackFailures(rbErr *local.RollbackError) string {
+	parts := make([]string, 0, len(rbErr.Failures))
+	for _, f := range rbErr.Failures {
+		if f.Path != "" {
+			parts = append(parts, fmt.Sprintf("%s (%v)", f.Path, f.Err))
+		} else {
+			parts = append(parts, f.Err.Error())
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // formatWorkspaceStepError devuelve la causa del paso que falló.

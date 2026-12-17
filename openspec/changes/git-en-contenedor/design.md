@@ -180,9 +180,14 @@ sequenceDiagram
 - **Clonado:** con `-c protocol.ext.allow=never`.
 - **Origen local:** lo comprueba `internal/commands`, a través de `sys/local`, antes de planificar, porque los planes son puros. Un origen relativo se resuelve contra la carpeta actual del proceso, como hoy lo resolvía Git, y se pasa absoluto al plan. Uno dentro de `<raíz>/workspaces/`, también por enlaces, falla con `workspace.plan_failed`.
   - **Qué es local:** una ruta, `file://`, o un texto cuyo primer `:` va después de un `/`. Es la regla de Git, que solo trata como `host:ruta` un `:` anterior a toda `/`.
+  - **`file://`:** se interpreta como URL. La autoridad es vacía o `localhost`, sin usuario, consulta ni fragmento: una `?` o una `#` de la ruta van codificadas. Se comprueba la ruta decodificada, y Git recibe un `file://` reconstruido desde esa misma ruta. Cualquier otra forma, incluido un `file://` relativo, es un error de plan.
+    - Una `?` o una `#` literales se rechazan en cualquier posición, también al final.
+    - El error nunca incluye la URL ni el texto de `net/url`, que la repite: en `yoby init` puede llevar credenciales («URL con credenciales» de `catalogo`).
+    - En `create`, `open` y `lane open`, una URL del catálogo con `?` ya la rechaza antes la validación del catálogo, con `catalog.invalid` («URLs de repositorio sin secretos»). `workspace.plan_failed` solo llega a lo que el catálogo admite.
   - **Ruta que no existe:** se resuelve su ancestro más cercano que exista y se le agrega el resto.
   - **`yoby init [url]`:** su origen relativo también se resuelve contra la carpeta actual (`commands/catalog.go`), porque Git ya no corre en ella.
-- **La identidad global** se lee con `git config --global --null --get-regexp '^(user|author|committer)\.(name|email)$'` desde `/`, con ese entorno. Por clave vale la última coincidencia, y el código 1 cuenta como "sin identidad".
+- **La identidad global** se lee con `git config --global --includes --null --get-regexp '^(user|author|committer)\.(name|email)$'` desde `/`, con ese entorno. `--includes` hace falta porque Git no sigue los `include` con `--global`, y la identidad suele vivir en un archivo incluido. Por clave vale la última coincidencia, y el código 1 cuenta como "sin identidad". Un fallo al leerla da `git.check_failed` con el detalle de Git: todavía no hay contenedor.
+  - **Límite:** un `includeIf "gitdir:…"` no se puede evaluar desde `/`, así que la identidad que depende de la carpeta del repo no se aplica. La que esté en la config del propio repo sí.
 
 ### Clonado privado
 
@@ -193,10 +198,15 @@ sequenceDiagram
   3. `PublishRepoStep`: `unix.Renameat2(clonesFD, "<nombre>-<aleatorio>", reposFD, "<nombre>", unix.RENAME_NOREPLACE)`, que existe en amd64 y arm64.
 - **Si falla:** se borra la carpeta privada y se conserva lo que haya en el destino. Con `EEXIST`, no se toca el destino.
 - **Reversión:**
-  - Si falla un paso posterior de `create`, el *undo* de `PublishRepoStep` devuelve el repo a la carpeta privada, solo si conserva el inodo publicado, y lo borra ahí.
+  - Si falla un paso posterior, el *undo* de `PublishRepoStep` retira el repo a `.yoby/retirados/<nombre>-<aleatorio>`, solo si conserva el inodo del clon tomado **antes** del rename, y lo borra ahí. En `open` y `lane open` el contenedor está vivo durante la reversión.
+  - `.yoby/retirados/` (`0700`, anclada) está fuera de `.yoby/clones/`: ninguna preparación ni reversión la barre, en esta aplicación ni en las siguientes. Si no se puede abrir o crear, no se retira nada y el repo publicado queda en su sitio.
+  - Tras borrar el clon, el mismo *undo* quita `retirados/` con `unlinkat(AT_REMOVEDIR)`, que solo la quita si está vacía. Con algo dentro, el `ENOTEMPTY` la conserva y no es error. Así una reversión limpia no deja rastro, y la de `create` puede retirar `.yoby/`.
+  - Si lo retirado no es el clon, se repone sin reemplazar; si no se puede, queda en `.yoby/retirados/` y el error informa la ruta. No hace falta recordar nada en memoria entre aplicaciones.
+  - **Alcance de la protección (criterio de revisión).** Sigue el ADR-0021: lo peor que puede lograr el contenedor es lo que ya puede hacer por sí mismo. Una reversión debe garantizar dos cosas: que no actúa fuera de `repositories/<nombre>` (sin seguir enlaces, anclada por descriptores) y que no borra ni reemplaza nada que existiera antes del comando (`RENAME_NOREPLACE`). Lo que el contenedor escriba en `repositories/` durante el comando ya está a su alcance. Que una carrera del contenedor (reemplazar el clon, reutilizar un inodo) haga que yoby borre algo creado ahí por el propio contenedor **no** es un defecto: no le da al contenedor ningún poder nuevo. La comparación de identidad y la zona de retiro son una protección de mejor esfuerzo contra accidentes, no un invariante.
   - La reversión de `create` retira también `.yoby/clones/`.
-- **Rama:** el ejecutor la lee en la carpeta privada y la entrega por un observador en el contexto. El plan sigue siendo puro.
-- **`ObserveForOpen`:** pasa de `os.Stat` a `os.Lstat`.
+- **Reserva de `create`:** la carpeta del workspace se crea en exclusiva. Un `EEXIST` da `workspace.dir_exists`, así que dos `create` del mismo ID no comparten `.yoby/clones/`.
+- **Rama:** el ejecutor la lee en la carpeta privada, antes de publicar, y la entrega por un observador en el contexto, solo donde hay quien la consuma (`create`). El plan sigue siendo puro.
+- **`ObserveForOpen`:** observa `repositories/<nombre>` sin seguir enlaces y anclado al descriptor de `repositories/`. Cualquier entrada cuenta como ocupada.
 
 ### Tests
 
@@ -226,6 +236,8 @@ sequenceDiagram
 
       El observador anclado devuelve el `dev:ino` de lo que observa, así que `verifyExpectedMainRepo` no necesita `syscall`.
   - **Test de fallo del relevo:** un abridor de sesiones de prueba envuelve el relevo en el proceso, cuenta los mensajes que envía el cliente y mata el relevo al recibir el mensaje número k.
+    - **Dos cortes por k:** antes de reenviar el mensaje k y después de reenviarlo, sin entregar la respuesta. El segundo es el caso en que el paso ocurrió y yoby no lo sabe, como un `merge` que avanzó la rama.
+    - **N estable:** la cantidad de `proc.read` depende de los tiempos, así que N cambia entre ejecuciones. El proxy registra si el corte ocurrió. Una ejecución que terminó antes de llegar a k no cuenta como fallo: se repite, y N es el máximo observado.
     - **N:** todos los mensajes del protocolo hasta que el comando decide su resultado, es decir cada `git`, cada `proc.*`, cada operación sobre archivos y `worktree.pin`.
     - **Limpieza:** `worktree.release` y el cierre de la sesión no entran en N. Un caso aparte mata el relevo durante la limpieza de una ejecución correcta y espera el mismo resultado correcto, sin relevos que queden vivos.
     - **Escenarios**, cada uno con k entre 1 y N:
@@ -236,7 +248,8 @@ sequenceDiagram
       - `lane close` con la sesión activa y dos repos;
       - `lane open` nuevo y `lane open --resume`;
       - `attach --lane`.
-    - **Criterio:** con cualquier k, el comando nunca termina bien.
+    - **Criterio:** con cualquier k en que el corte ocurrió, el comando nunca termina bien.
+      - El estado de cada repo que no llegó a integrarse es el mismo que en k = 0. En `lane apply`, `Skipped` es igual al de k = 0 y los repos sin integrar figuran como pendientes. En `lane close`, lo retirado en disco (`git worktree list`) coincide con lo que informa el resultado.
       - El código es `lane.git_container_failed` o `docker.unavailable`, salvo en `lane apply` con al menos un repo ya integrado, que da el código de la integración parcial con la causa en el contenedor.
       - Con cero repos integrados, nunca `lane.publish_failed` ni otro código de `lane apply`.
       - Ningún repo figura `bloqueada`, `desconocida`, cambiado o no disponible por el corte. Un repo que avanzó figura integrado o sin verificar, y `lane close` conserva su detalle parcial.

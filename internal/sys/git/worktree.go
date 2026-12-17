@@ -5,77 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 )
 
 var (
-	// ErrIncompatible indica que Git en el target es anterior a 2.48 o rechazó
-	// un repositorio con `extensions.relativeWorktrees` (ADR-0017).
+	// ErrIncompatible indica que el Git que opera los repos expuestos (el del
+	// contenedor de Git, ADR-0021) rechazó un repositorio con
+	// `extensions.relativeWorktrees`: la imagen no admite worktrees relativos.
 	ErrIncompatible = errors.New("git no admite worktrees relativos")
 
 	// ErrRevisionNotFound indica que una revisión no resuelve a un commit válido.
 	ErrRevisionNotFound = errors.New("la revisión no resuelve a un commit válido")
 )
-
-// GitVersion representa la versión del binario `git` instalado en el target.
-type GitVersion struct {
-	Raw   string
-	Major int
-	Minor int
-	Patch int
-}
-
-// SupportsRelativeWorktrees informa si la versión de Git admite
-// `worktree.useRelativePaths` y `extensions.relativeWorktrees` (>= 2.48).
-func (v GitVersion) SupportsRelativeWorktrees() bool {
-	return v.Major > 2 || (v.Major == 2 && v.Minor >= 48)
-}
-
-var gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)(?:\.(\d+))?`)
-
-// Version consulta `git --version` y parsea los números de versión.
-func Version(ctx context.Context) (GitVersion, error) {
-	out, err := runGit(ctx, "", "--version")
-	if err != nil {
-		return GitVersion{}, fmt.Errorf("git --version: %w", err)
-	}
-	raw := strings.TrimSpace(out)
-	v, err := ParseVersion(raw)
-	if err != nil {
-		return GitVersion{}, err
-	}
-	return v, nil
-}
-
-// ParseVersion extrae la versión desde la salida de `git --version`.
-func ParseVersion(raw string) (GitVersion, error) {
-	m := gitVersionPattern.FindStringSubmatch(raw)
-	if m == nil {
-		return GitVersion{}, fmt.Errorf("no se pudo interpretar la versión de git %q", raw)
-	}
-	major, _ := strconv.Atoi(m[1])
-	minor, _ := strconv.Atoi(m[2])
-	patch := 0
-	if m[3] != "" {
-		patch, _ = strconv.Atoi(m[3])
-	}
-	return GitVersion{Raw: strings.TrimSpace(raw), Major: major, Minor: minor, Patch: patch}, nil
-}
-
-// CheckRelativeWorktreesSupport verifica que el binario `git` del target sea
-// 2.48 o posterior.
-func CheckRelativeWorktreesSupport(ctx context.Context) (GitVersion, error) {
-	v, err := Version(ctx)
-	if err != nil {
-		return GitVersion{}, err
-	}
-	if !v.SupportsRelativeWorktrees() {
-		return v, fmt.Errorf("%w: %s (se requiere Git 2.48 o posterior)", ErrIncompatible, v.Raw)
-	}
-	return v, nil
-}
 
 // WorktreeEntry describe un worktree devuelto por `git worktree list --porcelain -z`.
 type WorktreeEntry struct {

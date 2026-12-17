@@ -26,3 +26,44 @@ exitcode 1 yoby init --json https://127.0.0.1:9/repo.git?access_token=s3cr3t-que
 stdout '"code":"catalog.clone_failed"'
 ! stdout 's3cr3t-query'
 ! exists $XDG_CONFIG_HOME/yoby/catalog
+
+# B3R5-M1: un origen file:// que yoby no admite falla antes de Git, sin repetir
+# la URL ni el texto de net/url: ni la contraseña, ni el token, ni la URL malformada.
+exitcode 1 yoby init file://ana:R5_MARCA@localhost/catalog
+! stdout .
+stderr 'origen file:// no admitido'
+! stderr 'R5_MARCA'
+! stderr 'ana'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init --json file://ana:R5_MARCA@localhost/catalog
+! stderr .
+stdout '"code":"catalog.clone_failed"'
+! stdout 'R5_MARCA'
+! stdout 'ana'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init file:///srv/catalog?access_token=R5_MARCA
+! stdout .
+stderr 'origen file:// no admitido'
+! stderr 'R5_MARCA'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init --json file:///srv/catalog?access_token=R5_MARCA
+! stderr .
+stdout '"code":"catalog.clone_failed"'
+! stdout 'R5_MARCA'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+# URL no interpretable: el error de net/url repetiría la URL.
+exitcode 1 yoby init file:///srv/R5_MARCA/%zz
+! stdout .
+stderr 'origen file:// no admitido'
+! stderr 'R5_MARCA'
+! exists $XDG_CONFIG_HOME/yoby/catalog
+
+exitcode 1 yoby init --json file:///srv/R5_MARCA/%zz
+! stderr .
+stdout '"code":"catalog.clone_failed"'
+! stdout 'R5_MARCA'
+! exists $XDG_CONFIG_HOME/yoby/catalog

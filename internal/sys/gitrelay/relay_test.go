@@ -1000,13 +1000,13 @@ func TestOversizedResponseReturnsOpErrorAndKeepsSessionAlive(t *testing.T) {
 		}
 	}
 
-	// Disparar la respuesta gigante: debe devolver error de operación (no ErrRelay) sin cerrar la sesión.
+	// Disparar la respuesta gigante: debe devolver ErrRelay (ErrorKindProtocol) sin cerrar la sesión (B1-M2 + B1-B9).
 	_, hugeErr := client.CallFileOp(ctx, "test.huge_resp", 0, nil, nil)
 	if hugeErr == nil {
 		t.Fatal("esperaba error por respuesta superior a 64 MiB")
 	}
-	if errors.Is(hugeErr, git.ErrRelay) {
-		t.Fatalf("una respuesta gigante no debe cerrar la sesión con ErrRelay: %v", hugeErr)
+	if !errors.Is(hugeErr, git.ErrRelay) {
+		t.Fatalf("una respuesta gigante debe devolver git.ErrRelay sin cerrar la sesión: %v", hugeErr)
 	}
 
 	// La sesión y la transacción `update-ref --stdin` siguen vivas y completan bien.

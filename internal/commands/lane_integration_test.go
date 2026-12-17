@@ -3,11 +3,14 @@ package commands
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -32,20 +35,41 @@ func configureOriginHeadAndWorkBranch(t *testing.T, apiDir, sharedDir string) {
 	runGitTest(t, sharedDir, "checkout", "-b", "work/shared")
 }
 
+// makeNoDockerDeps simula el contenedor del workspace apagado: permite consultar
+// el Docker local para la imagen del relevo, pero prohíbe arrancar/ejecutar en
+// el contenedor del workspace, consultar Compose, descargar imágenes o leer mise.lock.
 func makeNoDockerDeps(t *testing.T, deps openDeps) openDeps {
 	t.Helper()
 	nd := deps
-	nd.dockerCheck = func(context.Context) error {
-		t.Fatal("la operación no debe invocar Docker (dockerCheck)")
+	nd.dockerCheckCompose = func(context.Context) error {
+		t.Fatal("la operación no debe consultar Compose")
 		return nil
 	}
-	nd.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
-		t.Fatal("la operación no debe invocar Docker (dockerFindContainers)")
+	nd.dockerInspectImage = func(context.Context, string) (string, error) {
+		t.Fatal("la operación no debe resolver el canal de yoby (dockerInspectImage)")
+		return "", nil
+	}
+	nd.dockerReadImageFile = func(context.Context, string, string) ([]byte, error) {
+		t.Fatal("la operación no debe leer mise.lock (observeExperienceVersions)")
 		return nil, nil
 	}
 	nd.dockerExec = func(context.Context, string, string, string, map[string]string, ...string) (string, error) {
-		t.Fatal("la operación no debe invocar Docker (dockerExec)")
+		t.Fatal("la operación no debe ejecutar comandos en el contenedor del workspace (dockerExec)")
 		return "", nil
+	}
+	origFind := deps.dockerFindContainers
+	nd.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+		infos, err := origFind(ctx, labels)
+		if err != nil {
+			return nil, err
+		}
+		stopped := make([]local.ContainerInfo, len(infos))
+		copy(stopped, infos)
+		for i := range stopped {
+			stopped[i].Running = false
+			stopped[i].Health = ""
+		}
+		return stopped, nil
 	}
 	return nd
 }
@@ -834,11 +858,11 @@ exec %q "$@"
 		runGitTest(t, apiWT, "add", "m2.go")
 		runGitTest(t, apiWT, "commit", "-m", "cambio m2")
 
-		// Simular un ejecutor que aplica el paso pero no entrega el OID al receptor en memoria.
+		// Simular un ejecutor que aplica el paso pero no entrega el OID al receptor en memoria
+		// (conservando el ejecutor del relevo en el contexto).
 		origFn := targetApp.fn
 		targetApp.fn = func(c context.Context, p plan.Plan) error {
-			// Ejecutar en un contexto sin el receptor en memoria para forzar ausencia de OID.
-			return origFn(context.Background(), p)
+			return origFn(local.WithLaneIntegrateCommitRecorder(c, nil), p)
 		}
 
 		noDocker := makeNoDockerDeps(t, deps)
@@ -1127,4 +1151,419 @@ func TestLaneListIncludesIntegrationWithoutDocker(t *testing.T) {
 	if list3.Lanes[0].Integration != workspace.LaneListIntegrationPending {
 		t.Fatalf("tras commit nuevo esperaba pendiente, obtuvo %+v", list3.Lanes[0])
 	}
+}
+
+func TestLaneApplyIdentityWithIsolatedGit(t *testing.T) {
+	ctx := context.Background()
+
+	setupIdentityCase := func(t *testing.T, globalCfgContent string, createGlobal bool) (openFixture, string, openDeps, *local.GitRelayIdentity) {
+		t.Helper()
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-id"}, deps); err != nil {
+			t.Fatalf("laneOpenAt: %v", err)
+		}
+		apiWT := filepath.Join(fx.wsDir, "lanes", "fix-id", "api")
+		if err := os.WriteFile(filepath.Join(apiWT, "id.go"), []byte("package api\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, apiWT, "add", "id.go")
+		runGitTest(t, apiWT, "commit", "-m", "feat: probar identidad")
+
+		// Aislar HOME y configuración global/sistema del target para no leer ~/.gitconfig real.
+		isolatedHome := t.TempDir()
+		globalCfg := filepath.Join(isolatedHome, "global.gitconfig")
+		if createGlobal {
+			if err := os.WriteFile(globalCfg, []byte(globalCfgContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", isolatedHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(isolatedHome, "xdg"))
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		// Usar la lectura real de identidad global en el target (`local.ReadGlobalGitIdentity`)
+		// y capturar la identidad que laneApplyAt pasa en el saludo del relevo.
+		var sentID local.GitRelayIdentity
+		d := makeNoDockerDeps(t, deps)
+		d.readGlobalGitIdentity = local.ReadGlobalGitIdentity
+		d.openGitRelay = func(c context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			sentID = opts.Identity
+			return openInProcessGitRelay(c, opts)
+		}
+		return fx, apiDir, d, &sentID
+	}
+
+	commitIdents := func(t *testing.T, repoDir, oid string) (an, ae, cn, ce string) {
+		t.Helper()
+		out := runGitTest(t, repoDir, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", oid)
+		parts := strings.Split(out, "\x00")
+		if len(parts) != 4 {
+			t.Fatalf("formato de identidades inesperado: %q", out)
+		}
+		return parts[0], parts[1], parts[2], parts[3]
+	}
+
+	t.Run("Identidad solo global", func(t *testing.T) {
+		globalCfg := `[user]
+	name = Nombre Antiguo
+	name = Ana Global
+	email = vieja@example.test
+	email = ana@global.test
+[core]
+	fsmonitor = /bin/false
+`
+		fx, apiDir, noDocker, _ := setupIdentityCase(t, globalCfg, true)
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (solo global) falló: %v", err)
+		}
+		if len(res.Applied) != 1 {
+			t.Fatalf("esperaba 1 commit aplicado, obtuvo %+v", res)
+		}
+		an, ae, cn, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "Ana Global" || ae != "ana@global.test" || cn != "Ana Global" || ce != "ana@global.test" {
+			t.Fatalf("identidad inesperada: author=%q <%s>, committer=%q <%s>", an, ae, cn, ce)
+		}
+	})
+
+	t.Run("Identidad propia del repo prevalece sobre la global", func(t *testing.T) {
+		globalCfg := `[user]
+	name = Ana Global
+	email = ana@global.test
+`
+		fx, apiDir, noDocker, _ := setupIdentityCase(t, globalCfg, true)
+		runGitTest(t, apiDir, "config", "--local", "user.email", "repo@local.test")
+
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (propia del repo) falló: %v", err)
+		}
+		an, ae, cn, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "Ana Global" || ae != "repo@local.test" || cn != "Ana Global" || ce != "repo@local.test" {
+			t.Fatalf("el repo debía prevalecer sobre la global: author=%q <%s>, committer=%q <%s>", an, ae, cn, ce)
+		}
+	})
+
+	t.Run("Committer global distinto del usuario", func(t *testing.T) {
+		globalCfg := `[user]
+	name = Ana Global
+	email = ana@global.test
+[committer]
+	email = committer@global.test
+`
+		fx, apiDir, noDocker, _ := setupIdentityCase(t, globalCfg, true)
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (committer global distinto) falló: %v", err)
+		}
+		an, ae, cn, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "Ana Global" || ae != "ana@global.test" || cn != "Ana Global" || ce != "committer@global.test" {
+			t.Fatalf("esperaba autor=Ana Global <ana@global.test> y committer=Ana Global <committer@global.test>; obtuvo author=%q <%s>, committer=%q <%s>", an, ae, cn, ce)
+		}
+	})
+
+	t.Run("Valor global con salto de línea no rompe --null ni las claves siguientes", func(t *testing.T) {
+		globalCfg := `[user]
+	name = "Ana\nPerez"
+	email = ana@multiline.test
+[committer]
+	email = committer@multiline.test
+`
+		fx, apiDir, noDocker, sentID := setupIdentityCase(t, globalCfg, true)
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (valor con salto de línea) falló: %v", err)
+		}
+		if sentID.UserName != "Ana\nPerez" {
+			t.Fatalf("el saludo del relevo no recibió el salto de línea intacto: %q", sentID.UserName)
+		}
+		an, ae, _, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "AnaPerez" || ae != "ana@multiline.test" || ce != "committer@multiline.test" {
+			t.Fatalf("identidad tras valor multilínea inesperada: an=%q ae=%q ce=%q", an, ae, ce)
+		}
+	})
+
+	t.Run("Sin config global (código 1 cuenta como vacío) usa la identidad local del repo", func(t *testing.T) {
+		fx, apiDir, noDocker, sentID := setupIdentityCase(t, "", false)
+		runGitTest(t, apiDir, "config", "--local", "user.name", "Solo Repo")
+		runGitTest(t, apiDir, "config", "--local", "user.email", "solo@repo.test")
+
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (sin config global, con identidad local) falló: %v", err)
+		}
+		if *sentID != (local.GitRelayIdentity{}) {
+			t.Fatalf("sin config global esperaba identidad vacía en el saludo, obtuvo %+v", *sentID)
+		}
+		an, ae, cn, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "Solo Repo" || ae != "solo@repo.test" || cn != "Solo Repo" || ce != "solo@repo.test" {
+			t.Fatalf("identidad inesperada sin config global: author=%q <%s>, committer=%q <%s>", an, ae, cn, ce)
+		}
+	})
+
+	t.Run("lane.identity_missing sin identidad en ningún lado (sin deducir del sistema ni del entorno)", func(t *testing.T) {
+		// Incluso si el entorno del host define GIT_AUTHOR_* / EMAIL, el relevo no los usa
+		// ni deduce identidad del sistema (`user.useConfigOnly=true`).
+		t.Setenv("GIT_AUTHOR_NAME", "Host Env")
+		t.Setenv("GIT_AUTHOR_EMAIL", "host@env.test")
+		t.Setenv("GIT_COMMITTER_NAME", "Host Env")
+		t.Setenv("GIT_COMMITTER_EMAIL", "host@env.test")
+		t.Setenv("EMAIL", "host@env.test")
+
+		fx, apiDir, noDocker, _ := setupIdentityCase(t, "", false)
+		headBefore := runGitTest(t, apiDir, "rev-parse", "HEAD")
+
+		_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		requireCode(t, err, "lane.identity_missing", CategoryGeneral)
+		if got := runGitTest(t, apiDir, "rev-parse", "HEAD"); got != headBefore {
+			t.Fatalf("api no debía avanzar sin identidad: %q vs %q", got, headBefore)
+		}
+	})
+
+	// B2-A1: la identidad en un archivo incluido por la config global llega al
+	// saludo y al commit (Git no sigue los include con --global sin --includes).
+	t.Run("B2-A1: identidad en un archivo incluido por la config global", func(t *testing.T) {
+		globalCfg := "[include]\n\tpath = gitconfig.local\n[core]\n\teditor = false\n"
+		fx, apiDir, noDocker, sentID := setupIdentityCase(t, globalCfg, true)
+		included := filepath.Join(filepath.Dir(os.Getenv("GIT_CONFIG_GLOBAL")), "gitconfig.local")
+		if err := os.WriteFile(included, []byte("[user]\n\tname = Ana Incluida\n\temail = ana@incluida.test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if err != nil {
+			t.Fatalf("laneApplyAt (identidad incluida) falló: %v", err)
+		}
+		if sentID.UserName != "Ana Incluida" || sentID.UserEmail != "ana@incluida.test" {
+			t.Fatalf("el saludo no recibió la identidad incluida: %+v", *sentID)
+		}
+		an, ae, cn, ce := commitIdents(t, apiDir, res.Applied[0].Commit)
+		if an != "Ana Incluida" || ae != "ana@incluida.test" || cn != "Ana Incluida" || ce != "ana@incluida.test" {
+			t.Fatalf("identidad incluida inesperada: author=%q <%s>, committer=%q <%s>", an, ae, cn, ce)
+		}
+	})
+
+	// B2-B1: un fallo al leer la identidad global es del Git del target, antes de
+	// abrir el contenedor: git.check_failed, sin arrancar el relevo.
+	t.Run("B2-B1: config global rota da git.check_failed sin abrir el relevo", func(t *testing.T) {
+		fx, apiDir, noDocker, _ := setupIdentityCase(t, "", true)
+		relayOpened := false
+		open := noDocker.openGitRelay
+		noDocker.openGitRelay = func(c context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			relayOpened = true
+			return open(c, opts)
+		}
+		headBefore := runGitTest(t, apiDir, "rev-parse", "HEAD")
+
+		// La config rota solo mientras corre el comando: runGitTest también la lee.
+		globalCfg := os.Getenv("GIT_CONFIG_GLOBAL")
+		if err := os.WriteFile(globalCfg, []byte("[user\n\tname = roto\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{
+			Workspace: "api-fix",
+			Lane:      "fix-id",
+		}, noDocker)
+		if werr := os.WriteFile(globalCfg, nil, 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		requireCode(t, err, "git.check_failed", CategoryGeneral)
+		if relayOpened {
+			t.Fatal("no debía abrirse el relevo si falla la lectura de la identidad")
+		}
+		if got := runGitTest(t, apiDir, "rev-parse", "HEAD"); got != headBefore {
+			t.Fatalf("api no debía avanzar: %q vs %q", got, headBefore)
+		}
+	})
+}
+
+func TestLaneRelayFailureScenarios(t *testing.T) {
+	requireTestGitRelativeWorktrees(t)
+	ctx := context.Background()
+
+	t.Run("Contenedor de Git caído a mitad de la consulta (lane list) en el segundo repo", func(t *testing.T) {
+		fx, _, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "list-mid-fail"}, deps); err != nil {
+			t.Fatalf("laneOpenAt falló: %v", err)
+		}
+
+		// Matar el relevo en cuanto llega una operación dirigida a sharedDir.
+		d := deps
+		d.openGitRelay = newRelayFaultOpener(t, func(op string, args []string) bool { return false }, func(req relayWireRequest) bool {
+			return string(req.Dir) == sharedDir
+		})
+		res, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		cmdErr := requireCode(t, err, "lane.git_container_failed", CategoryGeneral)
+		if len(res.Lanes) != 0 {
+			t.Fatalf("no debía devolver lanes parciales ni desconocidas tras corte del relevo: %+v", res.Lanes)
+		}
+		// B2-B5: con un error, res.Lanes siempre está vacío; lo que importa es
+		// que el error no informe un repo no disponible ni una lane desconocida.
+		msg := strings.ToLower(err.Error())
+		for _, bad := range []string{"desconocida", "no disponible", "no_disponible"} {
+			if strings.Contains(msg, bad) {
+				t.Errorf("el error no debía informar %q por el corte del relevo: %v", bad, err)
+			}
+		}
+		if cmdErr.Details != nil {
+			t.Errorf("lane list no debía devolver detalle parcial tras el corte: %#v", cmdErr.Details)
+		}
+	})
+
+	t.Run("Contenedor de Git caído después de integrar api y antes de integrar shared", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+		runGitTest(t, apiDir, "config", "--local", "user.name", "Tester")
+		runGitTest(t, apiDir, "config", "--local", "user.email", "t@example.test")
+		runGitTest(t, sharedDir, "config", "--local", "user.name", "Tester")
+		runGitTest(t, sharedDir, "config", "--local", "user.email", "t@example.test")
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "apply-mid-fail"}, deps); err != nil {
+			t.Fatalf("laneOpenAt falló: %v", err)
+		}
+		for _, repo := range []string{"api", "shared"} {
+			wt := filepath.Join(fx.wsDir, "lanes", "apply-mid-fail", repo)
+			if err := os.WriteFile(filepath.Join(wt, "f.txt"), []byte(repo+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitTest(t, wt, "add", "f.txt")
+			runGitTest(t, wt, "commit", "-m", "cambio en "+repo)
+		}
+		sharedHeadBefore := runGitTest(t, sharedDir, "rev-parse", "HEAD")
+
+		// Matar el relevo cuando empieza `commit-tree` para sharedDir (api ya fue verificado e integrado).
+		var apiVerified atomic.Bool
+		d := deps
+		d.openGitRelay = newRelayFaultOpener(t, nil, func(req relayWireRequest) bool {
+			args := req.argsStrings()
+			if string(req.Dir) == apiDir && req.Op == "git" && slices.Contains(args, "merge") && slices.Contains(args, "--ff-only") {
+				apiVerified.Store(true)
+			}
+			if apiVerified.Load() && string(req.Dir) == sharedDir && req.Op == "git" && slices.Contains(args, "commit-tree") {
+				return true
+			}
+			return false
+		})
+
+		_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "apply-mid-fail"}, d)
+		requireCode(t, err, "lane.partial_apply", CategoryGeneral)
+		if !strings.Contains(strings.ToLower(err.Error()), "contenedor de git") {
+			t.Errorf("el error debía indicar la causa en el contenedor de Git: %v", err)
+		}
+		var ce *Error
+		if !errors.As(err, &ce) {
+			t.Fatalf("esperaba *Error, obtuvo %T", err)
+		}
+		details, ok := ce.Details.(LaneApplyResult)
+		if !ok {
+			t.Fatalf("esperaba LaneApplyResult en detalles, obtuvo %T", ce.Details)
+		}
+		if len(details.Applied) != 1 || details.Applied[0].Repository != "api" {
+			t.Errorf("esperaba api integrado, obtuvo %+v", details.Applied)
+		}
+		if !slices.Equal(details.Pending, []string{"shared"}) {
+			t.Errorf("esperaba shared pendiente, obtuvo %+v", details.Pending)
+		}
+		if got := runGitTest(t, sharedDir, "rev-parse", "HEAD"); got != sharedHeadBefore {
+			t.Errorf("shared no debía avanzar: %q vs %q", got, sharedHeadBefore)
+		}
+	})
+
+	t.Run("Contenedor de Git caído al verificar la integración de api (primer repo)", func(t *testing.T) {
+		fx, apiDir, _, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		runGitTest(t, apiDir, "config", "--local", "user.name", "Tester")
+		runGitTest(t, apiDir, "config", "--local", "user.email", "t@example.test")
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "apply-verify-fail"}, deps); err != nil {
+			t.Fatalf("laneOpenAt falló: %v", err)
+		}
+		wt := filepath.Join(fx.wsDir, "lanes", "apply-verify-fail", "api")
+		if err := os.WriteFile(filepath.Join(wt, "v.txt"), []byte("v\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, wt, "add", "v.txt")
+		runGitTest(t, wt, "commit", "-m", "cambio verificable")
+		apiHeadBefore := runGitTest(t, apiDir, "rev-parse", "HEAD")
+
+		// Dejar ejecutar `merge --ff-only` sobre api y matar el relevo en el siguiente mensaje (verificación posterior).
+		var afterMerge atomic.Bool
+		d := deps
+		d.openGitRelay = newRelayFaultOpener(t, nil, func(req relayWireRequest) bool {
+			if afterMerge.Load() {
+				return true
+			}
+			args := req.argsStrings()
+			if string(req.Dir) == apiDir && req.Op == "git" && slices.Contains(args, "merge") && slices.Contains(args, "--ff-only") {
+				afterMerge.Store(true)
+			}
+			return false
+		})
+
+		_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "apply-verify-fail"}, d)
+		requireCode(t, err, "lane.git_container_failed", CategoryGeneral)
+		if !strings.Contains(err.Error(), "lane diff") || !strings.Contains(strings.ToLower(err.Error()), "sin verificar") {
+			t.Errorf("el error debía indicar sin verificar y sugerir lane diff: %v", err)
+		}
+		var ce *Error
+		if !errors.As(err, &ce) {
+			t.Fatalf("esperaba *Error, obtuvo %T", err)
+		}
+		details, ok := ce.Details.(LaneApplyResult)
+		if !ok {
+			t.Fatalf("esperaba LaneApplyResult en detalles, obtuvo %T", ce.Details)
+		}
+		apiHeadAfter := runGitTest(t, apiDir, "rev-parse", "HEAD")
+		if apiHeadAfter == apiHeadBefore {
+			t.Errorf("api debía haber avanzado antes de la caída en la verificación")
+		}
+		// B2-B3: el repo sin verificar conserva su rama y el commit creado.
+		apiBranch := runGitTest(t, apiDir, "symbolic-ref", "--short", "HEAD")
+		want := []LaneUnverifiedRepo{{Repository: "api", TargetBranch: apiBranch, Commit: apiHeadAfter}}
+		if !slices.Equal(details.Unverified, want) {
+			t.Errorf("Unverified = %+v, esperaba %+v", details.Unverified, want)
+		}
+	})
+
+	t.Run("Docker detenido con una lane inexistente falla con docker.unavailable sin tocar repos", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		apiHead := runGitTest(t, apiDir, "rev-parse", "HEAD")
+		sharedHead := runGitTest(t, sharedDir, "rev-parse", "HEAD")
+
+		d := deps
+		d.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{}, local.ErrDockerUnavailable
+		}
+		d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return nil, local.ErrDockerUnavailable
+		}
+		_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "inexistente"}, d)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		if runGitTest(t, apiDir, "rev-parse", "HEAD") != apiHead || runGitTest(t, sharedDir, "rev-parse", "HEAD") != sharedHead {
+			t.Errorf("ningún repo debía cambiar con Docker detenido")
+		}
+	})
 }

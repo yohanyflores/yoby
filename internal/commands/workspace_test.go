@@ -2,11 +2,17 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	_ "unsafe" // go:linkname de los ganchos de prueba de sys/local
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
@@ -546,5 +552,433 @@ func TestWorkspaceCreateRejectsInvalidBranchBeforeTouchingDisk(t *testing.T) {
 	}
 	if _, err := catalog.Load(catDir); err != nil {
 		t.Fatalf("el catálogo quedó inválido tras rechazar ramas: %v", err)
+	}
+}
+
+// createOriginEnv prepara catálogo, target, identidad y un proyecto `api` con
+// los repos indicados.
+func createOriginEnv(t *testing.T, repos ...string) (ctx context.Context, catDir, localFile, targetRoot string) {
+	t.Helper()
+	return createOriginEnvAt(t, newShortTargetRoot(t), repos...)
+}
+
+// createOriginEnvAt es createOriginEnv con la raíz del target en targetRoot.
+func createOriginEnvAt(t *testing.T, targetRoot string, repos ...string) (ctx context.Context, catDir, localFile, _ string) {
+	t.Helper()
+	xdg := setupIsolatedEnv(t)
+	ctx = context.Background()
+	catDir = filepath.Join(xdg, "yoby", "catalog")
+	localFile = filepath.Join(xdg, "yoby", "local.toml")
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "laptop", Root: targetRoot, ThisMachine: true}); err != nil {
+		t.Fatal(err)
+	}
+	generateSSHKey(t, filepath.Join(os.Getenv("HOME"), ".ssh"), "cliente")
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", Keys: []string{"~/.ssh/cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "api", Identities: []string{"cliente"}, Repos: repos}); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, catDir, localFile, targetRoot
+}
+
+// withoutAgent quita del plan los pasos del agente: los orígenes son locales.
+func withoutAgent(p plan.Plan) plan.Plan {
+	var out plan.Plan
+	for _, s := range p.Steps {
+		switch st := s.(type) {
+		case plan.AgentStartStep, plan.AgentAddKeyStep, plan.SymlinkStep:
+		case plan.GitCloneStep:
+			st.Env = nil
+			out.Add(st)
+		default:
+			out.Add(s)
+		}
+	}
+	for _, a := range p.AlwaysSteps {
+		if a.Kind() != plan.KindAgentStop {
+			out.AddAlways(a)
+		}
+	}
+	return out
+}
+
+// Fallo después de publicar: el workspace no queda a medio crear y
+// repositories/api, publicado, se retira con la carpeta privada.
+func TestWorkspaceCreateUndoesPublishedRepoOnLaterFailure(t *testing.T) {
+	reposBase := t.TempDir()
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "api"))
+
+	blocker := filepath.Join(t.TempDir(), "archivo")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realExec := local.NewExecutor()
+	published := false
+	applier := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		var withFailure plan.Plan
+		for _, s := range withoutAgent(p).Steps {
+			withFailure.Add(s)
+			if _, ok := s.(plan.PublishRepoStep); ok {
+				published = true
+				// Un paso posterior que falla: crear una carpeta bajo un archivo.
+				withFailure.Add(plan.MkdirStep{Path: filepath.Join(blocker, "sub")})
+			}
+		}
+		withFailure.AlwaysSteps = withoutAgent(p).AlwaysSteps
+		return realExec.Apply(ctx, withFailure)
+	}}
+	_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, applier)
+	requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+	if !published {
+		t.Fatal("el plan debía publicar api antes del fallo")
+	}
+	wsDir := filepath.Join(targetRoot, "workspaces", "api-fix")
+	if _, err := os.Lstat(wsDir); !errors.Is(err, os.ErrNotExist) {
+		entries, _ := os.ReadDir(wsDir)
+		t.Errorf("el workspace no debía quedar a medio crear: %v %v", err, entries)
+	}
+	if _, err := os.Stat(filepath.Join(catDir, "workspaces", "api-fix.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no debía registrarse en el catálogo: %v", err)
+	}
+}
+
+// Ganchos de prueba de la reversión de la publicación (sys/local,
+// clones.go), nil fuera de los tests. No son exportados: este test los
+// alcanza con go:linkname para provocar una reposición imposible en un
+// `create` real sin agregar API de producción.
+//
+//go:linkname unpublishBeforeRetireHook github.com/yohanyflores/yoby/internal/sys/local.unpublishBeforeRetireHook
+var unpublishBeforeRetireHook func()
+
+//go:linkname unpublishAfterRetireHook github.com/yohanyflores/yoby/internal/sys/local.unpublishAfterRetireHook
+var unpublishAfterRetireHook func()
+
+// B3R2-M1: si el commit de `create` falla por identidad y la reversión no
+// puede limpiar, el error conserva git.identity_missing pero informa, en texto
+// y en JSON, la causa, la ruta conservada en `.yoby/retirados/` y el fallo de
+// limpieza de `.yoby`.
+func TestWorkspaceCreateIdentityFailureReportsCleanupFailures(t *testing.T) {
+	reposBase := t.TempDir()
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "api"))
+	// user.name está configurado (pasa la comprobación previa), pero el autor
+	// vacío hace fallar el commit del catálogo.
+	t.Setenv("GIT_AUTHOR_NAME", "")
+
+	wsDir := filepath.Join(targetRoot, "workspaces", "api-fix")
+	dest := filepath.Join(wsDir, "repositories", "api")
+	plant := func(mark string) {
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dest, "ajeno.txt"), []byte(mark), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reposición imposible: la entrada cambia entre la comprobación y el
+	// retiro, y el destino se vuelve a ocupar antes de reponerla.
+	unpublishBeforeRetireHook = func() {
+		if err := os.Rename(dest, filepath.Join(wsDir, "repositories", "apartado")); err != nil {
+			t.Fatal(err)
+		}
+		plant("primero")
+	}
+	unpublishAfterRetireHook = func() { plant("segundo") }
+	t.Cleanup(func() { unpublishBeforeRetireHook, unpublishAfterRetireHook = nil, nil })
+
+	_, err := WorkspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"})
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Code != "git.identity_missing" {
+		t.Fatalf("esperaba git.identity_missing, obtuvo %#v", err)
+	}
+	var rbErr *local.RollbackError
+	if !errors.As(err, &rbErr) {
+		t.Fatalf("la reversión debía fallar: %v", err)
+	}
+	retired, _ := filepath.Glob(filepath.Join(wsDir, ".yoby", "retirados", "api-*"))
+	if len(retired) != 1 {
+		t.Fatalf("esperaba la entrada ajena en .yoby/retirados: %v", retired)
+	}
+	if data, err := os.ReadFile(filepath.Join(retired[0], "ajeno.txt")); err != nil || string(data) != "primero" {
+		t.Errorf("la entrada ajena debía conservarse en %s: %q, %v", retired[0], data, err)
+	}
+
+	raw, err := json.Marshal(ErrorEnvelope{Error: cmdErr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ErrorEnvelope
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	yobyDir := filepath.Join(wsDir, ".yoby")
+	for name, msg := range map[string]string{"texto": cmdErr.Message, "JSON": decoded.Error.Message} {
+		for _, want := range []string{
+			local.ErrMissingGitIdentity.Error(), // la causa
+			retired[0],                          // la ruta conservada
+			yobyDir + " (",                      // el fallo de limpieza de .yoby
+			"directory not empty",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("el mensaje (%s) debía contener %q:\n%s", name, want, msg)
+			}
+		}
+	}
+	if decoded.Error.Code != "git.identity_missing" {
+		t.Errorf("el código en JSON debía ser git.identity_missing: %s", raw)
+	}
+}
+
+// Origen local dentro de un workspace: workspace.plan_failed antes de
+// ejecutar Git sobre él.
+func TestWorkspaceCreateRejectsLocalOriginInsideWorkspaces(t *testing.T) {
+	reposBase := t.TempDir()
+	// El origen se fija después de conocer la raíz del target.
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "shared"))
+	inside := filepath.Join(targetRoot, "workspaces", "otro", "repositories", "api")
+	writeProjectTOML(t, catDir, fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = %q\n", inside))
+
+	rec := &recordingApplier{real: local.NewExecutor()}
+	_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, rec)
+	requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+	if len(rec.plans) != 0 {
+		t.Errorf("no debía aplicarse ningún plan: %d", len(rec.plans))
+	}
+}
+
+// B3R4-M1: la ruta de un file:// se comprueba decodificada, como la usa Git.
+// Con una raíz con un espacio, un file:// con `%20` o con `localhost` que
+// apunta dentro de workspaces/ se rechaza antes de ejecutar Git, igual que
+// otra autoridad. Un origen permitido con espacios se clona, y Git recibe un
+// file:// reconstruido desde la ruta comprobada.
+func TestWorkspaceCreateFileOriginDecoded(t *testing.T) {
+	spacedRoot := func(t *testing.T) string {
+		return filepath.Join(filepath.Dir(newShortTargetRoot(t)), "r local")
+	}
+	projectWith := func(origin string) string {
+		return fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = %q\n", origin)
+	}
+
+	for _, c := range []struct {
+		name   string
+		origin func(bareDir string) string
+		cause  error
+	}{
+		{"file:// con %20", func(bareDir string) string { return (&url.URL{Scheme: "file", Path: bareDir}).String() }, errOriginInWorkspaces},
+		{"file://localhost", func(bareDir string) string {
+			return (&url.URL{Scheme: "file", Host: "localhost", Path: bareDir}).String()
+		}, errOriginInWorkspaces},
+		{"file://otrohost", func(bareDir string) string {
+			return (&url.URL{Scheme: "file", Host: "otrohost", Path: bareDir}).String()
+		}, workspace.ErrInvalidFileOrigin},
+	} {
+		t.Run("rechaza "+c.name, func(t *testing.T) {
+			root := spacedRoot(t)
+			ctx, catDir, localFile, _ := createOriginEnvAt(t, root)
+			// Un repo válido dentro de otro workspace: sin la comprobación
+			// decodificada, Git lo clonaría.
+			reposDir := filepath.Join(root, "workspaces", "anterior", "repositories")
+			if err := os.MkdirAll(reposDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// La raíz segura: así lo único que puede detener el create es
+			// la comprobación del origen.
+			if err := os.Chmod(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			createBareRepo(t, reposDir, "api")
+			origin := c.origin(filepath.Join(reposDir, "api.git"))
+			if !strings.Contains(origin, "r%20local") {
+				t.Fatalf("el origen debía llevar el espacio codificado: %s", origin)
+			}
+			writeProjectTOML(t, catDir, projectWith(origin))
+
+			rec := &recordingApplier{real: local.NewExecutor()}
+			_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, rec)
+			requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+			if !errors.Is(err, c.cause) {
+				t.Errorf("la causa debía ser %q: %v", c.cause, err)
+			}
+			if len(rec.plans) != 0 {
+				t.Errorf("no debía aplicarse ningún plan: %d", len(rec.plans))
+			}
+			if _, statErr := os.Stat(filepath.Join(root, "workspaces", "api-fix")); !os.IsNotExist(statErr) {
+				t.Errorf("no debía crearse el workspace: %v", statErr)
+			}
+		})
+	}
+
+	for _, c := range []struct {
+		name   string
+		origin func(bareDir string) string
+	}{
+		{"como ruta", func(bareDir string) string { return bareDir }},
+		{"como file://", func(bareDir string) string { return (&url.URL{Scheme: "file", Path: bareDir}).String() }},
+		// Estas dos formas difieren de la URL reconstruida: Git debe recibir
+		// la reconstruida, no la original.
+		{"como file://localhost", func(bareDir string) string {
+			return (&url.URL{Scheme: "file", Host: "localhost", Path: bareDir}).String()
+		}},
+		{"como file:// sin codificar", func(bareDir string) string { return "file://" + bareDir }},
+	} {
+		t.Run("acepta un origen con espacios "+c.name, func(t *testing.T) {
+			root := spacedRoot(t)
+			reposBase := filepath.Join(t.TempDir(), "origenes con espacio")
+			if err := os.MkdirAll(reposBase, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			createBareRepo(t, reposBase, "api")
+			bareDir := filepath.Join(reposBase, "api.git")
+			ctx, catDir, localFile, _ := createOriginEnvAt(t, root)
+			origin := c.origin(bareDir)
+			writeProjectTOML(t, catDir, projectWith(origin))
+
+			trace := filepath.Join(t.TempDir(), "trace2.json")
+			t.Setenv("GIT_TRACE2_EVENT", trace)
+			rec := &openRecordingApplier{}
+			realExec := local.NewExecutor()
+			rec.fn = func(ctx context.Context, p plan.Plan) error { return realExec.Apply(ctx, withoutAgent(p)) }
+			if _, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, rec); err != nil {
+				t.Fatalf("create con origen %q: %v", origin, err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
+				t.Errorf("api debía clonarse desde %q: %v", origin, err)
+			}
+
+			// Lo que recibe Git: una ruta, igual; un file://, reconstruido
+			// desde la ruta decodificada.
+			want := origin
+			if strings.HasPrefix(origin, "file://") {
+				want = "file://" + strings.ReplaceAll(bareDir, " ", "%20")
+			}
+			if got := traceCloneURLs(t, trace); len(got) != 1 || got[0] != want {
+				t.Errorf("git clone recibió %q, esperaba [%q]", got, want)
+			}
+		})
+	}
+}
+
+// traceCloneURLs devuelve el origen de cada `git clone` del registro de
+// GIT_TRACE2_EVENT: el argumento que sigue a `--`.
+func traceCloneURLs(t *testing.T, trace string) []string {
+	t.Helper()
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var urls []string
+	for _, line := range strings.Split(string(data), "\n") {
+		var ev struct {
+			Event string   `json:"event"`
+			Argv  []string `json:"argv"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.Event != "start" || !slices.Contains(ev.Argv, "clone") {
+			continue
+		}
+		if i := slices.Index(ev.Argv, "--"); i >= 0 && i+1 < len(ev.Argv) {
+			urls = append(urls, ev.Argv[i+1])
+		}
+	}
+	return urls
+}
+
+// Un origen local relativo sigue funcionando: se resuelve contra la carpeta
+// actual, aunque Git corra desde `/`.
+func TestWorkspaceCreateResolvesRelativeLocalOrigin(t *testing.T) {
+	reposBase := t.TempDir()
+	createBareRepo(t, reposBase, "api")
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t)
+	writeProjectTOML(t, catDir, "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = \"api.git\"\n")
+	t.Chdir(reposBase)
+
+	rec := &openRecordingApplier{}
+	realExec := local.NewExecutor()
+	rec.fn = func(ctx context.Context, p plan.Plan) error { return realExec.Apply(ctx, withoutAgent(p)) }
+	res, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, rec)
+	if err != nil {
+		t.Fatalf("create con origen relativo: %v", err)
+	}
+	if len(res.Repositories) != 1 || res.Repositories[0].Branch != "main" {
+		t.Errorf("repositorios = %+v", res.Repositories)
+	}
+	if _, err := os.Stat(filepath.Join(targetRoot, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
+		t.Errorf("api debía clonarse desde el origen relativo: %v", err)
+	}
+	for _, s := range rec.plans[0].Steps {
+		if c, ok := s.(plan.GitCloneStep); ok && c.URL != filepath.Join(reposBase, "api.git") {
+			t.Errorf("el origen debía llegar absoluto al plan: %s", c.URL)
+		}
+	}
+}
+
+func writeProjectTOML(t *testing.T, catDir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(catDir, "projects", "api", "project.toml"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// B3-M1: dos `create` del mismo ID a la vez. El segundo planifica con la
+// carpeta todavía libre y aplica mientras el primero clona: uno gana y el otro
+// da workspace.dir_exists sin tocar `.yoby/clones` del primero.
+func TestWorkspaceCreateConcurrentSameID(t *testing.T) {
+	reposBase := t.TempDir()
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "api"))
+	clonesDir := filepath.Join(targetRoot, "workspaces", "api-fix", ".yoby", "clones")
+	realExec := local.NewExecutor()
+
+	secondPlanned := make(chan struct{})
+	secondGo := make(chan struct{})
+	secondDone := make(chan error, 1)
+	second := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		close(secondPlanned)
+		<-secondGo
+		return realExec.Apply(ctx, withoutAgent(p))
+	}}
+	go func() {
+		_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, second)
+		secondDone <- err
+	}()
+	<-secondPlanned
+
+	var secondErr error
+	var clonesDuringRace []string
+	first := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		p = withoutAgent(p)
+		cut := len(p.Steps)
+		for i, s := range p.Steps {
+			if s.Kind() == plan.KindPublishRepo {
+				cut = i
+				break
+			}
+		}
+		if err := realExec.Apply(ctx, plan.Plan{Steps: p.Steps[:cut]}); err != nil {
+			return err
+		}
+		// Con el clon del primero en la carpeta privada, corre el segundo.
+		close(secondGo)
+		secondErr = <-secondDone
+		entries, _ := os.ReadDir(clonesDir)
+		for _, e := range entries {
+			clonesDuringRace = append(clonesDuringRace, e.Name())
+		}
+		return realExec.Apply(ctx, plan.Plan{Steps: p.Steps[cut:], AlwaysSteps: p.AlwaysSteps})
+	}}
+	res, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, first)
+	if err != nil {
+		t.Fatalf("el primer create debía ganar: %v", err)
+	}
+	requireCode(t, secondErr, "workspace.dir_exists", CategoryGeneral)
+	if len(clonesDuringRace) != 1 || !strings.HasPrefix(clonesDuringRace[0], "api-") {
+		t.Errorf("el segundo no debía tocar .yoby/clones del primero: %v", clonesDuringRace)
+	}
+	if len(res.Repositories) != 1 || res.Repositories[0].Branch != "main" {
+		t.Errorf("repositorios = %+v", res.Repositories)
+	}
+	if _, err := os.Stat(filepath.Join(targetRoot, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
+		t.Errorf("api debía publicarse: %v", err)
 	}
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -163,12 +166,114 @@ func initTestRepo(t *testing.T, dir, branch string) string {
 	return runGitTest(t, dir, "rev-parse", "HEAD")
 }
 
+func requireTestGitRelativeWorktrees(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command("git", "--version").Output()
+	if err != nil {
+		t.Skipf("git no disponible en el entorno: %v", err)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 3 {
+		t.Skipf("salida de git --version inesperada: %q", string(out))
+	}
+	parts := strings.Split(fields[2], ".")
+	if len(parts) < 2 {
+		t.Skipf("versión de git inesperada: %q", fields[2])
+	}
+	major, _ := strconv.Atoi(parts[0])
+	minor, _ := strconv.Atoi(parts[1])
+	if major < 2 || (major == 2 && minor < 48) {
+		t.Skipf("Git del entorno (%s) no admite worktrees relativos", fields[2])
+	}
+}
+
+func openInProcessGitRelay(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+	var mountPaths []string
+	if opts.MountRepositories {
+		mountPaths = append(mountPaths, filepath.Clean(opts.RepositoriesDir))
+	}
+	if opts.MountLanes {
+		mountPaths = append(mountPaths, filepath.Clean(opts.LanesDir))
+	}
+	srvInR, srvInW := io.Pipe()
+	srvOutR, srvOutW := io.Pipe()
+	srvDone := make(chan error, 1)
+	go func() {
+		err := local.ServeGitRelay(context.Background(), srvInR, srvOutW)
+		_ = srvOutW.Close()
+		_ = srvInR.Close()
+		srvDone <- err
+	}()
+	sess, err := local.DialGitRelay(ctx, srvOutR, srvInW, opts.Identity, mountPaths, func() error {
+		_ = srvOutR.Close()
+		select {
+		case <-srvDone:
+		case <-time.After(5 * time.Second):
+		}
+		return nil
+	})
+	if err != nil {
+		_ = srvInW.Close()
+		_ = srvOutR.Close()
+		<-srvDone
+		return nil, err
+	}
+	return sess, nil
+}
+
+func gitLookupRefTest(t *testing.T, repoDir, fullRef string) (string, bool) {
+	t.Helper()
+	cmd := exec.Command("git", "show-ref", "--verify", "--", fullRef)
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return "", false
+	}
+	return fields[0], true
+}
+
+func gitReadLaneBaseTest(t *testing.T, repoDir, branch string) (string, bool) {
+	t.Helper()
+	cmd := exec.Command("git", "config", "--local", "--get", "branch."+branch+".yobyBase")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
+func gitCountWorktreesTest(t *testing.T, repoDir string) int {
+	t.Helper()
+	cmd := exec.Command("git", "worktree", "list", "--porcelain")
+	cmd.Dir = repoDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list en %s: %v\n%s", repoDir, err, out)
+	}
+	count := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			count++
+		}
+	}
+	return count
+}
+
 func setupTwoRepoLaneFixture(t *testing.T) (openFixture, string, string, *fakeLaneSessionStore, openDeps, *openRecordingApplier, *openRecordingApplier) {
 	t.Helper()
-	if _, err := local.GitCheckRelativeWorktreesSupport(context.Background()); err != nil {
-		t.Skipf("Git del entorno no admite worktrees relativos: %v", err)
-	}
-	fx := setupOpenFixture(t, "", "", "")
+	requireTestGitRelativeWorktrees(t)
+	return setupTwoRepoLaneFixtureFrom(t, setupOpenFixture(t, "", "", ""))
+}
+
+// setupTwoRepoLaneFixtureFrom completa un fixture ya creado con los dos repos,
+// las sesiones falsas y las dependencias, sin tocar el entorno del proceso.
+func setupTwoRepoLaneFixtureFrom(t *testing.T, fx openFixture) (openFixture, string, string, *fakeLaneSessionStore, openDeps, *openRecordingApplier, *openRecordingApplier) {
+	t.Helper()
 	// Dos repositorios: api (principal) y shared (auxiliar).
 	writeCatalog(t, fx, map[string]string{
 		"projects/api/project.toml": `id = "api"
@@ -226,6 +331,10 @@ url = "git@github.com:org/shared.git"
 
 	deps := makeTestDeps(fx, targetApp, hostApp)
 	deps.dockerExec = sessions.exec
+	deps.openGitRelay = openInProcessGitRelay
+	deps.readGlobalGitIdentity = func(context.Context) (local.GitRelayIdentity, error) {
+		return local.GitRelayIdentity{UserName: "Tester", UserEmail: "t@example.test"}, nil
+	}
 	deps.readyWaitTimeout = 300 * time.Millisecond
 	deps.readyPollInterval = 10 * time.Millisecond
 	deps.sessionStopTimeout = 300 * time.Millisecond
@@ -311,10 +420,18 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 		runGitTest(t, apiWT, "commit", "-m", "commit lane")
 		laneCommit := runGitTest(t, apiWT, "rev-parse", "HEAD")
 
-		// lane list funciona sin Docker.
-		noDockerDeps := deps
-		noDockerDeps.dockerCheck = func(context.Context) error { t.Fatal("lane list no debe consultar Docker"); return nil }
-		listRes, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, noDockerDeps)
+		// lane list funciona con el contenedor del workspace apagado, sin arrancarlo
+		// ni leer mise.lock ni descargar imágenes.
+		stoppedDeps := deps
+		stoppedDeps.dockerExec = func(context.Context, string, string, string, map[string]string, ...string) (string, error) {
+			t.Fatal("lane list no debe invocar dockerExec en el contenedor del workspace")
+			return "", nil
+		}
+		stoppedDeps.dockerReadImageFile = func(context.Context, string, string) ([]byte, error) {
+			t.Fatal("lane list no debe invocar observeExperienceVersions")
+			return nil, nil
+		}
+		listRes, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, stoppedDeps)
 		if err != nil {
 			t.Fatalf("laneListAt falló: %v", err)
 		}
@@ -331,7 +448,7 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 			t.Fatalf("closeRes = %+v", closeRes)
 		}
 		// Después de cerrar, lane list la omite aunque existan ramas conservadas.
-		listAfter, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, noDockerDeps)
+		listAfter, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, stoppedDeps)
 		if err != nil || len(listAfter.Lanes) != 0 {
 			t.Fatalf("lane list tras cierre = %+v, %v", listAfter.Lanes, err)
 		}
@@ -432,7 +549,7 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 		}
 		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-wait"}, deps)
 		requireCode(t, err, "docker.error", CategoryGeneral)
-		if _, exists, _ := local.GitLookupRef(ctx, apiDir, "refs/heads/lane/fix-wait"); exists {
+		if _, exists := gitLookupRefTest(t, apiDir, "refs/heads/lane/fix-wait"); exists {
 			t.Error("un fallo de arranque no debe crear ramas")
 		}
 
@@ -459,7 +576,7 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 		sessions.stateBySock["/tmp/yl/deadbeef"] = "lane--orphan [Created 10s ago]\n"
 		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "orphan"}, deps)
 		requireCode(t, err, "lane.session_failed", CategoryGeneral)
-		if _, exists, _ := local.GitLookupRef(ctx, apiDir, "refs/heads/lane/orphan"); exists {
+		if _, exists := gitLookupRefTest(t, apiDir, "refs/heads/lane/orphan"); exists {
 			t.Error("no debía crear ramas con sesión viva huérfana")
 		}
 
@@ -469,7 +586,7 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 		sessions.deleteErr = errors.New("permiso denegado")
 		_, err = laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "stale"}, deps)
 		requireCode(t, err, "lane.session_failed", CategoryGeneral)
-		if _, exists, _ := local.GitLookupRef(ctx, apiDir, "refs/heads/lane/stale"); exists {
+		if _, exists := gitLookupRefTest(t, apiDir, "refs/heads/lane/stale"); exists {
 			t.Error("no debía crear ramas al fallar la limpieza previa")
 		}
 
@@ -550,7 +667,8 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-part"}, deps); err != nil {
 			t.Fatal(err)
 		}
-		// Simular contenedor apagado (no debe arrancarse ni llamar kill-session).
+		// Simular contenedor apagado con experiencia registrada (no debe arrancarse ni llamar kill-session).
+		storeTestExperience(t, fx, testExperienceID, "")
 		deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 			return nil, nil
 		}
@@ -702,12 +820,58 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		// Usar agentAlive=true para no lanzar ssh-agent real sobre la llave dummy.
 		deps.agentIsAlive = func(context.Context, string) bool { return true }
 
+		// Un origen local dentro de workspaces/ se rechaza antes de clonar.
+		writeCatalog(t, fx, map[string]string{
+			"projects/api/project.toml": fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n\n[[repositories]]\nname = \"shared\"\nurl = %q\n", filepath.Join(fx.rootDir, "workspaces", "otro", "shared.git")),
+		})
+		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-added"}, deps)
+		requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+		writeCatalog(t, fx, map[string]string{
+			"projects/api/project.toml": fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n\n[[repositories]]\nurl = %q\n", bareShared),
+		})
+
+		// Clonado de un repo nuevo al abrir una lane (ADR-0021): en la carpeta
+		// privada, y publicado en repositories/ antes de crear los worktrees.
+		innerTarget := deps.targetApplier
+		var targetPlans []plan.Plan
+		deps.targetApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			targetPlans = append(targetPlans, p)
+			return innerTarget.Apply(ctx, p)
+		}}
 		res, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-added"}, deps)
+		deps.targetApplier = innerTarget
 		if err != nil {
 			t.Fatalf("lane open con repo recién añadido falló: %v", err)
 		}
 		if !slices.Equal(res.ClonedRepos, []string{"shared"}) {
 			t.Errorf("ClonedRepos = %v, esperaba [shared]", res.ClonedRepos)
+		}
+		if len(targetPlans) == 0 {
+			t.Fatal("no se aplicó el plan de preparación")
+		}
+		var seq []plan.StepKind
+		for _, s := range targetPlans[0].Steps {
+			switch st := s.(type) {
+			case plan.PrepareClonesStep, plan.PublishRepoStep, plan.GitSwitchBranchStep:
+				seq = append(seq, s.Kind())
+			case plan.GitCloneStep:
+				if filepath.Dir(st.Dir) != workspace.ClonesDir(fx.wsDir) {
+					t.Errorf("shared debía clonarse en .yoby/clones/: %s", st.Dir)
+				}
+				seq = append(seq, s.Kind())
+			}
+		}
+		if !slices.Equal(seq, []plan.StepKind{plan.KindPrepareClones, plan.KindGitClone, plan.KindPublishRepo}) {
+			t.Errorf("pasos de clonado = %v", seq)
+		}
+		if _, err := os.Stat(filepath.Join(sharedDir, "README.md")); err != nil {
+			t.Errorf("shared debía publicarse completo en repositories/: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(workspace.LaneDir(fx.wsDir, mustCatalogID(t, "fix-added")), "shared", "README.md")); err != nil {
+			t.Errorf("la lane debía tener el worktree de shared: %v", err)
+		}
+		if entries, _ := os.ReadDir(workspace.ClonesDir(fx.wsDir)); len(entries) != 0 {
+			t.Errorf(".yoby/clones debía quedar vacía: %v", entries)
 		}
 
 		// Dos raíces compitiendo por el mismo candado (mismo proyecto Compose).
@@ -736,13 +900,21 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		requireCode(t, err, "lane.session_failed", CategoryGeneral)
 		sessions.onAttach = nil
 
-		// Git antiguo en el target -> attach --lane falla con lane.git_incompatible.
-		oldGitDeps := deps
-		oldGitDeps.gitCheckRelative = func(context.Context) (local.GitVersion, error) {
-			return local.GitVersion{Raw: "git version 2.47.3", Major: 2, Minor: 47, Patch: 3}, local.ErrGitIncompatible
+		// Imagen del contenedor de Git sin capacidad relative-worktrees -> attach --lane falla con lane.git_incompatible
+		// (sin culpar al Git del target).
+		incompatDeps := deps
+		incompatDeps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{
+				experience.ContractLabel: experience.ContractVersion,
+				experience.ToolsLabel:    "git,mise,zellij",
+				experience.DotfilesLabel: "~/.config/lazygit/config.yml",
+			}}, nil
 		}
-		_, err = attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "fix-added"}, oldGitDeps)
-		requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+		_, err = attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "fix-added"}, incompatDeps)
+		cmdErr := requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+		if strings.Contains(cmdErr.Message, "Git en el target") {
+			t.Errorf("lane.git_incompatible no debe culpar al Git del target: %q", cmdErr.Message)
+		}
 	})
 }
 
@@ -895,11 +1067,10 @@ func TestLaneReviewRegressions(t *testing.T) {
 		requireCode(t, err, "lane.mount_missing", CategoryGeneral)
 
 		for _, dir := range []string{apiDir, sharedDir} {
-			wts, listErr := local.GitListWorktrees(ctx, dir)
-			if listErr != nil || len(wts) != 1 {
-				t.Fatalf("no debía crear worktrees con montaje obsoleto en %s: %+v, %v", dir, wts, listErr)
+			if n := gitCountWorktreesTest(t, dir); n != 1 {
+				t.Fatalf("no debía crear worktrees con montaje obsoleto en %s: %d", dir, n)
 			}
-			if _, ex, _ := local.GitLookupRef(ctx, dir, "refs/heads/lane/fix-r5"); ex {
+			if _, ex := gitLookupRefTest(t, dir, "refs/heads/lane/fix-r5"); ex {
 				t.Fatalf("no debía crear ramas con montaje obsoleto en %s", dir)
 			}
 		}
@@ -1232,11 +1403,11 @@ func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
 		}
 
 		// api registra R2 y shared registra su propio HEAD.
-		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/hotfix"); err != nil || !ok || got != r2 {
-			t.Fatalf("yobyBase en api = (%q, %v, %v), esperaba %q", got, ok, err, r2)
+		if got, ok := gitReadLaneBaseTest(t, apiDir, "lane/hotfix"); !ok || got != r2 {
+			t.Fatalf("yobyBase en api = (%q, %v), esperaba %q", got, ok, r2)
 		}
-		if got, ok, err := local.GitReadLaneBase(ctx, sharedDir, "lane/hotfix"); err != nil || !ok || got != sharedBase {
-			t.Fatalf("yobyBase en shared = (%q, %v, %v), esperaba %q", got, ok, err, sharedBase)
+		if got, ok := gitReadLaneBaseTest(t, sharedDir, "lane/hotfix"); !ok || got != sharedBase {
+			t.Fatalf("yobyBase en shared = (%q, %v), esperaba %q", got, ok, sharedBase)
 		}
 
 		// Cerrar, avanzar ambos checkouts principales y retomar con --resume: el registro original se conserva.
@@ -1261,11 +1432,11 @@ func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
 		}, deps); err != nil {
 			t.Fatalf("laneOpenAt --resume falló: %v", err)
 		}
-		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/hotfix"); err != nil || !ok || got != r2 {
-			t.Fatalf("yobyBase en api tras --resume = (%q, %v, %v), esperaba %q", got, ok, err, r2)
+		if got, ok := gitReadLaneBaseTest(t, apiDir, "lane/hotfix"); !ok || got != r2 {
+			t.Fatalf("yobyBase en api tras --resume = (%q, %v), esperaba %q", got, ok, r2)
 		}
-		if got, ok, err := local.GitReadLaneBase(ctx, sharedDir, "lane/hotfix"); err != nil || !ok || got != sharedBase {
-			t.Fatalf("yobyBase en shared tras --resume = (%q, %v, %v), esperaba %q", got, ok, err, sharedBase)
+		if got, ok := gitReadLaneBaseTest(t, sharedDir, "lane/hotfix"); !ok || got != sharedBase {
+			t.Fatalf("yobyBase en shared tras --resume = (%q, %v), esperaba %q", got, ok, sharedBase)
 		}
 	})
 
@@ -1294,11 +1465,11 @@ func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
 		if err == nil {
 			t.Fatal("esperaba error al fallar el segundo repo")
 		}
-		if _, exists, err := local.GitLookupRef(ctx, apiDir, "refs/heads/lane/fail-second"); err != nil || exists {
-			t.Fatalf("la rama de api debía eliminarse en la reversión: exists=%v err=%v", exists, err)
+		if _, exists := gitLookupRefTest(t, apiDir, "refs/heads/lane/fail-second"); exists {
+			t.Fatalf("la rama de api debía eliminarse en la reversión")
 		}
-		if got, ok, err := local.GitReadLaneBase(ctx, apiDir, "lane/fail-second"); err != nil || ok || got != "" {
-			t.Fatalf("el registro yobyBase de api debía eliminarse en la reversión: (%q, %v, %v)", got, ok, err)
+		if got, ok := gitReadLaneBaseTest(t, apiDir, "lane/fail-second"); ok || got != "" {
+			t.Fatalf("el registro yobyBase de api debía eliminarse en la reversión: (%q, %v)", got, ok)
 		}
 	})
 
@@ -1328,11 +1499,11 @@ func TestLaneOpenRecordsBaseAndPreservesOnResume(t *testing.T) {
 			{"api", apiDir, apiBase},
 			{"shared", sharedDir, sharedBase},
 		} {
-			if oid, exists, err := local.GitLookupRef(ctx, tc.dir, "refs/heads/lane/keep-base"); err != nil || !exists || oid != tc.base {
-				t.Errorf("%s: la rama lane/keep-base debía conservarse en %s: (%q, %v, %v)", tc.name, tc.base, oid, exists, err)
+			if oid, exists := gitLookupRefTest(t, tc.dir, "refs/heads/lane/keep-base"); !exists || oid != tc.base {
+				t.Errorf("%s: la rama lane/keep-base debía conservarse en %s: (%q, %v)", tc.name, tc.base, oid, exists)
 			}
-			if got, ok, err := local.GitReadLaneBase(ctx, tc.dir, "lane/keep-base"); err != nil || !ok || got != tc.base {
-				t.Errorf("%s: yobyBase debía conservarse tras lane close: (%q, %v, %v), esperaba %q", tc.name, got, ok, err, tc.base)
+			if got, ok := gitReadLaneBaseTest(t, tc.dir, "lane/keep-base"); !ok || got != tc.base {
+				t.Errorf("%s: yobyBase debía conservarse tras lane close: (%q, %v), esperaba %q", tc.name, got, ok, tc.base)
 			}
 		}
 	})
@@ -1664,5 +1835,542 @@ func TestLaneSymlinkRootAndAnchoredObservation(t *testing.T) {
 
 		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "symtop"}, deps)
 		requireCode(t, err, "lane.repo_unavailable", CategoryGeneral)
+	})
+}
+
+func TestLaneImageResolution(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		storedLocalID  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		publishedID    = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+		publishedDig   = "ghcr.io/yohanyflores/yoby-experience@" + publishedID
+		otherChannelID = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	)
+
+	forbidPullAndVersions := func(t *testing.T, deps openDeps, targetApp *openRecordingApplier) openDeps {
+		t.Helper()
+		d := deps
+		d.dockerReadImageFile = func(context.Context, string, string) ([]byte, error) {
+			t.Fatal("las lanes no deben invocar observeExperienceVersions")
+			return nil, nil
+		}
+		d.dockerInspectImage = func(context.Context, string) (string, error) {
+			t.Fatal("las lanes (salvo lane open) no deben consultar el canal actual de yoby")
+			return "", nil
+		}
+		orig := targetApp.fn
+		targetApp.fn = func(c context.Context, p plan.Plan) error {
+			for _, st := range p.Steps {
+				if _, isPull := st.(plan.ImagePullStep); isPull {
+					t.Fatalf("las lanes (salvo lane open) no deben descargar imágenes (ImagePullStep)")
+				}
+			}
+			return orig(c, p)
+		}
+		return d
+	}
+
+	t.Run("Docker detenido al consultar da docker.unavailable y no modifica repos", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-login"}, deps); err != nil {
+			t.Fatal(err)
+		}
+		headBefore := runGitTest(t, apiDir, "rev-parse", "HEAD")
+
+		downDeps := deps
+		downDeps.dockerCheck = func(context.Context) error { return local.ErrDockerUnavailable }
+
+		_, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "fix-login"}, downDeps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, downDeps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "fix-login"}, downDeps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "fix-login"}, downDeps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = attachLaneAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "fix-login"}, downDeps)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+
+		if got := runGitTest(t, apiDir, "rev-parse", "HEAD"); got != headBefore {
+			t.Errorf("el repo cambió con Docker detenido: %q vs %q", got, headBefore)
+		}
+	})
+
+	t.Run("Imagen del workspace borrada (local) da experience.image_missing sugiriendo experience upgrade", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		storeTestExperience(t, fx, storedLocalID, "")
+		d := forbidPullAndVersions(t, deps, targetApp)
+		d.dockerImageDetails = func(_ context.Context, imageRef string) (local.ImageInfo, error) {
+			if imageRef != storedLocalID {
+				t.Errorf("debía inspeccionar el ID registrado %s, recibió %s", storedLocalID, imageRef)
+			}
+			return local.ImageInfo{}, local.ErrDockerImageMissing
+		}
+
+		_, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		cmdErr := requireCode(t, err, "experience.image_missing", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby experience upgrade api-fix") {
+			t.Errorf("debía sugerir `yoby experience upgrade api-fix`: %q", cmdErr.Message)
+		}
+	})
+
+	t.Run("Imagen publicada que falta en Docker da experience.image_missing sugiriendo yoby open sin pull", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		storeTestExperience(t, fx, publishedID, publishedDig)
+		d := forbidPullAndVersions(t, deps, targetApp)
+		d.dockerImageDetails = func(_ context.Context, imageRef string) (local.ImageInfo, error) {
+			if imageRef != publishedID {
+				t.Errorf("debía inspeccionar el ID registrado %s, recibió %s", publishedID, imageRef)
+			}
+			return local.ImageInfo{}, local.ErrDockerImageMissing
+		}
+
+		_, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		cmdErr := requireCode(t, err, "experience.image_missing", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby open api-fix") {
+			t.Errorf("debía sugerir `yoby open api-fix`: %q", cmdErr.Message)
+		}
+		if len(targetApp.plans) != 0 {
+			t.Errorf("no debía ejecutar ningún plan/pull: %d", len(targetApp.plans))
+		}
+	})
+
+	t.Run("Workspace nunca abierto (sin registro ni contenedor) da experience.image_missing sugiriendo yoby open sin pull", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		d := forbidPullAndVersions(t, deps, targetApp)
+		d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return nil, nil
+		}
+
+		_, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		cmdErr := requireCode(t, err, "experience.image_missing", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "yoby open api-fix") {
+			t.Errorf("debía sugerir `yoby open api-fix`: %q", cmdErr.Message)
+		}
+		if len(targetApp.plans) != 0 {
+			t.Errorf("no debía ejecutar ningún plan/pull: %d", len(targetApp.plans))
+		}
+	})
+
+	t.Run("Experiencia de otro contrato con relative-worktrees funciona en lanes sin fallar por contrato", func(t *testing.T) {
+		fx, apiDir, sharedDir, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		configureOriginHeadAndWorkBranch(t, apiDir, sharedDir)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "old-contract"}, deps); err != nil {
+			t.Fatal(err)
+		}
+		storeTestExperience(t, fx, storedLocalID, "")
+
+		d := forbidPullAndVersions(t, deps, targetApp)
+		d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			t.Fatal("con experiencia registrada, lane list/diff/apply no deben consultar contenedores")
+			return nil, nil
+		}
+		var inspected []string
+		d.dockerImageDetails = func(_ context.Context, imageRef string) (local.ImageInfo, error) {
+			inspected = append(inspected, imageRef)
+			// Contrato anterior ("1"), sin ToolsLabel ni DotfilesLabel, pero con relative-worktrees=true.
+			return local.ImageInfo{Labels: map[string]string{
+				experience.ContractLabel:          "1",
+				experience.RelativeWorktreesLabel: "true",
+			}}, nil
+		}
+
+		listRes, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		if err != nil {
+			t.Fatalf("laneListAt con contrato anterior falló: %v", err)
+		}
+		if len(listRes.Lanes) != 1 || listRes.Lanes[0].Name != "old-contract" {
+			t.Fatalf("laneListAt inesperado: %+v", listRes.Lanes)
+		}
+		if _, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "old-contract"}, d); err != nil {
+			t.Fatalf("laneDiffAt con contrato anterior falló: %v", err)
+		}
+		if _, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "old-contract"}, d); err != nil {
+			t.Fatalf("laneApplyAt con contrato anterior falló: %v", err)
+		}
+		if len(inspected) != 3 || inspected[0] != storedLocalID || inspected[1] != storedLocalID || inspected[2] != storedLocalID {
+			t.Errorf("debía inspeccionar siempre %s, obtuvo %v", storedLocalID, inspected)
+		}
+
+		// Sin la capacidad relative-worktrees falla con lane.git_incompatible.
+		d.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: map[string]string{
+				experience.ContractLabel: experience.ContractVersion,
+				experience.ToolsLabel:    "git,mise,zellij",
+				experience.DotfilesLabel: "~/.config/lazygit/config.yml",
+			}}, nil
+		}
+		_, err = laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		requireCode(t, err, "lane.git_incompatible", CategoryGeneral)
+	})
+
+	t.Run("Sin registro usa contenedor propio y rechaza contenedor ajeno", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		d := forbidPullAndVersions(t, deps, targetApp)
+
+		// Contenedor ajeno (monta otra carpeta repositories/) -> workspace.foreign_container.
+		d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return []local.ContainerInfo{{
+				ID:      "cid-foreign",
+				ImageID: storedLocalID,
+				Mounts:  []local.ContainerMount{{Type: "bind", Source: t.TempDir(), Destination: workspace.ContainerRepositoriesDir, RW: true}},
+			}}, nil
+		}
+		_, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d)
+		requireCode(t, err, "workspace.foreign_container", CategoryGeneral)
+
+		// Contenedor propio apagado sin registro -> inspecciona su ImageID.
+		wsID := mustCatalogID(t, "api-fix")
+		projID := mustCatalogID(t, "api")
+		d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return []local.ContainerInfo{{
+				ID:      "cid-stopped-own",
+				ImageID: storedLocalID,
+				Running: false,
+				Labels:  workspace.ProjectContainerLabels(wsID, projID, deps.ownerUID),
+				Mounts:  []local.ContainerMount{{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true}},
+			}}, nil
+		}
+		var gotInspected string
+		d.dockerImageDetails = func(_ context.Context, imageRef string) (local.ImageInfo, error) {
+			gotInspected = imageRef
+			return local.ImageInfo{Labels: map[string]string{
+				experience.RelativeWorktreesLabel: "true",
+			}}, nil
+		}
+		if _, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, d); err != nil {
+			t.Fatalf("laneListAt con contenedor propio apagado falló: %v", err)
+		}
+		if gotInspected != storedLocalID {
+			t.Errorf("debía inspeccionar la imagen del contenedor propio %s, obtuvo %s", storedLocalID, gotInspected)
+		}
+	})
+
+	t.Run("lane open reutiliza la imagen registrada del workspace sin usar la experiencia actual de yoby", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		storeTestExperience(t, fx, storedLocalID, "")
+
+		wsID := mustCatalogID(t, "api-fix")
+		projID := mustCatalogID(t, "api")
+		deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return []local.ContainerInfo{{
+				ID:      "cid-ready",
+				ImageID: storedLocalID,
+				Running: true,
+				Health:  workspace.HealthHealthy,
+				Labels:  workspace.ProjectContainerLabels(wsID, projID, deps.ownerUID),
+				Mounts: []local.ContainerMount{
+					{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+					{Type: "bind", Source: filepath.Join(fx.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+				},
+			}}, nil
+		}
+		// El canal actual de yoby apunta a otra imagen (otherChannelID), pero lane open debe usar storedLocalID.
+		deps.dockerInspectImage = func(context.Context, string) (string, error) {
+			return otherChannelID, nil
+		}
+		var inspected []string
+		deps.dockerImageDetails = func(_ context.Context, imageRef string) (local.ImageInfo, error) {
+			inspected = append(inspected, imageRef)
+			if imageRef == otherChannelID {
+				t.Fatalf("lane open no debía inspeccionar ni usar la imagen del canal actual %s", otherChannelID)
+			}
+			return local.ImageInfo{Labels: map[string]string{
+				experience.ContractLabel:          experience.ContractVersion,
+				experience.ToolsLabel:             "git,mise,zellij",
+				experience.DotfilesLabel:          "~/.config/lazygit/config.yml",
+				experience.RelativeWorktreesLabel: "true",
+			}}, nil
+		}
+
+		// B2-M1: el relevo debe correr con la misma imagen que lane open eligió.
+		var relayImages []string
+		openRelay := deps.openGitRelay
+		deps.openGitRelay = func(c context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			relayImages = append(relayImages, opts.Image)
+			return openRelay(c, opts)
+		}
+
+		res, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "reuse-img"}, deps)
+		if err != nil {
+			t.Fatalf("laneOpenAt reutilizando imagen del workspace falló: %v", err)
+		}
+		if res.Lane != "reuse-img" {
+			t.Fatalf("resultado inesperado: %+v", res)
+		}
+		if len(relayImages) != 1 || relayImages[0] != storedLocalID {
+			t.Errorf("el relevo de lane open debía usar la imagen registrada %s, recibió %v", storedLocalID, relayImages)
+		}
+		if !slices.Contains(inspected, storedLocalID) {
+			t.Errorf("lane open debía reutilizar la imagen registrada %s, inspeccionadas: %v", storedLocalID, inspected)
+		}
+		for _, p := range targetApp.plans {
+			for _, st := range p.Steps {
+				if _, isPull := st.(plan.ImagePullStep); isPull {
+					t.Errorf("lane open no debía descargar imagen cuando la registrada está presente")
+				}
+			}
+		}
+	})
+}
+
+// B2-B4: cancelar mientras se resuelve la base de la lane no la informa como
+// ausente (lane.base_not_found) y no crea worktrees.
+func TestLaneOpenCanceledWhileResolvingBaseIsNotBaseNotFound(t *testing.T) {
+	fx, _, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resolve := deps.gitResolveCommit
+	if resolve == nil {
+		resolve = local.GitResolveCommit
+	}
+	// shared es el último repo observado: después de su base solo queda el
+	// plan, que con una base ausente daría lane.base_not_found.
+	deps.gitResolveCommit = func(c context.Context, repoDir, rev string) (string, error) {
+		if repoDir == sharedDir {
+			cancel()
+			return "", fmt.Errorf("git rev-parse %s: %w", rev, c.Err())
+		}
+		return resolve(c, repoDir, rev)
+	}
+
+	_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "cancelada"}, deps)
+	if err == nil {
+		t.Fatal("laneOpenAt cancelado no podía terminar bien")
+	}
+	if ce, ok := AsError(err); ok && ce.Code == "lane.base_not_found" {
+		t.Fatalf("una cancelación no es una base ausente: %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("el error debía conservar la cancelación: %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(fx.wsDir, "lanes", "cancelada")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("no debía crear la lane tras cancelar: %v", statErr)
+	}
+}
+
+func TestLaneRelaySessionLifecycleAndGuards(t *testing.T) {
+	requireTestGitRelativeWorktrees(t)
+	ctx := context.Background()
+
+	t.Run("Git 2.47 en el target con imagen compatible permite todo el ciclo de lanes", func(t *testing.T) {
+		fx, apiDir, _, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		runGitTest(t, apiDir, "config", "--local", "user.name", "Tester")
+		runGitTest(t, apiDir, "config", "--local", "user.email", "t@example.test")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Skipf("git no encontrado en PATH: %v", err)
+		}
+		shimDir := t.TempDir()
+		shimPath := filepath.Join(shimDir, "git")
+		shimScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"git version 2.47.3\"\n  exit 0\nfi\nexec %q \"$@\"\n", realGit)
+		if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		// Confirmar que el git del target responde 2.47.3.
+		out, err := exec.Command("git", "--version").Output()
+		if err != nil || !strings.Contains(string(out), "2.47.3") {
+			t.Fatalf("el shim de git 2.47 no se activó: %q, %v", string(out), err)
+		}
+
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "compat-247"}, deps); err != nil {
+			t.Fatalf("laneOpenAt con Git 2.47 en target falló: %v", err)
+		}
+		if _, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("laneListAt con Git 2.47 en target falló: %v", err)
+		}
+		if _, err := attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "compat-247"}, deps); err != nil {
+			t.Fatalf("attachAt --lane con Git 2.47 en target falló: %v", err)
+		}
+
+		laneAPI := filepath.Join(fx.wsDir, "lanes", "compat-247", "api")
+		if err := os.WriteFile(filepath.Join(laneAPI, "compat.txt"), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, laneAPI, "add", "compat.txt")
+		runGitTest(t, laneAPI, "commit", "-m", "compat 247")
+
+		if _, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "compat-247"}, deps); err != nil {
+			t.Fatalf("laneDiffAt con Git 2.47 en target falló: %v", err)
+		}
+		if _, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "compat-247"}, deps); err != nil {
+			t.Fatalf("laneApplyAt con Git 2.47 en target falló: %v", err)
+		}
+		if _, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "compat-247"}, deps); err != nil {
+			t.Fatalf("laneCloseAt con Git 2.47 en target falló: %v", err)
+		}
+	})
+
+	t.Run("sesión del relevo cerrada antes de conectar en lane open (--here y gráfico) y attach --lane", func(t *testing.T) {
+		trackRelay := func(base openDeps, hostApp *openRecordingApplier) (openDeps, *atomic.Int32, *atomic.Int32, *atomic.Bool) {
+			var opened, closed atomic.Int32
+			var closedAtHostApply atomic.Bool
+			base.openGitRelay = func(c context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+				opened.Add(1)
+				return openInProcessGitRelayWithClose(c, opts, func() { closed.Add(1) })
+			}
+			hostApp.fn = func(context.Context, plan.Plan) error {
+				closedAtHostApply.Store(opened.Load() > 0 && closed.Load() == opened.Load())
+				return nil
+			}
+			return base, &opened, &closed, &closedAtHostApply
+		}
+
+		// 1. lane open gráfico (PlanLaneLaunch)
+		fx, _, _, _, deps, _, hostApp := setupTwoRepoLaneFixture(t)
+		deps, opened, closed, closedAtHost := trackRelay(deps, hostApp)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "close-before-launch"}, deps); err != nil {
+			t.Fatalf("laneOpenAt gráfico falló: %v", err)
+		}
+		if opened.Load() != 1 || closed.Load() != 1 {
+			t.Fatalf("esperaba 1 sesión abierta y cerrada, obtuvo opened=%d closed=%d", opened.Load(), closed.Load())
+		}
+		if !closedAtHost.Load() {
+			t.Errorf("la sesión del relevo debía estar cerrada antes de PlanLaneLaunch")
+		}
+
+		// 2. lane open --here (PlanLaneAttach)
+		deps2, opened2, closed2, closedAtHost2 := trackRelay(deps, hostApp)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "close-before-here", Here: true}, deps2); err != nil {
+			t.Fatalf("laneOpenAt --here falló: %v", err)
+		}
+		if opened2.Load() != 1 || closed2.Load() != 1 {
+			t.Fatalf("esperaba 1 sesión abierta y cerrada en --here, obtuvo opened=%d closed=%d", opened2.Load(), closed2.Load())
+		}
+		if !closedAtHost2.Load() {
+			t.Errorf("la sesión del relevo debía estar cerrada antes de PlanLaneAttach en lane open --here")
+		}
+
+		// 3. attach --lane (PlanLaneAttach)
+		deps3, opened3, closed3, closedAtHost3 := trackRelay(deps, hostApp)
+		if _, err := attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "close-before-launch"}, deps3); err != nil {
+			t.Fatalf("attachAt --lane falló: %v", err)
+		}
+		if opened3.Load() != 1 || closed3.Load() != 1 {
+			t.Fatalf("esperaba 1 sesión abierta y cerrada en attach --lane, obtuvo opened=%d closed=%d", opened3.Load(), closed3.Load())
+		}
+		if !closedAtHost3.Load() {
+			t.Errorf("la sesión del relevo debía estar cerrada antes de PlanLaneAttach en attach --lane")
+		}
+	})
+
+	t.Run("lane open crea lanes/ anclado antes de abrir el relevo", func(t *testing.T) {
+		fx, _, _, _, deps, targetApp, _ := setupTwoRepoLaneFixture(t)
+		lanesDir := filepath.Join(fx.wsDir, "lanes")
+		if err := os.RemoveAll(lanesDir); err != nil {
+			t.Fatal(err)
+		}
+		// Sin contenedor previo: lane open crea lanes/ antes de abrir el relevo y luego levanta el workspace.
+		var started atomic.Bool
+		origTargetFn := targetApp.fn
+		targetApp.fn = func(c context.Context, p plan.Plan) error {
+			for _, st := range p.Steps {
+				if _, ok := st.(plan.ComposeUpStep); ok {
+					started.Store(true)
+				}
+			}
+			return origTargetFn(c, p)
+		}
+		origFind := deps.dockerFindContainers
+		deps.dockerFindContainers = func(c context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			if !started.Load() {
+				return nil, nil
+			}
+			return origFind(c, labels)
+		}
+
+		var sawMountLanes bool
+		var sawDirExists bool
+		deps.openGitRelay = func(c context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			sawMountLanes = opts.MountLanes
+			if st, err := os.Stat(opts.LanesDir); err == nil && st.IsDir() {
+				sawDirExists = true
+			}
+			return openInProcessGitRelay(c, opts)
+		}
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "mkdir-lanes"}, deps); err != nil {
+			t.Fatalf("laneOpenAt sin lanes/ previo falló: %v", err)
+		}
+		if !sawMountLanes || !sawDirExists {
+			t.Errorf("lane open debía crear lanes/ antes de abrir el relevo: mountLanes=%v dirExists=%v", sawMountLanes, sawDirExists)
+		}
+	})
+
+	t.Run("precedencia: Docker, imagen y contenedor de Git antes que lane inexistente", func(t *testing.T) {
+		fx, _, _, _, baseDeps, _, _ := setupTwoRepoLaneFixture(t)
+
+		// 1. Docker detenido + lane inexistente -> docker.unavailable en todos los comandos de consulta/mutación.
+		dNoDocker := baseDeps
+		dNoDocker.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{}, local.ErrDockerUnavailable
+		}
+		dNoDocker.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			return nil, local.ErrDockerUnavailable
+		}
+		_, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: "api-fix", Lane: "no-existe"}, dNoDocker)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "no-existe"}, dNoDocker)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "no-existe"}, dNoDocker)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		_, err = attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "no-existe"}, dNoDocker)
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+
+		// 2. Imagen ausente + lane inexistente -> experience.image_missing.
+		dNoImg := baseDeps
+		dNoImg.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{}, local.ErrDockerImageMissing
+		}
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "no-existe"}, dNoImg)
+		requireCode(t, err, "experience.image_missing", CategoryGeneral)
+
+		// 3. Fallo al abrir el contenedor de Git + lane inexistente -> lane.git_container_failed.
+		dBadRelay := baseDeps
+		dBadRelay.openGitRelay = func(context.Context, local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			return nil, fmt.Errorf("arranque de relevo fallido: %w", local.ErrGitRelay)
+		}
+		_, err = laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: "api-fix", Lane: "no-existe"}, dBadRelay)
+		requireCode(t, err, "lane.git_container_failed", CategoryGeneral)
+	})
+
+	t.Run("B1-B5: ErrRelay al retirar el segundo worktree en lane close devuelve lane.git_container_failed con detalle parcial", func(t *testing.T) {
+		fx, _, _, _, deps, _, _ := setupTwoRepoLaneFixture(t)
+		if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "close-partial-relay"}, deps); err != nil {
+			t.Fatalf("laneOpenAt falló: %v", err)
+		}
+
+		// Matar el relevo justo antes del segundo `worktree remove` usando un proxy de mensajes.
+		var removeCount atomic.Int32
+		deps.openGitRelay = newRelayFaultOpener(t, func(op string, args []string) bool {
+			if op == "git" && slices.Contains(args, "worktree") && slices.Contains(args, "remove") {
+				return removeCount.Add(1) == 2
+			}
+			return false
+		}, nil)
+
+		_, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: "api-fix", Lane: "close-partial-relay"}, deps)
+		requireCode(t, err, "lane.git_container_failed", CategoryGeneral)
+		var ce *Error
+		if !errors.As(err, &ce) {
+			t.Fatalf("esperaba *Error, obtuvo %T", err)
+		}
+		details, ok := ce.Details.(LaneCloseResult)
+		if !ok {
+			t.Fatalf("esperaba detalles LaneCloseResult, obtuvo %T", ce.Details)
+		}
+		if !details.SessionStopped {
+			t.Errorf("debía preservar SessionStopped=true")
+		}
+		if len(details.RemovedWorktrees) != 1 || details.RemovedWorktrees[0].Repository != "api" {
+			t.Errorf("debía preservar api retirado, obtuvo %+v", details.RemovedWorktrees)
+		}
+		if len(details.PendingWorktrees) != 1 || details.PendingWorktrees[0].Repository != "shared" {
+			t.Errorf("debía preservar shared pendiente, obtuvo %+v", details.PendingWorktrees)
+		}
 	})
 }

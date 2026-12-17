@@ -244,6 +244,21 @@ func TestMiseStepsJSONLiterals(t *testing.T) {
 			AnchoredRmdirStep{Root: "/r", Rel: "workspaces/ws/lanes/fix", IgnoreNotEmpty: true},
 			`{"kind":"anchored_rmdir","root":"/r","rel":"workspaces/ws/lanes/fix","ignore_not_empty":true}`,
 		},
+		{
+			"mkdir exclusivo",
+			MkdirStep{Path: "/r/workspaces/ws", Perm: 0o755, Exclusive: true},
+			`{"kind":"mkdir","path":"/r/workspaces/ws","perm":493,"exclusive":true}`,
+		},
+		{
+			"prepare_clones",
+			PrepareClonesStep{Root: "/r", Rel: "workspaces/ws"},
+			`{"kind":"prepare_clones","root":"/r","rel":"workspaces/ws"}`,
+		},
+		{
+			"publish_repo",
+			PublishRepoStep{Root: "/r", Rel: "workspaces/ws", Clone: "api-1a2b3c", Name: "api"},
+			`{"kind":"publish_repo","root":"/r","rel":"workspaces/ws","clone":"api-1a2b3c","name":"api"}`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

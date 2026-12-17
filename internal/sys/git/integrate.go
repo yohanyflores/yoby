@@ -763,6 +763,10 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 			waitRes, waitErr := proc.Wait(ctx)
 			trailing := reader.Buffered() + waitRes.Stdout
 			switch {
+			case errors.Is(waitErr, ErrRelay):
+				abortErr = formatProcWaitError("git update-ref verify", waitRes, waitErr)
+			case errors.Is(closeErr, ErrRelay):
+				abortErr = fmt.Errorf("git update-ref verify: cerrar stdin tras abort: %w", closeErr)
 			case rErr != nil:
 				if err := formatProcWaitError("git update-ref verify", waitRes, waitErr); err != nil {
 					abortErr = err
@@ -770,13 +774,7 @@ func VerifyHeadLocked(ctx context.Context, repoDir, expectedOID string, checkUnd
 					abortErr = fmt.Errorf("git update-ref verify: no se confirmó abort: ok: %w", rErr)
 				}
 			case strings.TrimSpace(line) != "abort: ok":
-				if errors.Is(waitErr, ErrRelay) {
-					abortErr = fmt.Errorf("git update-ref verify: %w", waitErr)
-				} else {
-					abortErr = fmt.Errorf("git update-ref verify: respuesta inesperada tras abort %q (se esperaba \"abort: ok\")", strings.TrimSpace(line))
-				}
-			case errors.Is(waitErr, ErrRelay):
-				abortErr = formatProcWaitError("git update-ref verify", waitRes, waitErr)
+				abortErr = fmt.Errorf("git update-ref verify: respuesta inesperada tras abort %q (se esperaba \"abort: ok\")", strings.TrimSpace(line))
 			case closeErr != nil:
 				abortErr = fmt.Errorf("git update-ref verify: cerrar stdin tras abort: %w", closeErr)
 			case waitErr != nil:

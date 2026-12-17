@@ -64,11 +64,24 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newWorkspaceCmd(),
 		app.newOpenCmd(),
 		app.newAttachCmd(),
-		app.newLaneCmd(),
+		app.newLaneCmd(defaultLaneHandlers()),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
+		app.newGitRelayCmd(),
 	)
 	return app
+}
+
+func (a *App) newGitRelayCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    commands.GitRelayHiddenSubcommand,
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a.ranCommand = true
+			return commands.ServeGitRelay(cmd.Context(), cmd.InOrStdin(), a.stdout)
+		},
+	}
 }
 
 // Run ejecuta el CLI con los argumentos indicados y devuelve el código de salida.

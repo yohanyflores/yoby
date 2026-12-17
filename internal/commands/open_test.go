@@ -59,7 +59,14 @@ func setupOpenFixture(t *testing.T, localTOML string, projectTOML string, branch
 	t.Helper()
 	xdg := setupIsolatedEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	return setupOpenFixtureFiles(t, xdg, localTOML, projectTOML, branch)
+}
 
+// setupOpenFixtureFiles escribe el catálogo, local.toml y la raíz del fixture
+// bajo xdg sin tocar el entorno del proceso, para los subtests en paralelo que
+// heredan el entorno aislado de su padre (setupIsolatedEnv).
+func setupOpenFixtureFiles(t *testing.T, xdg, localTOML, projectTOML, branch string) openFixture {
+	t.Helper()
 	// Directorio corto en /tmp para respetar el límite de 107 bytes de los sockets Unix.
 	shortBase, err := os.MkdirTemp("", "yb-open-*")
 	if err != nil {
@@ -359,6 +366,10 @@ func TestOpenSecondCloneFailurePreservesFirstAndStructure(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(fx.wsDir, "repositories", "shared")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("el clon parcial de shared debía eliminarse (stat=%v)", statErr)
 	}
+	// El clon fallido no queda en la carpeta privada (ADR-0021).
+	if entries, _ := os.ReadDir(workspace.ClonesDir(fx.wsDir)); len(entries) != 0 {
+		t.Errorf(".yoby/clones debía quedar sin clones: %v", entries)
+	}
 	if len(hostApp.plans) != 0 {
 		t.Errorf("no debía abrir ventana ni conectarse tras fallo en clonado")
 	}
@@ -375,8 +386,8 @@ func TestOpenSecondCloneFailurePreservesFirstAndStructure(t *testing.T) {
 			clonedDirs = append(clonedDirs, filepath.Base(gc.Dir))
 		}
 	}
-	if len(clonedDirs) != 1 || clonedDirs[0] != "shared" {
-		t.Errorf("en el reintento debía clonar solo [shared], obtuvo %v", clonedDirs)
+	if len(clonedDirs) != 1 || !strings.HasPrefix(clonedDirs[0], "shared-") {
+		t.Errorf("en el reintento debía clonar solo shared, obtuvo %v", clonedDirs)
 	}
 }
 
@@ -2172,9 +2183,10 @@ func TestOpenWithMiseImport(t *testing.T) {
 		})
 		targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
 			for _, s := range p.Steps {
-				if clone, ok := s.(plan.GitCloneStep); ok {
+				// El clon aparece en repositories/ al publicarse (ADR-0021).
+				if pub, ok := s.(plan.PublishRepoStep); ok {
 					for rel, content := range openImportCheckout() {
-						full := filepath.Join(clone.Dir, filepath.FromSlash(rel))
+						full := filepath.Join(fx.wsDir, "repositories", pub.Name, filepath.FromSlash(rel))
 						if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 							return err
 						}
@@ -2776,4 +2788,283 @@ func TestOpenAndAttachLanesCompatibilityAndMounts(t *testing.T) {
 			t.Error("no debe aplicarse ningún plan con lanes enlazado")
 		}
 	})
+}
+
+// localCloneFixture prepara un `open` que clona de verdad dos repos locales
+// (api, con la rama fix-login, y shared) sin agente: las URL son rutas.
+func localCloneFixture(t *testing.T, apiURL string) (openFixture, string) {
+	t.Helper()
+	srcAPI := filepath.Join(t.TempDir(), "api")
+	initTestRepo(t, srcAPI, "main")
+	runGit(t, srcAPI, "branch", "fix-login")
+	srcShared := filepath.Join(t.TempDir(), "shared")
+	initTestRepo(t, srcShared, "main")
+	if apiURL == "" {
+		apiURL = srcAPI
+	}
+	keyFile := filepath.Join(t.TempDir(), "fake_key")
+	if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	projTOML := fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = %q\n\n[[repositories]]\nname = \"shared\"\nurl = %q\n", apiURL, srcShared)
+	localTOML := "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\"" + keyFile + "\"]\n"
+	fx := setupOpenFixture(t, localTOML, projTOML, "fix-login")
+	if err := os.MkdirAll(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return fx, srcAPI
+}
+
+// cloneOnlyApplier aplica de verdad la estructura y el clonado (sin agente)
+// e ignora el resto (capas, compose). Antes de cada PublishRepoStep llama a
+// beforePublish, con lo anterior ya aplicado, para observar o tocar el disco
+// como lo haría el contenedor.
+func cloneOnlyApplier(beforePublish func(plan.PublishRepoStep)) *openRecordingApplier {
+	realExec := local.NewExecutor()
+	return &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		var chunk plan.Plan
+		for _, s := range p.Steps {
+			switch st := s.(type) {
+			case plan.MkdirStep, plan.AnchoredMkdirStep, plan.CheckpointStep, plan.PrepareClonesStep, plan.GitSwitchBranchStep:
+				chunk.Add(s)
+			case plan.GitCloneStep:
+				st.Env = nil
+				chunk.Add(st)
+			case plan.PublishRepoStep:
+				if err := realExec.Apply(ctx, chunk); err != nil {
+					return err
+				}
+				chunk = plan.Plan{}
+				if beforePublish != nil {
+					beforePublish(st)
+				}
+				chunk.Add(st)
+			}
+		}
+		return realExec.Apply(ctx, chunk)
+	}}
+}
+
+// B3R4-M2: un workspace creado antes de las lanes, con repos pendientes y un
+// `.yoby/clones` anterior que no es una carpeta. open falla al preparar los
+// clones y la reversión conserva el archivo (spec workspaces, "Workspace
+// creado antes de las lanes").
+func TestOpenWithoutLanesKeepsClonesFile(t *testing.T) {
+	fx, _ := localCloneFixture(t, "")
+	for _, sub := range workspace.WorkspaceSubdirs {
+		if sub == "lanes" {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(fx.wsDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clones := workspace.ClonesDir(fx.wsDir)
+	if err := os.WriteFile(clones, []byte("anterior"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	targetApp := cloneOnlyApplier(nil)
+	_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+	if err == nil || !strings.Contains(err.Error(), "no es una carpeta real") {
+		t.Fatalf("open debía fallar al preparar .yoby/clones: %v", err)
+	}
+	var prepared bool
+	for _, p := range targetApp.plans {
+		for _, s := range p.Steps {
+			if _, ok := s.(plan.PrepareClonesStep); ok {
+				prepared = true
+			}
+		}
+	}
+	if !prepared {
+		t.Fatal("el plan debía preparar .yoby/clones: los repos estaban pendientes")
+	}
+	fi, lerr := os.Lstat(clones)
+	if lerr != nil {
+		t.Fatalf("%s debía sobrevivir: %v", clones, lerr)
+	}
+	if data, rerr := os.ReadFile(clones); !fi.Mode().IsRegular() || rerr != nil || string(data) != "anterior" {
+		t.Errorf("el archivo debía conservarse igual: %v %q %v", fi.Mode(), data, rerr)
+	}
+}
+
+// Clonado aislado del contenedor (ADR-0021): el repo aparece en
+// repositories/ solo completo y en su rama.
+func TestOpenClonesPrivatelyAndPublishesComplete(t *testing.T) {
+	fx, _ := localCloneFixture(t, "")
+	var checked []string
+	targetApp := cloneOnlyApplier(func(pub plan.PublishRepoStep) {
+		checked = append(checked, pub.Name)
+		if _, err := os.Lstat(filepath.Join(fx.wsDir, "repositories", pub.Name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("repositories/%s no debía verse antes de publicar: %v", pub.Name, err)
+		}
+		clone := filepath.Join(workspace.ClonesDir(fx.wsDir), pub.Clone)
+		if !strings.HasPrefix(pub.Clone, pub.Name+"-") {
+			t.Errorf("clon privado con nombre inesperado: %s", pub.Clone)
+		}
+		want := "main"
+		if pub.Name == "api" {
+			want = "fix-login"
+		}
+		if got := runGit(t, clone, "symbolic-ref", "--short", "HEAD"); got != want {
+			t.Errorf("antes de publicar, %s debía estar en %s en la carpeta privada, está en %s", pub.Name, want, got)
+		}
+	})
+	res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if !slices.Equal(checked, []string{"api", "shared"}) || !slices.Equal(res.ClonedRepos, []string{"api", "shared"}) {
+		t.Fatalf("publicados = %v, ClonedRepos = %v", checked, res.ClonedRepos)
+	}
+	if got := runGit(t, filepath.Join(fx.wsDir, "repositories", "api"), "symbolic-ref", "--short", "HEAD"); got != "fix-login" {
+		t.Errorf("repositories/api en %s, esperaba fix-login", got)
+	}
+	if entries, _ := os.ReadDir(workspace.ClonesDir(fx.wsDir)); len(entries) != 0 {
+		t.Errorf(".yoby/clones debía quedar vacía: %v", entries)
+	}
+	info, err := os.Stat(workspace.ClonesDir(fx.wsDir))
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf(".yoby/clones debía tener 0700: %v %v", info, err)
+	}
+}
+
+// Destino ocupado durante el clonado: falla con código 1, conserva lo que
+// encontró y elimina el clon privado.
+func TestOpenPublishKeepsOccupiedDestination(t *testing.T) {
+	fx, _ := localCloneFixture(t, "")
+	marker := filepath.Join(fx.wsDir, "repositories", "shared", "ajeno")
+	targetApp := cloneOnlyApplier(func(pub plan.PublishRepoStep) {
+		if pub.Name != "shared" {
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(marker, []byte("del contenedor"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+	cmdErr := requireCode(t, err, "workspace.open_failed", CategoryGeneral)
+	if !strings.Contains(cmdErr.Message, "repositories/shared") {
+		t.Errorf("el mensaje debía nombrar el destino: %s", cmdErr.Message)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "del contenedor" {
+		t.Errorf("lo encontrado en repositories/shared debía conservarse: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(fx.wsDir, "repositories", "shared", "README.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("el clon no debía entrar en el destino: %v", err)
+	}
+	entries, _ := os.ReadDir(workspace.ClonesDir(fx.wsDir))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "shared-") {
+			t.Errorf("el clon privado de shared debía eliminarse: %s", e.Name())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(fx.wsDir, "repositories", "api", ".git")); err != nil {
+		t.Errorf("api, publicado antes, debía conservarse: %v", err)
+	}
+}
+
+// Origen local dentro de workspaces/: workspace.plan_failed antes de
+// ejecutar Git sobre él, también por un enlace, con file://, con una ruta que
+// no existe y con un `:` después de `/`.
+func TestOpenRejectsLocalOriginInsideWorkspaces(t *testing.T) {
+	cases := []struct {
+		name   string
+		origin func(t *testing.T, rootDir string) string
+	}{
+		{"ruta directa", func(t *testing.T, rootDir string) string {
+			dir := filepath.Join(rootDir, "workspaces", "otro", "repositories", "api")
+			initTestRepo(t, dir, "main")
+			return dir
+		}},
+		{"a través de un enlace", func(t *testing.T, rootDir string) string {
+			dir := filepath.Join(rootDir, "workspaces", "otro", "repositories", "api")
+			initTestRepo(t, dir, "main")
+			link := filepath.Join(t.TempDir(), "enlace")
+			if err := os.Symlink(filepath.Join(rootDir, "workspaces", "otro"), link); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(link, "repositories", "api")
+		}},
+		{"file://", func(t *testing.T, rootDir string) string {
+			dir := filepath.Join(rootDir, "workspaces", "otro", "repositories", "api")
+			initTestRepo(t, dir, "main")
+			return "file://" + dir
+		}},
+		{"ruta que no existe", func(t *testing.T, rootDir string) string {
+			return filepath.Join(rootDir, "workspaces", "fantasma", "repo.git")
+		}},
+		{"dos puntos después de una barra", func(t *testing.T, rootDir string) string {
+			return filepath.Join(rootDir, "workspaces", "a:b")
+		}}, // B3-M2: relativo a la carpeta actual, con un enlace seguido de `..`.
+		// Limpiada de forma léxica, la ruta saldría de workspaces/.
+		{"relativo con un enlace seguido de ..", func(t *testing.T, rootDir string) string {
+			initTestRepo(t, filepath.Join(rootDir, "workspaces", "otro", "repositories", "api"), "main")
+			if err := os.MkdirAll(filepath.Join(rootDir, "workspaces", "otro", "repositories", "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cwd := t.TempDir()
+			if err := os.Symlink(filepath.Join(rootDir, "workspaces", "otro", "repositories", "sub"), filepath.Join(cwd, "enlace")); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(cwd)
+			return "enlace/../api"
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx, _ := localCloneFixture(t, "")
+			if err := os.MkdirAll(filepath.Join(fx.rootDir, "workspaces"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			origin := c.origin(t, fx.rootDir)
+			srcShared := filepath.Join(t.TempDir(), "shared")
+			initTestRepo(t, srcShared, "main")
+			writeCatalog(t, fx, map[string]string{
+				"projects/api/project.toml": fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = %q\n\n[[repositories]]\nname = \"shared\"\nurl = %q\n", origin, srcShared),
+			})
+			targetApp := &openRecordingApplier{}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{}))
+			requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+			for _, p := range targetApp.plans {
+				for _, s := range p.Steps {
+					if s.Kind() == plan.KindGitClone {
+						t.Errorf("no debía planearse ningún clonado: %+v", s)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Un origen local relativo se resuelve contra la carpeta actual y llega
+// absoluto al plan.
+func TestOpenResolvesRelativeLocalOrigin(t *testing.T) {
+	base := t.TempDir()
+	initTestRepo(t, filepath.Join(base, "src", "api"), "main")
+	runGit(t, filepath.Join(base, "src", "api"), "branch", "fix-login")
+	fx, _ := localCloneFixture(t, "src/api")
+	t.Chdir(base)
+	targetApp := cloneOnlyApplier(nil)
+	if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, makeTestDeps(fx, targetApp, &openRecordingApplier{})); err != nil {
+		t.Fatalf("open con origen relativo: %v", err)
+	}
+	if got := runGit(t, filepath.Join(fx.wsDir, "repositories", "api"), "symbolic-ref", "--short", "HEAD"); got != "fix-login" {
+		t.Errorf("repositories/api en %s, esperaba fix-login", got)
+	}
+	var urls []string
+	for _, p := range targetApp.plans {
+		for _, s := range p.Steps {
+			if c, ok := s.(plan.GitCloneStep); ok {
+				urls = append(urls, c.URL)
+			}
+		}
+	}
+	if len(urls) == 0 || urls[0] != filepath.Join(base, "src", "api") {
+		t.Fatalf("el origen relativo debía llegar absoluto al plan: %v", urls)
+	}
 }

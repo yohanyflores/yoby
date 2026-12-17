@@ -50,6 +50,64 @@ var ErrMissingIdentity = errors.New(
 		"  git config --global user.email \"tu@correo.com\"",
 )
 
+// GlobalIdentity contiene únicamente los campos de identidad (nombre y correo
+// de user, author y committer) leídos de la configuración global de Git en el
+// target para pasarlos en el saludo del relevo (ADR-0021).
+type GlobalIdentity struct {
+	UserName       string
+	UserEmail      string
+	AuthorName     string
+	AuthorEmail    string
+	CommitterName  string
+	CommitterEmail string
+}
+
+// ReadGlobalIdentity lee la identidad global del usuario en el target usando el
+// ejecutor del target desde `/` y con el entorno limpio (`--null`), tomando
+// únicamente nombre y correo de `user`, `author` y `committer`. Por clave vale
+// la última coincidencia, y el código de salida 1 cuenta como identidad vacía.
+//
+// `--includes` hace falta porque con `--global` Git no sigue los `include`, y la
+// identidad suele vivir en un archivo incluido. Un `includeIf "gitdir:…"` no se
+// puede evaluar desde `/`: la identidad que dependa de la carpeta del repo no
+// se aplica, y la de la config del propio repo sí (design.md).
+func ReadGlobalIdentity(ctx context.Context) (GlobalIdentity, error) {
+	out, err := runGit(ctx, "", "config", "--global", "--includes", "--null", "--get-regexp", `^(user|author|committer)\.(name|email)$`)
+	if err != nil {
+		if allowed, ferr := isAllowedExit(ctx, err, "git config --global", 1); allowed {
+			return GlobalIdentity{}, nil
+		} else {
+			return GlobalIdentity{}, ferr
+		}
+	}
+	return parseGlobalIdentityNull(out), nil
+}
+
+func parseGlobalIdentityNull(out string) GlobalIdentity {
+	var id GlobalIdentity
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, val, _ := strings.Cut(entry, "\n")
+		switch strings.ToLower(key) {
+		case "user.name":
+			id.UserName = val
+		case "user.email":
+			id.UserEmail = val
+		case "author.name":
+			id.AuthorName = val
+		case "author.email":
+			id.AuthorEmail = val
+		case "committer.name":
+			id.CommitterName = val
+		case "committer.email":
+			id.CommitterEmail = val
+		}
+	}
+	return id
+}
+
 // CheckIdentity verifica si git tiene configurados user.name y user.email en el
 // entorno o configuración global/sistema del usuario, sin leer el .git/config
 // del directorio de trabajo actual.

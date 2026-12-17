@@ -55,6 +55,10 @@ const (
 
 	// Integración de lanes en la copia principal (ADR-0020).
 	KindGitLaneIntegrate StepKind = "git_lane_integrate"
+
+	// Clonado privado y publicación sin reemplazar (ADR-0021).
+	KindPrepareClones StepKind = "prepare_clones"
+	KindPublishRepo   StepKind = "publish_repo"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -83,10 +87,13 @@ func (p *Plan) AddAlways(steps ...Step) {
 	p.AlwaysSteps = append(p.AlwaysSteps, steps...)
 }
 
-// MkdirStep crea un directorio (y sus padres necesarios) con permisos opcionales.
+// MkdirStep crea un directorio (y sus padres necesarios) con permisos
+// opcionales. Con Exclusive, falla si el directorio ya existe: lo reserva para
+// este plan (la carpeta de `yoby workspace create`, ADR-0021).
 type MkdirStep struct {
-	Path string      `json:"path"`
-	Perm fs.FileMode `json:"perm,omitempty"`
+	Path      string      `json:"path"`
+	Perm      fs.FileMode `json:"perm,omitempty"`
+	Exclusive bool        `json:"exclusive,omitempty"`
 }
 
 func (s MkdirStep) Kind() StepKind   { return KindMkdir }
@@ -382,6 +389,42 @@ func (s AnchoredRmdirStep) Describe() string {
 }
 func (s AnchoredRmdirStep) isStep() {}
 
+// PrepareClonesStep crea la carpeta privada de clonado Root/Rel/.yoby/clones
+// con 0700 y borra lo que haya quedado dentro. Rel es `workspaces/<id>` y se
+// recorre, como `.yoby` y `clones`, desde un descriptor de Root sin seguir
+// enlaces: si alguno no es una carpeta real, falla sin escribir. Va antes de
+// clonar, así que Git nunca sigue un enlace en `.yoby` (ADR-0021). Al deshacer
+// retira la carpeta privada.
+type PrepareClonesStep struct {
+	Root string `json:"root"`
+	Rel  string `json:"rel"`
+}
+
+func (s PrepareClonesStep) Kind() StepKind { return KindPrepareClones }
+func (s PrepareClonesStep) Describe() string {
+	return fmt.Sprintf("prepare_clones %s/%s/.yoby/clones", s.Root, s.Rel)
+}
+func (s PrepareClonesStep) isStep() {}
+
+// PublishRepoStep mueve el clon Root/Rel/.yoby/clones/<Clone> a
+// Root/Rel/repositories/<Name> con un rename que nunca reemplaza lo que haya
+// en el destino (RENAME_NOREPLACE), por descriptores anclados como
+// PrepareClonesStep. Si falla, borra el clon privado y conserva el destino. Al
+// deshacer, devuelve el repo a la carpeta privada y lo borra ahí, solo si
+// conserva el inodo que publicó (ADR-0021).
+type PublishRepoStep struct {
+	Root  string `json:"root"`
+	Rel   string `json:"rel"`
+	Clone string `json:"clone"`
+	Name  string `json:"name"`
+}
+
+func (s PublishRepoStep) Kind() StepKind { return KindPublishRepo }
+func (s PublishRepoStep) Describe() string {
+	return fmt.Sprintf("publish_repo %s/%s/.yoby/clones/%s -> repositories/%s", s.Root, s.Rel, s.Clone, s.Name)
+}
+func (s PublishRepoStep) isStep() {}
+
 // GitWorktreeAddStep habilita `worktree.useRelativePaths=true` en RepoDir y
 // crea o reabre un worktree relativo en WorktreeDir sobre Branch. Si
 // CreateBranch es true crea la rama desde StartCommit sin seguimiento remoto;
@@ -571,6 +614,9 @@ type stepEnvelope struct {
 	TreeOID                string            `json:"tree_oid,omitempty"`
 	IgnoreNotEmpty         bool              `json:"ignore_not_empty,omitempty"`
 	LiveOnly               bool              `json:"live_only,omitempty"`
+	Clone                  string            `json:"clone,omitempty"`
+	Name                   string            `json:"name,omitempty"`
+	Exclusive              bool              `json:"exclusive,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -665,7 +711,7 @@ func envelopesToSteps(envelopes []stepEnvelope) ([]Step, error) {
 func toEnvelope(step Step) (stepEnvelope, error) {
 	switch s := step.(type) {
 	case MkdirStep:
-		return stepEnvelope{Kind: KindMkdir, Path: s.Path, Perm: s.Perm}, nil
+		return stepEnvelope{Kind: KindMkdir, Path: s.Path, Perm: s.Perm, Exclusive: s.Exclusive}, nil
 	case WriteFileStep:
 		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm, Atomic: s.Atomic}, nil
 	case SymlinkStep:
@@ -743,6 +789,10 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindAnchoredRemove, Root: s.Root, Rel: s.Rel}, nil
 	case AnchoredRmdirStep:
 		return stepEnvelope{Kind: KindAnchoredRmdir, Root: s.Root, Rel: s.Rel, IgnoreNotEmpty: s.IgnoreNotEmpty}, nil
+	case PrepareClonesStep:
+		return stepEnvelope{Kind: KindPrepareClones, Root: s.Root, Rel: s.Rel}, nil
+	case PublishRepoStep:
+		return stepEnvelope{Kind: KindPublishRepo, Root: s.Root, Rel: s.Rel, Clone: s.Clone, Name: s.Name}, nil
 	case GitWorktreeAddStep:
 		return stepEnvelope{
 			Kind:         KindGitWorktreeAdd,
@@ -789,7 +839,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 func fromEnvelope(env stepEnvelope) (Step, error) {
 	switch env.Kind {
 	case KindMkdir:
-		return MkdirStep{Path: env.Path, Perm: env.Perm}, nil
+		return MkdirStep{Path: env.Path, Perm: env.Perm, Exclusive: env.Exclusive}, nil
 	case KindWriteFile:
 		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm, Atomic: env.Atomic}, nil
 	case KindSymlink:
@@ -872,6 +922,10 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return AnchoredRemoveStep{Root: env.Root, Rel: env.Rel}, nil
 	case KindAnchoredRmdir:
 		return AnchoredRmdirStep{Root: env.Root, Rel: env.Rel, IgnoreNotEmpty: env.IgnoreNotEmpty}, nil
+	case KindPrepareClones:
+		return PrepareClonesStep{Root: env.Root, Rel: env.Rel}, nil
+	case KindPublishRepo:
+		return PublishRepoStep{Root: env.Root, Rel: env.Rel, Clone: env.Clone, Name: env.Name}, nil
 	case KindGitWorktreeAdd:
 		return GitWorktreeAddStep{
 			RepoDir:      env.RepoDir,

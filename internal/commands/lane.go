@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -156,6 +155,15 @@ func (r LaneCloseResult) Text() string {
 	return b.String()
 }
 
+// GitRelayHiddenSubcommand es el subcomando interno oculto que ejecuta el
+// servidor del relevo Git dentro del contenedor desechable (ADR-0021).
+const GitRelayHiddenSubcommand = local.GitRelayHiddenSubcommand
+
+// ServeGitRelay ejecuta el servidor del relevo Git sobre in y out.
+func ServeGitRelay(ctx context.Context, in io.Reader, out io.Writer) error {
+	return local.ServeGitRelay(ctx, in, out)
+}
+
 // LaneOpen crea o retoma una lane dentro de un workspace local y abre su sesión.
 func LaneOpen(ctx context.Context, opts LaneOpenOptions) (LaneOpenResult, error) {
 	paths, err := config.DefaultPaths()
@@ -189,8 +197,11 @@ func withLaneDefaults(deps openDeps) openDeps {
 	if deps.dockerExec == nil {
 		deps.dockerExec = local.DockerExec
 	}
-	if deps.gitCheckRelative == nil {
-		deps.gitCheckRelative = local.GitCheckRelativeWorktreesSupport
+	if deps.readGlobalGitIdentity == nil {
+		deps.readGlobalGitIdentity = local.ReadGlobalGitIdentity
+	}
+	if deps.openGitRelay == nil {
+		deps.openGitRelay = local.OpenGitRelaySession
 	}
 	if deps.gitListWorktrees == nil {
 		deps.gitListWorktrees = local.GitListWorktrees
@@ -300,24 +311,105 @@ func checkTargetRootAndPaths(rootDir string, wsID catalog.ID) error {
 	return nil
 }
 
-func checkTargetGitForLanes(ctx context.Context, deps openDeps) error {
-	if _, err := deps.gitCheckRelative(ctx); err != nil {
-		return WrapError(CategoryGeneral, "lane.git_incompatible",
-			fmt.Sprintf("Git en el target no admite worktrees relativos; actualiza Git a 2.48 o posterior (%v)", err), err)
-	}
-	return nil
-}
-
 func mapLaneError(err error) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+	}
+	if errors.Is(err, local.ErrGitRelay) {
+		return WrapError(CategoryGeneral, "lane.git_container_failed",
+			fmt.Sprintf("falló el contenedor de Git de la lane: %v", err), err)
+	}
 	var le *workspace.LaneError
 	if errors.As(err, &le) {
 		return WrapError(CategoryGeneral, le.Code, le.Message, err)
 	}
 	if errors.Is(err, local.ErrGitIncompatible) {
 		return WrapError(CategoryGeneral, "lane.git_incompatible",
-			fmt.Sprintf("Git en el target es incompatible con los worktrees relativos del repositorio; actualiza Git a 2.48 o posterior (%v)", err), err)
+			fmt.Sprintf("la imagen del contenedor de Git no admite worktrees relativos (%v)", err), err)
 	}
 	return WrapError(CategoryGeneral, "lane.error", err.Error(), err)
+}
+
+func mapLaneRelayError(ctx context.Context, sess *local.GitRelaySession, err error) error {
+	if errors.Is(err, local.ErrDockerUnavailable) {
+		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+	}
+	if errors.Is(err, local.ErrGitRelay) {
+		classified := err
+		if sess != nil {
+			classified = sess.ClassifyError(ctx, err)
+		}
+		cleanup := laneCleanupFailuresSuffix(err, classified)
+		if errors.Is(classified, local.ErrDockerUnavailable) {
+			return WrapError(CategoryGeneral, "docker.unavailable", classified.Error()+cleanup, classified)
+		}
+		return WrapError(CategoryGeneral, "lane.git_container_failed",
+			fmt.Sprintf("falló el contenedor de Git de la lane: %v%s", classified, cleanup), classified)
+	}
+	return mapLaneError(err)
+}
+
+// laneCleanupFailuresSuffix devuelve "; además falló la limpieza de: …" si
+// err trae un *local.RollbackError que la clasificación perdió (por ejemplo,
+// al cancelarse la consulta al daemon), para informar lo que quedó (spec
+// lanes, "Fallos y recuperación de una lane"). Si classified todavía lo
+// contiene, su mensaje ya lo informa y devuelve "", para no repetirlo.
+func laneCleanupFailuresSuffix(err, classified error) string {
+	var rbErr *local.RollbackError
+	if !errors.As(err, &rbErr) {
+		return ""
+	}
+	var kept *local.RollbackError
+	if errors.As(classified, &kept) {
+		return ""
+	}
+	return "; además falló la limpieza de: " + formatRollbackFailures(rbErr)
+}
+
+func openLaneGitRelaySession(
+	ctx context.Context,
+	deps openDeps,
+	lc laneContext,
+	paths workspaceStructurePaths,
+	wsObs workspace.AnchoredObserver,
+	imageID string,
+) (*local.GitRelaySession, error) {
+	mountRepos, err := wsObs.ReposDirExists()
+	if err != nil {
+		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	mountLanes, err := wsObs.LanesDirExists()
+	if err != nil {
+		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	id, err := deps.readGlobalGitIdentity(ctx)
+	if err != nil {
+		// Todavía no hay contenedor: el fallo es del Git del target (design.md,
+		// "El Git que sigue en el target").
+		return nil, WrapError(CategoryGeneral, "git.check_failed",
+			fmt.Sprintf("no se pudo leer la identidad global de Git en el target: %v", err), err)
+	}
+	sess, err := deps.openGitRelay(ctx, local.GitRelaySessionOptions{
+		Image:             imageID,
+		RootDir:           lc.resolvedTarget.RootDir,
+		Workspace:         lc.wsID.String(),
+		WorkspaceDir:      paths.wsDir,
+		RepositoriesDir:   paths.reposDir,
+		MountRepositories: mountRepos,
+		LanesDir:          paths.lanesDir,
+		MountLanes:        mountLanes,
+		UID:               deps.ownerUID,
+		GID:               deps.ownerGID,
+		Identity:          id,
+	})
+	if err != nil {
+		if errors.Is(err, local.ErrDockerUnavailable) {
+			return nil, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
+		}
+		return nil, WrapError(CategoryGeneral, "lane.git_container_failed",
+			fmt.Sprintf("no se pudo iniciar el contenedor de Git de la lane: %v", err), err)
+	}
+	return sess, nil
 }
 
 func resolveStructurePath(p string) string {
@@ -455,7 +547,7 @@ func observeMainRepoAvailable(obs workspace.AnchoredObserver, name string) (bool
 	return true, nil
 }
 
-func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructurePaths, obs workspace.AnchoredObserver, proj catalog.Project, lane catalog.ID, from string, needBase bool) ([]workspace.LaneRepoObservation, error) {
+func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructurePaths, obs workspace.AnchoredObserver, proj catalog.Project, lane catalog.ID, from string, needBase bool, relaySess *local.GitRelaySession) ([]workspace.LaneRepoObservation, error) {
 	names, declared, err := listObservedRepoDirs(obs, proj)
 	if err != nil {
 		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
@@ -485,11 +577,11 @@ func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructu
 		}
 		wts, err := deps.gitListWorktrees(ctx, repoDir)
 		if err != nil {
-			return nil, mapLaneError(err)
+			return nil, mapLaneRelayError(ctx, relaySess, err)
 		}
 		wsWorktrees, err := toWorkspaceWorktrees(ctx, deps, wts, repoDir, paths.wsDir, paths.lanesDir)
 		if err != nil {
-			return nil, mapLaneError(err)
+			return nil, mapLaneRelayError(ctx, relaySess, err)
 		}
 		repoObs := workspace.LaneRepoObservation{
 			Name:      name,
@@ -501,14 +593,14 @@ func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructu
 		if declared[name] {
 			oid, exists, err := deps.gitLookupRef(ctx, repoDir, expectedRef)
 			if err != nil {
-				return nil, mapLaneError(err)
+				return nil, mapLaneRelayError(ctx, relaySess, err)
 			}
 			repoObs.LaneBranchExists = exists
 			repoObs.LaneBranchOID = oid
 
 			_, prefixExists, err := deps.gitLookupRef(ctx, repoDir, "refs/heads/lane")
 			if err != nil {
-				return nil, mapLaneError(err)
+				return nil, mapLaneRelayError(ctx, relaySess, err)
 			}
 			repoObs.LanePrefixRefExists = prefixExists
 
@@ -520,8 +612,9 @@ func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructu
 				repoObs.BaseRev = rev
 				commitOID, revErr := deps.gitResolveCommit(ctx, repoDir, rev)
 				if revErr != nil {
-					if errors.Is(revErr, local.ErrGitIncompatible) || errors.Is(revErr, local.ErrGitRelay) {
-						return nil, mapLaneError(revErr)
+					// Una cancelación no es una base ausente (B2-B4).
+					if errors.Is(revErr, local.ErrGitIncompatible) || errors.Is(revErr, local.ErrGitRelay) || errors.Is(revErr, local.ErrDockerUnavailable) || ctx.Err() != nil {
+						return nil, mapLaneRelayError(ctx, relaySess, revErr)
 					}
 					repoObs.BaseMissing = true
 				} else {
@@ -717,27 +810,14 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			}
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
 		}
-		for _, k := range keys {
-			info, statErr := os.Stat(k)
-			if statErr != nil {
-				return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
-					fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, lc.ws.Identity()), statErr)
-			}
-			if info.IsDir() {
-				return LaneOpenResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-					fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
-			}
+		if err := checkIdentityKeys(lc.ws.Identity(), keys); err != nil {
+			return LaneOpenResult{}, err
 		}
 		expandedKeys = keys
 		agentAlive = deps.agentIsAlive(ctx, linkPath)
 	}
 
-	// 4. Comprobar Git del target antes de tomar Docker o arrancar.
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
-		return LaneOpenResult{}, err
-	}
-
-	// 5. Candado compartido del workspace.
+	// 4. Candado compartido del workspace.
 	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
 	lockFile, err := acquireWorkspaceLock(deps.workspaceLockBase, project, os.Getuid())
 	if err != nil {
@@ -747,8 +827,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	releaseLock := func() {
 		if !lockReleased && lockFile != nil {
 			lockReleased = true
-			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-			_ = lockFile.Close()
+			releaseWorkspaceLock(lockFile)
 		}
 	}
 	defer releaseLock()
@@ -834,6 +913,13 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		legacyRef = existing.ImageRef
 	}
 	if missingRepos > 0 {
+		// Orígenes de los repos que faltan: un local relativo se resuelve
+		// contra la carpeta actual y uno dentro de workspaces/ se rechaza
+		// antes de clonar (ADR-0021).
+		origins, err := resolveCloneOrigins(lc.proj.Repositories(), func(name string) bool { return !obs.ExistingRepos[name] }, lc.resolvedTarget.RootDir)
+		if err != nil {
+			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+		}
 		planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
 			Workspace:      lc.ws,
 			Project:        lc.proj,
@@ -847,6 +933,8 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			IdentityKeys:   expandedKeys,
 			SSHConfigDir:   sshConfigDir,
 			HomeDir:        lc.homeDir,
+			Origins:        origins,
+			CloneNonce:     randomSuffix(),
 		})
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
@@ -865,23 +953,57 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		}
 	}
 
+	// Asegurar `lanes/` con escrituras ancladas antes de abrir el relevo Git,
+	// para que el contenedor desechable monte tanto `repositories/` como `lanes/`.
+	paths := resolveWorkspaceStructurePaths(lc.wsDir)
+	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	hasLanes, lanesErr := wsObs.LanesDirExists()
+	if lanesErr != nil {
+		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", lanesErr.Error(), lanesErr)
+	}
+	if !hasLanes {
+		var lanesPlan plan.Plan
+		lanesPlan.Add(plan.AnchoredMkdirStep{
+			Root: lc.resolvedTarget.RootDir,
+			Rel:  filepath.Join("workspaces", lc.wsID.String(), "lanes"),
+			Perm: 0o755,
+		})
+		if err := deps.targetApplier.Apply(ctx, lanesPlan); err != nil {
+			return LaneOpenResult{}, mapTargetApplyError(err)
+		}
+		paths = resolveWorkspaceStructurePaths(lc.wsDir)
+		wsObs = workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	}
+
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, image.Identity.ID())
+	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	closeRelay := func() {
+		if relaySess != nil {
+			_ = relaySess.Close()
+		}
+	}
+	defer closeRelay()
+	relayCtx := relaySess.WithContext(ctx)
+
 	// Preflight de Git ANTES de sincronizar perfil, confirmar registro, arrancar Compose o ejecutar mise.
 	planLane := func() (workspace.LaneOpenPlanResult, error) {
-		paths := resolveWorkspaceStructurePaths(lc.wsDir)
-		wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
-		repos, err := observeLaneRepos(ctx, deps, paths, wsObs, lc.proj, laneID, opts.From, !opts.Resume)
+		curPaths := resolveWorkspaceStructurePaths(lc.wsDir)
+		curObs := workspace.NewAnchoredObserver(curPaths.reposDir, curPaths.lanesDir)
+		repos, err := observeLaneRepos(relayCtx, deps, curPaths, curObs, lc.proj, laneID, opts.From, !opts.Resume, relaySess)
 		if err != nil {
 			return workspace.LaneOpenPlanResult{}, err
 		}
-		dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(wsObs, laneID)
+		dirExists, dirIsDir, dirEntries, err := observeLaneDirEntries(curObs, laneID)
 		if err != nil {
 			return workspace.LaneOpenPlanResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 		}
 		res, err := workspace.PlanLaneOpen(workspace.LaneOpenPlanInput{
 			RootDir:           lc.resolvedTarget.RootDir,
 			WorkspaceID:       lc.wsID,
-			WorkspaceDir:      paths.wsDir,
-			CanonicalLanesDir: paths.lanesDir,
+			WorkspaceDir:      curPaths.wsDir,
+			CanonicalLanesDir: curPaths.lanesDir,
 			Project:           lc.proj,
 			Lane:              laneID,
 			From:              opts.From,
@@ -892,7 +1014,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			LaneDirEntries:    dirEntries,
 		})
 		if err != nil {
-			return workspace.LaneOpenPlanResult{}, mapLaneError(err)
+			return workspace.LaneOpenPlanResult{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		return res, nil
 	}
@@ -1050,10 +1172,17 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	}
 
 	if len(lanePlan.Plan.Steps) > 0 {
-		if err := deps.targetApplier.Apply(ctx, lanePlan.Plan); err != nil {
+		if err := deps.targetApplier.Apply(relayCtx, lanePlan.Plan); err != nil {
+			if errors.Is(err, local.ErrGitRelay) || errors.Is(err, local.ErrDockerUnavailable) {
+				return LaneOpenResult{}, mapLaneRelayError(ctx, relaySess, err)
+			}
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "lane.open_failed", formatWorkspaceApplyError(err), err)
 		}
 	}
+
+	// Cerrar la sesión del relevo apenas se crean los worktrees, antes de
+	// preparar la sesión de zellij o conectar/lanzar la terminal (ADR-0021).
+	closeRelay()
 
 	// Preparar o reutilizar la sesión viva de la lane. Un fallo desde aquí
 	// conserva los worktrees recién completados.
@@ -1155,9 +1284,6 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 		return AttachResult{}, NewError(CategoryGeneral, "terminal.required",
 			"se requiere una terminal interactiva en la entrada y la salida estándar para conectarse a una lane")
 	}
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
-		return AttachResult{}, err
-	}
 	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
 		return AttachResult{}, err
 	}
@@ -1187,32 +1313,43 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 		}
 	}
 
-	// Comprobar imagen compatible y montaje escribible de lanes/.
-	readyLabels, err := inspectContainerImageLabels(ctx, deps, readyInfo.ImageID, experienceImage{})
+	// Resolver la imagen del contenedor de Git de la lane (registro o contenedor)
+	// y comprobar además la imagen y el montaje del contenedor en marcha.
+	relayImg, err := resolveLaneGitImage(ctx, deps, project, lc.wsDir, lc.wsID, &readyInfo, true)
 	if err != nil {
 		return AttachResult{}, err
 	}
-	if !experience.SupportsRelativeWorktrees(readyLabels) {
-		fix := fmt.Sprintf("ejecuta `yoby experience upgrade %s`", lc.wsID)
-		if stored, readErr := readWorkspaceExperience(lc.wsDir, lc.wsID); readErr == nil &&
-			stored.Current().ID() != "" && stored.Current().ID() != readyInfo.ImageID {
-			if storedLabels, storedErr := inspectContainerImageLabels(ctx, deps, stored.Current().ID(), experienceImage{}); storedErr == nil &&
-				experience.SupportsRelativeWorktrees(storedLabels) {
-				fix = fmt.Sprintf("ejecuta `yoby open %s --recreate`", lc.wsID)
-			}
+	if readyInfo.ImageID != relayImg.ID {
+		readyLabels, err := inspectContainerImageLabels(ctx, deps, readyInfo.ImageID, experienceImage{})
+		if err != nil {
+			return AttachResult{}, err
 		}
-		return AttachResult{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
-			"el contenedor actual de %s usa una experiencia (%s) que no admite worktrees relativos; %s",
-			lc.wsID, readyInfo.ImageID, fix))
+		if !experience.SupportsRelativeWorktrees(readyLabels) {
+			return AttachResult{}, NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+				"el contenedor actual de %s usa una experiencia (%s) que no admite worktrees relativos; ejecuta `yoby open %s --recreate`",
+				lc.wsID, readyInfo.ImageID, lc.wsID))
+		}
 	}
 	if err := checkLanesMount(ctx, deps, readyInfo, lc.wsDir, lc.wsID); err != nil {
 		return AttachResult{}, err
 	}
 
-	// Validar que la lane exista y siga completa en las ramas esperadas.
+	// Validar que la lane exista y siga completa en las ramas esperadas mediante el relevo Git.
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
 	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
-	repos, err := observeLaneRepos(ctx, deps, paths, wsObs, lc.proj, laneID, "", false)
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
+	if err != nil {
+		return AttachResult{}, err
+	}
+	closeRelay := func() {
+		if relaySess != nil {
+			_ = relaySess.Close()
+		}
+	}
+	defer closeRelay()
+	relayCtx := relaySess.WithContext(ctx)
+
+	repos, err := observeLaneRepos(relayCtx, deps, paths, wsObs, lc.proj, laneID, "", false, relaySess)
 	if err != nil {
 		return AttachResult{}, err
 	}
@@ -1232,8 +1369,11 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 		LaneDirIsDir:      dirIsDir,
 		LaneDirEntries:    dirEntries,
 	}); err != nil {
-		return AttachResult{}, mapLaneError(err)
+		return AttachResult{}, mapLaneRelayError(ctx, relaySess, err)
 	}
+
+	// Cerrar la sesión del relevo antes de consultar la sesión de zellij y de PlanLaneAttach.
+	closeRelay()
 
 	// Comprobar que la sesión de la lane está viva en su instancia actual.
 	socketDir, state, liveCount, err := observeLaneSession(ctx, deps, readyInfo.ID, laneID)
@@ -1266,12 +1406,22 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
 		return LaneListResult{}, err
 	}
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
+
+	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
+	relayImg, err := resolveLaneGitImage(ctx, deps, project, lc.wsDir, lc.wsID, nil, false)
+	if err != nil {
 		return LaneListResult{}, err
 	}
 
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
 	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
+	if err != nil {
+		return LaneListResult{}, err
+	}
+	defer func() { _ = relaySess.Close() }()
+	relayCtx := relaySess.WithContext(ctx)
+
 	names, declared, err := listObservedRepoDirs(wsObs, lc.proj)
 	if err != nil {
 		return LaneListResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
@@ -1286,13 +1436,13 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 		if !avail {
 			continue
 		}
-		wts, err := deps.gitListWorktrees(ctx, repoDir)
+		wts, err := deps.gitListWorktrees(relayCtx, repoDir)
 		if err != nil {
-			return LaneListResult{}, mapLaneError(err)
+			return LaneListResult{}, mapLaneRelayError(ctx, relaySess, err)
 		}
-		wsWorktrees, err := toWorkspaceWorktrees(ctx, deps, wts, repoDir, paths.wsDir, paths.lanesDir)
+		wsWorktrees, err := toWorkspaceWorktrees(relayCtx, deps, wts, repoDir, paths.wsDir, paths.lanesDir)
 		if err != nil {
-			return LaneListResult{}, mapLaneError(err)
+			return LaneListResult{}, mapLaneRelayError(ctx, relaySess, err)
 		}
 		repos = append(repos, workspace.LaneRepoObservation{
 			Name:      name,
@@ -1307,7 +1457,7 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 		Project:           lc.proj,
 		Repos:             repos,
 	})
-	lanes, err = observeLaneListIntegration(ctx, deps, paths, wsObs, lanes)
+	lanes, err = observeLaneListIntegration(relayCtx, deps, paths, wsObs, lanes, relaySess)
 	if err != nil {
 		return LaneListResult{}, err
 	}
@@ -1318,7 +1468,7 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 	}, nil
 }
 
-func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext, laneID catalog.ID) (workspace.LaneClosePlanResult, []LaneCloseWorktree, error) {
+func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext, laneID catalog.ID, relaySess *local.GitRelaySession) (workspace.LaneClosePlanResult, []LaneCloseWorktree, error) {
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
 	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
 	names, _, err := listObservedRepoDirs(wsObs, lc.proj)
@@ -1339,7 +1489,7 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 		}
 		wts, err := deps.gitListWorktrees(ctx, repoDir)
 		if err != nil {
-			return workspace.LaneClosePlanResult{}, nil, mapLaneError(err)
+			return workspace.LaneClosePlanResult{}, nil, mapLaneRelayError(ctx, relaySess, err)
 		}
 		for _, wt := range wts {
 			laneName, _, ok := workspace.SplitLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
@@ -1349,7 +1499,7 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 			hostLane, hostRel, inHost := workspace.SplitHostLaneWorktreePath(wt.Path, paths.wsDir, paths.lanesDir)
 			missing, missErr := worktreeCheckoutMissing(ctx, deps, wt.Path, repoDir, wt.Prunable, paths.wsDir, paths.lanesDir)
 			if missErr != nil {
-				return workspace.LaneClosePlanResult{}, nil, mapLaneError(missErr)
+				return workspace.LaneClosePlanResult{}, nil, mapLaneRelayError(ctx, relaySess, missErr)
 			}
 			var wsStatus workspace.LaneWorktreeStatus
 			// Solo invocar git status sobre checkouts existentes dentro de la ruta
@@ -1358,7 +1508,7 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 			if inHost && hostLane == laneID.String() && hostRel == name && !missing {
 				st, stErr := deps.gitInspectStatus(ctx, wt.Path)
 				if stErr != nil {
-					return workspace.LaneClosePlanResult{}, nil, mapLaneError(stErr)
+					return workspace.LaneClosePlanResult{}, nil, mapLaneRelayError(ctx, relaySess, stErr)
 				}
 				wsStatus = workspace.LaneWorktreeStatus{
 					DirtyFiles:     st.DirtyFiles,
@@ -1411,7 +1561,7 @@ func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext,
 		LaneDirEntries:    dirEntries,
 	})
 	if err != nil {
-		return workspace.LaneClosePlanResult{}, observedWorktrees, mapLaneError(err)
+		return workspace.LaneClosePlanResult{}, observedWorktrees, mapLaneRelayError(ctx, relaySess, err)
 	}
 	return res, observedWorktrees, nil
 }
@@ -1486,9 +1636,6 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 	if err := checkTargetRootAndPaths(lc.resolvedTarget.RootDir, lc.wsID); err != nil {
 		return LaneCloseResult{}, err
 	}
-	if err := checkTargetGitForLanes(ctx, deps); err != nil {
-		return LaneCloseResult{}, err
-	}
 
 	// Candado compartido del workspace.
 	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
@@ -1496,10 +1643,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 	if err != nil {
 		return LaneCloseResult{}, err
 	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-		_ = lockFile.Close()
-	}()
+	defer releaseWorkspaceLock(lockFile)
 
 	// Comprobar Docker y pertenencia del contenedor sin arrancarlo.
 	if err := deps.dockerCheck(ctx); err != nil {
@@ -1513,9 +1657,30 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		return LaneCloseResult{}, err
 	}
 	existing := pickCurrentContainer(containers)
+	relayImg, err := resolveLaneGitImage(ctx, deps, project, lc.wsDir, lc.wsID, existing, true)
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+
+	closePaths := resolveWorkspaceStructurePaths(lc.wsDir)
+	closeObs := workspace.NewAnchoredObserver(closePaths.reposDir, closePaths.lanesDir)
+	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, closePaths, closeObs, relayImg.ID)
+	if err != nil {
+		return LaneCloseResult{}, err
+	}
+	defer func() { _ = relaySess.Close() }()
+	relayCtx := relaySess.WithContext(ctx)
+
+	wrapCloseRelayErr := func(partial LaneCloseResult, detail string, rawErr error) error {
+		mapped := mapLaneRelayError(ctx, relaySess, rawErr)
+		if typed, ok := AsError(mapped); ok {
+			return WrapError(typed.Category, typed.Code, fmt.Sprintf("%s: %s", detail, typed.Message), rawErr).WithDetails(partial)
+		}
+		return WrapError(CategoryGeneral, "lane.git_container_failed", fmt.Sprintf("%s: %v", detail, rawErr), rawErr).WithDetails(partial)
+	}
 
 	// Fase 1: observar y validar TODOS los worktrees y entradas ajenas ANTES de detener la sesión.
-	closePlan, _, err := observeAndPlanLaneClose(ctx, deps, lc, laneID)
+	closePlan, _, err := observeAndPlanLaneClose(relayCtx, deps, lc, laneID, relaySess)
 	if err != nil {
 		return LaneCloseResult{}, err
 	}
@@ -1560,8 +1725,11 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		// Revalidar todos los worktrees después de detener la sesión.
 		if sessionStopped {
 			var pending []LaneCloseWorktree
-			closePlan, pending, err = observeAndPlanLaneClose(ctx, deps, lc, laneID)
+			closePlan, pending, err = observeAndPlanLaneClose(relayCtx, deps, lc, laneID, relaySess)
 			if err != nil {
+				if len(pending) == 0 {
+					pending = slices.Clone(allTargets)
+				}
 				partial := LaneCloseResult{
 					Workspace:         lc.wsID.String(),
 					Target:            lc.ws.Target().String(),
@@ -1569,7 +1737,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 					SessionStopped:    true,
 					RemovedWorktrees:  []LaneCloseWorktree{},
 					PendingWorktrees:  pending,
-					PreservedBranches: pending,
+					PreservedBranches: slices.Clone(allTargets),
 				}
 				if typed, ok := AsError(err); ok {
 					return partial, WrapError(typed.Category, typed.Code,
@@ -1583,7 +1751,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 	}
 
 	// Fase 3: retirar cada worktree en su turno, revalidando ruta, rama y estado justo antes de retirar.
-	closePaths := resolveWorkspaceStructurePaths(lc.wsDir)
+	closePaths = resolveWorkspaceStructurePaths(lc.wsDir)
 	expectedRef := workspace.LaneFullRef(laneID)
 	expectedBranch := workspace.LaneBranch(laneID)
 	removed := []LaneCloseWorktree{}
@@ -1604,9 +1772,12 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 			}
 		}
 
-		wts, listErr := deps.gitListWorktrees(ctx, target.RepoDir)
+		wts, listErr := deps.gitListWorktrees(relayCtx, target.RepoDir)
 		if listErr != nil {
 			partial := makePartial(nil)
+			if errors.Is(listErr, local.ErrGitRelay) || errors.Is(listErr, local.ErrDockerUnavailable) {
+				return partial, wrapCloseRelayErr(partial, fmt.Sprintf("falló la comprobación de worktrees de %s antes de retirarlo", target.Repository), listErr)
+			}
 			return partial, WrapError(CategoryGeneral, "lane.close_failed",
 				fmt.Sprintf("falló la comprobación de worktrees de %s antes de retirarlo: %v", target.Repository, listErr), listErr).WithDetails(partial)
 		}
@@ -1622,9 +1793,12 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		var matchedMissing bool
 		if matched != nil {
 			var missErr error
-			matchedMissing, missErr = worktreeCheckoutMissing(ctx, deps, matched.Path, target.RepoDir, matched.Prunable, closePaths.wsDir, closePaths.lanesDir)
+			matchedMissing, missErr = worktreeCheckoutMissing(relayCtx, deps, matched.Path, target.RepoDir, matched.Prunable, closePaths.wsDir, closePaths.lanesDir)
 			if missErr != nil {
 				partial := makePartial(nil)
+				if errors.Is(missErr, local.ErrGitRelay) || errors.Is(missErr, local.ErrDockerUnavailable) {
+					return partial, wrapCloseRelayErr(partial, fmt.Sprintf("falló la comprobación del checkout de %s antes de retirarlo", target.Repository), missErr)
+				}
 				return partial, WrapError(CategoryGeneral, "lane.close_failed",
 					fmt.Sprintf("falló la comprobación del checkout de %s antes de retirarlo: %v", target.Repository, missErr), missErr).WithDetails(partial)
 			}
@@ -1658,10 +1832,13 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		}
 		allTargets[i].HEAD = matched.HEAD
 
-		st, stErr := deps.gitInspectStatus(ctx, target.WorktreeDir)
+		st, stErr := deps.gitInspectStatus(relayCtx, target.WorktreeDir)
 		if stErr != nil || !st.Clean() {
 			partial := makePartial(&observedCurrent)
 			if stErr != nil {
+				if errors.Is(stErr, local.ErrGitRelay) || errors.Is(stErr, local.ErrDockerUnavailable) {
+					return partial, wrapCloseRelayErr(partial, fmt.Sprintf("falló la comprobación de %s antes de retirarlo", target.Repository), stErr)
+				}
 				return partial, WrapError(CategoryGeneral, "lane.close_failed",
 					fmt.Sprintf("falló la comprobación de %s antes de retirarlo: %v", target.Repository, stErr), stErr).WithDetails(partial)
 			}
@@ -1670,8 +1847,23 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 		}
 		var stepPlan plan.Plan
 		stepPlan.Add(target.Step)
-		if err := deps.targetApplier.Apply(ctx, stepPlan); err != nil {
+		if err := deps.targetApplier.Apply(relayCtx, stepPlan); err != nil {
 			partial := makePartial(&observedCurrent)
+			if errors.Is(err, local.ErrGitRelay) || errors.Is(err, local.ErrDockerUnavailable) {
+				// El retiro pudo ocurrir y su respuesta perderse con el relevo.
+				// Sin relevo, lo único que se puede mirar es, con una lectura
+				// anclada en el target, si el checkout sigue en
+				// lanes/<lane>/<repo>: antes de retirarlo existía, y
+				// `git worktree remove` borra el checkout antes que su registro.
+				// El código sigue siendo el del contenedor de Git.
+				if st, obsErr := closeObs.StatLaneRepo(laneID.String(), target.Repository); obsErr == nil && !st.Exists {
+					removed = append(removed, allTargets[i])
+					partial.RemovedWorktrees = slices.Clone(removed)
+					partial.PendingWorktrees = slices.Clone(allTargets[i+1:])
+					return partial, wrapCloseRelayErr(partial, fmt.Sprintf("se retiró el worktree de %s (%s), pero falló el contenedor de Git antes de confirmarlo", target.Repository, target.WorktreeDir), err)
+				}
+				return partial, wrapCloseRelayErr(partial, fmt.Sprintf("no se pudo retirar el worktree de %s (%s)", target.Repository, target.WorktreeDir), err)
+			}
 			return partial, WrapError(CategoryGeneral, "lane.close_failed",
 				fmt.Sprintf("no se pudo retirar el worktree de %s (%s): %s", target.Repository, target.WorktreeDir, formatWorkspaceApplyError(err)), err).WithDetails(partial)
 		}

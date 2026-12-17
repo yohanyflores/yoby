@@ -293,6 +293,7 @@ func RelayRunArgs(opts RelayRunOptions) ([]string, error) {
 		"-e", "GIT_CONFIG_NOSYSTEM=1",
 		"-e", "LC_ALL=C",
 		"-e", "GIT_TERMINAL_PROMPT=0",
+		"-e", "TMPDIR=/tmp",
 	)
 
 	labels := RelayLabels(opts)

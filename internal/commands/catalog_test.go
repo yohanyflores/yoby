@@ -132,6 +132,33 @@ func TestInitCatalogNewAndExisting(t *testing.T) {
 }
 
 func TestInitCatalogCloneScenarios(t *testing.T) {
+	t.Run("un origen local relativo se resuelve contra la carpeta actual", func(t *testing.T) {
+		setupIsolatedEnv(t)
+		ctx := context.Background()
+		base := t.TempDir()
+		if _, err := InitCatalogAt(ctx, filepath.Join(base, "origen"), ""); err != nil {
+			t.Fatalf("InitCatalogAt origen falló: %v", err)
+		}
+		t.Chdir(base)
+		dst := filepath.Join(t.TempDir(), "clon")
+		rec := &recordingApplier{real: local.NewExecutor()}
+		res, err := initCatalogAt(ctx, dst, "origen", rec)
+		if err != nil {
+			t.Fatalf("init con origen relativo falló: %v", err)
+		}
+		if !res.Cloned {
+			t.Errorf("InitResult inesperado: %+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(dst, "yoby.toml")); err != nil {
+			t.Errorf("el catálogo debía clonarse: %v", err)
+		}
+		for _, st := range rec.plans[0].Steps {
+			if c, ok := st.(plan.GitCloneStep); ok && c.URL != filepath.Join(base, "origen") {
+				t.Errorf("el origen debía llegar absoluto al plan: %s", c.URL)
+			}
+		}
+	})
+
 	t.Run("clonado de catálogo recién creado sin entidades conserva los cinco directorios", func(t *testing.T) {
 		setupIsolatedEnv(t)
 		ctx := context.Background()

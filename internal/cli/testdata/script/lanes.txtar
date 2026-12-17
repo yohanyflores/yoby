@@ -1,12 +1,17 @@
-# Comandos CLI de lanes sin Docker: flags incompatibles, nombres inválidos,
-# consulta sin contenedor, detección de lanes manuales/parciales y terminal requerida.
+# Comandos CLI de lanes con relevo en fakedocker: flags incompatibles, nombres
+# inválidos, consulta con contenedor del workspace apagado, detección de lanes
+# manuales/parciales y terminal requerida.
+
+fakedocker relevo
 
 exec yoby init
 exec yoby target add laptop --this-machine --root $WORK/yoby-root
 exec yoby identity add cliente
 
-# Crear un repo local y un workspace manual en el catálogo.
+# Crear un repo local, experiencia registrada y un workspace manual en el catálogo.
 exec mkdir -p $WORK/yoby-root/workspaces/api-fix/repositories/api
+exec mkdir -p $WORK/yoby-root/workspaces/api-fix/.yoby
+cp exp.json $WORK/yoby-root/workspaces/api-fix/.yoby/experience.json
 exec chmod 700 $WORK/yoby-root
 exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api init -b main
 cp readme.txt $WORK/yoby-root/workspaces/api-fix/repositories/api/README.md
@@ -30,12 +35,12 @@ stdout '"code":"cli.usage"'
 ! exec yoby lane open api-fix fix-1 --here
 stderr 'terminal interactiva'
 
-# lane list vacío funciona sin Docker.
+# lane list vacío funciona con el relevo de `fakedocker relevo`, sin un daemon real.
 exec yoby lane list api-fix --json
 stdout '"workspace":"api-fix"'
 stdout '"lanes":\[\]'
 
-# Crear worktree manual en api (falta shared) -> lane list lo descubre incompleto sin Docker.
+# Crear worktree manual en api (falta shared) -> lane list lo descubre incompleto, con el relevo de `fakedocker relevo`.
 exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api config worktree.useRelativePaths true
 exec mkdir -p $WORK/yoby-root/workspaces/api-fix/lanes/fix-manual
 exec git -C $WORK/yoby-root/workspaces/api-fix/repositories/api worktree add -b lane/fix-manual $WORK/yoby-root/workspaces/api-fix/lanes/fix-manual/api
@@ -56,3 +61,5 @@ hola
 project = "api"
 target = "laptop"
 identity = "cliente"
+-- exp.json --
+{"current":{"id":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}

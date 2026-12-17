@@ -1061,6 +1061,7 @@ func TestRelayRunArgs(t *testing.T) {
 			"-e", "GIT_CONFIG_NOSYSTEM=1",
 			"-e", "LC_ALL=C",
 			"-e", "GIT_TERMINAL_PROMPT=0",
+			"-e", "TMPDIR=/tmp",
 			"--label", "yoby.pid=4242",
 			"--label", "yoby.pid_ns=4026531836",
 			"--label", "yoby.pid_start=987654321",

@@ -268,8 +268,27 @@ func TestPlanOpenOrder(t *testing.T) {
 	var tail []plan.StepKind
 	for _, s := range res.Plan.Steps[start+1:] {
 		switch st := s.(type) {
-		case plan.AgentStartStep, plan.GitCloneStep, plan.GitSwitchBranchStep, plan.CheckpointStep,
-			plan.AgentStopStep, plan.ComposeUpStep:
+		case plan.AgentStartStep, plan.CheckpointStep, plan.AgentStopStep, plan.ComposeUpStep:
+			tail = append(tail, s.Kind())
+		case plan.PrepareClonesStep:
+			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" {
+				t.Errorf("PrepareClonesStep = %+v", st)
+			}
+			tail = append(tail, s.Kind())
+		case plan.GitCloneStep:
+			if !strings.HasPrefix(st.Dir, yobyDir+"clones/") {
+				t.Errorf("el clon debe ir en .yoby/clones/: %+v", st)
+			}
+			tail = append(tail, s.Kind())
+		case plan.GitSwitchBranchStep:
+			if !strings.HasPrefix(st.Dir, yobyDir+"clones/api-") {
+				t.Errorf("la rama inicial debe cambiarse en la carpeta privada: %+v", st)
+			}
+			tail = append(tail, s.Kind())
+		case plan.PublishRepoStep:
+			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" || !strings.HasPrefix(st.Clone, st.Name+"-") {
+				t.Errorf("PublishRepoStep = %+v", st)
+			}
 			tail = append(tail, s.Kind())
 		case plan.WriteFileStep:
 			if strings.HasPrefix(st.Path, yobyDir) {
@@ -279,8 +298,9 @@ func TestPlanOpenOrder(t *testing.T) {
 	}
 	want := []plan.StepKind{
 		plan.KindAgentStart,
-		plan.KindGitClone, plan.KindGitSwitchBranch, plan.KindCheckpoint,
-		plan.KindGitClone, plan.KindCheckpoint,
+		plan.KindPrepareClones,
+		plan.KindGitClone, plan.KindGitSwitchBranch, plan.KindPublishRepo, plan.KindCheckpoint,
+		plan.KindGitClone, plan.KindPublishRepo, plan.KindCheckpoint,
 		plan.KindAgentStop,
 		plan.KindWriteFile, plan.KindWriteFile,
 		plan.KindComposeUp,
@@ -332,7 +352,8 @@ func TestPlanOpenWithoutMissingRepos(t *testing.T) {
 	}
 	for _, k := range stepKinds(res.Plan) {
 		switch k {
-		case plan.KindAgentStart, plan.KindAgentAddKey, plan.KindAgentStop, plan.KindGitClone, plan.KindGitSwitchBranch:
+		case plan.KindAgentStart, plan.KindAgentAddKey, plan.KindAgentStop, plan.KindGitClone, plan.KindGitSwitchBranch,
+			plan.KindPrepareClones, plan.KindPublishRepo:
 			t.Errorf("no debía incluir %s cuando todos los repositorios existen", k)
 		}
 	}
@@ -370,6 +391,64 @@ func TestPlanOpenOnlySecondRepoMissing(t *testing.T) {
 		if s.Kind() == plan.KindGitSwitchBranch {
 			t.Errorf("no debía cambiar de rama si el principal ya existía")
 		}
+	}
+}
+
+// Sin seguir enlaces (ADR-0021): un enlace en el lugar de un repo, aunque
+// apunte a algo que no existe, ocupa ese lugar y no se planea su clonado.
+func TestObserveForOpenDoesNotFollowRepoLinks(t *testing.T) {
+	ws, proj, _ := composeOpenFixture(t)
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", ws.ID().String())
+	if err := os.MkdirAll(filepath.Join(wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "no-existe"), filepath.Join(wsDir, "repositories", "shared")); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := ObserveForOpen(root, wsDir, proj)
+	if err != nil {
+		t.Fatalf("ObserveForOpen: %v", err)
+	}
+	if !obs.ExistingRepos["api"] || !obs.ExistingRepos["shared"] {
+		t.Errorf("ExistingRepos = %v, esperaba api y shared (enlace colgante, sin seguirlo)", obs.ExistingRepos)
+	}
+	if n := obs.MissingReposCount(proj); n != 0 {
+		t.Errorf("MissingReposCount = %d, esperaba 0", n)
+	}
+}
+
+// B3-M3: si `repositories/` se reemplaza por un enlace después de
+// CheckWorkspacePaths, ObserveForOpen no observa los repos de la carpeta a la
+// que apunta: falla, anclada desde la raíz.
+func TestObserveForOpenAnchorsRepositories(t *testing.T) {
+	ws, proj, _ := composeOpenFixture(t)
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", ws.ID().String())
+	if err := os.MkdirAll(filepath.Join(wsDir, "repositories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWorkspacePaths(root, ws.ID()); err != nil {
+		t.Fatalf("CheckWorkspacePaths con la estructura real: %v", err)
+	}
+	other := t.TempDir()
+	for _, name := range []string{"api", "shared"} {
+		if err := os.MkdirAll(filepath.Join(other, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(wsDir, "repositories")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(wsDir, "repositories")); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := ObserveForOpen(root, wsDir, proj)
+	if len(obs.ExistingRepos) != 0 {
+		t.Errorf("no debía observar los repos de %s a través del enlace: %v", other, obs.ExistingRepos)
+	}
+	if !errors.Is(err, ErrCheckoutSymlink) {
+		t.Errorf("esperaba ErrCheckoutSymlink, obtuvo %v", err)
 	}
 }
 

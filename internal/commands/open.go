@@ -97,67 +97,69 @@ func (AttachResult) Text() string { return "" }
 // openDeps centraliza las observaciones y aplicadores de Open, Attach y Lanes
 // para poder probar toda la orquestación sin Docker ni terminales reales.
 type openDeps struct {
-	targetApplier        planApplier
-	hostApplier          planApplier
-	hasInteractiveTTY    func() bool
-	detectTerminals      func() local.InstalledTerminals
-	dockerCheck          func(ctx context.Context) error
-	dockerCheckCompose   func(ctx context.Context) error
-	dockerInspectImage   func(ctx context.Context, imageRef string) (string, error)
-	dockerImageDetails   func(ctx context.Context, imageRef string) (local.ImageInfo, error)
-	dockerReadImageFile  func(ctx context.Context, imageRef, file string) ([]byte, error)
-	dockerFindContainers func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
-	dockerExec           func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
-	gitCheckRelative     func(ctx context.Context) (local.GitVersion, error)
-	gitListWorktrees     func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
-	gitResolveCommit     func(ctx context.Context, repoDir, rev string) (string, error)
-	gitLookupRef         func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
-	gitInspectStatus     func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
-	gitInspectPaths      func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
-	gitWorktreeMissing   func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
-	agentIsAlive         func(ctx context.Context, socketPath string) bool
-	executable           func() (string, error)
-	ownerUID             int
-	ownerGID             int
-	publishedImage       string
-	workspaceLockBase    string
-	readyWaitTimeout     time.Duration
-	readyPollInterval    time.Duration
-	sessionStopTimeout   time.Duration
-	sessionPollInterval  time.Duration
+	targetApplier         planApplier
+	hostApplier           planApplier
+	hasInteractiveTTY     func() bool
+	detectTerminals       func() local.InstalledTerminals
+	dockerCheck           func(ctx context.Context) error
+	dockerCheckCompose    func(ctx context.Context) error
+	dockerInspectImage    func(ctx context.Context, imageRef string) (string, error)
+	dockerImageDetails    func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	dockerReadImageFile   func(ctx context.Context, imageRef, file string) ([]byte, error)
+	dockerFindContainers  func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
+	dockerExec            func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
+	readGlobalGitIdentity func(ctx context.Context) (local.GitRelayIdentity, error)
+	openGitRelay          func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	gitListWorktrees      func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
+	gitResolveCommit      func(ctx context.Context, repoDir, rev string) (string, error)
+	gitLookupRef          func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
+	gitInspectStatus      func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
+	gitInspectPaths       func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
+	gitWorktreeMissing    func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
+	agentIsAlive          func(ctx context.Context, socketPath string) bool
+	executable            func() (string, error)
+	ownerUID              int
+	ownerGID              int
+	publishedImage        string
+	workspaceLockBase     string
+	readyWaitTimeout      time.Duration
+	readyPollInterval     time.Duration
+	sessionStopTimeout    time.Duration
+	sessionPollInterval   time.Duration
 }
 
 func defaultOpenDeps() openDeps {
 	exec := local.NewExecutor()
 	return openDeps{
-		targetApplier:        exec,
-		hostApplier:          exec,
-		hasInteractiveTTY:    local.HasInteractiveTerminal,
-		detectTerminals:      local.DetectTerminals,
-		dockerCheck:          local.DockerCheckAvailable,
-		dockerCheckCompose:   local.DockerCheckCompose,
-		dockerInspectImage:   local.DockerInspectImageID,
-		dockerImageDetails:   local.DockerInspectImage,
-		dockerReadImageFile:  local.DockerReadImageFile,
-		dockerFindContainers: local.DockerFindContainersByLabels,
-		dockerExec:           local.DockerExec,
-		gitCheckRelative:     local.GitCheckRelativeWorktreesSupport,
-		gitListWorktrees:     local.GitListWorktrees,
-		gitResolveCommit:     local.GitResolveCommit,
-		gitLookupRef:         local.GitLookupRef,
-		gitInspectStatus:     local.GitInspectWorktreeStatus,
-		gitInspectPaths:      local.GitInspectWorktreeGitPaths,
-		gitWorktreeMissing:   local.GitWorktreeCheckoutMissing,
-		agentIsAlive:         local.AgentIsAlive,
-		executable:           os.Executable,
-		ownerUID:             os.Getuid(),
-		ownerGID:             os.Getgid(),
-		publishedImage:       experience.PublishedImage,
-		workspaceLockBase:    filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid())),
-		readyWaitTimeout:     65 * time.Second,
-		readyPollInterval:    200 * time.Millisecond,
-		sessionStopTimeout:   5 * time.Second,
-		sessionPollInterval:  50 * time.Millisecond,
+		targetApplier:         exec,
+		hostApplier:           exec,
+		hasInteractiveTTY:     local.HasInteractiveTerminal,
+		detectTerminals:       local.DetectTerminals,
+		dockerCheck:           local.DockerCheckAvailable,
+		dockerCheckCompose:    local.DockerCheckCompose,
+		dockerInspectImage:    local.DockerInspectImageID,
+		dockerImageDetails:    local.DockerInspectImage,
+		dockerReadImageFile:   local.DockerReadImageFile,
+		dockerFindContainers:  local.DockerFindContainersByLabels,
+		dockerExec:            local.DockerExec,
+		readGlobalGitIdentity: local.ReadGlobalGitIdentity,
+		openGitRelay:          local.OpenGitRelaySession,
+		gitListWorktrees:      local.GitListWorktrees,
+		gitResolveCommit:      local.GitResolveCommit,
+		gitLookupRef:          local.GitLookupRef,
+		gitInspectStatus:      local.GitInspectWorktreeStatus,
+		gitInspectPaths:       local.GitInspectWorktreeGitPaths,
+		gitWorktreeMissing:    local.GitWorktreeCheckoutMissing,
+		agentIsAlive:          local.AgentIsAlive,
+		executable:            os.Executable,
+		ownerUID:              os.Getuid(),
+		ownerGID:              os.Getgid(),
+		publishedImage:        experience.PublishedImage,
+		workspaceLockBase:     filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid())),
+		readyWaitTimeout:      65 * time.Second,
+		readyPollInterval:     200 * time.Millisecond,
+		sessionStopTimeout:    5 * time.Second,
+		sessionPollInterval:   50 * time.Millisecond,
 	}
 }
 
@@ -294,16 +296,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			}
 			return OpenResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
 		}
-		for _, k := range keys {
-			info, statErr := os.Stat(k)
-			if statErr != nil {
-				return OpenResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
-					fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, ws.Identity()), statErr)
-			}
-			if info.IsDir() {
-				return OpenResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-					fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
-			}
+		if err := checkIdentityKeys(ws.Identity(), keys); err != nil {
+			return OpenResult{}, err
 		}
 		expandedKeys = keys
 		agentAlive = deps.agentIsAlive(ctx, linkPath)
@@ -402,6 +396,14 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 
+	// Orígenes de los repos que faltan: un local relativo se resuelve contra
+	// la carpeta actual y uno dentro de workspaces/ se rechaza antes de
+	// modificar nada (ADR-0021).
+	origins, err := resolveCloneOrigins(proj.Repositories(), func(name string) bool { return !obs.ExistingRepos[name] }, resolvedTarget.RootDir)
+	if err != nil {
+		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+	}
+
 	// Copia del perfil en user/profile/, que comparten todos los workspaces
 	// del target: se observa y se aplica con el candado del perfil tomado.
 	if err := syncProfile(ctx, deps, ws.Target().String(), resolvedTarget.RootDir, profileCatalog); err != nil {
@@ -426,6 +428,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		SSHConfigDir:   sshConfigDir,
 		HomeDir:        homeDir,
 		Recreate:       opts.Recreate,
+		Origins:        origins,
+		CloneNonce:     randomSuffix(),
 	})
 	if err != nil {
 		switch {
@@ -995,6 +999,43 @@ func syncProfile(ctx context.Context, deps openDeps, targetID, rootDir string, w
 		return mapTargetApplyError(err)
 	}
 	return nil
+}
+
+// releaseWorkspaceLock suelta el candado que tomó acquireWorkspaceLock y
+// cierra su archivo.
+func releaseWorkspaceLock(lockFile *os.File) {
+	if lockFile == nil {
+		return
+	}
+	_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	_ = lockFile.Close()
+}
+
+// checkIdentityKeys comprueba que cada llave privada del perfil exista y sea
+// un archivo, con los diagnósticos `identity.key_not_found` e
+// `identity.invalid_key`.
+func checkIdentityKeys(identityID catalog.ID, keys []string) error {
+	for _, k := range keys {
+		info, statErr := os.Stat(k)
+		if statErr != nil {
+			return WrapError(CategoryGeneral, "identity.key_not_found",
+				fmt.Sprintf("no existe la llave privada %s declarada para la identidad %q", k, identityID), statErr)
+		}
+		if info.IsDir() {
+			return NewError(CategoryGeneral, "identity.invalid_key",
+				fmt.Sprintf("la ruta de llave %s es un directorio, no un archivo", k))
+		}
+	}
+	return nil
+}
+
+// fileDevIno devuelve el `dev:ino` de info, si el sistema lo informa.
+func fileDevIno(info os.FileInfo) (string, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino), true
 }
 
 func acquireWorkspaceLock(baseDir, project string, uid int) (*os.File, error) {

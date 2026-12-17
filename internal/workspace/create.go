@@ -77,6 +77,13 @@ type CreatePlanInput struct {
 	IdentityKeys []string
 	SSHConfigDir string
 	HomeDir      string
+	// Origins lleva, por nombre de repo, el origen ya resuelto por
+	// internal/commands (un origen local, absoluto). Sin entrada se usa el del
+	// catálogo, que no puede ser local y relativo.
+	Origins map[string]string
+	// CloneNonce distingue las carpetas de clonado de esta ejecución en
+	// `.yoby/clones/` (`<nombre>-<nonce>`).
+	CloneNonce string
 }
 
 // PlannedRepo describe un repositorio incluido en el plan de creación.
@@ -157,7 +164,9 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	// 3. Estructura de carpetas del workspace. `lanes/` se crea anclada a la
 	// raíz del target para no seguir enlaces simbólicos (ADR-0017).
-	p.Add(plan.MkdirStep{Path: wsDir, Perm: 0o755})
+	// La carpeta del workspace se reserva en exclusiva: dos `create` del mismo
+	// ID no comparten `.yoby/clones/` ni se deshacen uno al otro (ADR-0021).
+	p.Add(plan.MkdirStep{Path: wsDir, Perm: 0o755, Exclusive: true})
 	for _, sub := range WorkspaceSubdirs {
 		if sub == "lanes" {
 			p.Add(plan.AnchoredMkdirStep{
@@ -170,26 +179,38 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
 	}
 
-	// 4. Clonado de repositorios y rama inicial en el principal.
+	// 4. Clonado en la carpeta privada `.yoby/clones/`, rama inicial en el
+	// principal y publicación en `repositories/` sin reemplazar (ADR-0021).
+	// Si falla un paso posterior, deshacer retira lo publicado y la carpeta
+	// privada.
+	if len(repos) > 0 {
+		p.Add(plan.PrepareClonesStep{Root: rootDir, Rel: workspaceRel(in.WorkspaceID)})
+	}
 	plannedRepos := make([]PlannedRepo, 0, len(repos))
 	for i, repo := range repos {
-		repoDir := filepath.Join(wsDir, "repositories", repo.Name())
-		p.Add(plan.GitCloneStep{
-			URL: repo.URL(),
-			Dir: repoDir,
-			Env: gitEnv,
-		})
-		isPrimary := i == 0
-		if isPrimary && in.Branch != "" {
-			p.Add(plan.GitSwitchBranchStep{
-				Dir:    repoDir,
-				Branch: in.Branch,
-			})
+		origin, err := cloneOrigin(repo, in.Origins)
+		if err != nil {
+			return CreatePlanResult{}, err
 		}
+		isPrimary := i == 0
+		branch := ""
+		if isPrimary {
+			branch = in.Branch
+		}
+		addPrivateClone(&p, privateClone{
+			RootDir:      rootDir,
+			WorkspaceID:  in.WorkspaceID,
+			WorkspaceDir: wsDir,
+			Repo:         repo,
+			Origin:       origin,
+			Nonce:        in.CloneNonce,
+			Env:          gitEnv,
+			Branch:       branch,
+		})
 		plannedRepos = append(plannedRepos, PlannedRepo{
 			Name:      repo.Name(),
-			URL:       repo.URL(),
-			Dir:       repoDir,
+			URL:       origin,
+			Dir:       filepath.Join(wsDir, "repositories", repo.Name()),
 			IsPrimary: isPrimary,
 		})
 	}

@@ -25,30 +25,17 @@ const (
 // ErrMissingGitIdentity re-exporta el error de identidad git faltante para la capa de comandos.
 var ErrMissingGitIdentity = git.ErrMissingIdentity
 
+// ErrDirExists indica que un MkdirStep exclusivo encontró su carpeta ya
+// creada: otro proceso la reservó antes.
+var ErrDirExists = errors.New("la carpeta ya existe")
+
+// mkdirAfterObserveHook es un gancho de prueba que corre en cada MkdirStep
+// entre la observación de las carpetas que faltan y su creación, para simular
+// otro proceso que la crea entretanto (B3R-B1). nil fuera de los tests.
+var mkdirAfterObserveHook func(path string)
+
 // ErrPassphraseRequired re-exporta el error de llave con passphrase sin terminal.
 var ErrPassphraseRequired = sshagent.ErrPassphraseRequired
-
-// CheckGitIdentity verifica antes de modificar el disco si git tiene configurados
-// user.name y user.email.
-func CheckGitIdentity(ctx context.Context) error {
-	return git.CheckIdentity(git.AllowTargetExecution(ctx))
-}
-
-// CheckGitIdentityIn verifica si git tiene configurados user.name y user.email
-// considerando la configuración del repositorio en dir.
-func CheckGitIdentityIn(ctx context.Context, dir string) error {
-	return git.CheckIdentityIn(git.AllowTargetExecution(ctx), dir)
-}
-
-// CurrentBranch devuelve la rama actual del repositorio git en dir.
-func CurrentBranch(ctx context.Context, dir string) (string, error) {
-	return git.CurrentBranch(git.AllowTargetExecution(ctx), dir)
-}
-
-// CheckBranchName valida que branch sea un nombre de rama git válido antes de tocar el disco.
-func CheckBranchName(ctx context.Context, branch string) error {
-	return git.CheckBranchName(git.AllowTargetExecution(ctx), branch)
-}
 
 // AgentIsAlive informa si ya responde un ssh-agent en socketPath.
 func AgentIsAlive(ctx context.Context, socketPath string) bool {
@@ -154,8 +141,20 @@ func (e *RollbackError) Error() string {
 	return fmt.Sprintf("%v; además falló la limpieza de: %s", e.Cause, strings.Join(parts, "; "))
 }
 
-func (e *RollbackError) Unwrap() error {
-	return e.Cause
+// Unwrap devuelve la causa primero y después los fallos de la limpieza, para
+// que un ErrRelay de la reversión no se pierda (regla de ErrRelay, ADR-0021):
+// errors.As encuentra antes la causa, y errors.Is ve también los fallos.
+func (e *RollbackError) Unwrap() []error {
+	errs := make([]error, 0, 1+len(e.Failures))
+	if e.Cause != nil {
+		errs = append(errs, e.Cause)
+	}
+	for _, f := range e.Failures {
+		if f.Err != nil {
+			errs = append(errs, f.Err)
+		}
+	}
+	return errs
 }
 
 // CleanupError indica que todos los pasos principales del plan tuvieron éxito
@@ -301,14 +300,24 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		if err != nil {
 			return err
 		}
+		if s.Exclusive && len(missing) == 0 {
+			return fmt.Errorf("%w: %s", ErrDirExists, s.Path)
+		}
+		if mkdirAfterObserveHook != nil {
+			mkdirAfterObserveHook(s.Path)
+		}
 		for i, dir := range missing {
 			dirPerm := defaultDirPerm
-			if i == len(missing)-1 {
+			last := i == len(missing)-1
+			if last {
 				dirPerm = perm
 			}
 			if err := os.Mkdir(dir, dirPerm); err != nil {
 				if !errors.Is(err, os.ErrExist) {
 					return err
+				}
+				if last && s.Exclusive {
+					return fmt.Errorf("%w: %s", ErrDirExists, s.Path)
 				}
 				continue
 			}
@@ -468,30 +477,16 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return stopTrackedAgent(state, s.SocketPath, s.LinkPath)
 
 	case plan.GitInitStep:
-		return git.Init(git.AllowTargetExecution(ctx), s.Dir)
+		return runGitInitStep(ctx, s)
 
 	case plan.GitCloneStep:
-		_, statErr := os.Stat(s.Dir)
-		existed := statErr == nil
-		if recordUndo && !existed {
-			dir := s.Dir
-			state.undo = append(state.undo, undoAction{
-				path: dir,
-				fn: func() error {
-					return os.RemoveAll(dir)
-				},
-			})
-		}
-		return git.CloneWithEnv(git.AllowTargetExecution(ctx), s.URL, s.Dir, s.Env, state.hasTTY)
+		return runGitCloneStep(ctx, s, state, recordUndo)
 
 	case plan.GitSwitchBranchStep:
-		return git.SwitchBranch(git.AllowTargetExecution(ctx), s.Dir, s.Branch)
+		return runGitSwitchBranchStep(ctx, s)
 
 	case plan.GitCommitStep:
-		// El commit es corto y el último paso: correrlo sin cancelación evita SIGKILL
-		// en medio de git commit (que podría dejar .git/index.lock) e impide que se
-		// corte el git reset si falla un hook.
-		return git.CommitFiles(git.AllowTargetExecution(context.WithoutCancel(ctx)), s.Dir, s.Files, s.Message)
+		return runGitCommitStep(ctx, s)
 
 	case plan.GitWorktreeAddStep:
 		return runGitWorktreeAddStep(ctx, state, s, recordUndo)
@@ -601,6 +596,12 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.AnchoredMkdirStep, plan.AnchoredWriteStep, plan.AnchoredRemoveStep, plan.AnchoredRmdirStep:
 		return e.applyAnchored(step, state, recordUndo)
+
+	case plan.PrepareClonesStep:
+		return runPrepareClonesStep(s, state, recordUndo)
+
+	case plan.PublishRepoStep:
+		return runPublishRepoStep(ctx, s, state, recordUndo)
 
 	default:
 		return fmt.Errorf("paso no soportado por el ejecutor local: %T", step)
@@ -759,6 +760,10 @@ func stepPath(step plan.Step) string {
 		return s.Root + "/" + s.Rel
 	case plan.AnchoredRemoveStep:
 		return s.Root + "/" + s.Rel
+	case plan.PrepareClonesStep:
+		return s.Root + "/" + s.Rel + "/.yoby/clones"
+	case plan.PublishRepoStep:
+		return s.Root + "/" + s.Rel + "/repositories/" + s.Name
 	default:
 		return ""
 	}

@@ -711,20 +711,48 @@ func TestLaneCLIUsageAndEmptyListJSON(t *testing.T) {
 		}
 	}
 
-	// lane list vacío con JSON y sin Docker.
+	// El subcomando oculto del relevo no debe listarse en la ayuda.
+	helpCode, helpOut, _ := run("--help")
+	if helpCode != ExitOK || strings.Contains(helpOut, commands.GitRelayHiddenSubcommand) {
+		t.Fatalf("--help no debe listar %q: code=%d out=%q", commands.GitRelayHiddenSubcommand, helpCode, helpOut)
+	}
+
+	// lane list vacío con JSON usando manejador inyectado en newLaneCmd.
+	origLane, _, err := app.root.Find([]string{"lane"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.root.RemoveCommand(origLane)
+	var gotListOpts commands.LaneListOptions
+	app.root.AddCommand(app.newLaneCmd(laneHandlers{
+		open:  commands.LaneOpen,
+		close: commands.LaneClose,
+		diff:  commands.LaneDiff,
+		apply: commands.LaneApply,
+		list: func(_ context.Context, opts commands.LaneListOptions) (commands.LaneListResult, error) {
+			gotListOpts = opts
+			return commands.LaneListResult{
+				Workspace: opts.Workspace,
+				Target:    "laptop",
+			}, nil
+		},
+	}))
+
 	code, out, errOut := run("lane", "list", "api-fix", "--json")
 	if code != ExitOK {
 		t.Fatalf("lane list --json falló (%d): %s %s", code, out, errOut)
 	}
+	if gotListOpts.Workspace != "api-fix" {
+		t.Fatalf("LaneListOptions = %+v", gotListOpts)
+	}
 	var listDoc struct {
 		Workspace string `json:"workspace"`
 		Target    string `json:"target"`
-		Lanes     []any  `json:"lanes"`
 	}
 	if err := json.Unmarshal([]byte(out), &listDoc); err != nil {
 		t.Fatalf("JSON inválido: %v (%s)", err, out)
 	}
-	if listDoc.Workspace != "api-fix" || listDoc.Lanes == nil || len(listDoc.Lanes) != 0 {
+	if listDoc.Workspace != "api-fix" || listDoc.Target != "laptop" {
 		t.Errorf("lane list vacío inesperado: %+v (%s)", listDoc, out)
 	}
 }
@@ -788,18 +816,60 @@ func TestLaneDiffAndApplyCLI(t *testing.T) {
 		t.Errorf("-m reservado en texto: código=%d stdout=%q stderr=%q", code, out, errOut)
 	}
 
-	// Reset de flags entre invocaciones en la misma App: una invocación con --strict o --base
-	// no debe arrastrar esos flags a la siguiente.
-	code, out, _ = run("lane", "diff", "lane-int-unit", "inexistente", "--base", "api=HEAD", "--json")
-	if code != ExitError || !strings.Contains(out, `"code":"lane.repo_unavailable"`) && !strings.Contains(out, `"code":"lane.not_found"`) {
-		// Sin clones presentes en repositories/, los repos aparecen bloqueados por repo_unavailable en diff (exit 0)
-		// o not_found; solo verificamos que la siguiente llamada sin --base no falle por cli.usage.
-		if code != ExitOK {
-			t.Fatalf("diff sin clones: código=%d stdout=%q", code, out)
-		}
+	// Reset de flags entre invocaciones en la misma App y serialización JSON de diff/apply
+	// con manejadores inyectados en newLaneCmd.
+	origLane, _, err := app.root.Find([]string{"lane"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	code, out, _ = run("lane", "apply", "lane-int-unit", "inexistente", "--strict", "--json")
-	if code != ExitError || !strings.Contains(out, `"code":"lane.repo_unavailable"`) {
-		t.Fatalf("apply sin clones con --strict: código=%d stdout=%q", code, out)
+	app.root.RemoveCommand(origLane)
+	var diffCalls []commands.LaneDiffOptions
+	var applyCalls []commands.LaneApplyOptions
+	app.root.AddCommand(app.newLaneCmd(laneHandlers{
+		open:  commands.LaneOpen,
+		list:  commands.LaneList,
+		close: commands.LaneClose,
+		diff: func(_ context.Context, opts commands.LaneDiffOptions) (commands.LaneDiffResult, error) {
+			diffCalls = append(diffCalls, opts)
+			return commands.LaneDiffResult{
+				Workspace: opts.Workspace,
+				Target:    "laptop",
+				Lane:      opts.Lane,
+			}, nil
+		},
+		apply: func(_ context.Context, opts commands.LaneApplyOptions) (commands.LaneApplyResult, error) {
+			applyCalls = append(applyCalls, opts)
+			return commands.LaneApplyResult{
+				Workspace: opts.Workspace,
+				Target:    "laptop",
+				Lane:      opts.Lane,
+				Applied:   []commands.LaneAppliedRepo{},
+			}, nil
+		},
+	}))
+
+	code, out, errOut = run("lane", "diff", "lane-int-unit", "fix-1", "--base", "api=HEAD", "--base", "shared=main", "--json")
+	if code != ExitOK || errOut != "" || !strings.Contains(out, `"lane":"fix-1"`) {
+		t.Fatalf("diff #1: código=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = run("lane", "diff", "lane-int-unit", "fix-2", "--json")
+	if code != ExitOK || errOut != "" || !strings.Contains(out, `"lane":"fix-2"`) {
+		t.Fatalf("diff #2: código=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if len(diffCalls) != 2 || len(diffCalls[0].Base) != 2 || len(diffCalls[1].Base) != 0 {
+		t.Fatalf("reset de --base en diff falló: %+v", diffCalls)
+	}
+
+	code, out, errOut = run("lane", "apply", "lane-int-unit", "fix-1", "--strict", "-m", "mensaje", "--base", "api=HEAD", "--json")
+	if code != ExitOK || errOut != "" || !strings.Contains(out, `"lane":"fix-1"`) {
+		t.Fatalf("apply #1: código=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = run("lane", "apply", "lane-int-unit", "fix-2", "--json")
+	if code != ExitOK || errOut != "" || !strings.Contains(out, `"lane":"fix-2"`) {
+		t.Fatalf("apply #2: código=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if len(applyCalls) != 2 || !applyCalls[0].Strict || applyCalls[0].Message != "mensaje" || len(applyCalls[0].Base) != 1 ||
+		applyCalls[1].Strict || applyCalls[1].Message != "" || len(applyCalls[1].Base) != 0 {
+		t.Fatalf("reset de flags en apply falló: %+v", applyCalls)
 	}
 }

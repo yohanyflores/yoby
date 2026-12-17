@@ -277,6 +277,9 @@ type OpenPlanInput struct {
 	SSHConfigDir   string
 	HomeDir        string
 	Recreate       bool
+	// Origins y CloneNonce: ver CreatePlanInput.
+	Origins    map[string]string
+	CloneNonce string
 	// Mise es la capa efectiva del proyecto que se publica; nil publica el
 	// TOML manual tal cual (ManualProjectMise).
 	Mise *ProjectMise
@@ -350,6 +353,9 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		IdentityKeys: in.IdentityKeys,
 		SSHConfigDir: in.SSHConfigDir,
 		HomeDir:      in.HomeDir,
+		RootDir:      rootDir,
+		Origins:      in.Origins,
+		CloneNonce:   in.CloneNonce,
 	})
 	if err != nil {
 		return OpenPlanResult{}, err

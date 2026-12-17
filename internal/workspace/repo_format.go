@@ -3,7 +3,6 @@ package workspace
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -197,6 +196,10 @@ func inspectRepoFormatAt(repoFd int, wsDir, repoName string, laneBases []string)
 	return usesRel, hasLane, nil
 }
 
+// maxGitMetaFile es el tamaño máximo que se lee de `.git/config` y de un
+// `gitdir` de `.git/worktrees/`, que el contenedor puede escribir (ADR-0021).
+const maxGitMetaFile = 1 << 20
+
 func readRegularAt(dirfd int, name, what string) ([]byte, error) {
 	fd, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
@@ -213,11 +216,7 @@ func readRegularAt(dirfd int, name, what string) ([]byte, error) {
 	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s %w", what, ErrCheckoutNotRegular)
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, fmt.Errorf("no se pudo leer %s: %w", what, err)
-	}
-	return data, nil
+	return readAllCapped(f, maxGitMetaFile, what)
 }
 
 func uniqueCleanPaths(paths ...string) []string {

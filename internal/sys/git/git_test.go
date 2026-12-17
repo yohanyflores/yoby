@@ -11,13 +11,135 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
+// testTargetFileRunner envuelve targetRunner solo en pruebas unitarias de
+// `internal/sys/git` para ejercitar las operaciones de RepoFileRunner sin
+// exponer RepoFileRunner en el ejecutor del target de producción (B1-M6).
+type testTargetFileRunner struct {
+	targetRunner
+}
+
+var (
+	testTargetPinsMu   sync.Mutex
+	testTargetPinsNext uint64
+	testTargetPins     = make(map[uint64]*PinnedWorktree)
+)
+
+func (testTargetFileRunner) PinWorktreeIdentity(ctx context.Context, repoDir, worktreeDir string) (uint64, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return 0, ErrTargetNotAllowed
+	}
+	pin, err := PinWorktreeIdentityLocal(repoDir, worktreeDir)
+	if err != nil {
+		return 0, err
+	}
+	testTargetPinsMu.Lock()
+	testTargetPinsNext++
+	id := testTargetPinsNext
+	testTargetPins[id] = pin
+	testTargetPinsMu.Unlock()
+	return id, nil
+}
+
+func (testTargetFileRunner) ReleaseWorktreePin(ctx context.Context, handle uint64) error {
+	if !isTargetExecutionAllowed(ctx) {
+		return ErrTargetNotAllowed
+	}
+	testTargetPinsMu.Lock()
+	pin, ok := testTargetPins[handle]
+	if ok {
+		delete(testTargetPins, handle)
+	}
+	testTargetPinsMu.Unlock()
+	if !ok {
+		return nil
+	}
+	return pin.Release()
+}
+
+func (testTargetFileRunner) UndoWorktreeAdd(ctx context.Context, opts UndoWorktreeAddOptions) error {
+	if !isTargetExecutionAllowed(ctx) {
+		return ErrTargetNotAllowed
+	}
+	testTargetPinsMu.Lock()
+	pin, ok := testTargetPins[opts.PinHandle]
+	testTargetPinsMu.Unlock()
+	if !ok {
+		return fmt.Errorf("handle de worktree desconocido (%d); se conserva %s y la rama %s", opts.PinHandle, opts.WorktreeDir, opts.Branch)
+	}
+	return UndoWorktreeAddLocal(ctx, opts, pin)
+}
+
+func (testTargetFileRunner) WorktreeCheckoutMissing(ctx context.Context, repoDir, worktreeDir string) (bool, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return false, ErrTargetNotAllowed
+	}
+	return WorktreeCheckoutMissingLocal(ctx, repoDir, worktreeDir)
+}
+
+func (testTargetFileRunner) PathExistsLstat(ctx context.Context, path string) (bool, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return false, ErrTargetNotAllowed
+	}
+	return PathExistsLstatLocal(path)
+}
+
+func (testTargetFileRunner) CheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return nil, ErrTargetNotAllowed
+	}
+	return CheckTargetCollisionsLocal(ctx, repoDir, targetOID, treeOID)
+}
+
+func (testTargetFileRunner) DetectInProgressOps(ctx context.Context, gitDir string) ([]string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return nil, ErrTargetNotAllowed
+	}
+	return DetectInProgressOpsLocal(gitDir), nil
+}
+
+func (testTargetFileRunner) ReadIndexHash(ctx context.Context, repoDir string) (string, bool, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return "", false, ErrTargetNotAllowed
+	}
+	return ReadIndexHashLocal(ctx, repoDir)
+}
+
+func (testTargetFileRunner) WriteIndexTree(ctx context.Context, repoDir string) (string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return "", ErrTargetNotAllowed
+	}
+	return WriteIndexTreeLocal(ctx, repoDir)
+}
+
+func (testTargetFileRunner) AllowedGitDirs(ctx context.Context, repoDir string) ([]string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return nil, ErrTargetNotAllowed
+	}
+	return AllowedGitDirsLocal(ctx, repoDir)
+}
+
+func (testTargetFileRunner) StatCheckoutPair(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return "", "", ErrTargetNotAllowed
+	}
+	return StatCheckoutPairLocal(repoDir, wantRepoID, wantGitDirID)
+}
+
+func (testTargetFileRunner) VerifyRepoCheckoutIdentity(ctx context.Context, repoDir, wantRepoID, wantGitDirID string) (string, string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return "", "", ErrTargetNotAllowed
+	}
+	return VerifyRepoCheckoutIdentityLocal(ctx, repoDir, wantRepoID, wantGitDirID)
+}
+
 func testTargetCtx() context.Context {
-	return WithRunner(AllowTargetExecution(context.Background()), TargetRunner())
+	return WithRunner(AllowTargetExecution(context.Background()), testTargetFileRunner{})
 }
 
 func isolateGitConfig(t *testing.T, withIdentity bool) {
@@ -450,39 +572,32 @@ func TestCommitFilesIndex(t *testing.T) {
 	})
 }
 
-func TestParseVersionAndSupport(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want bool
-	}{
-		{"git version 2.47.3", false},
-		{"git version 2.47.0.windows.1", false},
-		{"git version 2.48.0", true},
-		{"git version 2.53.0", true},
-		{"git version 3.0.1", true},
-	} {
-		v, err := ParseVersion(tc.raw)
-		if err != nil {
-			t.Fatalf("ParseVersion(%q) falló: %v", tc.raw, err)
-		}
-		if v.SupportsRelativeWorktrees() != tc.want {
-			t.Errorf("ParseVersion(%q).SupportsRelativeWorktrees() = %v, esperaba %v", tc.raw, v.SupportsRelativeWorktrees(), tc.want)
-		}
+// requireHostGitRelativeWorktrees salta el test si el Git del entorno, que
+// hace de relevo en el proceso, no admite worktrees relativos (>= 2.48).
+func requireHostGitRelativeWorktrees(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command("git", "--version").Output()
+	if err != nil {
+		t.Skipf("git no disponible en el entorno: %v", err)
 	}
-	if _, err := ParseVersion("no es git"); err == nil {
-		t.Error("esperaba error para salida inválida")
+	fields := strings.Fields(string(out))
+	if len(fields) < 3 {
+		t.Skipf("salida de git --version inesperada: %q", string(out))
+	}
+	parts := strings.Split(fields[2], ".")
+	if len(parts) < 2 {
+		t.Skipf("versión de git inesperada: %q", fields[2])
+	}
+	major, _ := strconv.Atoi(parts[0])
+	minor, _ := strconv.Atoi(parts[1])
+	if major < 2 || (major == 2 && minor < 48) {
+		t.Skipf("Git del entorno (%s) no admite worktrees relativos", fields[2])
 	}
 }
 
 func TestWorktreeObservationAndOperations(t *testing.T) {
+	requireHostGitRelativeWorktrees(t)
 	ctx := testTargetCtx()
-	v, err := CheckRelativeWorktreesSupport(ctx)
-	if err != nil {
-		t.Skipf("el Git del entorno no admite worktrees relativos (%v)", err)
-	}
-	if !v.SupportsRelativeWorktrees() {
-		t.Fatalf("versión inesperada: %+v", v)
-	}
 
 	run := func(t *testing.T, dir string, args ...string) string {
 		t.Helper()
@@ -782,9 +897,6 @@ exit 128
 	t.Setenv("PATH", fakeBin)
 	ctx := testTargetCtx()
 
-	if _, err := CheckRelativeWorktreesSupport(ctx); !errors.Is(err, ErrIncompatible) {
-		t.Fatalf("CheckRelativeWorktreesSupport = %v, esperaba ErrIncompatible", err)
-	}
 	if _, err := ListWorktrees(ctx, t.TempDir()); !errors.Is(err, ErrIncompatible) {
 		t.Fatalf("ListWorktrees con Git antiguo = %v, esperaba ErrIncompatible", err)
 	}

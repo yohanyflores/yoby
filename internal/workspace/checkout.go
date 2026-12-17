@@ -20,7 +20,26 @@ var (
 	ErrCheckoutSymlink    = errors.New("contiene un enlace simbólico")
 	ErrCheckoutNotRegular = errors.New("no es un archivo regular")
 	ErrCheckoutNotDir     = errors.New("no es un directorio")
+	ErrCheckoutTooLarge   = errors.New("supera el tamaño máximo que yoby lee")
 )
+
+// MaxCheckoutFile es el tamaño máximo que lee Checkout.ReadFile (el mise.toml
+// de un repo y los archivos de sus tareas): el contenedor puede escribirlos,
+// así que la lectura en el target se acota (ADR-0021).
+const MaxCheckoutFile = 4 << 20
+
+// readAllCapped lee f hasta limit bytes. Lee uno más para distinguir un
+// archivo que cabe justo de uno más grande, que falla sin truncarse.
+func readAllCapped(f io.Reader, limit int64, what string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo leer %s: %w", what, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s %w (%d bytes)", what, ErrCheckoutTooLarge, limit)
+	}
+	return data, nil
+}
 
 // oPath es O_PATH de Linux (igual en amd64 y arm64): una carpeta abierta así
 // solo sirve para recorrerla y basta el permiso de búsqueda.
@@ -176,11 +195,7 @@ func (c Checkout) ReadFile(rel string) ([]byte, error) {
 	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s %w", rel, ErrCheckoutNotRegular)
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, fmt.Errorf("no se pudo leer %s: %w", rel, err)
-	}
-	return data, nil
+	return readAllCapped(f, MaxCheckoutFile, rel)
 }
 
 // CheckDir comprueba que rel ("" es la raíz del checkout) sea una carpeta
