@@ -208,5 +208,5 @@ No son tareas de este cambio. Es lo primero que se hace al retomar las lanes:
 - [x] 6.1 Pasar el ADR-0021 a `Aceptado`. Agregarlo a la lista de `AGENTS.md` §1, al índice y a los invariantes (§4) de `docs/ARCHITECTURE.md`, y describir el relevo en los flujos de lanes y de `open`. Se verifica con la revisión de los tres documentos.
 - [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
 - [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

@@ -71,7 +71,7 @@ La imagen SHALL traer una configuración de zellij completa y válida, con copia
 - **THEN** el resultado es `1234`
 
 ### Requirement: Imagen compatible con el motor
-Antes de modificar nada, cada comando MUST comprobar que la imagen que ejecutaría (la del workspace en `open`, el destino en `experience upgrade|rollback`, la actual de yoby en los demás) declara el contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, nombrando la imagen. El origen de una actualización no se valida.
+Antes de modificar nada, cada comando MUST comprobar que la imagen que ejecutaría (la del workspace en `open`, el destino en `experience upgrade|rollback`, la actual de yoby en los demás, salvo el contenedor de Git de las lanes) declara el contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, nombrando la imagen. El origen de una actualización no se valida.
 
 #### Scenario: Imagen sin la versión del contrato
 - **WHEN** `local.toml` declara `experience = "local"`, la imagen local no declara la versión del contrato, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
@@ -182,7 +182,6 @@ La imagen SHALL declarar los archivos del home del usuario a los que aplica defa
 #### Scenario: Lista de dotfiles
 - **WHEN** yoby lee la imagen de experiencia
 - **THEN** obtiene la lista de archivos del home a los que la experiencia aplica defaults, y la lista incluye la configuración de lazygit
-
 
 ### Requirement: Experiencia de cada workspace
 Cada workspace SHALL recordar, en su target, su experiencia actual y la anterior, si la tiene. `yoby open`, con o sin `--recreate`, SHALL usar la experiencia actual del workspace, y MUST NOT cambiarla. Solo `yoby experience upgrade` y `yoby experience rollback` la cambian.
@@ -487,3 +486,10 @@ Las imágenes publicadas o construidas para L1 SHALL declarar mediante una etiqu
 #### Scenario: Actualizar hacia un destino incompatible
 - **WHEN** un repositorio usa el formato relativo y la imagen de actualización carece de esa capacidad
 - **THEN** la revisión informa el problema de compatibilidad y, con `--yes`, no se elimina el contenedor ni se modifica el registro del workspace afectado
+
+### Requirement: Experiencia del contenedor de Git de las lanes
+`lane list`, `diff`, `apply` y `close` y `attach --lane` SHALL usar para su contenedor de Git la experiencia actual del workspace o, sin registro, la imagen de su propio contenedor, y MUST NOT descargarla ni usar la experiencia actual de yoby. `lane open` SHALL usar la que elige para el workspace. Al contenedor de Git solo le MUST exigir la capacidad de worktrees relativos, no el contrato del motor ni las etiquetas de herramientas y de dotfiles.
+
+#### Scenario: Lanes con una experiencia de otro contrato
+- **WHEN** la experiencia de `api-fix` declara un contrato anterior y la capacidad de worktrees relativos, y el usuario ejecuta `yoby lane list api-fix`
+- **THEN** el contenedor de Git usa esa experiencia y el comando no falla por el contrato
