@@ -1,6 +1,6 @@
 # ADR-0008: Clonado de repositorios
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0022](./0022-carpetas-que-el-contenedor-puede-escribir.md)
 - **Fecha:** 2026-11-28
 
 ## Contexto
