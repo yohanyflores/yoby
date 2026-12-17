@@ -14,6 +14,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 func TestToolConflicts(t *testing.T) {
@@ -382,10 +383,19 @@ func TestLayersPlan(t *testing.T) {
 	}
 }
 
-// applyUserDirs aplica, sobre una raíz temporal, los MkdirStep de user/ del
-// plan y comprueba que user/mise/ y user/profile/ quedan con 0700.
-func applyUserDirs(t *testing.T, p plan.Plan, rootDir string) {
+// applyUserDirs aplica, sobre la raíz temporal de resolved, los MkdirStep de
+// user/ del plan y comprueba que user/mise/, user/profile/, user/agents/, la
+// carpeta del perfil y la de su agente SSH quedan con 0700 (ADR-0022).
+func applyUserDirs(t *testing.T, p plan.Plan, resolved target.Resolved, identityID catalog.ID) {
 	t.Helper()
+	rootDir := resolved.RootDir
+	want := []string{
+		MiseDataDir(rootDir),
+		ProfileDir(rootDir),
+		agentsDir(rootDir),
+		resolved.IdentityDir(identityID),
+		resolved.SSHAgentDir(identityID),
+	}
 	var mk plan.Plan
 	found := map[string]bool{}
 	for _, s := range p.Steps {
@@ -396,20 +406,20 @@ func applyUserDirs(t *testing.T, p plan.Plan, rootDir string) {
 		if m.Path == rootDir || strings.HasPrefix(m.Path, rootDir+"/user/") {
 			mk.Add(m)
 		}
-		if m.Path == MiseDataDir(rootDir) || m.Path == ProfileDir(rootDir) || m.Path == agentsDir(rootDir) {
+		if slices.Contains(want, m.Path) {
 			found[m.Path] = true
 			if m.Perm != 0o700 {
 				t.Errorf("%s debe crearse con 0700, tiene %o", m.Path, m.Perm)
 			}
 		}
 	}
-	if len(found) != 3 {
-		t.Fatalf("faltan user/mise/, user/profile/ o user/agents/ en la estructura: %v", found)
+	if len(found) != len(want) {
+		t.Fatalf("faltan carpetas de user/ en la estructura: esperaba %v, obtuvo %v", want, found)
 	}
 	if err := local.NewExecutor().Apply(context.Background(), mk); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{MiseDataDir(rootDir), ProfileDir(rootDir), agentsDir(rootDir)} {
+	for _, dir := range want {
 		info, err := os.Stat(dir)
 		if err != nil {
 			t.Fatal(err)

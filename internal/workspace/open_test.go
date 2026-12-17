@@ -94,6 +94,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 		{"proyecto con dos repositorios", "api-fix", "api", "/tmp/yb", "testdata/compose_two_repos.golden.json"},
 		{"raíz con $", "api-fix", "api", "/tmp/y$HOME${X}b", "testdata/compose_dollar_root.golden.json"},
 	}
+	cliente, _ := catalog.ParseID("cliente")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			wsID, _ := catalog.ParseID(tc.wsID)
@@ -103,7 +104,9 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				Project:      cat.Projects()[projID],
 				RootDir:      tc.root,
 				WorkspaceDir: tc.root + "/workspaces/" + tc.wsID,
-				AgentDir:     tc.root + "/user/identities/cliente/agent",
+				Identity:     cliente,
+				IdentityDir:  tc.root + "/user/identities/cliente",
+				AgentDir:     tc.root + "/user/ssh-agents/cliente",
 				ImageRef:     experience.LocalImageRef,
 				OwnerUID:     1000,
 				OwnerGID:     1000,
@@ -140,6 +143,8 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			// Montajes de las capas de mise: instalaciones escribibles, el
 			// proyecto y el perfil en solo lectura. Los de los agentes: las
 			// instalaciones en solo lectura y la sesión del perfil escribible.
+			// El agente SSH, fuera de la carpeta del perfil y en solo lectura
+			// (ADR-0022).
 			wantMise := map[string]struct {
 				source   string
 				readOnly bool
@@ -150,6 +155,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				"/home/yoby/.config/mise":             {composeLiteral(tc.root + "/user/profile"), true},
 				"/home/yoby/.local/share/yoby/agents": {composeLiteral(tc.root + "/user/agents"), true},
 				"/persistent/identities/cliente":      {composeLiteral(tc.root + "/user/identities/cliente"), false},
+				"/run/yoby/agent":                     {composeLiteral(tc.root + "/user/ssh-agents/cliente"), true},
 			}
 			for _, v := range svc.Volumes {
 				w, ok := wantMise[v.Target]
@@ -535,12 +541,14 @@ func TestReadyContainer(t *testing.T) {
 }
 
 func TestIsStale(t *testing.T) {
+	cliente, _ := catalog.ParseID("cliente")
 	cat := loadOpenTestCatalog(t)
 	wsID, _ := catalog.ParseID("api-fix")
 	projID, _ := catalog.ParseID("api")
 	in := ComposeConfigInput{
 		WorkspaceID: wsID, Project: cat.Projects()[projID],
-		WorkspaceDir: "/tmp/yb/workspaces/api-fix", AgentDir: "/tmp/yb/user/identities/cliente/agent",
+		WorkspaceDir: "/tmp/yb/workspaces/api-fix", Identity: cliente,
+		IdentityDir: "/tmp/yb/user/identities/cliente", AgentDir: "/tmp/yb/user/ssh-agents/cliente",
 		// UID y GID del usuario del target distintos de los de la imagen (1000).
 		OwnerUID: 1234, OwnerGID: 1234,
 	}
@@ -567,12 +575,14 @@ func TestIsStale(t *testing.T) {
 }
 
 func TestLegacyComposeHashUsesContainerImageReference(t *testing.T) {
+	cliente, _ := catalog.ParseID("cliente")
 	cat := loadOpenTestCatalog(t)
 	wsID, _ := catalog.ParseID("api-fix")
 	projectID, _ := catalog.ParseID("api")
 	in := ComposeConfigInput{
 		WorkspaceID: wsID, Project: cat.Projects()[projectID],
-		WorkspaceDir: "/tmp/yb/workspaces/api-fix", AgentDir: "/tmp/yb/user/identities/cliente/agent",
+		WorkspaceDir: "/tmp/yb/workspaces/api-fix", Identity: cliente,
+		IdentityDir: "/tmp/yb/user/identities/cliente", AgentDir: "/tmp/yb/user/ssh-agents/cliente",
 		ImageRef: "localhost/yoby/experience:dev", OwnerUID: 1234, OwnerGID: 1234,
 	}
 	_, originalHash, legacy, err := renderComposeJSON(in, in.ImageRef)
@@ -596,7 +606,7 @@ func TestLegacyComposeHashUsesContainerImageReference(t *testing.T) {
 	}
 }
 
-// `open` también crea user/mise/ y user/profile/ con 0700 si faltan.
+// `open` también crea las carpetas de user/ con 0700 si faltan.
 func TestPlanOpenUserDirs(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
 	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
@@ -612,7 +622,7 @@ func TestPlanOpenUserDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyUserDirs(t, res.Plan, resolved.RootDir)
+	applyUserDirs(t, res.Plan, resolved, ws.Identity())
 }
 
 // Entre el clonado y compose: las capas del proyecto y del workspace en

@@ -75,7 +75,17 @@ func (r Resolved) WorkspaceDir(workspaceID catalog.ID) string {
 	return filepath.Join(r.RootDir, "workspaces", workspaceID.String())
 }
 
-// IdentityAgentDir devuelve la ruta del directorio del agente de una identidad en el target.
-func (r Resolved) IdentityAgentDir(identityID catalog.ID) string {
-	return filepath.Join(r.RootDir, "user", "identities", identityID.String(), "agent")
+// IdentityDir devuelve la carpeta del perfil de identidad en el target
+// (user/identities/<perfil>/), donde guardan su sesión los agentes de código.
+// El contenedor la monta con escritura.
+func (r Resolved) IdentityDir(identityID catalog.ID) string {
+	return filepath.Join(r.RootDir, "user", "identities", identityID.String())
+}
+
+// SSHAgentDir devuelve la carpeta del agente SSH del perfil en el target
+// (user/ssh-agents/<perfil>/). Está fuera de la carpeta del perfil, que el
+// contenedor monta con escritura, para que no pueda reemplazarla por un enlace
+// (ADR-0022).
+func (r Resolved) SSHAgentDir(identityID catalog.ID) string {
+	return filepath.Join(r.RootDir, "user", "ssh-agents", identityID.String())
 }

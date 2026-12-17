@@ -111,6 +111,35 @@ func observeWorkspaceContainers(ctx context.Context, deps openDeps, project, dir
 	return infos, nil
 }
 
+// rejectUnsafeMounts rechaza los contenedores del workspace, en marcha o
+// detenidos, que montan una carpeta dentro de otra que montan con escritura,
+// como los creados antes del ADR-0022: arrancarlos haría que Docker volviera a
+// resolver una fuente que el contenedor pudo reemplazar por un enlace. Solo lo
+// usan `open` y `lane open`, que arrancan el contenedor, antes de aplicar
+// ningún paso; `open --recreate` lo reemplaza sin arrancarlo.
+func rejectUnsafeMounts(containers []local.ContainerInfo, id catalog.ID) error {
+	for _, info := range containers {
+		var binds []workspace.BindMount
+		for _, m := range info.Mounts {
+			if m.Type == "bind" {
+				binds = append(binds, workspace.BindMount{Source: m.Source, Target: m.Destination, Writable: m.RW})
+			}
+		}
+		nested := workspace.NestedMounts(binds)
+		if len(nested) == 0 {
+			continue
+		}
+		targets := make([]string, 0, len(nested))
+		for _, m := range nested {
+			targets = append(targets, fmt.Sprintf("%s (%s)", m.Target, m.Source))
+		}
+		return NewError(CategoryGeneral, "workspace.unsafe_mounts", fmt.Sprintf(
+			"el contenedor %s de %s monta %s dentro de otra carpeta que monta con escritura; ejecuta `yoby open %s --recreate`",
+			info.ID, id, strings.Join(targets, ", "), id))
+	}
+	return nil
+}
+
 func ownsWorkspaceContainer(container local.ContainerInfo, repositories string) bool {
 	for _, mount := range container.Mounts {
 		if mount.Type == "bind" && mount.Destination == workspace.ContainerRepositoriesDir {

@@ -56,8 +56,9 @@
         },
         {
           "type": "bind",
-          "source": "/tmp/yb/user/identities/cliente/agent",
+          "source": "/tmp/yb/user/ssh-agents/cliente",
           "target": "/run/yoby/agent",
+          "read_only": true,
           "bind": {
             "create_host_path": false
           }
@@ -107,7 +108,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "2130cd583381fbe85547cdac1d5755d193d3251ad0a23d3a5ac65b05ca795280",
+        "yoby.config": "c0c87713b8097b557a5f80ff53ae36e3f7ae340b5e4b855a57ed9478e27a538c",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

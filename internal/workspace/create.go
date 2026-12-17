@@ -111,7 +111,8 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	rootDir := in.Target.RootDir
 	wsDir := in.Target.WorkspaceDir(in.WorkspaceID)
-	agentDir := in.Target.IdentityAgentDir(in.IdentityID)
+	identityDir := in.Target.IdentityDir(in.IdentityID)
+	agentDir := in.Target.SSHAgentDir(in.IdentityID)
 
 	if in.Observation.RootExists {
 		if !in.Observation.RootIsDir {
@@ -138,10 +139,10 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	var p plan.Plan
 
-	// 1. Raíz de yoby, carpeta del agente del perfil, user/mise/ y
-	// user/profile/, con permisos 700.
+	// 1. Raíz de yoby, carpetas del perfil y de su agente SSH, user/mise/,
+	// user/profile/ y user/agents/, con permisos 700.
 	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
-	addUserDirs(&p, rootDir, agentDir)
+	addUserDirs(&p, rootDir, identityDir, agentDir)
 
 	// 2. Agente del perfil y configuración SSH aislada si hay repositorios que clonar.
 	repos := in.Project.Repositories()

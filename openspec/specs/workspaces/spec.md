@@ -41,7 +41,7 @@ Sin `--identity`, `yoby workspace create` SHALL usar la única identidad que per
 - **THEN** el comando falla con código 1, indica la ruta, y su contenido no cambia
 
 ### Requirement: Estructura del workspace
-`yoby workspace create` SHALL crear, con el usuario del target, la raíz de yoby, `user/mise/`, `user/profile/`, `user/agents/` y `user/identities/<perfil>/agent/` con permisos `700` si no existen, y `workspaces/<id>/` con `.yoby/`, `repositories/`, `lanes/`, `inbox/`, `sandbox/`, `state/`, `mise/` y `services/`. Si la raíz ya existe y otros usuarios pueden acceder a ella (siguiendo un enlace simbólico, si lo es), MUST fallar sin modificar nada.
+`yoby workspace create` SHALL crear, con el usuario del target, la raíz de yoby, `user/mise/`, `user/profile/`, `user/agents/`, `user/identities/<perfil>/` y `user/ssh-agents/<perfil>/` con permisos `700` si no existen, y `workspaces/<id>/` con `.yoby/`, `repositories/`, `lanes/`, `inbox/`, `sandbox/`, `state/`, `mise/` y `services/`. Si la raíz ya existe y otros usuarios pueden acceder a ella (siguiendo un enlace simbólico, si lo es), MUST fallar sin modificar nada.
 
 #### Scenario: Primera vez en la máquina
 - **WHEN** la raíz de yoby no existe y el usuario crea un workspace
@@ -167,7 +167,7 @@ Si falla el clonado de un repositorio durante `yoby open`, SHALL eliminar solo e
 - **THEN** el proyecto de compose del workspace no tiene el servicio `db` y no se crea ningún contenedor para él
 
 ### Requirement: Montajes del workspace
-El contenedor SHALL montar `repositories/` en `/workspace/repositories`, `lanes/` en `/workspace/lanes`, `inbox/` en `/workspace/inbox`, `sandbox/` en `/workspace/sandbox`, `state/` en `/persistent/state`, `user/identities/<perfil>/agent/` en `/run/yoby/agent`, con `SSH_AUTH_SOCK=/run/yoby/agent/agent.sock`, y los montajes de capas de mise y agentes. MUST NOT montar nada más (home del host, `~/.ssh`, socket de Docker, `.yoby/`, carpetas de otros workspaces e identidades de otros perfiles).
+El contenedor SHALL montar `repositories/` en `/workspace/repositories`, `lanes/` en `/workspace/lanes`, `inbox/` en `/workspace/inbox`, `sandbox/` en `/workspace/sandbox`, `state/` en `/persistent/state`, `user/ssh-agents/<perfil>/` en `/run/yoby/agent`, con `SSH_AUTH_SOCK=/run/yoby/agent/agent.sock`, y los montajes de capas de mise y agentes. MUST NOT montar nada más (home del host, `~/.ssh`, socket de Docker, `.yoby/`, carpetas de otros workspaces e identidades de otros perfiles).
 
 #### Scenario: Montajes exactos
 - **WHEN** el contenedor de `api-fix` se crea con la configuración de L1
@@ -200,7 +200,7 @@ El contenedor del workspace MUST NOT tener política de reinicio: solo `yoby ope
 - **THEN** `docker inspect` informa que no tiene política de reinicio
 
 ### Requirement: Contenedor existente
-Si el contenedor del proyecto de compose del workspace es del workspace y ya está en marcha, `yoby open` SHALL usarlo sin recrearlo. Si existe detenido, SHALL arrancarlo de nuevo, sin crear otro. Si no es del workspace, `yoby open` MUST fallar con `workspace.foreign_container` sin usarlo.
+Si el contenedor del proyecto de compose del workspace es del workspace y ya está en marcha, `yoby open` SHALL usarlo sin recrearlo. Si existe detenido, SHALL arrancarlo de nuevo, sin crear otro. Si no es del workspace, `yoby open` MUST fallar con `workspace.foreign_container` sin usarlo. Un contenedor con montajes anidados sigue «Contenedor con montajes anidados».
 
 #### Scenario: Contenedor detenido
 - **WHEN** el contenedor del proyecto de compose de `api-fix` existe detenido y el usuario ejecuta `yoby open api-fix`
@@ -218,7 +218,7 @@ Con `--recreate`, `yoby open` SHALL eliminar el contenedor del workspace, si exi
 - **THEN** el nuevo contenedor tiene el montaje correcto y los worktrees siguen siendo utilizables
 
 ### Requirement: Aviso de contenedor desactualizado
-Si el contenedor del proyecto de compose, ya comprobado como del workspace, tiene otra imagen que la experiencia actual del workspace, comparadas por su identificador, o una configuración distinta de la que generaría yoby, sin contar cómo se escribe la referencia de la imagen, `yoby open` SHALL usarlo igual y avisar en su resultado que está desactualizado, sugiriendo `--recreate`. MUST NOT recrearlo por su cuenta.
+Si el contenedor del proyecto de compose, ya comprobado como del workspace y sin montajes anidados, tiene otra imagen que la experiencia actual del workspace, comparadas por su identificador, o una configuración distinta de la que generaría yoby, sin contar cómo se escribe la referencia de la imagen, `yoby open` SHALL usarlo igual y avisar en su resultado que está desactualizado, sugiriendo `--recreate`. MUST NOT recrearlo por su cuenta.
 
 #### Scenario: Configuración cambiada
 - **WHEN** el contenedor de `api-fix` está en marcha, el usuario cambia algo del catálogo que altera la configuración generada del workspace y ejecuta `yoby open api-fix`
@@ -444,3 +444,33 @@ Al clonar un repositorio, `yoby workspace create`, `yoby open` y `yoby lane open
 #### Scenario: Fallo después de publicar
 - **WHEN** `yoby workspace create` publica `repositories/api` y después falla un paso posterior
 - **THEN** el workspace no queda a medio crear, y yoby borra `repositories/api` solo si es el mismo repo que publicó
+
+### Requirement: Agente del perfil en solo lectura
+El contenedor SHALL montar `/run/yoby/agent` en solo lectura. Desde el contenedor se SHALL poder usar el agente publicado ahí, y MUST NOT poder crear, reemplazar ni borrar nada en esa carpeta.
+
+#### Scenario: Agente del perfil desde el contenedor
+- **WHEN** hay un agente de prueba con una llave conocida publicado en `user/ssh-agents/<perfil>/` de `api-fix` y, dentro del contenedor, se listan sus llaves y se intenta crear o reemplazar un archivo en `/run/yoby/agent`
+- **THEN** la lista muestra la huella de esa llave, y la escritura falla sin cambiar nada en `user/ssh-agents/<perfil>/`
+
+### Requirement: Carpetas que el contenedor puede escribir
+Ninguna carpeta que yoby monta en el contenedor del workspace MUST estar dentro de otra que el contenedor monta con escritura. Dentro de una carpeta que el contenedor monta con escritura, yoby MUST NOT crear, escribir, borrar ni enlazar nada siguiendo un enlace simbólico que el contenedor haya podido dejar ahí.
+
+#### Scenario: Carpeta del perfil con enlaces plantados
+- **WHEN** desde el contenedor se crea en `/persistent/identities/<perfil>/` un enlace simbólico llamado `agent` hacia una carpeta testigo del target que yoby no usa, y el usuario ejecuta `yoby open api-fix --recreate`
+- **THEN** el contenedor nuevo no tiene la carpeta testigo montada
+- **AND** los nombres, el contenido y los enlaces de la carpeta testigo no cambiaron
+
+#### Scenario: Montajes generados
+- **WHEN** yoby genera la configuración de compose de cualquier workspace
+- **THEN** ninguna fuente de montaje está dentro de otra fuente montada con escritura
+
+### Requirement: Contenedor con montajes anidados
+Si el contenedor existente del workspace, en marcha o detenido, monta una carpeta dentro de otra que monta con escritura, `yoby open` y `yoby lane open` MUST fallar con código 1 y `workspace.unsafe_mounts`, sin arrancarlo ni usarlo y sin tocar sus carpetas, y sugerir `yoby open <ws> --recreate`. Con `--recreate`, `yoby open` SHALL reemplazarlo sin arrancarlo antes.
+
+#### Scenario: Contenedor de una versión anterior
+- **WHEN** el contenedor de `api-fix` se creó con `user/identities/<perfil>/agent/` montado en `/run/yoby/agent` y `user/identities/<perfil>/` montado con escritura, está detenido, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando falla con código 1 y `workspace.unsafe_mounts`, el contenedor sigue detenido y el mensaje sugiere `yoby open api-fix --recreate`
+
+#### Scenario: Recrear un contenedor con montajes anidados
+- **WHEN** el contenedor de `api-fix` tiene montajes anidados y el usuario ejecuta `yoby open api-fix --recreate`
+- **THEN** hay un contenedor nuevo, sin montajes anidados, y el anterior nunca volvió a arrancar

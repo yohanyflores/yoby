@@ -292,7 +292,7 @@ func TestPlanCreateUserDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyUserDirs(t, res.Plan, resolved.RootDir)
+	applyUserDirs(t, res.Plan, resolved, identID)
 }
 
 func TestLocalOriginPath(t *testing.T) {

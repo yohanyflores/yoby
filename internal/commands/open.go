@@ -258,7 +258,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 	}
 	// Antes de observar los repositorios, las carpetas del workspace no pueden ser enlaces ni archivos: la preparación, el
-	// clonado y .yoby/ escriben por ruta (ADR-0019; anclarlas es H3e).
+	// clonado y .yoby/ escriben por ruta (ADR-0019). El contenedor no controla las carpetas madre de esos puntos de
+	// montaje, así que no puede dejar ahí un enlace (ADR-0022, «Alcance»).
 	if err := workspace.CheckWorkspacePaths(resolvedTarget.RootDir, wsID); err != nil {
 		if errors.Is(err, workspace.ErrWorkspaceLink) {
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
@@ -278,7 +279,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}
 
 	// 6. Largo de la ruta del socket del agente.
-	agentDir := resolvedTarget.IdentityAgentDir(ws.Identity())
+	agentDir := resolvedTarget.SSHAgentDir(ws.Identity())
 	_, linkPath, err := identity.ValidateSocketPath(agentDir)
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
@@ -350,6 +351,13 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	beforeContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
 		return OpenResult{}, err
+	}
+	// Un contenedor con montajes anidados no se usa ni se arranca (ADR-0022);
+	// --recreate lo reemplaza sin arrancarlo.
+	if !opts.Recreate {
+		if err := rejectUnsafeMounts(beforeContainers, wsID); err != nil {
+			return OpenResult{}, err
+		}
 	}
 	existing := pickCurrentContainer(beforeContainers)
 	image, err := workspaceExperienceForOpen(ctx, imageDeps{

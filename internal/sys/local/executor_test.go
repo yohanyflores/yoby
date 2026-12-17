@@ -180,7 +180,7 @@ func TestExecutorRollbackAndAlwaysOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	agentDir := filepath.Join(existingRoot, "user", "identities", "cli", "agent")
+	agentDir := filepath.Join(existingRoot, "user", "ssh-agents", "cli")
 	sockPath := filepath.Join(agentDir, "agent-local.sock")
 	linkPath := filepath.Join(agentDir, "agent.sock")
 	tmpSSHDir := filepath.Join(base, "ssh-tmp")

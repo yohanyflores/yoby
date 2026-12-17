@@ -7,12 +7,12 @@ var BuiltinIDs = []string{"claude", "codex", "agy", "opencode", "pi"}
 // ReservedIDs devuelve los identificadores que no puede usar un agente del
 // catálogo, cada uno con su motivo: los incorporados y las carpetas que
 // comparten nombre con las de los agentes (user/agents/<agente>/ y
-// user/identities/<perfil>/<agente>/).
+// user/identities/<perfil>/<agente>/), incluida la carpeta vieja del agente SSH.
 func ReservedIDs() map[string]string {
 	reserved := map[string]string{
-		binDirName:          "es la carpeta de los envoltorios de los agentes (user/agents/bin/)",
-		runtimesDirName:     "es la carpeta de los runtimes de los agentes (user/agents/runtimes/)",
-		IdentitySSHAgentDir: "es la carpeta del agente SSH de cada perfil (user/identities/<perfil>/agent/)",
+		binDirName:        "es la carpeta de los envoltorios de los agentes (user/agents/bin/)",
+		runtimesDirName:   "es la carpeta de los runtimes de los agentes (user/agents/runtimes/)",
+		LegacySSHAgentDir: "es la carpeta vieja del agente SSH de cada perfil (user/identities/<perfil>/agent/)",
 	}
 	for _, id := range BuiltinIDs {
 		reserved[id] = "es un agente incorporado de yoby"

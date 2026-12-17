@@ -1,6 +1,6 @@
 # ADR-0022: Carpetas que el contenedor puede escribir
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-17
 
 ## Contexto

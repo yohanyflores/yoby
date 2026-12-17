@@ -101,8 +101,8 @@ func TestWorkspaceCreateSIGTERMRunsCleanupAndStopsAgent(t *testing.T) {
 		t.Fatalf("no se pudo lanzar yoby workspace create: %v", err)
 	}
 
-	agentLocalSock := filepath.Join(shortRoot, "user", "identities", "cliente", "agent", "agent-local.sock")
-	agentSock := filepath.Join(shortRoot, "user", "identities", "cliente", "agent", "agent.sock")
+	agentLocalSock := filepath.Join(shortRoot, "user", "ssh-agents", "cliente", "agent-local.sock")
+	agentSock := filepath.Join(shortRoot, "user", "ssh-agents", "cliente", "agent.sock")
 	wsDir := filepath.Join(shortRoot, "workspaces", "ws-sig")
 
 	// Esperar a que el agente haya arrancado y la carpeta del workspace exista (ya está en git clone),

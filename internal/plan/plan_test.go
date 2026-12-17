@@ -11,17 +11,17 @@ func TestPlanRoundTripJSON(t *testing.T) {
 	original.Add(
 		MkdirStep{Path: "/tmp/root", Perm: 0o700},
 		WriteFileStep{Path: "/tmp/cat/yoby.toml", Content: "format = 1\n", Perm: 0o644},
-		RemoveStep{Path: "/tmp/root/user/identities/cliente/agent/agent-local.sock"},
-		AgentStartStep{SocketPath: "/tmp/root/user/identities/cliente/agent/agent-local.sock", LifetimeSeconds: 900},
-		SymlinkStep{Target: "agent-local.sock", Link: "/tmp/root/user/identities/cliente/agent/agent.sock"},
-		AgentAddKeyStep{SocketPath: "/tmp/root/user/identities/cliente/agent/agent.sock", KeyPath: "/home/ana/.ssh/cliente"},
+		RemoveStep{Path: "/tmp/root/user/ssh-agents/cliente/agent-local.sock"},
+		AgentStartStep{SocketPath: "/tmp/root/user/ssh-agents/cliente/agent-local.sock", LifetimeSeconds: 900},
+		SymlinkStep{Target: "agent-local.sock", Link: "/tmp/root/user/ssh-agents/cliente/agent.sock"},
+		AgentAddKeyStep{SocketPath: "/tmp/root/user/ssh-agents/cliente/agent.sock", KeyPath: "/home/ana/.ssh/cliente"},
 		GitInitStep{Dir: "/tmp/cat"},
 		GitCloneStep{
 			URL: "ssh://git@example.com/org/api.git",
 			Dir: "/tmp/root/workspaces/api-fix/repositories/api",
 			Env: map[string]string{
 				"GIT_SSH_COMMAND": "ssh -F '/tmp/yoby-ssh/config'",
-				"SSH_AUTH_SOCK":   "/tmp/root/user/identities/cliente/agent/agent.sock",
+				"SSH_AUTH_SOCK":   "/tmp/root/user/ssh-agents/cliente/agent.sock",
 			},
 		},
 		GitSwitchBranchStep{Dir: "/tmp/root/workspaces/api-fix/repositories/api", Branch: "fix-login"},
@@ -33,8 +33,8 @@ func TestPlanRoundTripJSON(t *testing.T) {
 	)
 	original.AddAlways(
 		AgentStopStep{
-			SocketPath: "/tmp/root/user/identities/cliente/agent/agent-local.sock",
-			LinkPath:   "/tmp/root/user/identities/cliente/agent/agent.sock",
+			SocketPath: "/tmp/root/user/ssh-agents/cliente/agent-local.sock",
+			LinkPath:   "/tmp/root/user/ssh-agents/cliente/agent.sock",
 		},
 		RemoveStep{Path: "/tmp/yoby-ssh", Recursive: true},
 	)

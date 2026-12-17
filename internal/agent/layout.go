@@ -38,11 +38,12 @@ const (
 	runtimesDirName = "runtimes"
 )
 
-// IdentitySSHAgentDir es la carpeta del agente SSH dentro de la del perfil de
-// identidad (target.Resolved.IdentityAgentDir), donde también guarda cada
-// agente de código su sesión: un agente con ese nombre usaría la carpeta de
-// los sockets.
-const IdentitySSHAgentDir = "agent"
+// LegacySSHAgentDir es la carpeta vieja del agente SSH dentro de la del perfil
+// de identidad (user/identities/<perfil>/agent/), donde también guarda cada
+// agente de código su sesión. Desde el ADR-0022, el agente SSH vive en
+// user/ssh-agents/<perfil>/, pero la carpeta vieja sigue en las máquinas que ya
+// existían, y yoby no la borra: un agente con ese nombre la usaría.
+const LegacySSHAgentDir = "agent"
 
 // Layout son las rutas de user/agents/ en el host (Dir) y en el contenedor.
 //

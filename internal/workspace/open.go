@@ -116,9 +116,10 @@ var ErrWorkspaceLink = errors.New("carpeta del workspace que no es una carpeta r
 // CheckWorkspacePaths comprueba, sin seguir enlaces, que workspaces/, la
 // carpeta del workspace y sus subcarpetas (ADR-0004), si existen, sean
 // carpetas reales. `open` la usa antes de modificar nada: la preparación, el
-// clonado y .yoby/ todavía escriben por ruta, y así no escriben a través de
-// un enlace que ya estaba. Queda una ventana entre esta comprobación y la
-// escritura; anclar esas escrituras es un cambio aparte (ROADMAP, H3e).
+// clonado y .yoby/ escriben por ruta, y así no escriben a través de un enlace
+// que ya estaba. No hace falta anclarlas: el contenedor no controla las
+// carpetas madre de esos puntos de montaje, así que no puede dejar ahí un
+// enlace entre esta comprobación y la escritura (ADR-0022, «Alcance»).
 func CheckWorkspacePaths(rootDir string, wsID catalog.ID) error {
 	// Una raíz ausente o que no es carpeta la informa ValidateRootObservation.
 	if info, err := os.Stat(rootDir); err != nil || !info.IsDir() {
@@ -175,9 +176,11 @@ func ContainerIDLabels(wsID, projID catalog.ID, ownerUID int) map[string]string 
 }
 
 // addUserDirs agrega las carpetas de user/ que comparten los workspaces del
-// target: la del agente del perfil, user/mise/ y user/profile/, con 0700.
-func addUserDirs(p *plan.Plan, rootDir, agentDir string) {
+// target: la del perfil, la de su agente SSH, user/mise/, user/profile/ y
+// user/agents/, con 0700. La del agente va fuera de la del perfil (ADR-0022).
+func addUserDirs(p *plan.Plan, rootDir, identityDir, agentDir string) {
 	p.Add(
+		plan.MkdirStep{Path: identityDir, Perm: 0o700},
 		plan.MkdirStep{Path: agentDir, Perm: 0o700},
 		plan.MkdirStep{Path: MiseDataDir(rootDir), Perm: 0o700},
 		plan.MkdirStep{Path: ProfileDir(rootDir), Perm: 0o700},
@@ -188,9 +191,9 @@ func addUserDirs(p *plan.Plan, rootDir, agentDir string) {
 // addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
 // raíz con 0700 primero, seguida de un punto de control. `lanes/` se crea
 // anclada a la raíz del target (ADR-0017).
-func addWorkspaceStructure(p *plan.Plan, rootDir, agentDir, wsDir string, wsID catalog.ID) {
+func addWorkspaceStructure(p *plan.Plan, rootDir, identityDir, agentDir, wsDir string, wsID catalog.ID) {
 	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
-	addUserDirs(p, rootDir, agentDir)
+	addUserDirs(p, rootDir, identityDir, agentDir)
 	p.Add(
 		plan.MkdirStep{Path: wsDir, Perm: 0o755},
 	)

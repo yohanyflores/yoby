@@ -15,7 +15,7 @@ flowchart LR
     H3a --> H3b["H3b · Imagen completa y GHCR"]
     H3b --> H3c["H3c · experience upgrade"]
     H3a --> H3d["H3d · Importación desde los repositorios"]
-    H3d --> H3e["H3e · Escrituras ancladas del workspace"]
+    H3d --> H3e["H3e · Carpetas que el contenedor puede escribir"]
     H2c --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
     H2c --> H5
@@ -44,7 +44,7 @@ flowchart LR
 | **H3b · Imagen completa y GHCR** | Imagen completa de la experiencia (herramientas, agentes y dotfiles por defecto) y publicación en GHCR | 0005, 0015, 0016 | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-04-experiencia-completa/)) |
 | **H3c · `experience upgrade`** | Actualizar la experiencia con un diff de lo que cambia | 0005, [0018](adr/0018-experiencia-de-cada-workspace.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-05-experience-upgrade/)) |
 | **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014, [0019](adr/0019-importacion-mise-al-catalogo.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-09-mise-repo-import/)) |
-| **H3e · Escrituras ancladas del workspace** | La preparación de `open`, el clonado, `.yoby/` (`experience.json`, `compose.json`, `compose.env`) y `experience upgrade`/`rollback` escriben con pasos anclados a la raíz del target, sin seguir enlaces, como ya lo hace la capa `mise/` desde H3d. Decidir cómo entregar la configuración a Compose, que la lee por ruta | Por escribir | Pendiente |
+| **H3e · Carpetas que el contenedor puede escribir** | El agente SSH del perfil sale de la carpeta del perfil a `user/ssh-agents/<perfil>/` y se monta en solo lectura; ningún montaje queda dentro de otro con escritura, ni yoby escribe por ruta dentro de ellos, y `open` y `lane open` rechazan los contenedores con montajes anidados hasta un `open --recreate`. Se preveía anclar también la preparación de `open`, el clonado, `.yoby/` y `experience upgrade`/`rollback`, y la entrega a Compose: quedaron fuera porque escriben donde el contenedor no llega, así que anclarlas no le quita ningún poder | [0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-17-agente-ssh-fuera-del-perfil/)) |
 | **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |

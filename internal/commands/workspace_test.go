@@ -130,15 +130,23 @@ func TestWorkspaceCreateEndToEndAndBranches(t *testing.T) {
 		t.Errorf("upstream = %q, esperaba origin/fix-login", upstream)
 	}
 
-	// Verificar permisos 700 de raíz y agent/, y las 7 subcarpetas.
+	// Verificar permisos 700 de la raíz, de la carpeta del perfil y de la de
+	// su agente SSH, fuera de la del perfil (ADR-0022), y las subcarpetas.
 	rootInfo, err := os.Stat(targetRoot)
 	if err != nil || rootInfo.Mode().Perm() != 0o700 {
 		t.Errorf("raíz perm = %v (err=%v), esperaba 0700", rootInfo.Mode().Perm(), err)
 	}
-	agentDir := filepath.Join(targetRoot, "user", "identities", "cliente", "agent")
-	agentInfo, err := os.Stat(agentDir)
-	if err != nil || agentInfo.Mode().Perm() != 0o700 {
-		t.Errorf("agentDir perm = %v (err=%v), esperaba 0700", agentInfo.Mode().Perm(), err)
+	for _, dir := range []string{
+		filepath.Join(targetRoot, "user", "identities", "cliente"),
+		filepath.Join(targetRoot, "user", "ssh-agents", "cliente"),
+	} {
+		info, err := os.Stat(dir)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Errorf("%s: err=%v, esperaba 0700", dir, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(targetRoot, "user", "identities", "cliente", "agent")); !os.IsNotExist(err) {
+		t.Errorf("la carpeta vieja del agente no debe existir: %v", err)
 	}
 	for _, sub := range workspace.WorkspaceSubdirs {
 		if info, err := os.Stat(filepath.Join(res.Path, sub)); err != nil || !info.IsDir() {
@@ -474,7 +482,7 @@ func TestWorkspaceCreateRequiresLocalKeysEvenWithLiveAgent(t *testing.T) {
 	}
 
 	// Arrancar un ssh-agent real en el agent.sock del perfil, pero SIN llaves en local.toml.
-	agentDir := filepath.Join(targetRoot, "user", "identities", "cliente", "agent")
+	agentDir := filepath.Join(targetRoot, "user", "ssh-agents", "cliente")
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
 		t.Fatal(err)
 	}

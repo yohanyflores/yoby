@@ -160,7 +160,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	}
 
 	// Comprobaciones previas del perfil de identidad: largo del socket y llaves utilizables.
-	agentDir := resolvedTarget.IdentityAgentDir(identID)
+	agentDir := resolvedTarget.SSHAgentDir(identID)
 	_, linkPath, err := identity.ValidateSocketPath(agentDir)
 	if err != nil {
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)

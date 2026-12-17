@@ -7,12 +7,16 @@ Aísla las credenciales SSH de cada perfil de identidad: un agente dedicado por 
 ## Requirements
 
 ### Requirement: Agente del perfil en la máquina actual
-Para usar el perfil `<p>` en la máquina actual, yoby SHALL usar un `ssh-agent` dedicado con su socket en `<raíz>/user/identities/<p>/agent/`, donde `agent.sock` es un enlace simbólico relativo al socket del agente, y cargado solo con las llaves que `local.toml` declara para `<p>`.
+Para usar el perfil `<p>` en la máquina actual, yoby SHALL usar un `ssh-agent` dedicado con su socket en `<raíz>/user/ssh-agents/<p>/`, donde `agent.sock` es un enlace simbólico relativo al socket del agente, y cargado solo con las llaves que `local.toml` declara para `<p>`. MUST NOT usar `<raíz>/user/identities/<p>/agent/`, aunque exista de una versión anterior.
 
 #### Scenario: Agente con las llaves del perfil
 - **WHEN** `local.toml` declara `keys = ["~/.ssh/cliente"]` para `cliente` y yoby usa ese perfil
-- **THEN** el agente de `<raíz>/user/identities/cliente/agent/agent.sock` contiene solo la llave `~/.ssh/cliente`
+- **THEN** el agente de `<raíz>/user/ssh-agents/cliente/agent.sock` contiene solo la llave `~/.ssh/cliente`
 - **AND** `agent.sock` es un enlace simbólico relativo dentro de esa carpeta
+
+#### Scenario: Carpeta vieja del agente reemplazada desde el contenedor
+- **WHEN** `<raíz>/user/identities/cliente/agent` es un enlace simbólico hacia una carpeta testigo del target que yoby no usa, y yoby usa el perfil `cliente`
+- **THEN** los nombres, el contenido y los enlaces de la carpeta testigo no cambiaron
 
 ### Requirement: Agente vivo reutilizado
 Si en `agent.sock` ya responde un agente, yoby SHALL usarlo tal como está y MUST NOT detenerlo al terminar.

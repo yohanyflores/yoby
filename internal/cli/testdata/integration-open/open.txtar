@@ -8,6 +8,7 @@ cp api-readme.txt $WORK/repos/api/README.md
 exec git -C $WORK/repos/api add README.md
 exec git -C $WORK/repos/api commit -m 'inicial'
 exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec ssh-keygen -t ed25519 -N '' -C yoby-agente-prueba -f $WORK/agente_key
 
 exec yoby init
 exec yoby identity add cliente --key $WORK/cliente_key
@@ -17,6 +18,10 @@ exec yoby workspace create $IT_WS_OPEN --project $IT_PROJ
 
 # Poner un kitty falso en el PATH aislado.
 faketerm kitty $WORK/kitty.log
+
+# Escenario: Agente del perfil desde el contenedor (ADR-0022). Antes de abrir,
+# un agente de prueba con una llave conocida, publicado como lo hace yoby.
+testagent start $YOBY_TEST_ROOT/user/ssh-agents/cliente agente_key
 
 # Escenario: Imagen ausente -> experience.image_missing sugiriendo experience/build.sh.
 hideexperience
@@ -63,6 +68,27 @@ exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
 checkmounts $IT_WS_OPEN
 dexec $IT_WS_OPEN sh -c 'test "$SSH_AUTH_SOCK" = "/run/yoby/agent/agent.sock"'
 
+# Escenario: Agente del perfil desde el contenedor. Se ve la llave del agente
+# publicado, y /run/yoby/agent es de solo lectura: no se crea, enlaza ni borra
+# nada, y la carpeta del agente en el target no cambia.
+exec ssh-keygen -lf $WORK/agente_key.pub
+cp stdout huella-esperada.txt
+dexec $IT_WS_OPEN ssh-add -l
+cp stdout huella-contenedor.txt
+cmp huella-contenedor.txt huella-esperada.txt
+snapdir $YOBY_TEST_ROOT/user/ssh-agents/cliente agente-antes.txt
+! dexec $IT_WS_OPEN sh -c 'touch /run/yoby/agent/x'
+! dexec $IT_WS_OPEN sh -c 'ln -s agent-local.sock /run/yoby/agent/y'
+! dexec $IT_WS_OPEN sh -c 'rm /run/yoby/agent/agent.sock'
+! dexec $IT_WS_OPEN sh -c 'ln -sf /tmp/otro.sock /run/yoby/agent/agent.sock'
+snapdir $YOBY_TEST_ROOT/user/ssh-agents/cliente agente-despues.txt
+cmp agente-despues.txt agente-antes.txt
+testagent stop
+
+# Escenario: la carpeta vieja del agente no existe en un workspace nuevo.
+! exists $YOBY_TEST_ROOT/user/identities/cliente/agent
+! dexec $IT_WS_OPEN sh -c 'test -e /persistent/identities/cliente/agent || test -L /persistent/identities/cliente/agent'
+
 # Escenario: Agentes y sesión montados. La carpeta de los agentes es de solo
 # lectura, la del perfil escribible, y YOBY_IDENTITY nombra el perfil.
 exists $YOBY_TEST_ROOT/user/agents
@@ -100,5 +126,48 @@ exec yoby open $IT_WS_OPEN --json
 stdout '"state":"started"'
 checkcid $IT_WS_OPEN cid1.txt
 
+# Escenario: Carpeta del perfil con enlaces plantados (ADR-0022). Desde el
+# contenedor, `agent` en la carpeta del perfil pasa a ser un enlace hacia una
+# carpeta testigo que yoby no usa. Al recrear, la testigo no se monta ni cambia.
+mkdir $WORK/testigo
+cp testigo.txt $WORK/testigo/dato.txt
+symlink $WORK/testigo/enlace -> dato.txt
+snapdir $WORK/testigo testigo-antes.txt
+dexec $IT_WS_OPEN ln -s $WORK/testigo /persistent/identities/cliente/agent
+exec yoby open $IT_WS_OPEN --recreate --json
+! checkcid $IT_WS_OPEN cid1.txt
+checkmounts $IT_WS_OPEN
+snapdir $WORK/testigo testigo-despues.txt
+cmp testigo-despues.txt testigo-antes.txt
+dexec $IT_WS_OPEN rm /persistent/identities/cliente/agent
+
+# Escenario: Contenedor de una versión anterior. Un contenedor con la carpeta
+# del agente dentro de la del perfil, ambas con escritura; desde adentro se
+# reemplaza esa carpeta por un enlace a la testigo, y se detiene.
+legacycontainer $IT_WS_OPEN desde-viejo.txt
+savecid $IT_WS_OPEN cid-viejo.txt
+dexec $IT_WS_OPEN sh -c 'rmdir /persistent/identities/cliente/agent && ln -s '$WORK'/testigo /persistent/identities/cliente/agent'
+stopws $IT_WS_OPEN
+exitcode 1 yoby open $IT_WS_OPEN --json
+stdout '"code":"workspace.unsafe_mounts"'
+stdout 'yoby open '$IT_WS_OPEN' --recreate'
+checkcid $IT_WS_OPEN cid-viejo.txt
+! checkrunning $IT_WS_OPEN
+snapdir $WORK/testigo testigo-despues.txt
+cmp testigo-despues.txt testigo-antes.txt
+
+# Escenario: Recrear un contenedor con montajes anidados. El anterior nunca
+# vuelve a arrancar, y el nuevo tiene los montajes nuevos.
+exec yoby open $IT_WS_OPEN --recreate --json
+! checkcid $IT_WS_OPEN cid-viejo.txt
+checkrunning $IT_WS_OPEN
+checkmounts $IT_WS_OPEN
+checknostart cid-viejo.txt desde-viejo.txt
+snapdir $WORK/testigo testigo-despues.txt
+cmp testigo-despues.txt testigo-antes.txt
+dexec $IT_WS_OPEN rm /persistent/identities/cliente/agent
+
 -- api-readme.txt --
 hola desde api
+-- testigo.txt --
+dato de la carpeta testigo

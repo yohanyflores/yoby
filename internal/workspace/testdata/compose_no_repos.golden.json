@@ -56,8 +56,9 @@
         },
         {
           "type": "bind",
-          "source": "/tmp/yb/user/identities/cliente/agent",
+          "source": "/tmp/yb/user/ssh-agents/cliente",
           "target": "/run/yoby/agent",
+          "read_only": true,
           "bind": {
             "create_host_path": false
           }
@@ -107,7 +108,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "630ec563038da21c8cc4d84b6b6f1aa7c0f20bda8b48ff3d301f627bfe3cc0df",
+        "yoby.config": "4f7fa778436a2e77dc13c00f59c83af633d5b595c5971ff082ec952e731a9373",
         "yoby.owner": "1000",
         "yoby.project": "vacio",
         "yoby.workspace": "vacio-dev"

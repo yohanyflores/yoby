@@ -401,7 +401,7 @@ El directorio de un proyecto SHALL aceptar, además de `project.toml`, un `mise.
 - **THEN** la validación falla con código 3 e indica `agents/mi-agente.toml` y el campo `bin`
 
 ### Requirement: Identificadores reservados de los agentes
-`yoby catalog validate` MUST rechazar, con código 3, un agente propio cuyo identificador sea el de un agente incorporado o el de una carpeta que yoby usa junto a las de los agentes: `bin` y `runtimes` (en `user/agents/`) y `agent` (en `user/identities/<perfil>/`).
+`yoby catalog validate` MUST rechazar, con código 3, un agente propio cuyo identificador sea el de un agente incorporado o el de una carpeta que yoby usa o usó junto a las de los agentes: `bin` y `runtimes` (en `user/agents/`) y `agent` (la carpeta vieja del agente SSH en `user/identities/<perfil>/`).
 
 #### Scenario: Identificador de un agente incorporado
 - **WHEN** existe `agents/claude.toml`

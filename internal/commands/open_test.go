@@ -437,7 +437,9 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 			Project:      proj,
 			RootDir:      fx.rootDir,
 			WorkspaceDir: fx.wsDir,
-			AgentDir:     filepath.Join(fx.rootDir, "user", "identities", "cliente", "agent"),
+			Identity:     ws.Identity(),
+			IdentityDir:  filepath.Join(fx.rootDir, "user", "identities", "cliente"),
+			AgentDir:     filepath.Join(fx.rootDir, "user", "ssh-agents", "cliente"),
 			ImageRef:     testExperienceID,
 			OwnerUID:     1234,
 			OwnerGID:     1234,
@@ -1363,6 +1365,72 @@ func TestOpenAndAttachRejectForeignContainers(t *testing.T) {
 			if (tc.registered && (err != nil || string(before) != string(after))) ||
 				(!tc.registered && !errors.Is(err, os.ErrNotExist)) {
 				t.Fatalf("el registro del workspace cambió: %q, %v", after, err)
+			}
+		})
+	}
+}
+
+// legacyMountsContainer es un contenedor propio con los montajes de antes del
+// ADR-0022: la carpeta del agente SSH dentro de la del perfil, que se monta con
+// escritura.
+func legacyMountsContainer(fx openFixture, id string, running bool) local.ContainerInfo {
+	health := ""
+	if running {
+		health = "healthy"
+	}
+	c := projectContainer(id, running, health)
+	identityDir := filepath.Join(fx.rootDir, "user", "identities", "cliente")
+	c.Mounts = []local.ContainerMount{
+		{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+		{Type: "bind", Source: filepath.Join(identityDir, "agent"), Destination: "/run/yoby/agent", RW: true},
+		{Type: "bind", Source: identityDir, Destination: "/persistent/identities/cliente", RW: true},
+	}
+	return c
+}
+
+func TestOpenRejectsUnsafeMounts(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("en marcha %v", running), func(t *testing.T) {
+			fx := readyFixture(t)
+			app := &openRecordingApplier{}
+			deps := makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{legacyMountsContainer(fx, "cid-viejo", running)})
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr := requireCode(t, err, "workspace.unsafe_mounts", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") || !strings.Contains(cmdErr.Message, "/run/yoby/agent") {
+				t.Errorf("el mensaje %q debe nombrar el montaje y sugerir yoby open api-fix --recreate", cmdErr.Message)
+			}
+			if len(app.plans) != 0 {
+				t.Fatalf("se aplicaron planes con montajes anidados: %+v", app.plans)
+			}
+			if _, err := os.Stat(experienceRecordPath(fx.wsDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("no debía registrar la experiencia: %v", err)
+			}
+
+			// --recreate lo reemplaza con compose up --force-recreate.
+			app = &openRecordingApplier{}
+			deps = makeTestDeps(fx, app, app)
+			deps.dockerFindContainers = findSequence(fx.wsDir,
+				[]local.ContainerInfo{legacyMountsContainer(fx, "cid-viejo", running)},
+				[]local.ContainerInfo{projectContainer("cid-nuevo", true, "healthy")},
+			)
+			res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
+			if err != nil {
+				t.Fatalf("open --recreate: %v", err)
+			}
+			var ups []plan.ComposeUpStep
+			for _, p := range app.plans {
+				for _, s := range p.Steps {
+					if up, ok := s.(plan.ComposeUpStep); ok {
+						ups = append(ups, up)
+					}
+				}
+			}
+			if len(ups) != 1 || !ups[0].Recreate {
+				t.Fatalf("compose up = %+v, esperaba uno con Recreate", ups)
+			}
+			if res.Container.ID != "cid-nuevo" {
+				t.Errorf("el resultado debe llevar el contenedor nuevo, obtuvo %q", res.Container.ID)
 			}
 		})
 	}

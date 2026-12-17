@@ -1,17 +1,19 @@
 # Handoff: agente-ssh-fuera-del-perfil
 
 ## Estado
-- **Tarea:** 0.1 cerrada. Codex aprobó la planificación en la ronda 2, y el planificador corrigió sus tres hallazgos bajos (ver «Respuesta del planificador · ronda 2»). `openspec validate --strict` en verde. Lista para implementar.
-- **Agente y fecha:** Claude Code/Opus 5.5:planificador, 2026-12-17
-- **Rama:** `main`. El agente no commitea: el usuario revisa el diff.
+- **Tarea:** archivado el 2026-12-17 con autorización del usuario, y las specs de `identidades`, `workspaces` y `catalogo` sincronizadas. Revisión de la implementación aprobada en la ronda 2. 2.2 en verde (ver abajo).
+- **Agente y fecha:** Claude Code/Opus 5.5:planificador (archivado), 2026-12-17
+- **Rama:** `main`. El usuario autorizó commitear la implementación junto con el archivado.
+- **2.2 (2026-12-17, fuera del sandbox):** en verde `CGO_ENABLED=0 go build ./...`, `go vet ./...`, el control de `gofmt`, `go test ./... -count=1`, `YOBY_INTEGRATION=1 go test ./... -count=1 -timeout 60m` (el paquete `internal/cli` tardó unos 28 min) y `mise exec -- openspec validate agente-ssh-fuera-del-perfil --strict`.
+- **Promoción de hallazgos:** todos tienen destino (ver las flechas en «Hallazgos»): ADR-0022, `docs/ARCHITECTURE.md` §4 o un test. Ninguno va a `AGENTS.md` §4: la regla de montajes la protege `internal/workspace/mount_rule_test.go`, y lo de la caché de Go de solo lectura es del sandbox de Claude Code, no del proyecto.
 
 ## Roles
 - **Planificador:** Claude Code/Opus 5.5
-- **Implementador:** pendiente de asignar
-- **Revisor:** Codex (planificación, 0.1: aprobada en la ronda 2)
+- **Implementador:** Claude Code/Opus 5.5 (el usuario lanzó `/openspec-apply-change`, 2026-12-17)
+- **Revisor:** Codex (planificación y primera ronda de implementación); OpenCode/GPT-6.3 Astra (segunda ronda de implementación).
 
 ## Próximo paso
-El usuario asigna el implementador, que empieza por la 1.1 según el skill handoff.
+Ninguno: cambio archivado.
 
 ## Hallazgos
 - Docker sigue un enlace simbólico en la fuente de un montaje. Se comprobó el 2026-12-17 con `docker run -v <montado>/agent:/x`, donde `agent` era un enlace relativo a otra carpeta: el contenedor leyó un archivo del destino y creó uno nuevo. No se probó con Compose ni con un workspace real (lo hace la 2.1). → ADR-0022 (Contexto)
@@ -21,10 +23,21 @@ El usuario asigna el implementador, que empieza por la 1.1 según el skill hando
 
 - `docker compose up --force-recreate` no arranca el contenedor viejo detenido: se comprobó el 2026-12-17 con un proyecto de prueba, y `docker events` del contenedor viejo no tuvo ningún `start`. → ADR-0022 (Contenedores con montajes anidados)
 
+- **Cómo se comprobó que el test de la regla detecta (1.2):** con `go test -overlay` sobre `internal/target/resolve.go` (clave de `go list -f '{{.Dir}}'`), devolviendo `SSHAgentDir` a `user/identities/<perfil>/agent`, `TestMountAndWriteRule` falló por el montaje anidado de `/run/yoby/agent` y por las escrituras por ruta del agente (`mkdir`, `remove`, `agent_start`, `symlink`, `agent_stop`) en create y open. Con una constante `KindMutanteSinClasificar` agregada a `plan.go` y quitada después, `TestStepKindsClassified` falló con «no está clasificado». → test `internal/workspace/mount_rule_test.go`
+
+- **Control de la 1.3 comprobado:** con un overlay que hace que `rejectUnsafeMounts` devuelva `nil`, `TestOpenRejectsUnsafeMounts` y `TestLaneOpenRejectsUnsafeMounts` fallan en marcha y detenido (el detenido llega a `compose up`). → tests `internal/commands/open_test.go`, `lane_test.go`
+
+- **2.1 con Docker real (2026-12-17, Engine local):** el script `open` pasó con los cuatro casos. `ssh-add -l` en el contenedor dio la huella de la llave de prueba; `touch`, `ln -s`, `rm` y `ln -sf` en `/run/yoby/agent` fallaron con «Read-only file system». El contenedor de la versión anterior, detenido con el enlace plantado, hizo fallar `open` con `workspace.unsafe_mounts`, y `docker inspect` informó la fuente configurada (`user/identities/cliente/agent`), no la testigo. Tras `--recreate`, los eventos del ID viejo fueron `[start die destroy]`. → test `internal/cli/testdata/integration-open/open.txtar`
+
 ## Decisiones menores
 - Mover la carpeta y montarla en solo lectura son dos defensas distintas: la primera impide reemplazar la carpeta y la segunda, lo que tiene adentro. Hacen falta las dos.
 - La carpeta vieja `user/identities/<perfil>/agent/` no se borra, porque borrarla por ruta sería la escritura que se evita. Por eso `agent` sigue reservado como identificador de agente, con otro motivo.
 - Trabajo en `main`, por decisión del usuario del 2026-12-17.
+- `agent.IdentitySSHAgentDir` pasa a `agent.LegacySSHAgentDir`: ya no es la carpeta del agente, sino la vieja que se sigue reservando.
+- `target.Resolved` gana `IdentityDir` además de `SSHAgentDir`, y `ComposeConfigInput` recibe `Identity`, `IdentityDir` y `AgentDir`: el nombre del perfil sale del workspace, no de una ruta.
+- En el sandbox de Claude Code la caché de Go es de solo lectura: `go build` y `go test` se corren fuera de él.
+- `rejectUnsafeMounts` vive en `internal/commands/workspace_experience.go`, junto a `observeWorkspaceContainers`, y solo compara binds; el mensaje nombra destino y fuente de cada montaje anidado.
+- 3.1: H3e del roadmap pasa a llamarse «Carpetas que el contenedor puede escribir», en estado «En curso» con enlace al cambio; al archivar pasa a «Archivado» con la ruta de `archive/`. `docs/ARCHITECTURE.md` §4 gana el invariante «Carpetas que el contenedor puede escribir». Los ADR-0004, 0006 y 0008 ya estaban marcados «Reemplazado en parte por ADR-0022».
 
 ## Descartado
 - Anclar las escrituras del agente sin moverlo: Docker sigue el enlace al montar.
@@ -101,3 +114,58 @@ El usuario asigna el implementador, que empieza por la 1.1 según el skill hando
 - **R2-B1 · aceptado.** La 2.1 guarda el ID viejo, comprueba por ID y `timeNano` que no hubo `start` entre su `die` y su `destroy`, y revisa con `checkmounts` el contenedor nuevo (diseño, «Test con Docker real»).
 - **R2-B2 · aceptado.** El ADR-0022 nombra `open` y `lane open`. El diseño pone el control en los dos llamadores, después de `observeWorkspaceContainers` y no dentro de ella.
 - **R2-B3 · aceptado.** La 1.1 comprueba con `applyUserDirs` las dos carpetas con `0700`, y agrega `Tests: internal/workspace/mise_test.go`.
+
+## Revisión de la implementación · ronda 1 (Codex)
+
+**Estado (2026-12-17):** revisión independiente terminada en `main` con `git status --short --branch` y `git diff`, incluidos por lectura directa los dos archivos nuevos `internal/workspace/{mounts.go,mount_rule_test.go}`. Sin hallazgos altos ni medios. Próximo paso: el usuario decide cuándo archivar.
+
+**Comprobaciones** (rutas Go relativas a `internal/`):
+
+- **Tres deltas.** `target/resolve.go:78-91`, `workspace/{create.go:112-155,open.go:177-195,compose.go:152-188,323-343,423-434}` e `identity/identity.go:115-149`: perfil del workspace, ambas carpetas nuevas con `0700`, identidad escribible y `user/ssh-agents/<perfil>/` en `/run/yoby/agent` de solo lectura, con el mismo `SSH_AUTH_SOCK` y enlace relativo. La vieja no se usa ni se borra. `agent/builtin.go:11-16` conserva `agent` y el motivo histórico; el catálogo lo rechaza con salida 3.
+- **Arranque.** `workspace/mounts.go:21-48` compara rutas limpias por componentes sin resolver enlaces, incluye igualdad y excluye la propia entrada. `commands/workspace_experience.go:96-141` comprueba primero la propiedad y el control examina los binds de todos los contenedores observados (`ps -a` e `inspect`, `sys/docker/docker.go:176-208,270-279`). `commands/open.go:349-362` y `commands/lane.go:855-864` rechazan ambos estados con salida 1, `workspace.unsafe_mounts` y la sugerencia, antes de elegir contenedor o aplicar pasos. Solo `open --recreate` omite el control; el corte en `PrepareSteps` deja un único `up` con `--force-recreate` (`commands/open.go:472,496-510`, `workspace/compose.go:372-374,404-413`, `sys/local/docker.go:82-89`, `sys/docker/compose.go:46-59`).
+- **No encontré otra vía de arranque del workspace.** `restart: no`; ambos `attach` exigen que ya esté listo, `lane close` solo detiene la sesión si corre, el relevo usa otro contenedor y `upgrade`/`rollback` eliminan por ID (`commands/open.go:658-669`, `commands/lane.go:1301-1311,1671,1705-1709`, `commands/experience_apply.go:119-132`).
+- **Regla.** `workspace/mount_rule_test.go:76-163,208-418` cubre los cuatro planes con el mismo workspace y perfil, raíz normal y con `$`, `$$` desescapado, con/sin clones y agente vivo, `Steps` y `AlwaysSteps`. Verifiqué los campos del diseño, incluidos `Link`, las dos rutas de parada, `Output`, los `Dir` de Git y los `Root` anclados; solo `MkdirStep` admite igualdad con la fuente escribible.
+- **Documentación.** ADR-0022 aceptado, `AGENTS.md:7`, `docs/ARCHITECTURE.md:5,53,99-101,189` y `docs/ROADMAP.md:18,47` concuerdan con la implementación y el alcance de H3e en curso.
+
+**Hallazgos:**
+
+- **I1-B1 · Bajo — referencias obsoletas a H3e.** `internal/commands/open.go:260-261` e `internal/workspace/open.go:116-121` aún anuncian que H3e anclará la preparación, el clonado y `.yoby/`, en contradicción con `docs/ROADMAP.md:47`. **Fuera del modelo:** son comentarios; el contenedor no controla los directorios padres de esos puntos de montaje. **Corrección:** conservar la explicación de la comprobación de enlaces existentes y sustituir la promesa de anclaje por una referencia al alcance del ADR-0022.
+- **I1-B2 · Bajo — cobertura del Compose publicado.** `internal/workspace/mount_rule_test.go:261-271,321` recorre los pasos de `PlanOpenPublish`, pero solo extrae el JSON de `PlanOpen` y conserva el último de cada serie. Los comandos aplican el de `PlanOpenPublish` (`internal/commands/open.go:496-510`, `internal/commands/lane.go:1094-1107`). **Fuera del modelo hoy:** ambos generan los mismos montajes; es una laguna del test, sin poder nuevo para el contenedor. En un overlay que anidó la fuente solo en `internal/workspace/compose.go:430`, `TestMountAndWriteRule` pasó; sí falló la comparación independiente de `TestPlanOpenPrepareAndPublish` (`internal/workspace/open_test.go:728-729`). **Corrección:** comparar también el JSON publicado con el de `PlanOpen` en cada variante o aplicar la regla a ambos.
+- **I1-B3 · Bajo — clasificación con tipo inferido.** `internal/workspace/mount_rule_test.go:180-185` ignora constantes sin tipo explícito en `ValueSpec.Type`, aunque el valor sea de tipo `StepKind`. **Fuera del modelo hoy:** todas las de `internal/plan/plan.go:13-62` usan tipo explícito y están clasificadas una sola vez. **Corrección:** rechazar una declaración `Kind…` que no siga la forma admitida o resolver su tipo con `go/types`.
+
+**Mutaciones en memoria** (`go list -f '{{.Dir}}'` para las claves de `-overlay`; sin modificar fuentes):
+
+- `go test -count=1 -overlay <overlay> -run '^TestMountAndWriteRule$' ./internal/workspace`: al restaurar la ruta vieja en `SSHAgentDir`, fallaron los cuatro casos por anidamiento y escrituras, incluso con `$`; con clones se detectaron también las dos rutas de `agent_stop`.
+- `go test -count=1 -overlay <overlay> -run '^Test(Lane)?OpenRejectsUnsafeMounts$' ./internal/commands`: al devolver `nil` en `rejectUnsafeMounts`, fallaron los dos comandos en ambos estados.
+- `go test -count=1 -overlay <overlay> -v -run '^Test(MountAndWriteRule|PlanOpenPrepareAndPublish)$' ./internal/workspace`: mutación solo en la publicación, resultado en I1-B2.
+- `go test -count=1 -overlay <overlay> -run '^TestStepKindsClassified$' ./internal/workspace`, dando también al parser la fuente mutada en memoria: `const KindPrueba StepKind = "prueba"` falló con «no está clasificado»; `const KindPrueba = StepKind("prueba")` pasó (I1-B3).
+
+**Verificación y contraste con 2.2:**
+
+- Pasaron `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin archivos) y `mise exec -- openspec validate agente-ssh-fuera-del-perfil --strict`, como registró el implementador. `git diff --check` también pasó.
+- `go test ./...` pasó en todos los paquetes con pruebas, algunos desde caché. Coincide con la 2.2, que el implementador cerró durante esta revisión con `-count=1` y la suite de integración completa en verde. Como revisor repetí la integración de `open`.
+- `docker version` y `docker compose version`: Engine 29.10.0 y Compose 5.8.1. `YOBY_INTEGRATION=1 go test -count=1 -run 'TestIntegrationOpen/scripts/open$' ./internal/cli/` se detuvo en la comprobación previa de espacio (2,9 GiB libres en `/tmp`, mínimo 5). Con `TMPDIR=/var/tmp` y `-v` agotó los 10 minutos en `Flock` (`internal/cli/open_integration_test.go:321`), antes de ejecutar el script. `lslocks` y `ps` confirmaron otro `cli.test` con el candado de `:dev`. Reintento con `-timeout 60m`.
+- `TMPDIR=/var/tmp YOBY_INTEGRATION=1 go test -count=1 -v -timeout 60m -run 'TestIntegrationOpen/scripts/open$' ./internal/cli/` **pasó** (644 s en total, 93 s de script). Los cuatro casos de `internal/cli/testdata/integration-open/open.txtar:22-24,66-90,129-168` coinciden con el diseño: huella correcta, cuatro escrituras rechazadas por solo lectura y limpieza del agente; ruta vieja ausente; testigo intacto y sin montar; contenedor heredado rechazado con código 1 y `workspace.unsafe_mounts`, todavía detenido. Tras `--recreate`, otro ID en marcha con los montajes esperados. Eventos del ID viejo ordenados por `TimeNano`: `[start die destroy]`, sin `start` entre `die` y `destroy`.
+
+**APROBADO**
+
+## Correcciones de la ronda 1 de la implementación
+
+- **I1-B1 · corregido.** `internal/commands/open.go` (comprobación de carpetas antes de observar) e `internal/workspace/open.go` (`CheckWorkspacePaths`) ya no anuncian que H3e anclará la preparación, el clonado y `.yoby/`. Conservan por qué se rechaza un enlace que ya estaba y remiten al alcance del ADR-0022: el contenedor no controla las carpetas madre de esos puntos de montaje. `grep -rn H3e internal` no da nada.
+- **I1-B2 · corregido.** `mountRulePlans` devuelve, por variante, el `compose.json` de `PlanOpen` y el de `PlanOpenPublish` (este último es el que aplican `open` y `lane open`), y `TestMountAndWriteRule` aplica la regla a cada uno. **Mutación:** con un overlay sobre `internal/workspace/compose.go` (clave de `go list -f '{{.Dir}}' ./internal/workspace`), donde solo `PlanOpenPublish` pasa `AgentDir` a `<perfil>/agent`, `go test -count=1 -overlay … -run '^TestMountAndWriteRule$' ./internal/workspace` falló en los cuatro casos con «compose.json de publicación de open …: la fuente de /run/yoby/agent … está dentro de una fuente con escritura».
+- **I1-B3 · corregido.** `declaredStepKinds` falla si una constante `Kind…` de `plan.go` no declara de forma explícita el tipo `StepKind`. **Mutación:** con un overlay sobre `internal/plan/plan.go` que agrega `const KindPrueba = StepKind("prueba")`, y sobre `mount_rule_test.go` para que `go/parser` lea esa copia, `TestStepKindsClassified` falló con «la constante KindPrueba … no declara el tipo StepKind de forma explícita». `plan.go` no se tocó.
+- **Tests:** `go test ./internal/workspace/ ./internal/commands/ -count=1`, `go vet ./...` y el control de `gofmt` de AGENTS.md, en verde (fuera del sandbox).
+
+## Revisión de la implementación · ronda 2
+
+**Contraste con `git diff` (2026-12-17):** para `internal/workspace/mount_rule_test.go`, nuevo y sin rastrear, usé `git diff --no-index` contra `/dev/null`.
+
+- **I1-B1 · Bajo · fuera del modelo · cerrado.** `internal/commands/open.go:260-262` e `internal/workspace/open.go:116-122` explican por qué se rechazan enlaces preexistentes y remiten al alcance del ADR-0022:29. El contenedor no controla las carpetas madre. Ya no prometen anclaje en H3e.
+- **I1-B2 · Bajo · fuera del modelo actual (cobertura) · cerrado.** `internal/workspace/mount_rule_test.go:227-232,247-257,276-288`: `mountRulePlans` conserva los dos JSON por variante con claves distintas y `TestMountAndWriteRule` aplica `checkMountRule` a cada uno. Al anidar la fuente del agente solo en `PlanOpenPublish` (`internal/workspace/compose.go:430`), los cuatro casos fallaron en `mount_rule_test.go:230` e identificaron el JSON de publicación y `/run/yoby/agent`, incluso con `$` en la raíz.
+- **I1-B3 · Bajo · fuera del modelo actual (clasificación) · cerrado.** `internal/workspace/mount_rule_test.go:180-191`: `declaredStepKinds` revisa cada nombre de la declaración y rechaza `Kind…` si falta el tipo explícito `StepKind`. Con `const KindPrueba = StepKind("prueba")` en el overlay de `internal/plan/plan.go` y el parser leyendo esa copia, `TestStepKindsClassified` falló en `mount_rule_test.go:128` por falta del tipo explícito.
+
+**Verificación:** dos ejecuciones independientes de `go test -count=1 -overlay … -run … ./internal/workspace`, con claves de `go list -f '{{.Dir}}'` y caché temporal. Ambas detectaron la regresión prevista.
+
+**Hallazgos nuevos:** Alto: ninguno. Medio: ninguno. Bajo: ninguno.
+
+**APROBADO**

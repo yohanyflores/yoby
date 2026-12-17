@@ -59,8 +59,11 @@ func TestResolveTarget(t *testing.T) {
 		if got := res.WorkspaceDir(wsID); got != filepath.Join(wantRoot, "workspaces", "api-fix") {
 			t.Errorf("WorkspaceDir = %q", got)
 		}
-		if got := res.IdentityAgentDir(identID); got != filepath.Join(wantRoot, "user", "identities", "cliente", "agent") {
-			t.Errorf("IdentityAgentDir = %q", got)
+		if got := res.SSHAgentDir(identID); got != filepath.Join(wantRoot, "user", "ssh-agents", "cliente") {
+			t.Errorf("SSHAgentDir = %q", got)
+		}
+		if got := res.IdentityDir(identID); got != filepath.Join(wantRoot, "user", "identities", "cliente") {
+			t.Errorf("IdentityDir = %q", got)
 		}
 	})
 

@@ -69,10 +69,16 @@ type ComposeConfigInput struct {
 	Project      catalog.Project
 	RootDir      string
 	WorkspaceDir string
-	AgentDir     string
-	ImageRef     string
-	OwnerUID     int
-	OwnerGID     int
+	// Identity es el perfil del workspace, e IdentityDir su carpeta
+	// (user/identities/<perfil>/), que el contenedor monta con escritura.
+	Identity    catalog.ID
+	IdentityDir string
+	// AgentDir es la carpeta del agente SSH del perfil (user/ssh-agents/<perfil>/),
+	// fuera de IdentityDir y montada en solo lectura (ADR-0022).
+	AgentDir string
+	ImageRef string
+	OwnerUID int
+	OwnerGID int
 }
 
 type composeFile struct {
@@ -143,10 +149,7 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 		v.ReadOnly = true
 		return v
 	}
-	// La carpeta del perfil de identidad (user/identities/<perfil>/) es la
-	// madre de la del agente SSH: ahí guardan su sesión los agentes de código.
-	identityDir := filepath.Dir(in.AgentDir)
-	profile := filepath.Base(identityDir)
+	profile := in.Identity.String()
 	labels := map[string]string{}
 	for k, v := range ContainerIDLabels(in.WorkspaceID, in.Project.ID(), in.OwnerUID) {
 		labels[k] = composeLiteral(v)
@@ -171,7 +174,9 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			bind(filepath.Join(in.WorkspaceDir, "inbox"), "/workspace/inbox"),
 			bind(filepath.Join(in.WorkspaceDir, "sandbox"), "/workspace/sandbox"),
 			bind(filepath.Join(in.WorkspaceDir, "state"), "/persistent/state"),
-			bind(in.AgentDir, "/run/yoby/agent"),
+			// El agente SSH del perfil, en solo lectura: el contenedor usa el
+			// socket pero no reemplaza nada en la carpeta (ADR-0022).
+			readOnly(in.AgentDir, "/run/yoby/agent"),
 			// Capas de mise (ADR-0014): las instalaciones, compartidas y
 			// escribibles; el proyecto y el workspace, y el perfil, en solo lectura.
 			bind(MiseDataDir(in.RootDir), ContainerMiseDataDir),
@@ -180,7 +185,7 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			// Agentes de código (ADR-0015): las instalaciones, en solo lectura y en
 			// la misma ruta en la que se instalan; la sesión, por perfil.
 			readOnly(agent.NewLayout(in.RootDir).Dir, agent.ContainerAgentsDir),
-			bind(identityDir, path.Join(agent.ContainerIdentitiesDir, profile)),
+			bind(in.IdentityDir, path.Join(agent.ContainerIdentitiesDir, profile)),
 		},
 		Labels: labels,
 		Healthcheck: composeHealthcheck{
@@ -317,7 +322,8 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	wsID := in.Workspace.ID()
 	rootDir := in.Target.RootDir
 	wsDir := in.Target.WorkspaceDir(wsID)
-	agentDir := in.Target.IdentityAgentDir(in.Workspace.Identity())
+	identityDir := in.Target.IdentityDir(in.Workspace.Identity())
+	agentDir := in.Target.SSHAgentDir(in.Workspace.Identity())
 
 	if err := ValidateRootObservation(rootDir, in.Observation.RootExists, in.Observation.RootIsDir, in.Observation.RootPerm); err != nil {
 		return OpenPlanResult{}, err
@@ -331,6 +337,8 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		Project:      in.Project,
 		RootDir:      rootDir,
 		WorkspaceDir: wsDir,
+		Identity:     in.Workspace.Identity(),
+		IdentityDir:  identityDir,
 		AgentDir:     agentDir,
 		ImageRef:     in.ImageRef,
 		OwnerUID:     in.OwnerUID,
@@ -341,7 +349,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	}
 
 	var p plan.Plan
-	addWorkspaceStructure(&p, rootDir, agentDir, wsDir, wsID)
+	addWorkspaceStructure(&p, rootDir, identityDir, agentDir, wsDir, wsID)
 	structureSteps := len(p.Steps)
 	cloned, err := addMissingClones(&p, cloneInput{
 		Workspace:    in.Workspace,
@@ -417,7 +425,9 @@ func PlanOpenPublish(in OpenPlanInput) (plan.Plan, error) {
 		Project:      in.Project,
 		RootDir:      in.Target.RootDir,
 		WorkspaceDir: wsDir,
-		AgentDir:     in.Target.IdentityAgentDir(in.Workspace.Identity()),
+		Identity:     in.Workspace.Identity(),
+		IdentityDir:  in.Target.IdentityDir(in.Workspace.Identity()),
+		AgentDir:     in.Target.SSHAgentDir(in.Workspace.Identity()),
 		ImageRef:     in.ImageRef,
 		OwnerUID:     in.OwnerUID,
 		OwnerGID:     in.OwnerGID,

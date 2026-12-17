@@ -2374,3 +2374,33 @@ func TestLaneRelaySessionLifecycleAndGuards(t *testing.T) {
 		}
 	})
 }
+
+// Un contenedor con los montajes de antes del ADR-0022, en marcha o detenido,
+// hace fallar `lane open` con workspace.unsafe_mounts sin aplicar ningún paso.
+func TestLaneOpenRejectsUnsafeMounts(t *testing.T) {
+	ctx := context.Background()
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("en marcha %v", running), func(t *testing.T) {
+			fx, _, _, _, deps, targetApp, hostApp := setupTwoRepoLaneFixture(t)
+			legacy := legacyMountsContainer(fx, "cid-viejo", running)
+			legacy.Labels = workspace.ProjectContainerLabels(mustCatalogID(t, "api-fix"), mustCatalogID(t, "api"), deps.ownerUID)
+			legacy.Mounts = append(legacy.Mounts, local.ContainerMount{
+				Type: "bind", Source: filepath.Join(fx.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true,
+			})
+			deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+				return []local.ContainerInfo{legacy}, nil
+			}
+			_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-a"}, deps)
+			cmdErr := requireCode(t, err, "workspace.unsafe_mounts", CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+				t.Errorf("el mensaje %q debe sugerir yoby open api-fix --recreate", cmdErr.Message)
+			}
+			if len(targetApp.plans) != 0 || len(hostApp.plans) != 0 {
+				t.Fatalf("se aplicaron planes con montajes anidados: %+v %+v", targetApp.plans, hostApp.plans)
+			}
+			if _, err := os.Stat(workspace.LaneDir(fx.wsDir, mustCatalogID(t, "fix-a"))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("no debía crear la carpeta de la lane: %v", err)
+			}
+		})
+	}
+}

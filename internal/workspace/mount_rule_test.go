@@ -1,0 +1,432 @@
+package workspace
+
+import (
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/target"
+)
+
+func TestNestedMounts(t *testing.T) {
+	cases := []struct {
+		name   string
+		mounts []BindMount
+		want   []string
+	}{
+		{"hermanas", []BindMount{
+			{Source: "/r/user/identities/c", Writable: true},
+			{Source: "/r/user/ssh-agents/c"},
+		}, nil},
+		{"dentro de una con escritura", []BindMount{
+			{Source: "/r/user/identities/c", Writable: true},
+			{Source: "/r/user/identities/c/agent", Writable: true},
+		}, []string{"/r/user/identities/c/agent"}},
+		{"dentro de una de solo lectura", []BindMount{
+			{Source: "/r/user/profile"},
+			{Source: "/r/user/profile/x", Writable: true},
+		}, nil},
+		{"igual a una con escritura", []BindMount{
+			{Source: "/r/a", Writable: true},
+			{Source: "/r/a/", Target: "/otro"},
+		}, []string{"/r/a/"}},
+		{"dos iguales con escritura", []BindMount{
+			{Source: "/r/a", Writable: true},
+			{Source: "/r/a", Target: "/otro", Writable: true},
+		}, []string{"/r/a", "/r/a"}},
+		{"prefijo que no es un componente", []BindMount{
+			{Source: "/r/user/identities/c", Writable: true},
+			{Source: "/r/user/identities/cliente"},
+		}, nil},
+		{"sin limpiar", []BindMount{
+			{Source: "/r/w", Writable: true},
+			{Source: "/r/x/../w/y"},
+		}, []string{"/r/x/../w/y"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, m := range NestedMounts(tc.mounts) {
+				got = append(got, m.Source)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("NestedMounts = %v, esperaba %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Clasificación de cada tipo de paso por las rutas del target que escribe
+// (ADR-0022, «Regla de escrituras»).
+
+// byPathWrites son los pasos que escriben siguiendo la ruta: devuelven las
+// rutas que tocan. gitDir marca las que son la carpeta de trabajo de Git, que
+// escribe dentro.
+var byPathWrites = map[plan.StepKind]func(plan.Step) (paths []string, gitDir bool){
+	plan.KindMkdir:      func(s plan.Step) ([]string, bool) { return []string{s.(plan.MkdirStep).Path}, false },
+	plan.KindWriteFile:  func(s plan.Step) ([]string, bool) { return []string{s.(plan.WriteFileStep).Path}, false },
+	plan.KindWriteBytes: func(s plan.Step) ([]string, bool) { return []string{s.(plan.WriteBytesStep).Path}, false },
+	plan.KindRemove:     func(s plan.Step) ([]string, bool) { return []string{s.(plan.RemoveStep).Path}, false },
+	plan.KindSymlink:    func(s plan.Step) ([]string, bool) { return []string{s.(plan.SymlinkStep).Link}, false },
+	plan.KindAgentStart: func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentStartStep).SocketPath}, false },
+	plan.KindAgentStop: func(s plan.Step) ([]string, bool) {
+		st := s.(plan.AgentStopStep)
+		return []string{st.SocketPath, st.LinkPath}, false
+	},
+	plan.KindAgentVersion:    func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentVersionStep).Output}, false },
+	plan.KindGitInit:         func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitInitStep).Dir}, true },
+	plan.KindGitClone:        func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitCloneStep).Dir}, true },
+	plan.KindGitSwitchBranch: func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitSwitchBranchStep).Dir}, true },
+	plan.KindGitCommit:       func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitCommitStep).Dir}, true },
+}
+
+// anchoredRoots son los pasos anclados o que no reemplazan lo que encuentran:
+// devuelven su Root, que se abre por ruta. Rel se recorre sin seguir enlaces.
+var anchoredRoots = map[plan.StepKind]func(plan.Step) string{
+	plan.KindAnchoredMkdir:  func(s plan.Step) string { return s.(plan.AnchoredMkdirStep).Root },
+	plan.KindAnchoredWrite:  func(s plan.Step) string { return s.(plan.AnchoredWriteStep).Root },
+	plan.KindAnchoredRemove: func(s plan.Step) string { return s.(plan.AnchoredRemoveStep).Root },
+	plan.KindAnchoredRmdir:  func(s plan.Step) string { return s.(plan.AnchoredRmdirStep).Root },
+	plan.KindPrepareClones:  func(s plan.Step) string { return s.(plan.PrepareClonesStep).Root },
+	plan.KindPublishRepo:    func(s plan.Step) string { return s.(plan.PublishRepoStep).Root },
+}
+
+// noTargetWrites son los pasos que no escriben por ruta en el target: usan un
+// agente, Docker, un contenedor efímero con sus montajes o el relevo de Git.
+var noTargetWrites = []plan.StepKind{
+	plan.KindAgentAddKey,
+	plan.KindCheckpoint,
+	plan.KindTerminalLaunch,
+	plan.KindComposeUp,
+	plan.KindAttach,
+	plan.KindExec,
+	plan.KindMiseLock,
+	plan.KindImagePull,
+	plan.KindAgentInstall,
+	plan.KindContainerRemove,
+	plan.KindImageRemove,
+	plan.KindGitWorktreeAdd,
+	plan.KindGitWorktreeRemove,
+	plan.KindGitLaneIntegrate,
+}
+
+// TestStepKindsClassified exige que cada constante StepKind declarada en
+// internal/plan esté en exactamente una de las tres listas, aunque ningún
+// plan de prueba la emita.
+func TestStepKindsClassified(t *testing.T) {
+	declared := declaredStepKinds(t, filepath.Join("..", "plan", "plan.go"))
+	if err := checkStepKindsClassified(declared); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkStepKindsClassified(declared []plan.StepKind) error {
+	count := map[plan.StepKind]int{}
+	for k := range byPathWrites {
+		count[k]++
+	}
+	for k := range anchoredRoots {
+		count[k]++
+	}
+	for _, k := range noTargetWrites {
+		count[k]++
+	}
+	var problems []string
+	for _, k := range declared {
+		switch count[k] {
+		case 0:
+			problems = append(problems, fmt.Sprintf("%s no está clasificado", k))
+		case 1:
+		default:
+			problems = append(problems, fmt.Sprintf("%s está en más de una lista", k))
+		}
+		delete(count, k)
+	}
+	for k := range count {
+		problems = append(problems, fmt.Sprintf("%s está clasificado pero no existe", k))
+	}
+	if len(problems) > 0 {
+		slices.Sort(problems)
+		return fmt.Errorf("clasificación de los tipos de paso: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// declaredStepKinds lee con go/parser los valores de las constantes de tipo
+// StepKind declaradas en el archivo.
+func declaredStepKinds(t *testing.T, file string) []plan.StepKind {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []plan.StepKind
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs := spec.(*ast.ValueSpec)
+			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "StepKind" {
+				// Una constante Kind… debe declarar el tipo StepKind de forma
+				// explícita: con el tipo inferido, esta lectura no la vería.
+				for _, name := range vs.Names {
+					if strings.HasPrefix(name.Name, "Kind") {
+						t.Fatalf("la constante %s de %s no declara el tipo StepKind de forma explícita", name.Name, file)
+					}
+				}
+				continue
+			}
+			for _, v := range vs.Values {
+				lit, ok := v.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Fatalf("constante StepKind sin un literal de texto: %#v", v)
+				}
+				s, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kinds = append(kinds, plan.StepKind(s))
+			}
+		}
+	}
+	if len(kinds) == 0 {
+		t.Fatalf("no se encontró ninguna constante StepKind en %s", file)
+	}
+	return kinds
+}
+
+// TestMountAndWriteRule comprueba la regla del ADR-0022 sobre la configuración
+// de compose y los planes que genera yoby para el mismo workspace y perfil:
+// ninguna fuente de montaje está dentro de una con escritura, y ningún paso
+// escribe por ruta dentro de una.
+func TestMountAndWriteRule(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	tgtID, _ := catalog.ParseID("laptop")
+	laneID, _ := catalog.ParseID("fix-login")
+	for _, root := range []string{"/tmp/yb", "/tmp/y$HOME${X}b"} {
+		for _, wsName := range []string{"api-fix", "vacio-dev"} {
+			t.Run(wsName+" en "+root, func(t *testing.T) {
+				wsID, _ := catalog.ParseID(wsName)
+				ws := cat.Workspaces()[wsID]
+				proj := cat.Projects()[ws.Project()]
+				resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, "/home/ana")
+				resolved.RootDir = root
+				plans, composes := mountRulePlans(t, ws, proj, resolved, laneID)
+				for name, compose := range composes {
+					if err := checkMountRule(compose, plans); err != nil {
+						t.Fatalf("compose.json de %s: %v", name, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// mountRulePlans arma los planes de create, open (con y sin repositorios por
+// clonar, con y sin agente vivo), de la publicación de open y de lane open, y
+// devuelve también, por plan, el compose.json que escriben PlanOpen y
+// PlanOpenPublish, que es el que aplican `open` y `lane open`.
+func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, resolved target.Resolved, laneID catalog.ID) (map[string]plan.Plan, map[string]string) {
+	t.Helper()
+	plans := map[string]plan.Plan{}
+	composes := map[string]string{}
+	wsDir := resolved.WorkspaceDir(ws.ID())
+	composeOf := func(name string, p plan.Plan, path string) {
+		for _, s := range p.Steps {
+			if w, ok := s.(plan.WriteFileStep); ok && w.Path == path {
+				composes[name] = w.Content
+				return
+			}
+		}
+		t.Fatalf("el plan %s no escribe %s", name, path)
+	}
+	for _, alive := range []bool{false, true} {
+		for _, missing := range []bool{false, true} {
+			existing := map[string]bool{}
+			for _, r := range proj.Repositories() {
+				existing[r.Name()] = !missing
+			}
+			in := OpenPlanInput{
+				Workspace:    ws,
+				Project:      proj,
+				Target:       resolved,
+				Observation:  OpenObservation{ExistingRepos: existing},
+				OwnerUID:     1000,
+				OwnerGID:     1000,
+				ImageRef:     experience.LocalImageRef,
+				AgentAlive:   alive,
+				IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+				SSHConfigDir: "/tmp/yoby-ssh-test",
+				HomeDir:      "/home/ana",
+				CloneNonce:   "n0",
+			}
+			variant := fmt.Sprintf("(agente vivo %v, faltan repos %v)", alive, missing)
+			res, err := PlanOpen(in)
+			if err != nil {
+				t.Fatalf("PlanOpen: %v", err)
+			}
+			plans["open "+variant] = res.Plan
+			composeOf("open "+variant, res.Plan, res.ComposePath)
+			publish, err := PlanOpenPublish(in)
+			if err != nil {
+				t.Fatalf("PlanOpenPublish: %v", err)
+			}
+			plans["publicación de open "+variant] = publish
+			composeOf("publicación de open "+variant, publish, ComposeFilePath(wsDir))
+
+			created, err := PlanCreate(CreatePlanInput{
+				CatalogDir:   "/tmp/catalogo",
+				WorkspaceID:  ws.ID(),
+				Project:      proj,
+				Target:       resolved,
+				IdentityID:   ws.Identity(),
+				Branch:       ws.Branch(),
+				AgentAlive:   alive,
+				IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+				SSHConfigDir: "/tmp/yoby-ssh-test",
+				HomeDir:      "/home/ana",
+				CloneNonce:   "n0",
+			})
+			if err != nil {
+				t.Fatalf("PlanCreate: %v", err)
+			}
+			plans[fmt.Sprintf("create (agente vivo %v)", alive)] = created.Plan
+		}
+	}
+	if repos := proj.Repositories(); len(repos) > 0 {
+		var obs []LaneRepoObservation
+		for i, r := range repos {
+			obs = append(obs, LaneRepoObservation{
+				Name:       r.Name(),
+				RepoDir:    filepath.Join(wsDir, "repositories", r.Name()),
+				IsPrimary:  i == 0,
+				Declared:   true,
+				BaseCommit: strings.Repeat(strconv.Itoa(i+1), 40),
+				BaseRev:    "HEAD",
+			})
+		}
+		lane, err := PlanLaneOpen(LaneOpenPlanInput{
+			RootDir:           resolved.RootDir,
+			WorkspaceID:       ws.ID(),
+			WorkspaceDir:      wsDir,
+			CanonicalLanesDir: filepath.Join(wsDir, "lanes"),
+			Project:           proj,
+			Lane:              laneID,
+			Repos:             obs,
+		})
+		if err != nil {
+			t.Fatalf("PlanLaneOpen: %v", err)
+		}
+		plans["lane open"] = lane.Plan
+	}
+	return plans, composes
+}
+
+// checkMountRule aplica las dos reglas del ADR-0022 a la configuración de
+// compose (con los valores escapados por composeLiteral) y a los planes.
+func checkMountRule(compose string, plans map[string]plan.Plan) error {
+	var doc struct {
+		Services map[string]struct {
+			Volumes []struct {
+				Type     string `json:"type"`
+				Source   string `json:"source"`
+				Target   string `json:"target"`
+				ReadOnly bool   `json:"read_only"`
+			} `json:"volumes"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(compose), &doc); err != nil {
+		return fmt.Errorf("compose.json: %w", err)
+	}
+	var mounts []BindMount
+	for _, svc := range doc.Services {
+		for _, v := range svc.Volumes {
+			if v.Type != "bind" {
+				return fmt.Errorf("montaje %s de tipo %q", v.Target, v.Type)
+			}
+			mounts = append(mounts, BindMount{
+				Source:   strings.ReplaceAll(v.Source, "$$", "$"),
+				Target:   v.Target,
+				Writable: !v.ReadOnly,
+			})
+		}
+	}
+	if len(mounts) == 0 {
+		return fmt.Errorf("compose.json sin montajes")
+	}
+	var problems []string
+	for _, m := range NestedMounts(mounts) {
+		problems = append(problems, fmt.Sprintf("la fuente de %s (%s) está dentro de una fuente con escritura", m.Target, m.Source))
+	}
+	var writable []string
+	for _, m := range mounts {
+		if m.Writable {
+			writable = append(writable, filepath.Clean(m.Source))
+		}
+	}
+	names := make([]string, 0, len(plans))
+	for name := range plans {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		p := plans[name]
+		for _, s := range append(slices.Clone(p.Steps), p.AlwaysSteps...) {
+			problems = append(problems, stepWriteProblems(name, s, writable)...)
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("regla de montajes y escrituras (ADR-0022):\n%s", strings.Join(problems, "\n"))
+	}
+	return nil
+}
+
+func stepWriteProblems(planName string, s plan.Step, writable []string) []string {
+	var problems []string
+	if f, ok := byPathWrites[s.Kind()]; ok {
+		paths, gitDir := f(s)
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			for _, w := range writable {
+				if !PathWithin(p, w) {
+					continue
+				}
+				// Crear el propio punto de montaje está permitido: su madre no
+				// se monta. Git, en cambio, escribe dentro de su carpeta.
+				if mk, ok := s.(plan.MkdirStep); ok && !gitDir && filepath.Clean(mk.Path) == w {
+					continue
+				}
+				problems = append(problems, fmt.Sprintf("%s: %s escribe por ruta en %s, dentro del montaje con escritura %s", planName, s.Kind(), p, w))
+			}
+		}
+		return problems
+	}
+	if f, ok := anchoredRoots[s.Kind()]; ok {
+		root := f(s)
+		for _, w := range writable {
+			if PathWithin(root, w) {
+				problems = append(problems, fmt.Sprintf("%s: %s abre su raíz %s dentro del montaje con escritura %s", planName, s.Kind(), root, w))
+			}
+		}
+		return problems
+	}
+	if slices.Contains(noTargetWrites, s.Kind()) {
+		return nil
+	}
+	return []string{fmt.Sprintf("%s: el tipo de paso %s no está clasificado", planName, s.Kind())}
+}

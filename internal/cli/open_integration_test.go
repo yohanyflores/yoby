@@ -203,6 +203,7 @@ func TestIntegrationOpen(t *testing.T) {
 				env.Values["trackedWS"] = &trackedWS
 				var variantBase string
 				env.Values["variantBase"] = &variantBase
+				env.Values["testAgent"] = &testAgent{}
 				env.Defer(func() {
 					for _, ws := range trackedWS {
 						cleanupWorkspace(ws)
@@ -280,6 +281,11 @@ func TestIntegrationOpen(t *testing.T) {
 				"checkproject":        cmdCheckProject,
 				"checkservices":       cmdCheckServices,
 				"installas":           cmdInstallAs,
+				"testagent":           cmdTestAgent,
+				"snapdir":             cmdSnapDir,
+				"legacycontainer":     cmdLegacyContainer,
+				"checkrunning":        cmdCheckRunning,
+				"checknostart":        cmdCheckNoStart,
 			},
 		})
 	})
@@ -694,12 +700,13 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		rw     bool
 	}
 	want := map[string]mount{
-		"/workspace/repositories":      {filepath.Join(wsDir, "repositories"), true},
-		"/workspace/lanes":             {filepath.Join(wsDir, "lanes"), true},
-		"/workspace/inbox":             {filepath.Join(wsDir, "inbox"), true},
-		"/workspace/sandbox":           {filepath.Join(wsDir, "sandbox"), true},
-		"/persistent/state":            {filepath.Join(wsDir, "state"), true},
-		"/run/yoby/agent":              {filepath.Join(root, "user", "identities", identity, "agent"), true},
+		"/workspace/repositories": {filepath.Join(wsDir, "repositories"), true},
+		"/workspace/lanes":        {filepath.Join(wsDir, "lanes"), true},
+		"/workspace/inbox":        {filepath.Join(wsDir, "inbox"), true},
+		"/workspace/sandbox":      {filepath.Join(wsDir, "sandbox"), true},
+		"/persistent/state":       {filepath.Join(wsDir, "state"), true},
+		// El agente SSH, fuera de la carpeta del perfil y en solo lectura (ADR-0022).
+		"/run/yoby/agent":              {filepath.Join(root, "user", "ssh-agents", identity), false},
 		"/home/yoby/.local/share/mise": {filepath.Join(root, "user", "mise"), true},
 		"/workspace/.mise":             {filepath.Join(wsDir, "mise"), false},
 		"/home/yoby/.config/mise":      {filepath.Join(root, "user", "profile"), false},
@@ -1873,5 +1880,265 @@ func cmdInstallAs(ts *testscript.TestScript, neg bool, args []string) {
 			ts.Fatalf("%s con el UID %d: versión %q, %v", d.ID, uid, v, err)
 		}
 		fmt.Fprintf(ts.Stdout(), "%s %s\n", d.ID, v)
+	}
+}
+
+// testAgent es el ssh-agent de prueba que publica `testagent` en la carpeta
+// del agente del perfil, como lo hace yoby.
+type testAgent struct {
+	cmd *exec.Cmd
+	dir string
+}
+
+func (a *testAgent) stop() {
+	if a.cmd == nil {
+		return
+	}
+	_ = a.cmd.Process.Kill()
+	_ = a.cmd.Wait()
+	_ = os.Remove(filepath.Join(a.dir, "agent.sock"))
+	_ = os.Remove(filepath.Join(a.dir, "agent-local.sock"))
+	a.cmd = nil
+}
+
+// cmdTestAgent arranca (`start <carpeta> <llave>`) un ssh-agent de prueba en
+// <carpeta>/agent-local.sock, con el enlace relativo agent.sock y la llave
+// cargada, o lo detiene (`stop`) y borra sus archivos.
+func cmdTestAgent(ts *testscript.TestScript, neg bool, args []string) {
+	state := ts.Value("testAgent").(*testAgent)
+	switch {
+	case !neg && len(args) == 3 && args[0] == "start":
+		if state.cmd != nil {
+			ts.Fatalf("el agente de prueba ya está en marcha")
+		}
+		dir, key := args[1], ts.MkAbs(args[2])
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			ts.Fatalf("crear la carpeta del agente: %v", err)
+		}
+		sock := filepath.Join(dir, "agent-local.sock")
+		cmd := exec.Command("ssh-agent", "-D", "-a", sock)
+		if err := cmd.Start(); err != nil {
+			ts.Fatalf("arrancar ssh-agent: %v", err)
+		}
+		state.cmd, state.dir = cmd, dir
+		ts.Defer(state.stop)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if info, err := os.Lstat(sock); err == nil && info.Mode()&os.ModeSocket != 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				ts.Fatalf("ssh-agent no creó %s", sock)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		link := filepath.Join(dir, "agent.sock")
+		if err := os.Symlink("agent-local.sock", link); err != nil {
+			ts.Fatalf("enlazar agent.sock: %v", err)
+		}
+		add := exec.Command("ssh-add", key)
+		add.Env = append(os.Environ(), "SSH_AUTH_SOCK="+link, "SSH_ASKPASS_REQUIRE=never")
+		add.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if out, err := add.CombinedOutput(); err != nil {
+			ts.Fatalf("ssh-add %s: %v\n%s", key, err, out)
+		}
+	case !neg && len(args) == 1 && args[0] == "stop":
+		state.stop()
+	default:
+		ts.Fatalf("uso: testagent start <carpeta> <llave> | testagent stop")
+	}
+}
+
+// cmdSnapDir guarda en <archivo> el estado de <carpeta>: cada entrada, en
+// orden, con su tipo y su contenido o el destino de su enlace.
+func cmdSnapDir(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("uso: snapdir <carpeta> <archivo>")
+	}
+	root := ts.MkAbs(args[0])
+	var lines []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			lines = append(lines, fmt.Sprintf("%s enlace -> %s", rel, target))
+		case mode.IsDir():
+			lines = append(lines, fmt.Sprintf("%s carpeta %o", rel, mode.Perm()))
+		case mode.IsRegular():
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			lines = append(lines, fmt.Sprintf("%s archivo %o %q", rel, mode.Perm(), data))
+		default:
+			lines = append(lines, fmt.Sprintf("%s %s", rel, mode.Type()))
+		}
+		return nil
+	})
+	if err != nil {
+		ts.Fatalf("recorrer %s: %v", root, err)
+	}
+	if err := os.WriteFile(ts.MkAbs(args[1]), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		ts.Fatalf("guardar el estado de %s: %v", root, err)
+	}
+}
+
+// cmdLegacyContainer reemplaza el contenedor del workspace por uno con los
+// montajes de antes del ADR-0022: la carpeta del agente SSH en
+// user/identities/<perfil>/agent/, con escritura y dentro de la del perfil.
+// Guarda en <archivo-desde> el momento anterior a crearlo, para docker events.
+func cmdLegacyContainer(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("uso: legacycontainer <ws> <archivo-desde>")
+	}
+	ws := args[0]
+	root := ts.Getenv("YOBY_TEST_ROOT")
+	dir := filepath.Join(root, "workspaces", ws, ".yoby")
+	data, err := os.ReadFile(filepath.Join(dir, "compose.json"))
+	if err != nil {
+		ts.Fatalf("leer compose.json: %v", err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		ts.Fatalf("parsear compose.json: %v", err)
+	}
+	oldAgentDir := filepath.Join(root, "user", "identities", "cliente", "agent")
+	found := 0
+	for _, svc := range cfg["services"].(map[string]any) {
+		for _, v := range svc.(map[string]any)["volumes"].([]any) {
+			vol := v.(map[string]any)
+			if vol["target"] == "/run/yoby/agent" {
+				vol["source"] = strings.ReplaceAll(oldAgentDir, "$", "$$")
+				delete(vol, "read_only")
+				found++
+			}
+		}
+	}
+	if found != 1 {
+		ts.Fatalf("esperaba un montaje de /run/yoby/agent, encontró %d", found)
+	}
+	legacy, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		ts.Fatalf("%v", err)
+	}
+	legacyPath := ts.MkAbs("legacy-compose.json")
+	if err := os.WriteFile(legacyPath, legacy, 0o644); err != nil {
+		ts.Fatalf("escribir la configuración anterior: %v", err)
+	}
+	if err := os.MkdirAll(oldAgentDir, 0o700); err != nil {
+		ts.Fatalf("crear la carpeta vieja del agente: %v", err)
+	}
+	since := time.Now().Add(-time.Second)
+	if err := os.WriteFile(ts.MkAbs(args[1]), []byte(fmt.Sprintf("%d.%09d\n", since.Unix(), since.Nanosecond())), 0o644); err != nil {
+		ts.Fatalf("%v", err)
+	}
+	project := "yoby-" + strconv.Itoa(os.Getuid()) + "-" + ws
+	if out, err := exec.Command("docker", "compose", "-p", project, "-f", legacyPath,
+		"--env-file", filepath.Join(dir, "compose.env"), "--project-directory", dir,
+		"up", "-d", "--wait", "--force-recreate").CombinedOutput(); err != nil {
+		ts.Fatalf("crear el contenedor con los montajes anteriores: %v\n%s", err, out)
+	}
+}
+
+// cmdCheckRunning comprueba que el contenedor del workspace esté en marcha
+// (o, negado, detenido).
+func cmdCheckRunning(ts *testscript.TestScript, neg bool, args []string) {
+	if len(args) != 1 {
+		ts.Fatalf("uso: [!] checkrunning <ws>")
+	}
+	cid := findSingleWSContainer(ts, args[0])
+	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Running}}", cid).CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker inspect %s: %v\n%s", cid, err, out)
+	}
+	if running := strings.TrimSpace(string(out)) == "true"; running == neg {
+		ts.Fatalf("el contenedor %s: en marcha = %v, negación = %v", cid, running, neg)
+	}
+}
+
+// cmdCheckNoStart comprueba con docker events, ordenados por TimeNano, que el
+// contenedor guardado en <archivo-cid> arrancó una sola vez antes de detenerse
+// y que después fue eliminado sin volver a arrancar.
+func cmdCheckNoStart(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("uso: checknostart <archivo-cid> <archivo-desde>")
+	}
+	read := func(name string) string {
+		data, err := os.ReadFile(ts.MkAbs(name))
+		if err != nil {
+			ts.Fatalf("leer %s: %v", name, err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	cid, since := read(args[0]), read(args[1])
+	now := time.Now()
+	out, err := exec.Command("docker", "events",
+		"--since", since, "--until", fmt.Sprintf("%d.%09d", now.Unix(), now.Nanosecond()),
+		"--filter", "type=container", "--filter", "container="+cid,
+		"--format", "{{.TimeNano}} {{.Action}}").CombinedOutput()
+	if err != nil {
+		ts.Fatalf("docker events: %v\n%s", err, out)
+	}
+	type event struct {
+		nano   int64
+		action string
+	}
+	var events []event
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		nanoText, action, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		nano, err := strconv.ParseInt(nanoText, 10, 64)
+		if err != nil {
+			ts.Fatalf("evento sin TimeNano: %q", line)
+		}
+		switch action {
+		case "start", "die", "destroy":
+			events = append(events, event{nano, action})
+		}
+	}
+	slices.SortStableFunc(events, func(a, b event) int {
+		switch {
+		case a.nano < b.nano:
+			return -1
+		case a.nano > b.nano:
+			return 1
+		}
+		return 0
+	})
+	var actions []string
+	for _, e := range events {
+		actions = append(actions, e.action)
+	}
+	ts.Logf("eventos de %s: %v", cid, actions)
+	starts, firstDie := 0, -1
+	for i, a := range actions {
+		switch a {
+		case "start":
+			starts++
+			if firstDie >= 0 {
+				ts.Fatalf("el contenedor %s volvió a arrancar después de detenerse: %v", cid, actions)
+			}
+		case "die":
+			if firstDie < 0 {
+				firstDie = i
+			}
+		}
+	}
+	if starts != 1 || firstDie < 0 || len(actions) == 0 || actions[len(actions)-1] != "destroy" {
+		ts.Fatalf("esperaba un start, un die y al final un destroy para %s, obtuvo %v", cid, actions)
 	}
 }

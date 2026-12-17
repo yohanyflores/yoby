@@ -794,7 +794,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
 	}
 
-	agentDir := lc.resolvedTarget.IdentityAgentDir(lc.ws.Identity())
+	agentDir := lc.resolvedTarget.SSHAgentDir(lc.ws.Identity())
 	_, linkPath, err := identity.ValidateSocketPath(agentDir)
 	if err != nil {
 		return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
@@ -854,6 +854,10 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 
 	beforeContainers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
 	if err != nil {
+		return LaneOpenResult{}, err
+	}
+	// Un contenedor con montajes anidados no se usa ni se arranca (ADR-0022).
+	if err := rejectUnsafeMounts(beforeContainers, lc.wsID); err != nil {
 		return LaneOpenResult{}, err
 	}
 	existing := pickCurrentContainer(beforeContainers)

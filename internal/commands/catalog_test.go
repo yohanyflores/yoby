@@ -13,7 +13,6 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
-	"github.com/yohanyflores/yoby/internal/target"
 )
 
 func setupIsolatedEnv(t *testing.T) (xdgDir string) {
@@ -921,13 +920,11 @@ func TestCatalogReservedAgentIDs(t *testing.T) {
 				t.Errorf("user/agents/%s no está reservado", rel)
 			}
 		}
-		perfil, err := catalog.ParseID("cliente")
-		if err != nil {
-			t.Fatal(err)
-		}
-		sshAgent := filepath.Base(target.Resolved{RootDir: "/raiz"}.IdentityAgentDir(perfil))
-		if sshAgent != agent.IdentitySSHAgentDir || reserved[sshAgent] == "" {
-			t.Errorf("la carpeta del agente SSH %q no está reservada", sshAgent)
+		// La carpeta vieja del agente SSH, user/identities/<perfil>/agent/, sigue
+		// en las máquinas que ya existían (ADR-0022): el literal queda reservado
+		// aunque el agente SSH viva ahora en user/ssh-agents/<perfil>/.
+		if agent.LegacySSHAgentDir != "agent" || !strings.Contains(reserved["agent"], "user/identities/<perfil>/agent/") {
+			t.Errorf("la carpeta vieja del agente SSH no está reservada: %q", reserved["agent"])
 		}
 	})
 }

@@ -31,11 +31,11 @@ func generateTestKey(t *testing.T, dir, name, passphrase string) string {
 }
 
 func TestSSHConfigContentAndGitEnv(t *testing.T) {
-	cfg := identity.SSHConfigContent("/tmp/root/user/identities/cliente/agent/agent.sock", "/home/ana")
+	cfg := identity.SSHConfigContent("/tmp/root/user/ssh-agents/cliente/agent.sock", "/home/ana")
 	for _, want := range []string{
 		"Host *",
 		"IdentityFile none",
-		`IdentityAgent "/tmp/root/user/identities/cliente/agent/agent.sock"`,
+		`IdentityAgent "/tmp/root/user/ssh-agents/cliente/agent.sock"`,
 		`UserKnownHostsFile "/home/ana/.ssh/known_hosts" "/home/ana/.ssh/known_hosts2"`,
 	} {
 		if !strings.Contains(cfg, want) {
