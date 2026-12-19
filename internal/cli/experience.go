@@ -20,16 +20,18 @@ func (a *App) newExperienceCmd(upgrade, rollback experienceCommand) *cobra.Comma
 }
 
 func (a *App) experienceSubcommand(use, short string, args cobra.PositionalArgs, execute experienceCommand) *cobra.Command {
+	var targetFlag string
 	cmd := &cobra.Command{
 		Use: use, Short: short, Args: args,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
 				return execute(cmd.Context(), commands.ExperienceOptions{
-					Workspaces: args, Yes: a.confirmExperience, Progress: a.progress(),
+					Workspaces: args, Target: targetFlag, Yes: a.confirmExperience, Progress: a.progress(),
 				})
 			})
 		},
 	}
 	cmd.Flags().BoolVar(&a.confirmExperience, "yes", false, "Aplicar el cambio y eliminar el contenedor observado")
+	cmd.Flags().StringVar(&targetFlag, "target", "", "Target de la operación (por defecto, this_target de local.toml)")
 	return cmd
 }

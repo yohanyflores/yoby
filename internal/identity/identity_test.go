@@ -355,3 +355,98 @@ func parseProbeOutput(raw string) probeObservation {
 	}
 	return obs
 }
+
+// Diseño, decisión 6: el agente del host para un target remoto.
+func TestHostAgentPaths(t *testing.T) {
+	id, _ := catalog.ParseID("cliente")
+	if got := identity.HostAgentBase("/run/user/1000", 1000); got != "/run/user/1000/yoby" {
+		t.Errorf("con XDG_RUNTIME_DIR = %s", got)
+	}
+	for _, runtime := range []string{"", "relativa/run"} {
+		if got := identity.HostAgentBase(runtime, 1000); got != "/tmp/yoby-1000" {
+			t.Errorf("con XDG_RUNTIME_DIR=%q = %s", runtime, got)
+		}
+	}
+	if got := identity.HostAgentDir("/tmp/yoby-1000", id); got != "/tmp/yoby-1000/agents/cliente" {
+		t.Errorf("carpeta del agente = %s", got)
+	}
+
+	// Socket del host demasiado largo: la ruta y un XDG_RUNTIME_DIR más
+	// corto, sin sugerir otra raíz.
+	long := identity.HostAgentDir(identity.HostAgentBase("/run/"+strings.Repeat("x", 90), 1000), id)
+	_, _, err := identity.ValidateHostSocketPath(long)
+	if !errors.Is(err, identity.ErrSocketPathTooLong) || !strings.Contains(err.Error(), filepath.Join(long, identity.LocalSocketName)) ||
+		!strings.Contains(err.Error(), "XDG_RUNTIME_DIR") || strings.Contains(err.Error(), "root") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := identity.BuildHostAgentPlan(identity.HostAgentPlanInput{AgentDir: long}); !errors.Is(err, identity.ErrSocketPathTooLong) {
+		t.Fatalf("el plan debía validar el socket: %v", err)
+	}
+}
+
+func TestBuildHostAgentPlan(t *testing.T) {
+	base := "/run/user/1000/yoby"
+	dir := base + "/agents/cliente"
+	socket, link := identity.AgentPaths(dir)
+
+	alive, err := identity.BuildHostAgentPlan(identity.HostAgentPlanInput{Base: base, AgentDir: dir, AgentAlive: true, Keys: []string{"/k"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alive.Plan.Steps) != 0 || len(alive.Plan.AlwaysSteps) != 0 || alive.LinkPath != link {
+		t.Fatalf("un agente vivo se reutiliza sin tocarlo: %+v", alive)
+	}
+
+	res, err := identity.BuildHostAgentPlan(identity.HostAgentPlanInput{Base: base, AgentDir: dir, Keys: []string{"/k1", "/k2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range res.Plan.Steps {
+		got = append(got, s.Describe())
+	}
+	want := []string{
+		plan.MkdirStep{Path: base}.Describe(),
+		plan.MkdirStep{Path: base + "/agents"}.Describe(),
+		plan.MkdirStep{Path: dir}.Describe(),
+		plan.RemoveStep{Path: socket}.Describe(),
+		plan.RemoveStep{Path: link}.Describe(),
+		plan.AgentStartStep{SocketPath: socket}.Describe(),
+		plan.SymlinkStep{Target: identity.LocalSocketName, Link: link}.Describe(),
+		plan.AgentAddKeyStep{SocketPath: link, KeyPath: "/k1"}.Describe(),
+		plan.AgentAddKeyStep{SocketPath: link, KeyPath: "/k2"}.Describe(),
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("pasos:\n%s\nesperados:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for _, s := range res.Plan.Steps {
+		if m, ok := s.(plan.MkdirStep); ok && m.Perm != 0o700 {
+			t.Errorf("%s con %o", m.Path, m.Perm)
+		}
+		if st, ok := s.(plan.AgentStartStep); ok && st.LifetimeSeconds != identity.AgentLifetimeSeconds {
+			t.Errorf("agente temporal sin -t 900: %+v", st)
+		}
+	}
+	if len(res.Plan.AlwaysSteps) != 1 || res.Plan.AlwaysSteps[0] != (plan.AgentStopStep{SocketPath: socket, LinkPath: link}) {
+		t.Fatalf("la detención debía cerrar el plan: %+v", res.Plan.AlwaysSteps)
+	}
+}
+
+func TestTargetSSHConfig(t *testing.T) {
+	path, content, env := identity.TargetSSHConfig("/tmp/yoby-1001/fwd/ab12", "/tmp/yoby-1001/fwd/ab12/agent.sock", "/home/srv")
+	if path != "/tmp/yoby-1001/fwd/ab12/config" {
+		t.Errorf("ruta = %s", path)
+	}
+	for _, want := range []string{
+		"IdentityFile none",
+		`IdentityAgent "/tmp/yoby-1001/fwd/ab12/agent.sock"`,
+		`UserKnownHostsFile "/home/srv/.ssh/known_hosts" "/home/srv/.ssh/known_hosts2"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("falta %q en:\n%s", want, content)
+		}
+	}
+	if env["SSH_AUTH_SOCK"] != "/tmp/yoby-1001/fwd/ab12/agent.sock" || env["GIT_SSH_COMMAND"] != "ssh -F '/tmp/yoby-1001/fwd/ab12/config'" {
+		t.Errorf("variables = %v", env)
+	}
+}

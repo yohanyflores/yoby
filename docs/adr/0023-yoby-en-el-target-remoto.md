@@ -1,6 +1,6 @@
 # ADR-0023: yoby en el target remoto
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-17
 
 ## Contexto

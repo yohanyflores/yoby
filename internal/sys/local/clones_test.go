@@ -754,3 +754,27 @@ func TestMkdirExclusiveCreatedAfterObservation(t *testing.T) {
 	assertMark(t, dir, "del otro proceso")
 	assertNotExist(t, other)
 }
+
+// Retención: si el destino publicado se reocupa antes de revertir, la
+// reversión no toma lo ajeno como propio.
+func TestRetainedRevertReoccupiedDestination(t *testing.T) {
+	root, ws := clonesFixture(t)
+	var p plan.Plan
+	p.Add(plan.PrepareClonesStep{Root: root, Rel: "workspaces/ws"})
+	p.Add(fakeCloneSteps(ws, "api-abc")...)
+	p.Add(plan.PublishRepoStep{Root: root, Rel: "workspaces/ws", Clone: "api-abc", Name: "api"})
+	r, err := NewExecutor().ApplyRetained(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(ws, "repositories", "api")
+	if err := os.Rename(dest, filepath.Join(ws, "repositories", "apartado")); err != nil {
+		t.Fatal(err)
+	}
+	foreignDir(t, dest, "plantado")
+	_ = r.Revert(errors.New("el commit falló"))
+	assertMark(t, dest, "plantado")
+	if _, err := os.Stat(filepath.Join(ws, "repositories", "apartado", "README")); err != nil {
+		t.Errorf("lo apartado debía quedar donde estaba: %v", err)
+	}
+}

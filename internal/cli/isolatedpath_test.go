@@ -14,11 +14,12 @@ var (
 	pathGuardMu sync.Mutex
 
 	// defaultAllowedBinaries son los binarios del sistema permitidos en el PATH
-	// aislado de las pruebas. Nunca incluye kitty ni ghostty, ni docker por
-	// defecto (los tests de integración lo piden explícitamente).
+	// aislado de las pruebas. Nunca incluye kitty ni ghostty, ni el ssh real
+	// (el target remoto se prueba con el ssh falso), ni docker por defecto
+	// (los tests de integración lo piden explícitamente). uname, ln y wc los
+	// usan los scripts que la copia de yoby corre en el target.
 	defaultAllowedBinaries = []string{
 		"git",
-		"ssh",
 		"ssh-agent",
 		"ssh-add",
 		"ssh-keygen",
@@ -36,15 +37,25 @@ var (
 		"ls",
 		"grep",
 		"sed",
+		"uname",
+		"ln",
+		"wc",
 	}
 
 	guardedTerminals = []string{"kitty", "ghostty"}
+
+	// guardedBinaries son los binarios reales que nunca deben quedar
+	// alcanzables desde el PATH aislado: las terminales y ssh.
+	guardedBinaries = append(append([]string{}, guardedTerminals...), "ssh")
 )
 
 type isolatedPathOpts struct {
 	yobyBin       string
 	extraBinaries []string
 	fakeTerminals map[string]string
+	// fakeSSH es el binario de prueba que hace de ssh (fakeSSHMain); vacío,
+	// no hay ssh en el PATH.
+	fakeSSH string
 }
 
 // buildIsolatedPath crea una carpeta aislada con enlaces simbólicos solo a los
@@ -68,9 +79,9 @@ func buildIsolatedPath(dir string, opts isolatedPathOpts) (string, error) {
 	allBins := append([]string{}, defaultAllowedBinaries...)
 	allBins = append(allBins, opts.extraBinaries...)
 	for _, name := range allBins {
-		if isGuardedTerminal(name) {
+		if isGuardedBinary(name) {
 			pathGuardMu.Unlock()
-			return "", fmt.Errorf("no se permite enlazar la terminal real %q en el PATH aislado", name)
+			return "", fmt.Errorf("no se permite enlazar el binario real %q en el PATH aislado", name)
 		}
 		if p, err := exec.LookPath(name); err == nil {
 			hostBinPaths[name] = p
@@ -82,6 +93,12 @@ func buildIsolatedPath(dir string, opts isolatedPathOpts) (string, error) {
 		dst := filepath.Join(dir, name)
 		if err := os.Symlink(realPath, dst); err != nil && !os.IsExist(err) {
 			return "", fmt.Errorf("symlink %s -> %s: %w", name, realPath, err)
+		}
+	}
+
+	if opts.fakeSSH != "" {
+		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(fakeSSHWrapper(opts.fakeSSH)), 0o755); err != nil {
+			return "", fmt.Errorf("escribir el ssh falso: %w", err)
 		}
 	}
 
@@ -99,8 +116,8 @@ func buildIsolatedPath(dir string, opts isolatedPathOpts) (string, error) {
 }
 
 // assertIsolatedTerminalPath verifica que pathEnv solo contenga carpetas dentro
-// de allowedDir y que ninguna terminal (kitty o ghostty) se resuelva mediante
-// exec.LookPath o filepath.EvalSymlinks fuera de allowedDir.
+// de allowedDir y que ninguna terminal (kitty o ghostty) ni ssh se resuelva
+// mediante exec.LookPath o filepath.EvalSymlinks fuera de allowedDir.
 func assertIsolatedTerminalPath(pathEnv, allowedDir string) error {
 	allowedAbs, err := filepath.Abs(allowedDir)
 	if err != nil {
@@ -147,7 +164,7 @@ func assertIsolatedTerminalPath(pathEnv, allowedDir string) error {
 		pathGuardMu.Unlock()
 	}()
 
-	for _, term := range guardedTerminals {
+	for _, term := range guardedBinaries {
 		found, err := exec.LookPath(term)
 		if err != nil {
 			continue
@@ -157,14 +174,14 @@ func assertIsolatedTerminalPath(pathEnv, allowedDir string) error {
 			return fmt.Errorf("filepath.Abs(%q): %w", found, err)
 		}
 		if !isWithinDir(allowedAbs, foundAbs) {
-			return fmt.Errorf("la terminal %q se resolvió fuera de %q: %q", term, allowedAbs, foundAbs)
+			return fmt.Errorf("%q se resolvió fuera de %q: %q", term, allowedAbs, foundAbs)
 		}
 		realPath, err := filepath.EvalSymlinks(foundAbs)
 		if err != nil {
 			return fmt.Errorf("filepath.EvalSymlinks(%q): %w", foundAbs, err)
 		}
 		if !isWithinDir(allowedReal, realPath) {
-			return fmt.Errorf("la terminal %q apunta mediante enlace simbólico fuera de %q: %q", term, allowedReal, realPath)
+			return fmt.Errorf("%q apunta mediante enlace simbólico fuera de %q: %q", term, allowedReal, realPath)
 		}
 	}
 	return nil
@@ -179,6 +196,15 @@ func isWithinDir(base, target string) bool {
 		return true
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func isGuardedBinary(name string) bool {
+	for _, b := range guardedBinaries {
+		if name == b {
+			return true
+		}
+	}
+	return false
 }
 
 func isGuardedTerminal(name string) bool {
@@ -232,6 +258,46 @@ func TestIsolatedPathGuard(t *testing.T) {
 			if _, err := os.Lstat(filepath.Join(isolated, name)); err == nil {
 				t.Errorf("el PATH aislado no debe incluir %s", name)
 			}
+		}
+	})
+
+	t.Run("falla si el ssh real queda alcanzable", func(t *testing.T) {
+		realSSH, err := exec.LookPath("ssh")
+		if err != nil {
+			t.Skip("no hay ssh en el host")
+		}
+		isolated := t.TempDir()
+		if err := os.Symlink(realSSH, filepath.Join(isolated, "ssh")); err != nil {
+			t.Fatal(err)
+		}
+		if err := assertIsolatedTerminalPath(isolated, isolated); err == nil {
+			t.Fatal("la guarda debía fallar con el ssh real enlazado en el PATH aislado")
+		}
+		if _, err := buildIsolatedPath(t.TempDir(), isolatedPathOpts{extraBinaries: []string{"ssh"}}); err == nil {
+			t.Fatal("buildIsolatedPath debía rechazar ssh en extraBinaries")
+		}
+	})
+
+	t.Run("sin el ssh real y con uname, ln, wc y el ssh falso", func(t *testing.T) {
+		isolated := t.TempDir()
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildIsolatedPath(isolated, isolatedPathOpts{fakeSSH: self}); err != nil {
+			t.Fatalf("buildIsolatedPath: %v", err)
+		}
+		for _, name := range []string{"uname", "ln", "wc"} {
+			if _, err := os.Lstat(filepath.Join(isolated, name)); err != nil {
+				t.Errorf("falta %s en el PATH aislado: %v", name, err)
+			}
+		}
+		info, err := os.Lstat(filepath.Join(isolated, "ssh"))
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("el ssh del PATH aislado debía ser el envoltorio del falso: %v %v", info, err)
+		}
+		if err := assertIsolatedTerminalPath(isolated, isolated); err != nil {
+			t.Fatalf("la guarda debía pasar con el ssh falso: %v", err)
 		}
 	})
 

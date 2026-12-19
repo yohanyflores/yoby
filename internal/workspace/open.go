@@ -14,6 +14,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 const (
@@ -54,6 +55,16 @@ func (o OpenObservation) MissingReposCount(project catalog.Project) int {
 // ObserveForOpen inspecciona la raíz del target (siguiendo symlinks), la carpeta
 // del workspace y qué repositorios del proyecto existen.
 func ObserveForOpen(rootDir, workspaceDir string, project catalog.Project) (OpenObservation, error) {
+	repos := make([]string, 0, len(project.Repositories()))
+	for _, repo := range project.Repositories() {
+		repos = append(repos, repo.Name())
+	}
+	return ObserveForOpenRepos(rootDir, workspaceDir, repos)
+}
+
+// ObserveForOpenRepos es ObserveForOpen con los nombres de los repositorios
+// del proyecto: lo que necesita un target remoto, que no recibe el catálogo.
+func ObserveForOpenRepos(rootDir, workspaceDir string, repos []string) (OpenObservation, error) {
 	var obs OpenObservation
 	obs.ExistingRepos = make(map[string]bool)
 
@@ -96,13 +107,13 @@ func ObserveForOpen(rootDir, workspaceDir string, project catalog.Project) (Open
 		return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar %s: %w", reposDir, err)
 	}
 	defer syscall.Close(reposFD)
-	for _, repo := range project.Repositories() {
-		entry, err := statAtNoFollow(reposFD, repo.Name())
+	for _, name := range repos {
+		entry, err := statAtNoFollow(reposFD, name)
 		if err != nil {
-			return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar el repositorio %s: %w", filepath.Join(reposDir, repo.Name()), err)
+			return OpenObservation{}, fmt.Errorf("no se pudo inspeccionar el repositorio %s: %w", filepath.Join(reposDir, name), err)
 		}
 		if entry.Exists {
-			obs.ExistingRepos[repo.Name()] = true
+			obs.ExistingRepos[name] = true
 		}
 	}
 
@@ -192,7 +203,7 @@ func addUserDirs(p *plan.Plan, rootDir, identityDir, agentDir string) {
 // raíz con 0700 primero, seguida de un punto de control. `lanes/` se crea
 // anclada a la raíz del target (ADR-0017).
 func addWorkspaceStructure(p *plan.Plan, rootDir, identityDir, agentDir, wsDir string, wsID catalog.ID) {
-	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
+	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700}, target.RootFormatStep(rootDir))
 	addUserDirs(p, rootDir, identityDir, agentDir)
 	p.Add(
 		plan.MkdirStep{Path: wsDir, Perm: 0o755},
@@ -224,6 +235,9 @@ type cloneInput struct {
 	RootDir      string
 	Origins      map[string]string
 	CloneNonce   string
+	// Remote: el agente es el del host, reenviado; CloneEnv es su entorno.
+	Remote   bool
+	CloneEnv map[string]string
 }
 
 // addMissingClones agrega el agente temporal y el clonado de los repositorios
@@ -242,15 +256,21 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 		return nil, nil
 	}
 
-	agentPlan, err := identity.BuildAgentPlan(identity.AgentPlanInput{
-		AgentDir:     in.AgentDir,
-		AgentAlive:   in.AgentAlive,
-		Keys:         in.IdentityKeys,
-		SSHConfigDir: in.SSHConfigDir,
-		HomeDir:      in.HomeDir,
-	})
-	if err != nil {
-		return nil, err
+	var agentPlan identity.AgentPlanResult
+	gitEnv := in.CloneEnv
+	if !in.Remote {
+		var err error
+		agentPlan, err = identity.BuildAgentPlan(identity.AgentPlanInput{
+			AgentDir:     in.AgentDir,
+			AgentAlive:   in.AgentAlive,
+			Keys:         in.IdentityKeys,
+			SSHConfigDir: in.SSHConfigDir,
+			HomeDir:      in.HomeDir,
+		})
+		if err != nil {
+			return nil, err
+		}
+		gitEnv = agentPlan.GitEnv
 	}
 	origins := make([]string, len(missingIndices))
 	for i, idx := range missingIndices {
@@ -279,7 +299,7 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 			Repo:         repo,
 			Origin:       origins[i],
 			Nonce:        in.CloneNonce,
-			Env:          agentPlan.GitEnv,
+			Env:          gitEnv,
 			Branch:       branch,
 		})
 		p.Add(plan.CheckpointStep{Label: "repo:" + repo.Name()})
@@ -294,7 +314,7 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 	// Detener el agente temporal antes de levantar el contenedor para que ningún
 	// proceso del contenedor alcance sus llaves durante el arranque (I2). El
 	// AgentStopStep en AlwaysSteps se mantiene como red de seguridad ante fallos.
-	if !in.AgentAlive {
+	if !in.Remote && !in.AgentAlive {
 		p.Add(plan.AgentStopStep{
 			SocketPath: agentPlan.SocketPath,
 			LinkPath:   agentPlan.LinkPath,

@@ -31,6 +31,18 @@ type ImportObservation struct {
 // importación: archivos regulares, sin enlaces simbólicos, recorridos desde la
 // raíz del target.
 func ObserveImport(rootDir string, wsID catalog.ID, project catalog.Project) ImportObservation {
+	return ObserveImportFrom(func(repo string) CheckoutReader { return WorkspaceCheckout(rootDir, wsID, repo) }, project)
+}
+
+// CheckoutReader lee el checkout de un repositorio sin seguir enlaces: el de
+// la máquina actual (Checkout) o el de un target remoto.
+type CheckoutReader interface {
+	ReadFile(rel string) ([]byte, error)
+	CheckDir(rel string) error
+}
+
+// ObserveImportFrom es ObserveImport con el checkout que da open(repo).
+func ObserveImportFrom(open func(repo string) CheckoutReader, project catalog.Project) ImportObservation {
 	imp := project.MiseImport()
 	obs := ImportObservation{DirErrs: map[string]error{}, Scripts: map[string][]byte{}, ScriptErr: map[string]error{}}
 	if !imp.Exists() {
@@ -41,7 +53,7 @@ func ObserveImport(rootDir string, wsID catalog.ID, project catalog.Project) Imp
 		obs.Replaced = true
 		return obs
 	}
-	checkout := WorkspaceCheckout(rootDir, wsID, imp.Source().Repository())
+	checkout := open(imp.Source().Repository())
 	if data, err := checkout.ReadFile(imp.Source().File()); err != nil {
 		obs.SourceErr = err
 	} else if parsed, err := catalog.ParseMiseSource(data); err != nil {

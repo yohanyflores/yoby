@@ -14,8 +14,25 @@ exitcode 1 yoby experience upgrade api-fix nada --json
 stdout '"code":"workspace.not_found"'
 exitcode 1 yoby experience rollback nada --yes --json
 stdout '"code":"workspace.not_found"'
+
+# Escenarios (experiencia): Workspace de otro target, Lote con un workspace de
+# otro target y Target desconocido. Ninguno se conecta.
 exitcode 1 yoby experience upgrade api-remoto --yes --json
-stdout '"code":"target.remote_unsupported"'
+stdout '"code":"workspace.other_target"'
+stdout '--target remoto'
+exitcode 1 yoby experience upgrade api-remoto api-fix --target remoto --yes --json
+stdout '"code":"workspace.other_target"'
+stdout 'api-fix'
+exitcode 1 yoby experience upgrade --target nada --json
+stdout '"code":"target.not_found"'
+! exists $WORK/ssh.log
+
+# Escenario (targets): Conexión antes que los permisos de la raíz.
+env YOBY_FAKESSH_FAIL=1
+exitcode 1 yoby experience upgrade --target remoto --json
+stdout '"code":"target.ssh_failed"'
+env YOBY_FAKESSH_FAIL=
+
 exitcode 1 yoby experience rollback api-fix --json
 stdout '"code":"docker.unavailable"'
 exitcode 2 yoby experience rollback --json

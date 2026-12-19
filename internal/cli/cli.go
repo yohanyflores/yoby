@@ -68,6 +68,8 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
 		app.newGitRelayCmd(),
+		app.newTargetServeCmd(),
+		app.newTargetAttachCmd(),
 	)
 	return app
 }
@@ -80,6 +82,34 @@ func (a *App) newGitRelayCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a.ranCommand = true
 			return commands.ServeGitRelay(cmd.Context(), cmd.InOrStdin(), a.stdout)
+		},
+	}
+}
+
+// newTargetServeCmd es el servidor que la copia de yoby de un target remoto
+// atiende por SSH (ADR-0023). Oculto: no es para personas.
+func (a *App) newTargetServeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    commands.TargetServeHiddenSubcommand,
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a.ranCommand = true
+			return commands.ServeTarget(cmd.Context(), cmd.InOrStdin(), a.stdout)
+		},
+	}
+}
+
+// newTargetAttachCmd aplica en el target el AttachStep de un `attach`
+// remoto. Oculto: no es para personas.
+func (a *App) newTargetAttachCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    commands.TargetAttachHiddenSubcommand + " <paso>",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			a.ranCommand = true
+			return commands.TargetAttach(cmd.Context(), args[0])
 		},
 	}
 }

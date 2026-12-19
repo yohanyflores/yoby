@@ -1,17 +1,26 @@
 package cli_test
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/yohanyflores/yoby/internal/sys/remote"
+	"io"
+	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/rogpeppe/go-internal/testscript"
 
+	"github.com/yohanyflores/yoby/internal/commands"
 	"github.com/yohanyflores/yoby/internal/experience"
 )
 
@@ -20,7 +29,9 @@ func TestE2E(t *testing.T) {
 	binPath := filepath.Join(binDir, "yoby")
 
 	modRoot := findModuleRoot(t)
-	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/yoby")
+	// Con yobytest, cada script aísla sus candados (YOBY_TEST_LOCK_BASE): los
+	// scripts corren en paralelo y usan los mismos workspaces.
+	buildCmd := exec.Command("go", "build", "-tags", "yobytest", "-o", binPath, "./cmd/yoby")
 	buildCmd.Dir = modRoot
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
@@ -48,6 +59,14 @@ func TestE2E(t *testing.T) {
 				return err
 			}
 			env.Defer(func() { _ = os.RemoveAll(shortBase) })
+			// Los candados guardan también sockets (la conexión maestra de
+			// SSH, el reenvío del agente): van en la carpeta corta, igual que
+			// la carpeta de ejecución del usuario, que no es la del escritorio.
+			env.Setenv("YOBY_TEST_LOCK_BASE", filepath.Join(shortBase, "l"))
+			runDir := filepath.Join(shortBase, "run")
+			if err := os.Mkdir(runDir, 0o700); err != nil {
+				return err
+			}
 			shortRoot := filepath.Join(shortBase, "r")
 
 			gitCfgPath := filepath.Join(env.WorkDir, "gitconfig")
@@ -62,7 +81,7 @@ func TestE2E(t *testing.T) {
 				k, _, _ := strings.Cut(kv, "=")
 				switch k {
 				case "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
-					"XDG_CONFIG_HOME", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH":
+					"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH":
 					continue
 				default:
 					filtered = append(filtered, kv)
@@ -70,8 +89,16 @@ func TestE2E(t *testing.T) {
 			}
 
 			isolatedBinDir := filepath.Join(env.WorkDir, "bin")
-			pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{yobyBin: binPath})
+			testBinary, err := os.Executable()
 			if err != nil {
+				return err
+			}
+			pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{yobyBin: binPath, fakeSSH: testBinary})
+			if err != nil {
+				return err
+			}
+			targetHome := filepath.Join(env.WorkDir, "target-home")
+			if err := os.MkdirAll(targetHome, 0o755); err != nil {
 				return err
 			}
 
@@ -83,6 +110,9 @@ func TestE2E(t *testing.T) {
 				"GIT_CONFIG_GLOBAL="+gitCfgPath,
 				"GIT_CONFIG_NOSYSTEM=1",
 				"YOBY_TEST_ROOT="+shortRoot,
+				"XDG_RUNTIME_DIR="+runDir,
+				"YOBY_FAKESSH_HOME="+targetHome,
+				"YOBY_FAKESSH_LOG="+filepath.Join(env.WorkDir, "ssh.log"),
 			)
 			env.Vars = filtered
 			return nil
@@ -321,7 +351,10 @@ run)
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 case "$1" in
-info) echo 29.10.0; exit 0 ;;
+info)
+  if [ "$3" = '{{json .SecurityOptions}}' ]; then echo '["name=seccomp,profile=builtin","name=cgroupns"]'; else echo 29.10.0; fi
+  exit 0 ;;
+version) echo '[{"Name":"Engine","Version":"29.10.0"},{"Name":"containerd","Version":"v2.2.0"}]'; exit 0 ;;
 %s
 esac
 echo "fakedocker: comando inesperado: $*" >&2
@@ -387,4 +420,422 @@ func writeLocalExperienceChannel(xdgDir string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "local.toml"), []byte("experience = \"local\"\n"), 0o600)
+}
+
+// fakeSSHEnv marca que el binario de prueba corre como el ssh falso.
+const fakeSSHEnv = "YOBY_FAKESSH_MAIN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeSSHEnv) == "1" {
+		os.Exit(fakeSSHMain(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeSSHWrapper es el `ssh` del PATH aislado: un script dentro de la carpeta
+// aislada que ejecuta el binario de prueba como ssh falso.
+func fakeSSHWrapper(testBinary string) string {
+	return fmt.Sprintf("#!/bin/sh\n%s=1 exec %q \"$@\"\n", fakeSSHEnv, testBinary)
+}
+
+// sshValueFlags son las opciones de ssh que llevan un valor.
+const sshValueFlags = "BbcDEeFIiJLlmOoPpQRSWw"
+
+// fakeSSHInvocation es una invocación de ssh ya interpretada.
+type fakeSSHInvocation struct {
+	flags   map[byte]bool
+	options map[string]string // -o Clave=valor
+	remotes []string          // -R
+	dest    string
+	command string
+}
+
+func parseFakeSSH(args []string) (fakeSSHInvocation, error) {
+	inv := fakeSSHInvocation{flags: map[byte]bool{}, options: map[string]string{}}
+	i := 0
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") || len(a) < 2 {
+			break
+		}
+		for j := 1; j < len(a); j++ {
+			c := a[j]
+			if !strings.ContainsRune(sshValueFlags, rune(c)) {
+				inv.flags[c] = true
+				continue
+			}
+			value := a[j+1:]
+			if value == "" {
+				i++
+				if i >= len(args) {
+					return inv, fmt.Errorf("falta el valor de -%c", c)
+				}
+				value = args[i]
+			}
+			switch c {
+			case 'o':
+				k, v, _ := strings.Cut(value, "=")
+				inv.options[k] = v
+			case 'R':
+				inv.remotes = append(inv.remotes, value)
+			}
+			break
+		}
+	}
+	if i >= len(args) {
+		return inv, errors.New("falta el destino")
+	}
+	inv.dest = args[i]
+	inv.command = strings.Join(args[i+1:], " ")
+	return inv, nil
+}
+
+// kind clasifica la conexión para los cortes: el reenvío, la PTY, el
+// servidor del protocolo o una conexión corta.
+func (inv fakeSSHInvocation) kind() string {
+	switch {
+	case len(inv.remotes) > 0:
+		return "forward"
+	case inv.flags['t']:
+		return "pty"
+	case strings.Contains(inv.command, commands.TargetServeHiddenSubcommand):
+		return "server"
+	}
+	return "short"
+}
+
+// fakeSSHMain es el ssh falso (diseño, «Pruebas»). Lo configuran estas
+// variables:
+//   - YOBY_FAKESSH_HOME: el home del usuario del target (obligatoria).
+//   - YOBY_FAKESSH_LOG: archivo donde anota cada invocación en JSON.
+//   - YOBY_FAKESSH_FAIL=1: falla como un servidor apagado (código 255).
+//   - YOBY_FAKESSH_REJECT_FORWARD=1: rechaza el reenvío -R (código 255).
+//   - YOBY_FAKESSH_CUT=<server|pty|forward>:<n>: corta esa conexión (código
+//     255) después de n bytes de salida, o en el reenvío, después de n
+//     conexiones atendidas.
+//   - YOBY_FAKESSH_HANGUP=<texto>[:<archivo>]: en la conexión del servidor,
+//     la primera respuesta que contiene texto no llega: crea archivo (si se
+//     da) y corta como un SSH que cae: cierra la entrada del servidor, lo
+//     deja terminar y sale con 255.
+//
+// Ejecuta el comando remoto con `sh -c` en el home del target, como la
+// shell de login, después de cargar el `.bashrc` del home si existe (como
+// bash bajo sshd, que puede escribir en la salida). Con -N y -R, atiende el reenvío con un proxy hacia el
+// socket local hasta recibir una señal.
+func fakeSSHMain(args []string) int {
+	inv, err := parseFakeSSH(args)
+	if logFile := os.Getenv("YOBY_FAKESSH_LOG"); logFile != "" {
+		entry, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "args": args})
+		if f, ferr := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); ferr == nil {
+			_, _ = f.Write(append(entry, '\n'))
+			_ = f.Close()
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ssh falso: %v\n", err)
+		return 255
+	}
+	if os.Getenv("YOBY_FAKESSH_FAIL") == "1" {
+		fmt.Fprintf(os.Stderr, "ssh: connect to host %s port 22: Connection refused\n", inv.dest)
+		return 255
+	}
+	cutKind, cutN := "", -1
+	if v := os.Getenv("YOBY_FAKESSH_CUT"); v != "" {
+		k, n, _ := strings.Cut(v, ":")
+		cutKind = k
+		cutN, _ = strconv.Atoi(n)
+	}
+	if inv.kind() == "forward" {
+		return fakeSSHForward(inv, cutKind == "forward", cutN)
+	}
+	home := os.Getenv("YOBY_FAKESSH_HOME")
+	if home == "" || inv.command == "" {
+		fmt.Fprintln(os.Stderr, "ssh falso: falta YOBY_FAKESSH_HOME o el comando remoto")
+		return 255
+	}
+	script := inv.command
+	if _, err := os.Stat(filepath.Join(home, ".bashrc")); err == nil {
+		script = ". ./.bashrc; " + script
+	}
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Dir = home
+	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8"}
+	// El yoby del target aísla sus candados (yobytest) en una carpeta
+	// distinta de la del host, como otra máquina.
+	if base := os.Getenv("YOBY_TEST_LOCK_BASE"); base != "" {
+		cmd.Env = append(cmd.Env, "YOBY_TEST_LOCK_BASE="+base+"-target")
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if v := os.Getenv("YOBY_FAKESSH_HANGUP"); v != "" && inv.kind() == "server" {
+		text, touch, _ := strings.Cut(v, ":")
+		return fakeSSHHangup(cmd, inv.dest, text, touch)
+	}
+	cut := cutKind == inv.kind()
+	var stdout io.ReadCloser
+	if cut {
+		stdout, err = cmd.StdoutPipe()
+		if err != nil {
+			return 255
+		}
+	} else {
+		cmd.Stdout = os.Stdout
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "ssh falso: %v\n", err)
+		return 255
+	}
+	if cut {
+		_, _ = io.CopyN(os.Stdout, stdout, int64(cutN))
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		fmt.Fprintf(os.Stderr, "Connection to %s closed by remote host.\n", inv.dest)
+		return 255
+	}
+	if err := cmd.Wait(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
+			return exitErr.ExitCode()
+		}
+		return 255
+	}
+	return 0
+}
+
+// fakeSSHHangup corre el servidor y pasa su salida mensaje por mensaje
+// hasta la primera respuesta que contiene text, que no pasa: crea touch (si
+// no es vacío), cierra la entrada del servidor, espera a que termine y sale
+// con 255.
+func fakeSSHHangup(cmd *exec.Cmd, dest, text, touch string) int {
+	cmd.Stdin = nil
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 255
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 255
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "ssh falso: %v\n", err)
+		return 255
+	}
+	go func() { _, _ = io.Copy(stdin, os.Stdin) }()
+	r := bufio.NewReader(stdout)
+	if err := remote.SkipToMarker(r, remote.MaxNoise); err == nil {
+		_, _ = io.WriteString(os.Stdout, remote.Marker)
+		for {
+			payload, err := remote.ReadFrame(r)
+			if err != nil {
+				break
+			}
+			if strings.Contains(string(payload), text) {
+				if touch != "" {
+					_ = os.WriteFile(touch, []byte("lo que el usuario dejó\n"), 0o600)
+				}
+				break
+			}
+			_ = remote.WriteFrame(os.Stdout, json.RawMessage(payload))
+		}
+	}
+	_ = stdin.Close()
+	_, _ = io.Copy(io.Discard, r)
+	_ = cmd.Wait()
+	fmt.Fprintf(os.Stderr, "Connection to %s closed by remote host.\n", dest)
+	return 255
+}
+
+// fakeSSHForward atiende `-N -R <socket remoto>:<socket local>`: escucha en
+// el socket remoto y pasa cada conexión al local. Como sshd, no borra el
+// socket al terminar.
+func fakeSSHForward(inv fakeSSHInvocation, cut bool, cutN int) int {
+	remotePath, localPath, ok := strings.Cut(inv.remotes[0], ":")
+	if !ok || !inv.flags['N'] {
+		fmt.Fprintln(os.Stderr, "ssh falso: el reenvío espera -N y -R <remoto>:<local>")
+		return 255
+	}
+	if os.Getenv("YOBY_FAKESSH_REJECT_FORWARD") == "1" {
+		fmt.Fprintf(os.Stderr, "Error: remote port forwarding failed for listen path %s\n", remotePath)
+		return 255
+	}
+	if inv.options["StreamLocalBindUnlink"] == "yes" {
+		_ = os.Remove(remotePath)
+	}
+	ln, err := net.Listen("unix", remotePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: remote port forwarding failed for listen path %s\n", remotePath)
+		return 255
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	done := make(chan int, 1)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	go func() {
+		<-sigs
+		done <- 0
+	}()
+	go func() {
+		served := 0
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if cut && served >= cutN {
+				_ = conn.Close()
+				done <- 255
+				return
+			}
+			served++
+			go func() {
+				defer conn.Close()
+				target, err := net.Dial("unix", localPath)
+				if err != nil {
+					return
+				}
+				defer target.Close()
+				go func() { _, _ = io.Copy(target, conn) }()
+				_, _ = io.Copy(conn, target)
+			}()
+		}
+	}()
+	code := <-done
+	_ = ln.Close()
+	return code
+}
+
+// fakeSSHEnvFor prepara un PATH aislado con el ssh falso y su entorno.
+func fakeSSHEnvFor(t *testing.T) (dir string, env []string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err = os.MkdirTemp("", "fs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	bin := filepath.Join(dir, "bin")
+	if _, err := buildIsolatedPath(bin, isolatedPathOpts{fakeSSH: self}); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dir, "home destino")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, []string{"PATH=" + bin, "YOBY_FAKESSH_HOME=" + home, "YOBY_FAKESSH_LOG=" + filepath.Join(dir, "ssh.log")}
+}
+
+func runFakeSSH(t *testing.T, env []string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(strings.TrimPrefix(env[0], "PATH="), "ssh"), args...)
+	cmd.Env = env
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err := cmd.Run()
+	code := 0
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), errOut.String(), code
+}
+
+func TestFakeSSH(t *testing.T) {
+	dir, env := fakeSSHEnvFor(t)
+
+	t.Run("comando corto en el home del target", func(t *testing.T) {
+		out, errOut, code := runFakeSSH(t, env, "-a", "-T", "-o", "ControlPath=/tmp/x", "--", "-srv", `printf %s "$HOME"`)
+		if code != 0 || out != filepath.Join(dir, "home destino") {
+			t.Fatalf("código %d, salida %q, errores %q", code, out, errOut)
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "ssh.log"))
+		if err != nil || !strings.Contains(string(log), `"-srv"`) || !strings.Contains(string(log), `"ControlPath=/tmp/x"`) {
+			t.Fatalf("registro = %s, %v", log, err)
+		}
+	})
+
+	t.Run("servidor apagado", func(t *testing.T) {
+		_, errOut, code := runFakeSSH(t, append(env, "YOBY_FAKESSH_FAIL=1"), "-T", "--", "srv", "true")
+		if code != 255 || !strings.Contains(errOut, "Connection refused") {
+			t.Fatalf("código %d, errores %q", code, errOut)
+		}
+	})
+
+	t.Run("corte del servidor", func(t *testing.T) {
+		out, _, code := runFakeSSH(t, append(env, "YOBY_FAKESSH_CUT=server:5"), "-T", "--", "srv",
+			"echo "+commands.TargetServeHiddenSubcommand+"; sleep 30")
+		if code != 255 || out != commands.TargetServeHiddenSubcommand[:5] {
+			t.Fatalf("código %d, salida %q", code, out)
+		}
+	})
+
+	t.Run("reenvío rechazado", func(t *testing.T) {
+		_, errOut, code := runFakeSSH(t, append(env, "YOBY_FAKESSH_REJECT_FORWARD=1"),
+			"-N", "-a", "-R", filepath.Join(dir, "r.sock")+":"+filepath.Join(dir, "l.sock"), "--", "srv")
+		if code != 255 || !strings.Contains(errOut, "remote port forwarding failed") {
+			t.Fatalf("código %d, errores %q", code, errOut)
+		}
+	})
+
+	t.Run("proxy del reenvío", func(t *testing.T) {
+		local := filepath.Join(dir, "l.sock")
+		remote := filepath.Join(dir, "r.sock")
+		ln, err := net.Listen("unix", local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+			}
+		}()
+		cmd := exec.Command(filepath.Join(strings.TrimPrefix(env[0], "PATH="), "ssh"),
+			"-N", "-a", "-o", "ControlPath=none", "-o", "StreamLocalBindUnlink=yes", "-o", "ExitOnForwardFailure=yes",
+			"-R", remote+":"+local, "--", "srv")
+		cmd.Env = env
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var conn net.Conn
+		for i := 0; i < 200; i++ {
+			if conn, err = net.Dial("unix", remote); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if conn == nil {
+			t.Fatalf("el proxy no quedó vivo: %v", err)
+		}
+		if _, err := conn.Write([]byte("hola")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "hola" {
+			t.Fatalf("eco por el proxy = %q, %v", buf, err)
+		}
+		_ = conn.Close()
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+		if c, err := net.Dial("unix", remote); err == nil {
+			_ = c.Close()
+			t.Fatal("el proxy sigue atendiendo después de cerrarlo")
+		}
+		if _, err := os.Lstat(remote); err != nil {
+			t.Fatalf("como sshd, el socket viejo debía quedar: %v", err)
+		}
+	})
 }

@@ -37,6 +37,18 @@ type experienceImage struct {
 	Versions map[string][]string
 }
 
+// portImageDeps arma las dependencias de la imagen con el puerto del target.
+func portImageDeps(port targetPort, published string, progress io.Writer) imageDeps {
+	return imageDeps{
+		applier:   port,
+		inspect:   port.DockerInspectImageID,
+		details:   port.DockerImageDetails,
+		readFile:  port.DockerReadImageFile,
+		published: published,
+		progress:  progress,
+	}
+}
+
 const experienceLockfile = "/etc/mise/mise.lock"
 
 // ensureExperienceImage resuelve la imagen del canal de local.toml, la descarga

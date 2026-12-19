@@ -125,17 +125,7 @@ func BuildAgentPlan(in AgentPlanInput) (AgentPlanResult, error) {
 	var p plan.Plan
 
 	if !in.AgentAlive {
-		p.Add(
-			plan.MkdirStep{Path: in.AgentDir, Perm: 0o700},
-			plan.RemoveStep{Path: socketPath},
-			plan.RemoveStep{Path: linkPath},
-			plan.AgentStartStep{SocketPath: socketPath, LifetimeSeconds: AgentLifetimeSeconds},
-			plan.SymlinkStep{Target: LocalSocketName, Link: linkPath},
-		)
-		for _, keyPath := range in.Keys {
-			p.Add(plan.AgentAddKeyStep{SocketPath: linkPath, KeyPath: keyPath})
-		}
-		p.AddAlways(plan.AgentStopStep{SocketPath: socketPath, LinkPath: linkPath})
+		addAgentSteps(&p, in.AgentDir, in.Keys)
 	}
 
 	p.Add(
@@ -155,6 +145,88 @@ func BuildAgentPlan(in AgentPlanInput) (AgentPlanResult, error) {
 		SSHConfigPath: sshConfigPath,
 		GitEnv:        GitSSHEnv(sshConfigPath, linkPath),
 	}, nil
+}
+
+// addAgentSteps agrega a p el arranque del agente temporal en agentDir, la
+// carga de las llaves y su detención en AlwaysSteps.
+func addAgentSteps(p *plan.Plan, agentDir string, keys []string) {
+	socketPath, linkPath := AgentPaths(agentDir)
+	p.Add(
+		plan.MkdirStep{Path: agentDir, Perm: 0o700},
+		plan.RemoveStep{Path: socketPath},
+		plan.RemoveStep{Path: linkPath},
+		plan.AgentStartStep{SocketPath: socketPath, LifetimeSeconds: AgentLifetimeSeconds},
+		plan.SymlinkStep{Target: LocalSocketName, Link: linkPath},
+	)
+	for _, keyPath := range keys {
+		p.Add(plan.AgentAddKeyStep{SocketPath: linkPath, KeyPath: keyPath})
+	}
+	p.AddAlways(plan.AgentStopStep{SocketPath: socketPath, LinkPath: linkPath})
+}
+
+// HostAgentBase es la carpeta de yoby en la máquina actual que guarda los
+// agentes para un target remoto: `$XDG_RUNTIME_DIR/yoby` si runtimeDir es
+// absoluta, o `/tmp/yoby-<uid>` (design.md decisión 6).
+func HostAgentBase(runtimeDir string, uid int) string {
+	if runtimeDir != "" && filepath.IsAbs(runtimeDir) {
+		return filepath.Join(runtimeDir, "yoby")
+	}
+	return filepath.Join("/tmp", fmt.Sprintf("yoby-%d", uid))
+}
+
+// HostAgentDir es la carpeta del agente del perfil en la máquina actual para
+// clonar en un target remoto: fuera de toda raíz de yoby.
+func HostAgentDir(base string, identityID catalog.ID) string {
+	return filepath.Join(base, "agents", identityID.String())
+}
+
+// ValidateHostSocketPath es ValidateSocketPath para el agente del host: la
+// sugerencia es una carpeta de ejecución más corta, no otra raíz.
+func ValidateHostSocketPath(agentDir string) (socketPath, linkPath string, err error) {
+	socketPath, linkPath = AgentPaths(agentDir)
+	if len(socketPath) > MaxUnixSocketPathLen {
+		return "", "", fmt.Errorf(
+			"%w: %s tiene %d bytes (máximo %d); define un XDG_RUNTIME_DIR más corto",
+			ErrSocketPathTooLong, socketPath, len(socketPath), MaxUnixSocketPathLen,
+		)
+	}
+	return socketPath, linkPath, nil
+}
+
+// HostAgentPlanInput son los datos ya observados del agente del host.
+type HostAgentPlanInput struct {
+	Base       string
+	AgentDir   string
+	AgentAlive bool
+	Keys       []string
+}
+
+// BuildHostAgentPlan arma el plan del agente del perfil en la máquina actual
+// para un target remoto, con las mismas reglas que BuildAgentPlan (agente
+// vivo reutilizado, temporal con -t 900 y detención en AlwaysSteps), sin el
+// config SSH, que va en el target (TargetSSHConfig).
+func BuildHostAgentPlan(in HostAgentPlanInput) (AgentPlanResult, error) {
+	socketPath, linkPath, err := ValidateHostSocketPath(in.AgentDir)
+	if err != nil {
+		return AgentPlanResult{}, err
+	}
+	var p plan.Plan
+	if !in.AgentAlive {
+		p.Add(
+			plan.MkdirStep{Path: in.Base, Perm: 0o700},
+			plan.MkdirStep{Path: filepath.Dir(in.AgentDir), Perm: 0o700},
+		)
+		addAgentSteps(&p, in.AgentDir, in.Keys)
+	}
+	return AgentPlanResult{Plan: p, SocketPath: socketPath, LinkPath: linkPath}, nil
+}
+
+// TargetSSHConfig es el config SSH y las variables de Git del clonado en un
+// target remoto: el config va en fwdDir, usa el socket reenviado y el
+// known_hosts del home del target (design.md decisión 6).
+func TargetSSHConfig(fwdDir, forwardedSocket, targetHome string) (configPath, content string, env map[string]string) {
+	configPath = filepath.Join(fwdDir, "config")
+	return configPath, SSHConfigContent(forwardedSocket, targetHome), GitSSHEnv(configPath, forwardedSocket)
 }
 
 func escapeSingleQuotes(s string) string {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,19 +17,20 @@ import (
 
 // takeExperienceWorkspaceLocks toma la lista ya ordenada, sin esperar.
 func takeExperienceWorkspaceLocks(deps openDeps, ids []catalog.ID) (func(), error) {
-	locks := make([]*os.File, 0, len(ids))
+	port := deps.port()
+	locks := make([]func(), 0, len(ids))
 	release := func() {
 		for i := len(locks) - 1; i >= 0; i-- {
-			_ = locks[i].Close()
+			locks[i]()
 		}
 	}
 	for _, id := range ids {
-		file, err := acquireWorkspaceLock(deps.workspaceLockBase, workspace.ComposeProjectName(deps.ownerUID, id), os.Getuid())
+		unlock, err := port.LockWorkspace(workspace.ComposeProjectName(port.Info().UID, id))
 		if err != nil {
 			release()
 			return nil, err
 		}
-		locks = append(locks, file)
+		locks = append(locks, unlock)
 	}
 	return release, nil
 }
@@ -46,8 +46,11 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 		if change.output.Status != experiencePending {
 			continue
 		}
-		if err := checkExperienceDestinationCompatibility(scope.target.RootDir, change.id, destination); err != nil {
+		if err := checkExperienceDestinationCompatibility(deps.port(), scope.target.RootDir, change.id, destination); err != nil {
 			change.fail(err)
+			if cut := findTransport(err); cut != nil {
+				return stopExperienceOnCut(changes, cut)
+			}
 			continue
 		}
 		next := change.effective.Upgrade(destination.Identity)
@@ -56,6 +59,9 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 		}
 		if err := applyWorkspaceExperience(ctx, deps, change, next); err != nil {
 			change.fail(err)
+			if cut := findTransport(err); cut != nil {
+				return stopExperienceOnCut(changes, cut)
+			}
 			continue
 		}
 		change.output.Status = experienceUpdated
@@ -66,6 +72,15 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 	result := experienceOutput(changes)
 	cleanRetiredExperienceImages(ctx, deps, scope, retired, destination.Identity, &result)
 	return result, experienceBatchError(result)
+}
+
+// stopExperienceOnCut detiene el lote cuando se corta la conexión con el
+// target: el comando falla con target.ssh_failed (spec targets) y el resultado
+// parcial dice qué workspaces quedaron actualizados. No se retiran imágenes:
+// otro `experience upgrade` completa el lote.
+func stopExperienceOnCut(changes []workspaceExperienceChange, cut *Error) (ExperienceResult, error) {
+	result := experienceOutput(changes)
+	return result, WrapError(cut.Category, cut.Code, cut.Message, cut).WithDetails(result)
 }
 
 func experienceConflictError(changes []workspaceExperienceChange) *Error {
@@ -93,33 +108,34 @@ func experienceConflictError(changes []workspaceExperienceChange) *Error {
 func applyWorkspaceExperience(ctx context.Context, deps openDeps, change *workspaceExperienceChange, next experience.Record) error {
 	// Confirmar el origen en disco antes de eliminar el contenedor que lo
 	// identifica. Los tres planes son independientes ante fallos.
+	port := deps.port()
 	if change.stored.Current().ID() == "" {
-		metaDir, err := workspaceExperienceDir(change.dir)
+		metaDir, err := port.ExperienceDir(change.dir)
 		if err != nil {
 			return invalidWorkspaceExperience(change.id, err)
 		}
 		if metaDir == "" {
-			info, err := os.Stat(change.dir)
+			info, err := port.Stat(change.dir)
 			if err != nil {
 				return invalidWorkspaceExperience(change.id, err)
 			}
-			if !info.IsDir() {
+			if !info.IsDir {
 				return invalidWorkspaceExperience(change.id, fmt.Errorf("%s debe ser una carpeta", change.dir))
 			}
 			var p plan.Plan
 			p.Add(plan.MkdirStep{Path: filepath.Join(change.dir, ".yoby"), Perm: 0o755})
-			if err := deps.targetApplier.Apply(ctx, p); err != nil {
+			if err := port.Apply(ctx, p); err != nil {
 				return invalidWorkspaceExperience(change.id, err)
 			}
 		}
-		if err := writeWorkspaceExperience(ctx, deps.targetApplier, change.dir, change.effective); err != nil {
+		if err := writeWorkspaceExperience(ctx, port, change.dir, change.effective); err != nil {
 			return invalidWorkspaceExperience(change.id, err)
 		}
 	}
 	if change.observed != nil {
 		var p plan.Plan
 		p.Add(plan.ContainerRemoveStep{Container: change.observed.ID})
-		if err := deps.targetApplier.Apply(ctx, p); err != nil {
+		if err := port.Apply(ctx, p); err != nil {
 			stillPresent, observeErr := observeWorkspaceContainers(ctx, deps, change.project, change.dir, change.id)
 			if observeErr != nil {
 				return errors.Join(observeErr, err)
@@ -129,7 +145,7 @@ func applyWorkspaceExperience(ctx context.Context, deps openDeps, change *worksp
 			}
 		}
 	}
-	if err := writeWorkspaceExperience(ctx, deps.targetApplier, change.dir, next); err != nil {
+	if err := writeWorkspaceExperience(ctx, port, change.dir, next); err != nil {
 		return invalidWorkspaceExperience(change.id, err)
 	}
 	return nil
@@ -139,6 +155,7 @@ func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope expe
 	if !slices.ContainsFunc(retired, func(image experience.Identity) bool { return image.Digest() != "" }) {
 		return
 	}
+	port := deps.port()
 	workspaces := scope.catalog.Workspaces()
 	ids := slices.SortedFunc(maps.Keys(workspaces), func(a, b catalog.ID) int {
 		return strings.Compare(a.String(), b.String())
@@ -149,7 +166,7 @@ func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope expe
 		if workspaces[id].Target() != scope.target.Target.ID() {
 			continue
 		}
-		record, err := readWorkspaceExperience(scope.target.WorkspaceDir(id), id)
+		record, err := readStoredExperience(port, scope.target.WorkspaceDir(id), id)
 		if err != nil {
 			unreadable = append(unreadable, err.Error())
 			continue
@@ -164,7 +181,7 @@ func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope expe
 	for _, id := range experience.RetiredImageIDs(retired, records, true, current) {
 		var p plan.Plan
 		p.Add(plan.ImageRemoveStep{Image: id})
-		if err := deps.targetApplier.Apply(ctx, p); err != nil {
+		if err := port.Apply(ctx, p); err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("no se pudo borrar la imagen %s: %v", id, err))
 		} else {
 			result.DeletedImages = append(result.DeletedImages, id)

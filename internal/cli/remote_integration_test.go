@@ -1,0 +1,282 @@
+package cli_test
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/yohanyflores/yoby/internal/experience"
+)
+
+// TestRemoteSSH es la suite optativa con un servidor real (design.md,
+// «Pruebas»): YOBY_SSH_TARGET=<destino de ssh> (un alias o usuario@host al
+// que el usuario ya entra sin preguntas). Crea un workspace en el servidor,
+// clona por SSH con el agente del perfil reenviado, abre con --here bajo una
+// PTY real, vuelve a conectarse con attach e instala un agente.
+//
+// Para el clon, el origen es un repositorio del propio servidor servido por su
+// sshd en localhost: la suite agrega una llave de prueba a authorized_keys (con
+// `restrict`) y, si falta, la llave de host de localhost a known_hosts. Las dos
+// líneas llevan una marca y se borran al terminar, igual que la raíz, el
+// origen, los contenedores y las copias de yoby que subió la prueba.
+func TestRemoteSSH(t *testing.T) {
+	dest := os.Getenv("YOBY_SSH_TARGET")
+	if dest == "" {
+		t.Skip("suite con SSH real omitida (define YOBY_SSH_TARGET=<alias o usuario@host>)")
+	}
+	sshOut := func(script string) (string, error) {
+		cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ControlPath=none", "--", dest, script)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	sshMust := func(script string) string {
+		t.Helper()
+		out, err := sshOut(script)
+		if err != nil {
+			t.Fatalf("ssh %s %q: %v\n%s", dest, script, err, out)
+		}
+		return out
+	}
+
+	prefix := randomRunPrefix()
+	marker := "yoby-ssh-test-" + prefix
+	ws := prefix + "-ssh"
+	remoteUser := sshMust("id -un")
+	remoteUID := sshMust("id -u")
+	remoteHome := sshMust(`printf '%s' "$HOME"`)
+	rootRel := marker
+	rootAbs := remoteHome + "/" + rootRel
+	originDir := remoteHome + "/" + marker + "-origin"
+	project := "yoby-" + remoteUID + "-" + ws
+	binsBefore := sshMust("ls -1 ~/.cache/yoby/bin 2>/dev/null; true")
+
+	t.Cleanup(func() {
+		script := fmt.Sprintf(`docker compose -p %[1]s down --remove-orphans --timeout 1 >/dev/null 2>&1
+for id in $(docker ps -aq --filter label=yoby.workspace=%[2]s); do docker rm -f "$id" >/dev/null; done
+rm -rf %[3]q %[4]q
+sed -i '/ %[5]s$/d' ~/.ssh/authorized_keys
+[ -f ~/.ssh/known_hosts ] && sed -i '/ %[5]s$/d' ~/.ssh/known_hosts
+true`, project, ws, rootAbs, originDir, marker)
+		if out, err := sshOut(script); err != nil {
+			t.Errorf("limpiar el servidor: %v\n%s", err, out)
+		}
+		before := map[string]bool{}
+		for _, b := range strings.Fields(binsBefore) {
+			before[b] = true
+		}
+		after, _ := sshOut("ls -1 ~/.cache/yoby/bin 2>/dev/null; true")
+		for _, b := range strings.Fields(after) {
+			if !before[b] && !strings.ContainsAny(b, "/'") {
+				_, _ = sshOut("rm -f ~/.cache/yoby/bin/'" + b + "'")
+			}
+		}
+		left, _ := sshOut(fmt.Sprintf("ls -d %q %q 2>/dev/null; grep -c ' %s$' ~/.ssh/authorized_keys ~/.ssh/known_hosts 2>/dev/null | grep -v ':0$'; docker ps -aq --filter label=yoby.workspace=%s; true", rootAbs, originDir, marker, ws))
+		if left != "" {
+			t.Errorf("quedaron restos en el servidor:\n%s", left)
+		}
+	})
+
+	// Host: carpetas propias, binario y PATH aislado con el ssh real y sin
+	// terminales gráficas.
+	modRoot := findModuleRoot(t)
+	work := t.TempDir()
+	shortBase, err := os.MkdirTemp("", "yb-ssh-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		killProcessesMentioning(t, shortBase)
+		_ = os.RemoveAll(shortBase)
+	})
+	homeDir := filepath.Join(shortBase, "h")
+	runDir := filepath.Join(shortBase, "run")
+	xdgDir := filepath.Join(work, "xdg")
+	cacheDir := filepath.Join(work, "cache")
+	binDir := filepath.Join(work, "bin")
+	for _, d := range []string{homeDir, runDir, xdgDir, cacheDir, binDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binPath := filepath.Join(work, "yoby")
+	build := exec.Command("go", "build", "-o", binPath, "./cmd/yoby")
+	build.Dir = modRoot
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("compilar yoby: %v\n%s", err, out)
+	}
+	for _, name := range append(append([]string{"ssh"}, defaultAllowedBinaries...), "yoby") {
+		src := binPath
+		if name != "yoby" {
+			if src, err = exec.LookPath(name); err != nil {
+				continue
+			}
+		}
+		if err := os.Symlink(src, filepath.Join(binDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, term := range guardedTerminals {
+		if _, err := os.Stat(filepath.Join(binDir, term)); err == nil {
+			t.Fatalf("el PATH aislado no debía tener %s", term)
+		}
+	}
+	gitCfg := filepath.Join(work, "gitconfig")
+	if err := os.WriteFile(gitCfg, []byte("[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"PATH=" + binDir,
+		"HOME=" + homeDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runDir,
+		"GIT_CONFIG_GLOBAL=" + gitCfg,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"TERM=xterm-256color",
+	}
+	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+		env = append(env, "SSH_AUTH_SOCK="+sock) // para entrar al servidor
+	}
+	yoby := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("yoby %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+
+	// Llave del perfil, autorizada en el servidor solo para esta prueba.
+	keyPath := filepath.Join(homeDir, "perfil")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	pub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(pub))
+	authLine := "restrict " + fields[0] + " " + fields[1] + " " + marker
+	sshMust(fmt.Sprintf(`umask 077; mkdir -p ~/.ssh; printf '%%s\n' %q >> ~/.ssh/authorized_keys
+if ! ssh-keygen -F localhost >/dev/null 2>&1; then
+  ssh-keyscan -t ed25519 localhost 2>/dev/null | sed 's/$/ %s/' >> ~/.ssh/known_hosts
+fi
+ssh-keygen -F localhost >/dev/null`, authLine, marker))
+
+	// Origen en el servidor y la imagen de la experiencia ya descargada, para
+	// que el arranque bajo la PTY no espere la descarga.
+	sshMust(fmt.Sprintf(`set -e; mkdir -p %[1]q; cd %[1]q
+git init -q -b main src; echo hola > src/README.md
+git -C src add README.md; git -C src -c user.name=t -c user.email=t@example.com commit -qm inicial
+git clone -q --bare src api.git`, originDir))
+	if out, err := sshOut("docker pull -q " + experience.PublishedImage); err != nil {
+		t.Fatalf("descargar la experiencia en el servidor: %v\n%s", err, out)
+	}
+	origin := fmt.Sprintf("ssh://%s@localhost%s/api.git", remoteUser, originDir)
+
+	yoby("init")
+	yoby("identity", "add", "perfil", "--key", keyPath)
+	yoby("project", "create", "api", "--identity", "perfil", "--repo", origin)
+	yoby("target", "add", "srv", "--ssh", dest, "--root", "~/"+rootRel)
+
+	t.Run("crear y clonar con el agente reenviado", func(t *testing.T) {
+		out := yoby("workspace", "create", ws, "--project", "api", "--target", "srv", "--branch", "feat-ssh", "--json")
+		if !strings.Contains(out, `"`+ws+`"`) {
+			t.Fatalf("salida inesperada: %s", out)
+		}
+		got := sshMust(fmt.Sprintf("cat %[1]q/workspaces/%[2]s/repositories/api/README.md; git -C %[1]q/workspaces/%[2]s/repositories/api branch --show-current", rootAbs, ws))
+		if got != "hola\nfeat-ssh" {
+			t.Fatalf("el clon en el servidor: %q", got)
+		}
+	})
+
+	cid := func(t *testing.T) string {
+		t.Helper()
+		id := sshMust("docker ps -q --filter label=yoby.workspace=" + ws)
+		if len(strings.Fields(id)) != 1 {
+			t.Fatalf("esperaba un contenedor del workspace, hay: %q", id)
+		}
+		return id
+	}
+	session := func(t *testing.T, when string) {
+		t.Helper()
+		out := sshMust("docker exec -u yoby " + cid(t) + " zellij list-sessions --no-formatting")
+		if !strings.Contains(out, ws) {
+			t.Fatalf("%s, la sesión %s debía seguir viva: %q", when, ws, out)
+		}
+	}
+
+	// El panel arranca en el repositorio clonado; el prompt muestra su rama.
+	const readyMarker = "feat-ssh"
+	t.Run("abrir con --here bajo una PTY", func(t *testing.T) {
+		runPTYDetachExpecting(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
+		session(t, "tras desconectar de open --here")
+	})
+	t.Run("volver a conectarse con attach", func(t *testing.T) {
+		before := cid(t)
+		runPTYDetachExpecting(t, binPath, []string{"attach", ws}, env, readyMarker)
+		session(t, "tras desconectar de attach")
+		if cid(t) != before {
+			t.Fatal("attach no debía recrear el contenedor")
+		}
+	})
+	t.Run("instalar un agente en el servidor", func(t *testing.T) {
+		out := yoby("agent", "install", "codex", "--target", "srv", "--json")
+		if !strings.Contains(out, `"id":"codex"`) || !strings.Contains(out, `"status":"installed"`) {
+			t.Fatalf("salida inesperada: %s", out)
+		}
+		list := yoby("agent", "list", "--target", "srv", "--json")
+		if !strings.Contains(list, `"id":"codex","name":"Codex CLI","origin":"yoby","installed":true`) {
+			t.Fatalf("list --target srv: %s", list)
+		}
+		sshMust(fmt.Sprintf("test -L %q/user/agents/codex/current", rootAbs))
+	})
+	t.Run("revisar la experiencia en el servidor", func(t *testing.T) {
+		out := yoby("experience", "upgrade", "--target", "srv", "--json")
+		if !strings.Contains(out, `"workspace":"`+ws+`","status":"up_to_date"`) {
+			t.Fatalf("salida inesperada: %s", out)
+		}
+	})
+	t.Run("revisar import-mise desde el servidor", func(t *testing.T) {
+		sshMust(fmt.Sprintf(`printf '[tools]\nnode = "22"\n' > %q/workspaces/%s/repositories/api/mise.toml`, rootAbs, ws))
+		out := yoby("project", "import-mise", "api", "--from", ws, "--json")
+		if !strings.Contains(out, `"added":[{"kind":"tool","name":"node","versions":["22"]}`) {
+			t.Fatalf("salida inesperada: %s", out)
+		}
+	})
+	t.Run("sin reenvío vivo al terminar", func(t *testing.T) {
+		if out := sshMust(fmt.Sprintf("find %q -type s 2>/dev/null; true", rootAbs)); out != "" {
+			t.Fatalf("quedaron sockets en la raíz del servidor: %s", out)
+		}
+	})
+}
+
+// killProcessesMentioning termina los procesos del usuario cuya línea de
+// comandos contiene s (los agentes que la prueba dejó vivos).
+func killProcessesMentioning(t *testing.T, s string) {
+	t.Helper()
+	entries, _ := os.ReadDir("/proc")
+	self := os.Getpid()
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil || !bytes.Contains(cmdline, []byte(s)) {
+			continue
+		}
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	time.Sleep(100 * time.Millisecond)
+}

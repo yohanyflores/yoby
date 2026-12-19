@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -103,7 +104,7 @@ func initCatalogAt(ctx context.Context, catalogDir, url string, applier planAppl
 
 	// Git corre desde `/`, así que un origen local relativo se resuelve aquí
 	// contra la carpeta actual (ADR-0021).
-	cloneURL, _, _, err := absoluteLocalOrigin(url)
+	cloneURL, _, _, err := absoluteLocalOrigin(url, os.Getwd)
 	if err != nil {
 		return InitResult{}, WrapError(CategoryGeneral, "catalog.clone_failed", err.Error(), err)
 	}

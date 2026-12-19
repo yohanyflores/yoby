@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func TestExperienceReviewChecksTargetsAndRootBeforeDocker(t *testing.T) {
 	}{
 		{"sin máquina", "experience = \"local\"\n", "ausente", "target.not_declared", 0o700},
 		{"sin workspace", "this_target = \"laptop\"\n", "ausente", "workspace.not_found", 0o700},
-		{"workspace remoto", "this_target = \"laptop\"\n", "api-remoto", "target.remote_unsupported", 0o700},
+		{"workspace de otro target", "this_target = \"laptop\"\n", "api-remoto", "workspace.other_target", 0o700},
 		{"raíz insegura", "this_target = \"laptop\"\n", "api-fix", "workspace.insecure_root", 0o755},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -784,6 +785,111 @@ func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
 		// Verificar que solo se eliminó el contenedor de web, no el de api-fix.
 		if !slices.Equal(removedContainers, []string{"cid-web"}) {
 			t.Fatalf("contenedores eliminados = %v, esperaba [cid-web]", removedContainers)
+		}
+	})
+}
+
+// Spec experiencia, «Actualizar en un servidor», con el retiro de imágenes en
+// el target, y un lote que se corta a la mitad y se completa con otro
+// comando.
+func TestExperienceRemoteTarget(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*remoteOpenEnv, experience.Identity, experience.Identity) {
+		t.Helper()
+		e := newRemoteOpenEnv(t, "", "")
+		writeCatalog(t, e.fx, map[string]string{
+			"workspaces/api-dos.toml": "id = \"api-dos\"\nproject = \"api\"\ntarget = \"remoto\"\nidentity = \"cliente\"\n",
+		})
+		old := testExperienceIdentity(t, "2", false)
+		retired := testExperienceIdentity(t, "3", true)
+		for _, ws := range []string{"api-fix", "api-dos"} {
+			dir := filepath.Join(e.rootDir, "workspaces", ws)
+			if err := os.MkdirAll(filepath.Join(dir, "repositories", "api"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			putExperienceRecord(t, dir, (experience.Record{}).Upgrade(retired).Upgrade(old))
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) { return nil, nil }
+		})
+		return e, old, retired
+	}
+	upgrade := func(t *testing.T, e *remoteOpenEnv) (ExperienceResult, error) {
+		t.Helper()
+		res, err := experienceChangeAt(ctx, e.fx.catalogDir, e.fx.localFile,
+			ExperienceOptions{Target: "remoto", Yes: true}, false, e.deps)
+		e.waitServer(t)
+		return res, err
+	}
+	removedImages := func(plans []plan.Plan) []string {
+		var out []string
+		for _, p := range plans {
+			for _, s := range p.Steps {
+				if r, ok := s.(plan.ImageRemoveStep); ok {
+					out = append(out, r.Image)
+				}
+			}
+		}
+		return out
+	}
+
+	t.Run("actualizar en un servidor", func(t *testing.T) {
+		e, old, retired := setup(t)
+		localRecord := filepath.Join(e.fx.wsDir, ".yoby")
+		before, _ := os.ReadDir(localRecord)
+		res, err := upgrade(t, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ws := range []string{"api-fix", "api-dos"} {
+			rec := testExperienceRecord(t, filepath.Join(e.rootDir, "workspaces", ws))
+			if rec.Current() == old || rec.Previous() != old {
+				t.Errorf("%s en el servidor: %+v", ws, rec)
+			}
+		}
+		if got := removedImages(e.srv.plans); !slices.Equal(got, []string{retired.ID()}) || !slices.Equal(res.DeletedImages, got) {
+			t.Errorf("retiro en el servidor: pasos %v, resultado %v", got, res.DeletedImages)
+		}
+		if len(e.host.plans) != 0 {
+			t.Errorf("la máquina actual no debía cambiar: %d planes", len(e.host.plans))
+		}
+		if after, _ := os.ReadDir(localRecord); len(after) != len(before) {
+			t.Errorf("el workspace de la máquina actual cambió")
+		}
+	})
+
+	t.Run("lote con un corte", func(t *testing.T) {
+		e, old, _ := setup(t)
+		var once sync.Once
+		e.srv.onApply = func(p plan.Plan) {
+			for _, s := range p.Steps {
+				if w, ok := s.(plan.WriteFileStep); ok && strings.Contains(w.Path, string(filepath.Separator)+"api-fix"+string(filepath.Separator)) {
+					once.Do(e.conn.cut)
+				}
+			}
+		}
+		_, err := upgrade(t, e)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if got := removedImages(e.srv.plans); len(got) != 0 {
+			t.Errorf("después del corte no debía retirar imágenes: %v", got)
+		}
+		e.srv.onApply = nil
+		if _, err := upgrade(t, e); err != nil {
+			t.Fatalf("el segundo comando debía completar el lote: %v", err)
+		}
+		var current []experience.Identity
+		for _, ws := range []string{"api-fix", "api-dos"} {
+			rec := testExperienceRecord(t, filepath.Join(e.rootDir, "workspaces", ws))
+			if rec.Current() == old {
+				t.Errorf("%s quedó sin actualizar: %+v", ws, rec)
+			}
+			current = append(current, rec.Current())
+		}
+		if current[0] != current[1] {
+			t.Errorf("los dos debían quedar con la misma experiencia: %v", current)
 		}
 	})
 }

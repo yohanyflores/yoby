@@ -10,6 +10,7 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 func loadCatalog(t *testing.T, agents map[string]string) catalog.Catalog {
@@ -310,13 +311,20 @@ func TestPlanAgentsDir(t *testing.T) {
 	p := PlanAgentsDir("/r", NewLayout("/r"))
 	var got []string
 	for _, s := range p.Steps {
+		if w, ok := s.(plan.WriteFileStep); ok {
+			if w != target.RootFormatStep("/r") {
+				t.Errorf("declaración de formato = %#v", w)
+			}
+			got = append(got, "format")
+			continue
+		}
 		m := s.(plan.MkdirStep)
 		if m.Perm != 0o700 {
 			t.Errorf("%s con %o", m.Path, m.Perm)
 		}
 		got = append(got, m.Path)
 	}
-	if !slices.Equal(got, []string{"/r", "/r/user", "/r/user/agents"}) {
+	if !slices.Equal(got, []string{"/r", "format", "/r/user", "/r/user/agents"}) {
 		t.Fatalf("carpetas = %v", got)
 	}
 }

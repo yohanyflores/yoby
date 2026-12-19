@@ -15,53 +15,106 @@ import (
 	"testing"
 )
 
-// Regla de accesos en el target (ADR-0021, design.md "Controles mecánicos").
-// En los archivos donde pasan las operaciones de lanes, ningún acceso al
-// sistema de archivos del target va por ruta: va por el observador anclado o
-// por el relevo. La regla es una lista blanca por AST.
+// Reglas de accesos al target por AST. Cada regla nombra los archivos que
+// cubre (sin los `_test.go`) y lo que no pueden usar fuera de las funciones
+// que exceptúa. Una excepción que su función no usa también es un error.
 
-// targetAccessGlobs son los archivos que cubre la regla, relativos a la raíz
-// del módulo. No se revisan los `_test.go`.
-var targetAccessGlobs = []string{
-	"internal/commands/lane*.go",
-	"internal/commands/workspace_experience.go",
-	"internal/sys/local/lane_integrate.go",
-	"internal/sys/local/worktree_steps.go",
+// accessRule es una lista blanca por AST.
+type accessRule struct {
+	name  string
+	globs []string
+	// forbiddenImports no tienen excepción.
+	forbiddenImports []string
+	// allowedOS son los símbolos de `os` que no reciben rutas; las
+	// constantes `Mode*` también se permiten.
+	allowedOS []string
+	// forbiddenPkg son los símbolos prohibidos de los paquetes que, por lo
+	// demás, solo operan sobre texto o tipos (path/filepath, io/fs).
+	forbiddenPkg map[string][]string
+	// forbiddenModule son, por paquete del módulo, los símbolos prohibidos:
+	// un nombre exacto o un prefijo terminado en `*`.
+	forbiddenModule map[string][]string
+	// exceptions nombra, por función, los símbolos (`paquete.Símbolo`) que
+	// puede usar.
+	exceptions map[string][]string
+	// hint completa el mensaje de cada violación.
+	hint string
 }
 
-// forbiddenTargetImports no tienen excepción.
-var forbiddenTargetImports = []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"}
-
-// allowedOSSymbols son los símbolos de `os` que no reciben rutas. Las
-// constantes `Mode*` también se permiten.
-var allowedOSSymbols = []string{
-	"Getuid", "Getgid", "Getpid", "Getenv", "LookupEnv", "UserHomeDir", "TempDir",
-	"Stdin", "Stdout", "Stderr", "ErrNotExist", "ErrExist", "IsNotExist", "IsExist",
-	"File", "FileInfo", "FileMode",
+// Regla de accesos en el target de las lanes (ADR-0021, design.md
+// "Controles mecánicos"). En los archivos donde pasan las operaciones de
+// lanes, ningún acceso al sistema de archivos del target va por ruta: va por
+// el observador anclado o por el relevo. Exceptúa la estructura que el
+// contenedor no puede reemplazar (la raíz, la carpeta del workspace, y
+// `repositories/` y `lanes/`, que son puntos de montaje).
+var laneAccessRule = accessRule{
+	name: "lanes",
+	globs: []string{
+		"internal/commands/lane*.go",
+		"internal/commands/workspace_experience.go",
+		"internal/sys/local/lane_integrate.go",
+		"internal/sys/local/worktree_steps.go",
+	},
+	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
+	allowedOS: []string{
+		"Getuid", "Getgid", "Getpid", "Getenv", "LookupEnv", "UserHomeDir", "TempDir",
+		"Stdin", "Stdout", "Stderr", "ErrNotExist", "ErrExist", "IsNotExist", "IsExist",
+		"File", "FileInfo", "FileMode",
+	},
+	forbiddenPkg: map[string][]string{
+		"path/filepath": {"EvalSymlinks", "Walk", "WalkDir", "Glob"},
+		"io/fs":         {"ReadDir", "ReadFile", "Stat", "Lstat", "ReadLink", "Sub", "Glob", "WalkDir"},
+	},
+	exceptions: map[string][]string{
+		// La estructura: la resolución de repositories/ y lanes/.
+		"resolveStructurePath":    {"filepath.EvalSymlinks"},
+		"canonicalLanesDir":       {},
+		"checkTargetRootAndPaths": {"os.Stat"},
+	},
+	hint: "usa el observador anclado o el relevo",
 }
 
-// forbiddenPkgSymbols son los símbolos prohibidos de los paquetes que, por lo
-// demás, solo operan sobre texto o tipos.
-var forbiddenPkgSymbols = map[string][]string{
-	"path/filepath": {"EvalSymlinks", "Walk", "WalkDir", "Glob"},
-	"io/fs":         {"ReadDir", "ReadFile", "Stat", "Lstat", "ReadLink", "Sub", "Glob", "WalkDir"},
-}
-
-// targetAccessExceptions nombra, por función, los símbolos de `os` y
-// `filepath` que puede usar: la estructura que el contenedor no puede
-// reemplazar (la raíz, la carpeta del workspace, y `repositories/` y `lanes/`,
-// que son puntos de montaje) y `.yoby/`, que no se monta.
-var targetAccessExceptions = map[string][]string{
-	// La estructura: la resolución de repositories/ y lanes/.
-	"resolveStructurePath":   {"filepath.EvalSymlinks"},
-	"canonicalLanesDir":      {},
-	"ownsWorkspaceContainer": {"filepath.EvalSymlinks", "os.Lstat"},
-	"hasValidLanesMount":     {"filepath.EvalSymlinks", "os.Lstat"},
-	"checkLanesMount":        {"os.Stat"},
-	// Lo que no es un repo expuesto.
-	"workspaceExperienceDir":  {"os.Lstat", "filepath.EvalSymlinks", "os.Stat"},
-	"readWorkspaceExperience": {"os.Lstat", "os.ReadFile"},
-	"checkTargetRootAndPaths": {"os.Stat"},
+// Regla del puerto del target (ADR-0023, design.md decisión 2). Los comandos
+// del alcance hablan con el target solo por el puerto: fuera de su versión
+// local (target_local.go, que no se revisa) y de las funciones de host que
+// nombra, no leen el disco por ruta, no toman candados con `syscall`, no
+// llaman a los bordes de las slices que leen el target ni a Docker.
+var targetPortRule = accessRule{
+	name: "puerto del target",
+	globs: []string{
+		"internal/commands/open.go",
+		"internal/commands/workspace.go",
+		"internal/commands/agent.go",
+		"internal/commands/experience.go",
+		"internal/commands/experience_apply.go",
+		"internal/commands/workspace_experience.go",
+		"internal/commands/mise_import.go",
+		"internal/commands/image.go",
+		"internal/commands/origin.go",
+	},
+	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
+	// Sin TempDir ni Getwd: son carpetas del target.
+	allowedOS: []string{
+		"Getuid", "Getgid", "Getpid", "Getenv", "LookupEnv", "UserHomeDir",
+		"Stdin", "Stdout", "Stderr", "ErrNotExist", "ErrExist", "IsNotExist", "IsExist",
+		"File", "FileInfo", "FileMode",
+	},
+	forbiddenPkg: map[string][]string{
+		"path/filepath": {"EvalSymlinks", "Walk", "WalkDir", "Glob"},
+		"io/fs":         {"ReadDir", "ReadFile", "Stat", "Lstat", "ReadLink", "Sub", "Glob", "WalkDir"},
+	},
+	forbiddenModule: map[string][]string{
+		modulePath + "/internal/workspace": {"ObserveTarget", "ObserveForOpen", "ObserveForOpenRepos", "ObserveImport", "ObserveImportedDir",
+			"ObserveWorkspaceReposFormat", "CheckWorkspacePaths", "WorkspaceCheckout", "ObserveTree"},
+		modulePath + "/internal/agent":     {"ObserveAgent", "ObserveNode", "ReadNodeVersion", "ReadVersionOutput"},
+		modulePath + "/internal/sys/local": {"RealPathNearest", "Docker*"},
+	},
+	exceptions: map[string][]string{
+		// Funciones de host: las llaves del perfil y el perfil del catálogo.
+		"checkIdentityKeys":     {"os.Stat"},
+		"observeCatalogProfile": {"workspace.ObserveTree"},
+	},
+	hint: "pasa por el puerto del target (target_local.go)",
 }
 
 // importName devuelve el nombre con que se usa un import en el archivo.
@@ -146,15 +199,25 @@ func parseImports(fset *token.FileSet, name string, file *ast.File, forbidden []
 	return imports, violations
 }
 
-// checkTargetAccess aplica la regla a files (nombre → fuente).
-func checkTargetAccess(files map[string][]byte) []string {
-	violations, _ := checkTargetAccessUsage(files)
+// check aplica la regla a files (nombre → fuente).
+func (r accessRule) check(files map[string][]byte) []string {
+	violations, _ := r.checkUsage(files)
 	return violations
 }
 
-// checkTargetAccessUsage aplica la regla y devuelve, además, qué excepciones
+// forbidsModuleSymbol dice si sym del paquete importPath está prohibido.
+func (r accessRule) forbidsModuleSymbol(importPath, sym string) bool {
+	for _, pattern := range r.forbiddenModule[importPath] {
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && strings.HasPrefix(sym, prefix) || pattern == sym {
+			return true
+		}
+	}
+	return false
+}
+
+// checkUsage aplica la regla y devuelve, además, qué excepciones
 // (`función símbolo`) se usaron.
-func checkTargetAccessUsage(files map[string][]byte) ([]string, map[string]bool) {
+func (r accessRule) checkUsage(files map[string][]byte) ([]string, map[string]bool) {
 	var violations []string
 	used := map[string]bool{}
 	names := sortedKeys(files)
@@ -165,23 +228,25 @@ func checkTargetAccessUsage(files map[string][]byte) ([]string, map[string]bool)
 			violations = append(violations, fmt.Sprintf("%s: no se pudo analizar: %v", name, err))
 			continue
 		}
-		imports, importViolations := parseImports(fset, name, file, forbiddenTargetImports)
+		imports, importViolations := parseImports(fset, name, file, r.forbiddenImports)
 		violations = append(violations, importViolations...)
 		packageSelectors(file, imports, func(fn, importPath, sym string, pos token.Pos) {
 			qualified := path.Base(importPath) + "." + sym
 			allowed := false
-			switch importPath {
-			case "os":
-				allowed = slices.Contains(allowedOSSymbols, sym) || strings.HasPrefix(sym, "Mode")
-			case "path/filepath", "io/fs":
-				allowed = !slices.Contains(forbiddenPkgSymbols[importPath], sym)
+			switch {
+			case importPath == "os":
+				allowed = slices.Contains(r.allowedOS, sym) || strings.HasPrefix(sym, "Mode")
+			case importPath == "path/filepath" || importPath == "io/fs":
+				allowed = !slices.Contains(r.forbiddenPkg[importPath], sym)
+			case r.forbiddenModule[importPath] != nil:
+				allowed = !r.forbidsModuleSymbol(importPath, sym)
 			default:
 				return
 			}
 			if allowed {
 				return
 			}
-			if except, ok := targetAccessExceptions[fn]; ok && slices.Contains(except, qualified) {
+			if except, ok := r.exceptions[fn]; ok && slices.Contains(except, qualified) {
 				used[fn+" "+qualified] = true
 				return
 			}
@@ -189,11 +254,25 @@ func checkTargetAccessUsage(files map[string][]byte) ([]string, map[string]bool)
 			if fn != "" {
 				where = "en " + fn
 			}
-			violations = append(violations, fmt.Sprintf("%s:%d: %s %s accede al target por ruta; usa el observador anclado o el relevo",
-				name, fset.Position(pos).Line, qualified, where))
+			violations = append(violations, fmt.Sprintf("%s:%d: %s %s accede al target por ruta; %s",
+				name, fset.Position(pos).Line, qualified, where, r.hint))
 		})
 	}
 	return violations, used
+}
+
+// unusedExceptions devuelve las excepciones que su función no usa.
+func (r accessRule) unusedExceptions(used map[string]bool) []string {
+	var out []string
+	for fn, syms := range r.exceptions {
+		for _, sym := range syms {
+			if !used[fn+" "+sym] {
+				out = append(out, fmt.Sprintf("la excepción de %s permite %s, que no usa: quítala", fn, sym))
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedKeys(files map[string][]byte) []string {
@@ -234,55 +313,86 @@ func readModuleFiles(t *testing.T, globs []string) map[string][]byte {
 }
 
 func TestTargetAccessRule(t *testing.T) {
-	files := readModuleFiles(t, targetAccessGlobs)
-	violations, used := checkTargetAccessUsage(files)
-	for _, v := range violations {
-		t.Error(v)
-	}
-	// Cada excepción da solo los símbolos que su función usa.
-	for fn, syms := range targetAccessExceptions {
-		for _, sym := range syms {
-			if !used[fn+" "+sym] {
-				t.Errorf("la excepción de %s permite %s, que no usa: quítala", fn, sym)
+	for _, rule := range []accessRule{laneAccessRule, targetPortRule} {
+		t.Run(rule.name, func(t *testing.T) {
+			files := readModuleFiles(t, rule.globs)
+			violations, used := rule.checkUsage(files)
+			for _, v := range violations {
+				t.Error(v)
 			}
-		}
+			// Cada excepción da solo los símbolos que su función usa.
+			for _, u := range rule.unusedExceptions(used) {
+				t.Error(u)
+			}
+		})
 	}
 }
 
-// La regla falla si se agrega a propósito un acceso por ruta.
-func TestTargetAccessRuleCatchesMutations(t *testing.T) {
-	base := readModuleFiles(t, targetAccessGlobs)
-	const laneFile = "internal/commands/lane.go"
-	if _, ok := base[laneFile]; !ok {
-		t.Fatalf("falta %s", laneFile)
+// mutation agrega a propósito un acceso a un archivo y espera una violación.
+type mutation struct {
+	name   string
+	file   string
+	mutate func(t *testing.T, src string) string
+	want   string
+}
+
+func addImport(src, imp string) string {
+	return strings.Replace(src, "import (", "import (\n\t"+imp, 1)
+}
+
+func appendFunc(src, body string) string { return src + "\n" + body + "\n" }
+
+func insertInFunc(t *testing.T, src, fn, stmt string) string {
+	t.Helper()
+	i := strings.Index(src, "\nfunc "+fn+"(")
+	if i < 0 {
+		t.Fatalf("no se encontró %s", fn)
 	}
-	if v := checkTargetAccess(base); len(v) != 0 {
+	j := strings.Index(src[i:], "{\n")
+	if j < 0 {
+		t.Fatalf("no se encontró el cuerpo de %s", fn)
+	}
+	at := i + j + 2
+	return src[:at] + "\t" + stmt + "\n" + src[at:]
+}
+
+// runMutations comprueba que la regla esté en verde sobre la base y falle con
+// cada mutación.
+func runMutations(t *testing.T, rule accessRule, mutations []mutation) {
+	t.Helper()
+	base := readModuleFiles(t, rule.globs)
+	if v := rule.check(base); len(v) != 0 {
 		t.Fatalf("la base debe cumplir la regla: %v", v)
 	}
-	addImport := func(src, imp string) string {
-		return strings.Replace(src, "import (", "import (\n\t"+imp, 1)
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			files := map[string][]byte{}
+			for k, v := range base {
+				files[k] = v
+			}
+			src, ok := files[m.file]
+			if !ok {
+				t.Fatalf("falta %s", m.file)
+			}
+			files[m.file] = []byte(m.mutate(t, string(src)))
+			violations := rule.check(files)
+			found := false
+			for _, v := range violations {
+				if strings.Contains(v, m.want) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("la regla debía fallar con %q; violaciones: %v", m.want, violations)
+			}
+		})
 	}
-	appendFunc := func(src, body string) string { return src + "\n" + body + "\n" }
-	insertInFunc := func(t *testing.T, src, fn, stmt string) string {
-		t.Helper()
-		i := strings.Index(src, "\nfunc "+fn+"(")
-		if i < 0 {
-			t.Fatalf("no se encontró %s", fn)
-		}
-		j := strings.Index(src[i:], "{\n")
-		if j < 0 {
-			t.Fatalf("no se encontró el cuerpo de %s", fn)
-		}
-		at := i + j + 2
-		return src[:at] + "\t" + stmt + "\n" + src[at:]
-	}
+}
 
-	mutations := []struct {
-		name   string
-		file   string
-		mutate func(t *testing.T, src string) string
-		want   string
-	}{
+// La regla de lanes falla si se agrega a propósito un acceso por ruta.
+func TestTargetAccessRuleCatchesMutations(t *testing.T) {
+	const laneFile = "internal/commands/lane.go"
+	runMutations(t, laneAccessRule, []mutation{
 		{"os.Readlink", laneFile, func(t *testing.T, src string) string {
 			return appendFunc(src, `func mutReadlink() { _, _ = os.Readlink("x") }`)
 		}, "os.Readlink"},
@@ -313,32 +423,60 @@ func TestTargetAccessRuleCatchesMutations(t *testing.T) {
 		{"fs.ReadFile", laneFile, func(t *testing.T, src string) string {
 			return appendFunc(addImport(src, `iofs "io/fs"`), `func mutFS() { _, _ = iofs.ReadFile(nil, "x") }`)
 		}, "fs.ReadFile"},
-		{"símbolo no permitido dentro de una excepción", "internal/commands/workspace_experience.go", func(t *testing.T, src string) string {
-			return insertInFunc(t, src, "checkLanesMount", `_, _ = os.Readlink("x")`)
-		}, "os.Readlink en checkLanesMount"},
+		{"símbolo no permitido dentro de una excepción", laneFile, func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "resolveStructurePath", `_, _ = os.Readlink("x")`)
+		}, "os.Readlink en resolveStructurePath"},
+	})
+}
+
+// La regla del puerto falla si un comando del alcance accede al target sin
+// pasar por él (tarea 1.1).
+func TestTargetPortRuleCatchesMutations(t *testing.T) {
+	const (
+		openFile   = "internal/commands/open.go"
+		originFile = "internal/commands/origin.go"
+		agentFile  = "internal/commands/agent.go"
+	)
+	runMutations(t, targetPortRule, []mutation{
+		{"os.Stat", openFile, func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "openAt", `_, _ = os.Stat("x")`)
+		}, "os.Stat en openAt"},
+		{"os.Getwd", originFile, func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"os"`), `func mutGetwd() { _, _ = os.Getwd() }`)
+		}, "os.Getwd en mutGetwd"},
+		{"os.TempDir", "internal/commands/workspace.go", func(t *testing.T, src string) string {
+			return appendFunc(src, `func mutTempDir() string { return os.TempDir() }`)
+		}, "os.TempDir en mutTempDir"},
+		{"syscall.Flock", openFile, func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"syscall"`), `func mutFlock() { _ = syscall.Flock(0, syscall.LOCK_EX) }`)
+		}, `"syscall"`},
+		{"workspace.ObserveTree fuera del perfil del catálogo", openFile, func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "syncProfile", `_, _ = workspace.ObserveTree("x", nil)`)
+		}, "workspace.ObserveTree en syncProfile"},
+		{"local.RealPathNearest", originFile, func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutReal() { _, _ = local.RealPathNearest("x") }`)
+		}, "local.RealPathNearest en mutReal"},
+		{"local.DockerCheckAvailable", agentFile, func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutDocker() { _ = local.DockerCheckAvailable(nil) }`)
+		}, "local.DockerCheckAvailable en mutDocker"},
+		{"agent.ObserveAgent", agentFile, func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "agentListAt", `_, _ = agent.ObserveAgent(agent.Layout{}, "x")`)
+		}, "agent.ObserveAgent en agentListAt"},
+	})
+}
+
+// Una excepción que su función no usa hace fallar la regla.
+func TestTargetPortRuleRejectsUnusedException(t *testing.T) {
+	rule := targetPortRule
+	rule.exceptions = map[string][]string{}
+	for fn, syms := range targetPortRule.exceptions {
+		rule.exceptions[fn] = syms
 	}
-	for _, m := range mutations {
-		t.Run(m.name, func(t *testing.T) {
-			files := map[string][]byte{}
-			for k, v := range base {
-				files[k] = v
-			}
-			src, ok := files[m.file]
-			if !ok {
-				t.Fatalf("falta %s", m.file)
-			}
-			files[m.file] = []byte(m.mutate(t, string(src)))
-			violations := checkTargetAccess(files)
-			found := false
-			for _, v := range violations {
-				if strings.Contains(v, m.want) {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("la regla debía fallar con %q; violaciones: %v", m.want, violations)
-			}
-		})
+	rule.exceptions["openAt"] = []string{"os.Stat"}
+	_, used := rule.checkUsage(readModuleFiles(t, rule.globs))
+	unused := rule.unusedExceptions(used)
+	if len(unused) != 1 || !strings.Contains(unused[0], "openAt permite os.Stat") {
+		t.Fatalf("debía rechazar solo la excepción sin uso de openAt: %v", unused)
 	}
 }
 

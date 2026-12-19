@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -215,76 +216,136 @@ func NewExecutor() *Executor {
 // Si todos los pasos tienen éxito, corre los AlwaysSteps al final y devuelve
 // *CleanupError si alguno falla.
 func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
+	state, err := e.run(ctx, p)
+	if err != nil {
+		return err
+	}
+	if failures := e.finish(p, state, false); len(failures) > 0 {
+		return &CleanupError{Failures: failures}
+	}
+	return nil
+}
+
+// newState prepara el estado de una ejecución.
+func (e *Executor) newState() *runState {
 	hasTTYFn := e.hasTerminal
 	if hasTTYFn == nil {
 		hasTTYFn = HasTerminal
 	}
-	state := &runState{
+	return &runState{
 		hasTTY:        hasTTYFn(),
 		startedAgents: map[string]int{},
 	}
-	defer func() {
-		for _, fn := range state.release {
-			fn()
-		}
-	}()
+}
 
+// run aplica los pasos de p en orden. Si uno falla, cierra el estado
+// revirtiendo y devuelve *StepError o *RollbackError; si no, devuelve el
+// estado abierto.
+func (e *Executor) run(ctx context.Context, p plan.Plan) (*runState, error) {
+	state := e.newState()
 	for i, step := range p.Steps {
 		err := ctx.Err()
 		if err == nil {
 			err = e.applyStep(ctx, step, state, true)
 		}
 		if err != nil {
-			stepErr := &StepError{
-				Index: i,
-				Step:  step,
-				Err:   err,
+			stepErr := &StepError{Index: i, Step: step, Err: err}
+			if failures := e.finish(p, state, true); len(failures) > 0 {
+				return nil, &RollbackError{Cause: stepErr, Failures: failures}
 			}
-
-			var failures []RollbackFailure
-
-			// Ante un fallo, los pasos Always corren ANTES de deshacer para liberar
-			// sockets/archivos dentro de carpetas recién creadas (evita ENOTEMPTY).
-			for _, always := range p.AlwaysSteps {
-				if alwaysErr := e.applyStep(context.Background(), always, state, false); alwaysErr != nil {
-					failures = append(failures, RollbackFailure{
-						Path: stepPath(always),
-						Err:  alwaysErr,
-					})
-				}
-			}
-
-			for j := len(state.undo) - 1; j >= 0; j-- {
-				act := state.undo[j]
-				if undoErr := act.fn(); undoErr != nil {
-					failures = append(failures, RollbackFailure{
-						Path: act.path,
-						Err:  undoErr,
-					})
-				}
-			}
-
-			if len(failures) > 0 {
-				return &RollbackError{
-					Cause:    stepErr,
-					Failures: failures,
-				}
-			}
-			return stepErr
+			return nil, stepErr
 		}
 	}
+	return state, nil
+}
 
-	var cleanupFailures []RollbackFailure
+// finish cierra el estado de una ejecución, una sola vez y como Apply:
+// corre los AlwaysSteps sin cancelación (antes de deshacer, para liberar
+// sockets y archivos dentro de carpetas recién creadas), con revert deshace
+// en orden inverso, y al final suelta los descriptores. Devuelve todos los
+// fallos.
+func (e *Executor) finish(p plan.Plan, state *runState, revert bool) []RollbackFailure {
+	var failures []RollbackFailure
 	for _, always := range p.AlwaysSteps {
 		if err := e.applyStep(context.Background(), always, state, false); err != nil {
-			cleanupFailures = append(cleanupFailures, RollbackFailure{
-				Path: stepPath(always),
-				Err:  err,
-			})
+			failures = append(failures, RollbackFailure{Path: stepPath(always), Err: err})
 		}
 	}
-	if len(cleanupFailures) > 0 {
-		return &CleanupError{Failures: cleanupFailures}
+	if revert {
+		for j := len(state.undo) - 1; j >= 0; j-- {
+			act := state.undo[j]
+			if err := act.fn(); err != nil {
+				failures = append(failures, RollbackFailure{Path: act.path, Err: err})
+			}
+		}
+	}
+	state.undo = nil
+	for _, fn := range state.release {
+		fn()
+	}
+	state.release = nil
+	return failures
+}
+
+// ErrRetainedClosed indica que la aplicación retenida ya se confirmó o se
+// revirtió.
+var ErrRetainedClosed = errors.New("la aplicación retenida ya se cerró")
+
+// Retained es un plan aplicado que todavía no se confirmó ni se revirtió
+// (design.md decisión 12): conserva el estado completo de la ejecución (los
+// descriptores de los pasos anclados, las identidades de lo creado, los PID
+// de los agentes y el deshacer).
+type Retained struct {
+	e     *Executor
+	p     plan.Plan
+	mu    sync.Mutex
+	state *runState
+}
+
+// ApplyRetained aplica los pasos de p sin cerrar el estado. Si un paso
+// falla, revierte como Apply y devuelve su error.
+func (e *Executor) ApplyRetained(ctx context.Context, p plan.Plan) (*Retained, error) {
+	state, err := e.run(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return &Retained{e: e, p: p, state: state}, nil
+}
+
+func (r *Retained) take() (*runState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == nil {
+		return nil, ErrRetainedClosed
+	}
+	state := r.state
+	r.state = nil
+	return state, nil
+}
+
+// Confirm cierra conservando lo aplicado: corre los AlwaysSteps y suelta los
+// descriptores. Si falla algún AlwaysStep, devuelve *CleanupError.
+func (r *Retained) Confirm() error {
+	state, err := r.take()
+	if err != nil {
+		return err
+	}
+	if failures := r.e.finish(r.p, state, false); len(failures) > 0 {
+		return &CleanupError{Failures: failures}
+	}
+	return nil
+}
+
+// Revert cierra deshaciendo lo aplicado, como Apply cuando falla un paso.
+// Si algo no se pudo deshacer, devuelve *RollbackError con cause y todos los
+// fallos.
+func (r *Retained) Revert(cause error) error {
+	state, err := r.take()
+	if err != nil {
+		return err
+	}
+	if failures := r.e.finish(r.p, state, true); len(failures) > 0 {
+		return &RollbackError{Cause: cause, Failures: failures}
 	}
 	return nil
 }
@@ -346,6 +407,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		perm := s.Perm
 		if perm == 0 {
 			perm = defaultFilePerm
+		}
+		if s.IfMissing {
+			return writeFileIfMissing(s.Path, []byte(s.Content), perm, state, recordUndo)
 		}
 		var prevData []byte
 		var prevPerm fs.FileMode
@@ -767,4 +831,31 @@ func stepPath(step plan.Step) string {
 	default:
 		return ""
 	}
+}
+
+// writeFileIfMissing crea path con data si no existe; si ya existe (otro
+// proceso lo escribió primero), lo deja como está y no registra nada que
+// deshacer.
+func writeFileIfMissing(path string, data []byte, perm fs.FileMode, state *runState, recordUndo bool) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if recordUndo {
+		state.undo = append(state.undo, undoAction{path: path, fn: func() error {
+			err := os.Remove(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}})
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

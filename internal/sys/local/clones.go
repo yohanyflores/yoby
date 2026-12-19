@@ -27,6 +27,13 @@ func WithClonedBranchObserver(ctx context.Context, fn func(repo, branch string))
 	return context.WithValue(ctx, clonedBranchKey{}, fn)
 }
 
+// ClonedBranchObserver devuelve el observador que puso
+// WithClonedBranchObserver, o nil. Lo usa el puerto remoto para entregar en el
+// host las ramas que observó el target.
+func ClonedBranchObserver(ctx context.Context) func(repo, branch string) {
+	return clonedBranchObserver(ctx)
+}
+
 func clonedBranchObserver(ctx context.Context) func(repo, branch string) {
 	fn, _ := ctx.Value(clonedBranchKey{}).(func(repo, branch string))
 	return fn

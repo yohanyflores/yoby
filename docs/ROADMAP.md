@@ -45,7 +45,7 @@ flowchart LR
 | **H3c · `experience upgrade`** | Actualizar la experiencia con un diff de lo que cambia | 0005, [0018](adr/0018-experiencia-de-cada-workspace.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-05-experience-upgrade/)) |
 | **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014, [0019](adr/0019-importacion-mise-al-catalogo.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-09-mise-repo-import/)) |
 | **H3e · Carpetas que el contenedor puede escribir** | El agente SSH del perfil sale de la carpeta del perfil a `user/ssh-agents/<perfil>/` y se monta en solo lectura; ningún montaje queda dentro de otro con escritura, ni yoby escribe por ruta dentro de ellos, y `open` y `lane open` rechazan los contenedores con montajes anidados hasta un `open --recreate`. Se preveía anclar también la preparación de `open`, el clonado, `.yoby/` y `experience upgrade`/`rollback`, y la entrega a Compose: quedaron fuera porque escriben donde el contenedor no llega, así que anclarlas no le quita ningún poder | [0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-17-agente-ssh-fuera-del-perfil/)) |
-| **H4 · Target remoto** | Ejecutor SSH (`workspace create` y `open` sobre targets remotos) y `user/bin/` por arquitectura. Un target remoto solo necesita SSH, Docker con compose y git | 0003, 0004, 0010, 0013 | Pendiente |
+| **H4 · Target remoto** | yoby en el target remoto: copia del binario del host como servidor por SSH, para `workspace create`, `open`, `attach`, `agent`, `experience` e `import-mise` (lanes, solo locales). Un target remoto solo necesita SSH, Docker con compose y git, con el mismo sistema y arquitectura que el host | 0003, 0004, 0010, 0013, [0023](adr/0023-yoby-en-el-target-remoto.md), [0024](adr/0024-modelo-de-uso-y-concurrencia.md) | Implementado, en revisión ([cambio](../openspec/changes/target-remoto/)) |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
@@ -67,8 +67,7 @@ Decisión del usuario del 2026-12-17: las lanes no son necesarias por ahora y su
 ### Notas para hitos concretos
 
 - **H3d:** el spike de `task_config.includes` se hizo en la planificación: se descartaron los includes y `conf.d`, y las tareas de archivo ejecutan una copia verificada del script ([ADR-0019](adr/0019-importacion-mise-al-catalogo.md)).
-- **H4:** revisar la compatibilidad con Docker rootless y Podman, o cómo detectarlos, que H2c no cubrió.
-- **H4:** si el host y el target tienen la misma arquitectura, `user/bin/` puede recibir una copia del propio binario del launcher (`os.Executable()`), sin depender de una release publicada.
+- **H4:** resuelto en `target-remoto`: Docker rootless y Podman se rechazan con `docker.unsupported_engine`, y la copia del binario vive en `~/.cache/yoby/bin/` del target (no en `user/bin/`). Quedan para después: publicar binarios por arquitectura y borrar las copias viejas.
 - **H6:** los atajos de kitty (`launch --type=background --copy-env`) y de Hyprland están verificados solo en la documentación.
 
 ### Pendiente sin hito asignado

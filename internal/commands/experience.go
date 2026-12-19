@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 
@@ -19,11 +18,13 @@ import (
 )
 
 // ExperienceOptions describe una revisión o aplicación sobre los workspaces
-// nombrados. Sin nombres, upgrade considera los de la máquina actual.
+// nombrados. Sin nombres, upgrade considera los del target de la operación.
 type ExperienceOptions struct {
 	Workspaces []string
-	Yes        bool
-	Progress   io.Writer
+	// Target es el target de --target; vacío, la máquina actual.
+	Target   string
+	Yes      bool
+	Progress io.Writer
 }
 
 // ExperienceWorkspaceResult describe las imágenes y el contenedor de un
@@ -66,7 +67,10 @@ type experienceContext struct {
 	selected []catalog.ID
 }
 
-func loadExperienceContext(catalogDir, localFile string, names []string) (experienceContext, error) {
+// loadExperienceContext hace las comprobaciones hasta los permisos de la
+// raíz. El target y los workspaces nombrados se validan antes de conectarse
+// (design.md decisión 11). El llamador cierra deps.target.
+func loadExperienceContext(ctx context.Context, catalogDir, localFile, rawTarget string, names []string, deps *openDeps) (experienceContext, error) {
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
 		return experienceContext{}, err
@@ -78,11 +82,10 @@ func loadExperienceContext(catalogDir, localFile string, names []string) (experi
 	if err := catalog.ValidateLocalRefs(cat, cfg); err != nil {
 		return experienceContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if cfg.ThisTarget == "" {
-		return experienceContext{}, NewError(CategoryGeneral, "target.not_declared",
-			"local.toml no declara this_target; ejecuta `yoby target add <id> --this-machine`")
+	targetID, resolvedTarget, err := resolveTargetFlag(cat, cfg, rawTarget)
+	if err != nil {
+		return experienceContext{}, err
 	}
-	targetID, _ := catalog.ParseID(cfg.ThisTarget)
 	selected := make(map[catalog.ID]bool)
 	workspaces := cat.Workspaces()
 	if len(names) == 0 {
@@ -105,23 +108,19 @@ func loadExperienceContext(catalogDir, localFile string, names []string) (experi
 	ids := slices.SortedFunc(maps.Keys(selected), func(a, b catalog.ID) int {
 		return strings.Compare(a.String(), b.String())
 	})
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return experienceContext{}, WrapError(CategoryGeneral, "config.paths_error",
-			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
-	}
 	for _, id := range ids {
-		resolved := target.Resolve(cat.Targets()[workspaces[id].Target()], cfg, home)
-		switch resolved.Kind {
-		case target.KindRemote:
-			return experienceContext{}, NewError(CategoryGeneral, "target.remote_unsupported", resolved.Reason)
-		case target.KindUnreachable:
-			return experienceContext{}, NewError(CategoryGeneral, "target.unreachable", resolved.Reason)
+		if other := workspaces[id].Target(); other != targetID {
+			return experienceContext{}, NewError(CategoryGeneral, "workspace.other_target", fmt.Sprintf(
+				"el workspace %q está en el target %q, no en %q; usa `--target %s`", id, other, targetID, other))
 		}
 	}
-	resolved := target.Resolve(cat.Targets()[targetID], cfg, home)
+	port, resolved, err := connectAnyTarget(ctx, resolvedTarget, deps.localTarget())
+	if err != nil {
+		return experienceContext{}, err
+	}
+	deps.target = port
 	root := resolved.RootDir
-	obs, err := workspace.ObserveTarget(root, root)
+	obs, err := port.ObserveTarget(root, root)
 	if err != nil {
 		return experienceContext{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
@@ -140,10 +139,11 @@ func unknownExperienceWorkspace(name string) error {
 }
 
 func checkExperienceDocker(ctx context.Context, deps openDeps) error {
-	if err := deps.dockerCheck(ctx); err != nil {
+	port := deps.port()
+	if err := port.DockerCheck(ctx); err != nil {
 		return mapContainerLookupError(err)
 	}
-	if err := deps.dockerCheckCompose(ctx); err != nil {
+	if err := port.DockerCheckCompose(ctx); err != nil {
 		if errors.Is(err, local.ErrDockerComposeUnavailable) {
 			return WrapError(CategoryGeneral, "docker.compose_unavailable", err.Error(), err)
 		}
@@ -153,10 +153,7 @@ func checkExperienceDocker(ctx context.Context, deps openDeps) error {
 }
 
 func experienceImageDeps(deps openDeps, progress io.Writer) imageDeps {
-	return imageDeps{
-		applier: deps.targetApplier, inspect: deps.dockerInspectImage, details: deps.dockerImageDetails,
-		readFile: deps.dockerReadImageFile, published: deps.publishedImage, progress: progress,
-	}
+	return portImageDeps(deps.port(), deps.publishedImage, progress)
 }
 
 type workspaceExperienceChange struct {
@@ -179,7 +176,7 @@ func (c *workspaceExperienceChange) fail(err error) {
 }
 
 func reviewWorkspaceExperience(ctx context.Context, deps openDeps, work *workspaceExperienceChange) error {
-	stored, err := readWorkspaceExperience(work.dir, work.id)
+	stored, err := readStoredExperience(deps.port(), work.dir, work.id)
 	if err != nil {
 		return err
 	}
@@ -195,7 +192,7 @@ func reviewWorkspaceExperience(ctx context.Context, deps openDeps, work *workspa
 		if stored.Current().ID() == "" {
 			observed := work.observed
 			src := experience.Image{Ref: observed.ImageRef, Local: observed.ImageRef == experience.LocalImageRef}
-			info, _ := deps.dockerImageDetails(ctx, observed.ImageID)
+			info, _ := deps.port().DockerImageDetails(ctx, observed.ImageID)
 			adopted, err = experience.ResolveIdentity(observed.ImageID, src, info.RepoDigests)
 			if err != nil {
 				return mapImageError(err, src)
@@ -235,8 +232,8 @@ func metadataForDiff(labels map[string]string, versions map[string][]string) exp
 	return experience.Metadata{Contract: labels[experience.ContractLabel], Tools: tools, Versions: versions}
 }
 
-func checkExperienceDestinationCompatibility(rootDir string, wsID catalog.ID, destination experienceImage) error {
-	format, err := observeWorkspaceReposFormat(rootDir, wsID)
+func checkExperienceDestinationCompatibility(port targetPort, rootDir string, wsID catalog.ID, destination experienceImage) error {
+	format, err := observeWorkspaceReposFormat(port, rootDir, wsID)
 	if err != nil {
 		return err
 	}
@@ -248,9 +245,9 @@ func checkExperienceDestinationCompatibility(rootDir string, wsID catalog.ID, de
 	return nil
 }
 
-func describeExperienceChange(ctx context.Context, deps imageDeps, rootDir string, cat catalog.Catalog, change *workspaceExperienceChange, destination experienceImage, rollback bool) error {
+func describeExperienceChange(ctx context.Context, port targetPort, deps imageDeps, rootDir string, cat catalog.Catalog, change *workspaceExperienceChange, destination experienceImage, rollback bool) error {
 	change.output.Destination = &destination.Identity
-	if err := checkExperienceDestinationCompatibility(rootDir, change.id, destination); err != nil {
+	if err := checkExperienceDestinationCompatibility(port, rootDir, change.id, destination); err != nil {
 		return err
 	}
 	if !rollback && (change.output.Source == nil || change.output.Source.ID() == destination.Identity.ID()) {
@@ -298,11 +295,15 @@ func ExperienceRollback(ctx context.Context, opts ExperienceOptions) (Experience
 	return experienceChangeAt(ctx, paths.CatalogDir, paths.LocalFile, opts, true, defaultOpenDeps())
 }
 
-func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts ExperienceOptions, rollback bool, deps openDeps) (ExperienceResult, error) {
+func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts ExperienceOptions, rollback bool, deps openDeps) (_ ExperienceResult, err error) {
 	if rollback && len(opts.Workspaces) != 1 {
 		return ExperienceResult{}, NewError(CategoryUsage, "experience.rollback_workspace", "indica un workspace para volver a su experiencia anterior")
 	}
-	scope, err := loadExperienceContext(catalogDir, localFile, opts.Workspaces)
+	defer func() { err = preferTransport(err) }()
+	scope, err := loadExperienceContext(ctx, catalogDir, localFile, opts.Target, opts.Workspaces, &deps)
+	if deps.target != nil {
+		defer deps.target.Close()
+	}
 	if err != nil {
 		return ExperienceResult{}, err
 	}
@@ -345,7 +346,7 @@ func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts 
 		if change.output.Error != nil {
 			continue
 		}
-		err := describeExperienceChange(ctx, imageIO, scope.target.RootDir, scope.catalog, change, destination, rollback)
+		err := describeExperienceChange(ctx, deps.port(), imageIO, scope.target.RootDir, scope.catalog, change, destination, rollback)
 		if err != nil {
 			change.fail(err)
 			if change.output.Error != nil && (change.output.Error.Code == "docker.unavailable" || change.output.Error.Code == "docker.error") {
@@ -376,7 +377,7 @@ func collectExperienceChanges(ctx context.Context, scope experienceContext, deps
 	var firstError error
 	for _, id := range scope.selected {
 		change := workspaceExperienceChange{
-			id: id, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.ownerUID, id),
+			id: id, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.port().Info().UID, id),
 			output: ExperienceWorkspaceResult{Workspace: id.String(), Status: experiencePending},
 		}
 		if err := reviewWorkspaceExperience(ctx, deps, &change); err != nil {

@@ -1,0 +1,55 @@
+# yoby open y attach sobre un target remoto con el ssh falso, en lo que no
+# necesita una terminal interactiva ni Docker en el target.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add server --ssh server --root '~/yoby'
+exec yoby target add cache --ssh server --root '~/.cache/yoby'
+cp ws-server.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp ws-cache.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-cache.toml
+faketerm kitty
+
+# attach sin terminal interactiva: falla antes de conectarse.
+exitcode 1 yoby attach api-fix
+stderr 'terminal'
+! exists $WORK/ssh.log
+
+# Raíz separada de la copia del binario: la raíz en la caché falla antes de
+# subir o ejecutar la copia, y nombra las dos rutas.
+exitcode 1 yoby open api-cache --json
+stdout '"code":"target.root_conflict"'
+stdout 'target-home/.cache/yoby'
+! exists $WORK/target-home/.cache/yoby/bin
+
+# La copia del binario no es un cambio del target: sin Docker en el
+# servidor, la primera operación falla con docker.unavailable, la copia
+# queda y la raíz no se crea.
+exitcode 1 yoby open api-fix --json
+stdout '"code":"docker.unavailable"'
+exec sh -c 'ls "$WORK"/target-home/.cache/yoby/bin/ | grep -c "^yoby-"'
+stdout '^1$'
+! exists $WORK/target-home/yoby
+
+# Primera operación sobre una raíz incompatible: falla sin tocar la raíz.
+mkdir $WORK/target-home/yoby
+cp formato-2.toml $WORK/target-home/yoby/yoby.toml
+exitcode 1 yoby open api-fix --json
+stdout '"code":"target.format_unsupported"'
+exec ls -A $WORK/target-home/yoby
+cmp stdout arbol.txt
+cmp $WORK/target-home/yoby/yoby.toml formato-2.toml
+
+-- ws-server.toml --
+id = "api-fix"
+project = "api"
+target = "server"
+identity = "cliente"
+-- ws-cache.toml --
+id = "api-cache"
+project = "api"
+target = "cache"
+identity = "cliente"
+-- formato-2.toml --
+format = 2
+-- arbol.txt --
+yoby.toml

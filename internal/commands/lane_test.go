@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/yohanyflores/yoby/internal/target"
 	"io"
 	"os"
 	"os/exec"
@@ -2402,5 +2403,65 @@ func TestLaneOpenRejectsUnsafeMounts(t *testing.T) {
 				t.Errorf("no debía crear la carpeta de la lane: %v", err)
 			}
 		})
+	}
+}
+
+// Spec targets, «Comandos de lanes en un target remoto»: los seis comandos
+// fallan con target.remote_unsupported sin conectarse al target. Un ssh
+// falso en el PATH anota cualquier invocación.
+func TestLaneCommandsRejectRemoteTarget(t *testing.T) {
+	fx := setupOpenFixture(t, "", "", "")
+	sshDir := t.TempDir()
+	sshLog := filepath.Join(sshDir, "ssh.log")
+	if err := os.WriteFile(filepath.Join(sshDir, "ssh"), []byte("#!/bin/sh\necho \"$*\" >> "+sshLog+"\nexit 255\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", sshDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dials := 0
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		dials++
+		return nil, errors.New("no debía conectarse")
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	ctx := context.Background()
+	applier := &openRecordingApplier{}
+	deps := makeTestDeps(fx, applier, applier)
+	ws := "api-remoto"
+	for name, run := range map[string]func() error{
+		"lane open": func() error {
+			_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: ws, Lane: "fix-login"}, deps)
+			return err
+		},
+		"lane list": func() error {
+			_, err := laneListAt(ctx, fx.catalogDir, fx.localFile, LaneListOptions{Workspace: ws}, deps)
+			return err
+		},
+		"lane diff": func() error {
+			_, err := laneDiffAt(ctx, fx.catalogDir, fx.localFile, LaneDiffOptions{Workspace: ws, Lane: "fix-login"}, deps)
+			return err
+		},
+		"lane apply": func() error {
+			_, err := laneApplyAt(ctx, fx.catalogDir, fx.localFile, LaneApplyOptions{Workspace: ws, Lane: "fix-login"}, deps)
+			return err
+		},
+		"lane close": func() error {
+			_, err := laneCloseAt(ctx, fx.catalogDir, fx.localFile, LaneCloseOptions{Workspace: ws, Lane: "fix-login"}, deps)
+			return err
+		},
+		"attach --lane": func() error {
+			_, err := attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: ws, Lane: "fix-login"}, deps)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireCode(t, run(), "target.remote_unsupported", CategoryGeneral)
+		})
+	}
+	if dials != 0 || len(applier.plans) != 0 {
+		t.Errorf("sin conexión ni planes: %d conexiones, %d planes", dials, len(applier.plans))
+	}
+	if _, err := os.Stat(sshLog); !errors.Is(err, os.ErrNotExist) {
+		data, _ := os.ReadFile(sshLog)
+		t.Errorf("ssh no debía ejecutarse: %s", data)
 	}
 }

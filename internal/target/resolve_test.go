@@ -123,3 +123,44 @@ func TestResolveTarget(t *testing.T) {
 		}
 	})
 }
+
+// Classify no expande la raíz; Expand la resuelve con el home del target, que
+// en un remoto no es el del host.
+func TestClassifyAndExpand(t *testing.T) {
+	cases := []struct {
+		name     string
+		id       string
+		toml     string
+		local    config.LocalConfig
+		kind     Kind
+		home     string
+		wantRoot string
+	}{
+		{"máquina actual", "laptop", "", config.LocalConfig{Exists: true, ThisTarget: "laptop"}, KindThisMachine, "/home/ana", "/home/ana/.local/share/yoby"},
+		{"remoto con el home del target", "server", "ssh = \"srv\"\nroot = \"~/datos/../yoby\"\n", config.LocalConfig{Exists: true, ThisTarget: "laptop"}, KindRemote, "/home/bea", "/home/bea/yoby"},
+		{"remoto con raíz absoluta", "server", "ssh = \"srv\"\nroot = \"/srv/yoby/\"\n", config.LocalConfig{Exists: true, ThisTarget: "laptop"}, KindRemote, "/home/bea", "/srv/yoby"},
+		{"inalcanzable sin raíz", "server", "", config.LocalConfig{Exists: true, ThisTarget: "laptop"}, KindUnreachable, "/home/bea", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tgt := loadTestTarget(t, c.id, c.toml)
+			classified := Classify(tgt, c.local)
+			if classified.Kind != c.kind {
+				t.Fatalf("Kind = %q, esperaba %q", classified.Kind, c.kind)
+			}
+			if classified.RootDir != "" {
+				t.Errorf("Classify no debe resolver la raíz: %q", classified.RootDir)
+			}
+			expanded := classified.Expand(c.home)
+			if expanded.RootDir != c.wantRoot {
+				t.Errorf("RootDir = %q, esperaba %q", expanded.RootDir, c.wantRoot)
+			}
+			if expanded.Kind != c.kind || expanded.SSH != classified.SSH || expanded.Reason != classified.Reason {
+				t.Errorf("Expand cambió la clasificación: %+v → %+v", classified, expanded)
+			}
+			if got := Resolve(tgt, c.local, c.home); got.RootDir != c.wantRoot || got.Kind != c.kind {
+				t.Errorf("Resolve = %+v, debe equivaler a Classify + Expand", got)
+			}
+		})
+	}
+}

@@ -84,6 +84,10 @@ type CreatePlanInput struct {
 	// CloneNonce distingue las carpetas de clonado de esta ejecución en
 	// `.yoby/clones/` (`<nombre>-<nonce>`).
 	CloneNonce string
+	// CloneEnv, en un target remoto, son las variables de Git del clonado
+	// con el agente reenviado (identity.TargetSSHConfig): el plan del target
+	// no arma el agente, que vive en el host (design.md decisión 6).
+	CloneEnv map[string]string
 }
 
 // PlannedRepo describe un repositorio incluido en el plan de creación.
@@ -94,9 +98,18 @@ type PlannedRepo struct {
 	IsPrimary bool
 }
 
-// CreatePlanResult contiene el plan serializable y las rutas calculadas.
+// CreatePlanResult contiene los tres planes de `workspace create`
+// (design.md decisión 12) y las rutas calculadas.
 type CreatePlanResult struct {
-	Plan         plan.Plan
+	// Shared prepara lo que comparten los workspaces de la raíz: la raíz,
+	// su formato y lo que falte de user/. Se aplica y se cierra aparte, y no
+	// se revierte si después falla la creación.
+	Shared plan.Plan
+	// Target reserva la estructura del workspace, clona y publica. Se aplica
+	// de forma retenida hasta que termina el plan del host.
+	Target plan.Plan
+	// Host registra el workspace en el catálogo y hace el commit.
+	Host         plan.Plan
 	WorkspaceDir string
 	CatalogFile  string
 	Repositories []PlannedRepo
@@ -105,8 +118,9 @@ type CreatePlanResult struct {
 // PlanCreate valida las observaciones y construye el plan puro (sin tocar el disco)
 // para crear el workspace en el target actual y registrarlo al final en el catálogo.
 func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
-	if in.Target.Kind != target.KindThisMachine {
-		return CreatePlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
+	remote := in.Target.Kind == target.KindRemote
+	if in.Target.Kind != target.KindThisMachine && !remote {
+		return CreatePlanResult{}, fmt.Errorf("el target %q no es alcanzable", in.Target.Target.ID())
 	}
 
 	rootDir := in.Target.RootDir
@@ -133,21 +147,28 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		)
 	}
 
-	if _, _, err := identity.ValidateSocketPath(agentDir); err != nil {
-		return CreatePlanResult{}, err
+	// El largo del socket del agente del target solo importa en la máquina
+	// actual: en remoto, el agente vive en el host.
+	if !remote {
+		if _, _, err := identity.ValidateSocketPath(agentDir); err != nil {
+			return CreatePlanResult{}, err
+		}
 	}
+
+	// 1. Raíz compartida: raíz de yoby, su formato, carpetas del perfil y de
+	// su agente SSH, user/mise/, user/profile/ y user/agents/, con 0700. En
+	// remoto, la del agente queda vacía: es un punto de montaje.
+	var shared plan.Plan
+	shared.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700}, target.RootFormatStep(rootDir))
+	addUserDirs(&shared, rootDir, identityDir, agentDir)
 
 	var p plan.Plan
 
-	// 1. Raíz de yoby, carpetas del perfil y de su agente SSH, user/mise/,
-	// user/profile/ y user/agents/, con permisos 700.
-	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700})
-	addUserDirs(&p, rootDir, identityDir, agentDir)
-
-	// 2. Agente del perfil y configuración SSH aislada si hay repositorios que clonar.
+	// 2. Agente del perfil y configuración SSH aislada si hay repositorios
+	// que clonar (en remoto, las variables del reenvío).
 	repos := in.Project.Repositories()
-	var gitEnv map[string]string
-	if len(repos) > 0 {
+	gitEnv := in.CloneEnv
+	if len(repos) > 0 && !remote {
 		agentPlan, err := identity.BuildAgentPlan(identity.AgentPlanInput{
 			AgentDir:     agentDir,
 			AgentAlive:   in.AgentAlive,
@@ -216,7 +237,8 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		})
 	}
 
-	// 5. Registro en el catálogo y commit local como último paso.
+	// 5. Plan del host: registro en el catálogo, escrito de forma atómica
+	// (un corte no deja un archivo truncado que rompa el catálogo), y commit.
 	relCatalogFile := fmt.Sprintf("workspaces/%s.toml", in.WorkspaceID)
 	fullCatalogFile := filepath.Join(in.CatalogDir, filepath.FromSlash(relCatalogFile))
 	wsContent := catalog.FormatWorkspaceTOML(
@@ -227,9 +249,10 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		in.Branch,
 	)
 
-	p.Add(
+	var host plan.Plan
+	host.Add(
 		plan.MkdirStep{Path: filepath.Dir(fullCatalogFile), Perm: 0o755},
-		plan.WriteFileStep{Path: fullCatalogFile, Content: wsContent, Perm: 0o644},
+		plan.WriteFileStep{Path: fullCatalogFile, Content: wsContent, Perm: 0o644, Atomic: true},
 		plan.GitCommitStep{
 			Dir:     in.CatalogDir,
 			Files:   []string{relCatalogFile},
@@ -238,9 +261,24 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 	)
 
 	return CreatePlanResult{
-		Plan:         p,
+		Shared:       shared,
+		Target:       p,
+		Host:         host,
 		WorkspaceDir: wsDir,
 		CatalogFile:  fullCatalogFile,
 		Repositories: plannedRepos,
 	}, nil
+}
+
+// All es la concatenación de los tres planes, en orden, con los AlwaysSteps
+// del plan del target: sirve a los controles que recorren todos los pasos.
+func (r CreatePlanResult) All() plan.Plan {
+	var all plan.Plan
+	all.Add(r.Shared.Steps...)
+	all.Add(r.Target.Steps...)
+	all.Add(r.Host.Steps...)
+	all.AddAlways(r.Shared.AlwaysSteps...)
+	all.AddAlways(r.Target.AlwaysSteps...)
+	all.AddAlways(r.Host.AlwaysSteps...)
+	return all
 }

@@ -284,6 +284,9 @@ func loadLaneContext(catalogDir, localFile, workspaceName string) (laneContext, 
 	case target.KindUnreachable:
 		return laneContext{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
 	}
+	if err := checkRootFormat(localTarget{}, resolvedTarget.RootDir); err != nil {
+		return laneContext{}, err
+	}
 	return laneContext{
 		cat:            cat,
 		localCfg:       localCfg,
@@ -837,10 +840,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		return LaneOpenResult{}, err
 	}
 	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return LaneOpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return LaneOpenResult{}, mapContainerLookupError(err)
 	}
 	if err := deps.dockerCheckCompose(ctx); err != nil {
 		switch {
@@ -1086,7 +1086,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 				return LaneOpenResult{}, invalidWorkspaceExperience(lc.wsID, err)
 			}
 		}
-		projectMise, importWarnings, err := openProjectMise(lc.resolvedTarget.RootDir, lc.wsID, lc.proj)
+		projectMise, importWarnings, err := openProjectMise(deps.port(), lc.resolvedTarget.RootDir, lc.wsID, lc.proj)
 		if err != nil {
 			return LaneOpenResult{}, err
 		}
@@ -1292,10 +1292,7 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 		return AttachResult{}, err
 	}
 	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return AttachResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return AttachResult{}, mapContainerLookupError(err)
 	}
 
 	project := workspace.ComposeProjectName(deps.ownerUID, lc.wsID)
@@ -1651,10 +1648,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 
 	// Comprobar Docker y pertenencia del contenedor sin arrancarlo.
 	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return LaneCloseResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return LaneCloseResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return LaneCloseResult{}, mapContainerLookupError(err)
 	}
 	containers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
 	if err != nil {

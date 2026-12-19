@@ -15,9 +15,11 @@ cp ws-otro.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-otro.toml
 exitcode 1 yoby open nada --json
 stdout '"code":"workspace.not_found"'
 
-# Escenario (targets): Workspace en un target remoto.
+# Escenario (targets): Terminal antes que la conexión: sin terminal, falla
+# sin conectarse al servidor.
 exitcode 1 yoby open api-remoto --json
-stdout '"code":"target.remote_unsupported"'
+stdout '"code":"terminal.not_'
+! exists $WORK/ssh.log
 
 # Escenario (targets): Otra máquina sin alias.
 exitcode 1 yoby open api-otro --json
@@ -28,6 +30,14 @@ faketerm kitty
 exitcode 1 yoby open api-fix --json
 stdout '"code":"docker.unavailable"'
 ! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# Escenario (targets): Servidor apagado, con la terminal ya elegida.
+env YOBY_FAKESSH_FAIL=1
+exitcode 1 yoby open api-remoto --json
+stdout '"code":"target.ssh_failed"'
+stdout 'server'
+stdout 'Connection refused'
+env YOBY_FAKESSH_FAIL=
 
 # Escenario: Docker sin el plugin de compose. Falla después de consultar Docker
 # y antes de la imagen, sin crear nada.

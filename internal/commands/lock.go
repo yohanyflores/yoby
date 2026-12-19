@@ -225,10 +225,7 @@ func currentProjectMise(catalogDir string, id catalog.ID) (catalog.MiseLayer, er
 // Devuelve el lockfile que generó mise.
 func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.ExperienceChannel, deps lockDeps) ([]byte, error) {
 	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return nil, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return nil, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		return nil, mapContainerLookupError(err)
 	}
 	image, err := ensureExperienceImage(ctx, imageDeps{
 		applier:   deps.applier,

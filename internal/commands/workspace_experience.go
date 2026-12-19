@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -19,54 +18,15 @@ import (
 
 var errExperienceManagementDir = errors.New("carpeta .yoby inválida")
 
-func workspaceExperienceDir(dir string) (string, error) {
-	metaDir := filepath.Join(dir, ".yoby")
-	if _, err := os.Lstat(metaDir); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	}
-	root, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	meta, err := filepath.EvalSymlinks(metaDir)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Stat(meta)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(root, meta)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || !info.IsDir() {
-		return "", fmt.Errorf("%s debe ser una carpeta dentro del workspace", metaDir)
-	}
-	return meta, nil
-}
-
-func readWorkspaceExperience(dir string, id catalog.ID) (experience.Record, error) {
-	meta, err := workspaceExperienceDir(dir)
-	if err != nil {
-		return experience.Record{}, invalidWorkspaceExperience(id, fmt.Errorf("%w: %w", errExperienceManagementDir, err))
-	}
-	if meta == "" {
-		return experience.Record{}, nil
-	}
-	path := filepath.Join(meta, "experience.json")
-	file, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return experience.Record{}, nil
-	}
+// readStoredExperience lee el registro de la experiencia del workspace por el
+// puerto del target.
+func readStoredExperience(port targetPort, dir string, id catalog.ID) (experience.Record, error) {
+	data, err := port.ReadExperienceRecord(dir)
 	if err != nil {
 		return experience.Record{}, invalidWorkspaceExperience(id, err)
 	}
-	if !file.Mode().IsRegular() {
-		return experience.Record{}, invalidWorkspaceExperience(id, fmt.Errorf("%s no es un archivo regular", path))
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return experience.Record{}, invalidWorkspaceExperience(id, err)
+	if data == nil {
+		return experience.Record{}, nil
 	}
 	record, err := experience.ParseRecord(data)
 	if err != nil {
@@ -94,7 +54,8 @@ func writeWorkspaceExperience(ctx context.Context, applier planApplier, dir stri
 }
 
 func observeWorkspaceContainers(ctx context.Context, deps openDeps, project, dir string, id catalog.ID) ([]local.ContainerInfo, error) {
-	infos, err := deps.dockerFindContainers(ctx, map[string]string{
+	port := deps.port()
+	infos, err := port.DockerFindContainers(ctx, map[string]string{
 		workspace.LabelComposeProject: project,
 		workspace.LabelComposeService: workspace.ComposeService,
 	})
@@ -103,7 +64,7 @@ func observeWorkspaceContainers(ctx context.Context, deps openDeps, project, dir
 	}
 	expected := filepath.Join(dir, "repositories")
 	for _, info := range infos {
-		if !ownsWorkspaceContainer(info, expected) {
+		if !ownsWorkspaceContainer(port, info, expected) {
 			return nil, NewError(CategoryGeneral, "workspace.foreign_container",
 				fmt.Sprintf("el contenedor %s del proyecto %s pertenece a otra raíz del workspace %s", info.ID, project, id))
 		}
@@ -140,19 +101,10 @@ func rejectUnsafeMounts(containers []local.ContainerInfo, id catalog.ID) error {
 	return nil
 }
 
-func ownsWorkspaceContainer(container local.ContainerInfo, repositories string) bool {
+func ownsWorkspaceContainer(port targetPort, container local.ContainerInfo, repositories string) bool {
 	for _, mount := range container.Mounts {
 		if mount.Type == "bind" && mount.Destination == workspace.ContainerRepositoriesDir {
-			want, wantErr := filepath.EvalSymlinks(repositories)
-			source, sourceErr := filepath.EvalSymlinks(mount.Source)
-			if wantErr == nil && sourceErr == nil {
-				return source == want
-			}
-			// El usuario puede haber borrado la carpeta después de crear el
-			// contenedor. Si falta, se acepta solo el mismo origen literal.
-			_, statErr := os.Lstat(repositories)
-			return errors.Is(wantErr, os.ErrNotExist) && errors.Is(sourceErr, os.ErrNotExist) &&
-				errors.Is(statErr, os.ErrNotExist) && filepath.Clean(mount.Source) == filepath.Clean(repositories)
+			return port.MountMatches(mount.Source, repositories)
 		}
 	}
 	return false
@@ -160,21 +112,11 @@ func ownsWorkspaceContainer(container local.ContainerInfo, repositories string) 
 
 // hasValidLanesMount comprueba que el contenedor monte `/workspace/lanes`
 // como bind escribible cuyo origen real coincide con `lanes/` de workspaceDir.
-func hasValidLanesMount(container local.ContainerInfo, workspaceDir string) bool {
+func hasValidLanesMount(port targetPort, container local.ContainerInfo, workspaceDir string) bool {
 	lanesDir := filepath.Join(workspaceDir, "lanes")
 	for _, mount := range container.Mounts {
 		if mount.Type == "bind" && mount.Destination == workspace.ContainerLanesDir {
-			if !mount.RW {
-				return false
-			}
-			want, wantErr := filepath.EvalSymlinks(lanesDir)
-			source, sourceErr := filepath.EvalSymlinks(mount.Source)
-			if wantErr == nil && sourceErr == nil {
-				return source == want
-			}
-			_, statErr := os.Lstat(lanesDir)
-			return errors.Is(wantErr, os.ErrNotExist) && errors.Is(sourceErr, os.ErrNotExist) &&
-				errors.Is(statErr, os.ErrNotExist) && filepath.Clean(mount.Source) == filepath.Clean(lanesDir)
+			return mount.RW && port.MountMatches(mount.Source, lanesDir)
 		}
 	}
 	return false
@@ -186,7 +128,8 @@ func hasValidLanesMount(container local.ContainerInfo, workspaceDir string) bool
 // detectar montajes obsoletos tras reemplazar `lanes/` en el host.
 func checkLanesMount(ctx context.Context, deps openDeps, container local.ContainerInfo, workspaceDir string, wsID catalog.ID) error {
 	lanesDir := filepath.Join(workspaceDir, "lanes")
-	if !hasValidLanesMount(container, workspaceDir) {
+	port := deps.port()
+	if !hasValidLanesMount(port, container, workspaceDir) {
 		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
 			"el contenedor de %s no monta %s de forma escribible desde %s; ejecuta `yoby open %s --recreate`",
 			wsID, workspace.ContainerLanesDir, lanesDir, wsID))
@@ -194,21 +137,20 @@ func checkLanesMount(ctx context.Context, deps openDeps, container local.Contain
 	if !container.Running {
 		return nil
 	}
-	info, err := os.Stat(lanesDir)
-	if err != nil || !info.IsDir() {
+	wantID, ok, err := port.DirIdentity(lanesDir)
+	if err != nil {
 		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
 			"el montaje %s del contenedor de %s apunta a un directorio inexistente u obsoleto de %s; ejecuta `yoby open %s --recreate`",
 			workspace.ContainerLanesDir, wsID, lanesDir, wsID))
 	}
-	if deps.dockerExec == nil {
-		return nil
-	}
-	wantID, ok := fileDevIno(info)
 	if !ok {
 		return nil
 	}
-	gotOut, execErr := deps.dockerExec(ctx, container.ID, workspace.ContainerRemoteUser, "", nil,
+	gotOut, execErr := port.DockerExec(ctx, container.ID, workspace.ContainerRemoteUser, "", nil,
 		"stat", "-c", "%d:%i", workspace.ContainerLanesDir)
+	if errors.Is(execErr, errNoDockerExec) {
+		return nil
+	}
 	if execErr != nil {
 		if errors.Is(execErr, local.ErrDockerUnavailable) {
 			return WrapError(CategoryGeneral, "docker.unavailable", execErr.Error(), execErr)
@@ -225,8 +167,8 @@ func checkLanesMount(ctx context.Context, deps openDeps, container local.Contain
 	return nil
 }
 
-func observeWorkspaceReposFormat(rootDir string, wsID catalog.ID) (workspace.WorkspaceReposFormat, error) {
-	format, err := workspace.ObserveWorkspaceReposFormat(rootDir, wsID)
+func observeWorkspaceReposFormat(port targetPort, rootDir string, wsID catalog.ID) (workspace.WorkspaceReposFormat, error) {
+	format, err := port.ObserveReposFormat(rootDir, wsID)
 	if err != nil {
 		if errors.Is(err, workspace.ErrCheckoutSymlink) {
 			return workspace.WorkspaceReposFormat{}, WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
@@ -240,7 +182,7 @@ func inspectContainerImageLabels(ctx context.Context, deps openDeps, imageID str
 	if cached.Identity.ID() != "" && imageID == cached.Identity.ID() {
 		return cached.Labels, nil
 	}
-	details, err := deps.dockerImageDetails(ctx, imageID)
+	details, err := deps.port().DockerImageDetails(ctx, imageID)
 	if err != nil {
 		if errors.Is(err, local.ErrDockerUnavailable) {
 			return nil, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
@@ -281,13 +223,14 @@ func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, wsID catalo
 }
 
 func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, wsDir string, wsID catalog.ID, ready local.ContainerInfo) error {
-	if err := workspace.CheckWorkspacePaths(rootDir, wsID); err != nil {
+	port := deps.port()
+	if err := port.CheckWorkspacePaths(rootDir, wsID); err != nil {
 		if errors.Is(err, workspace.ErrWorkspaceLink) {
 			return WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
 		}
 		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
-	format, err := observeWorkspaceReposFormat(rootDir, wsID)
+	format, err := observeWorkspaceReposFormat(port, rootDir, wsID)
 	if err != nil {
 		return err
 	}
@@ -298,7 +241,7 @@ func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, 
 		}
 		if !experience.SupportsRelativeWorktrees(readyLabels) {
 			fix := fmt.Sprintf("ejecuta `yoby experience upgrade %s`", wsID)
-			if stored, readErr := readWorkspaceExperience(wsDir, wsID); readErr == nil &&
+			if stored, readErr := readStoredExperience(port, wsDir, wsID); readErr == nil &&
 				stored.Current().ID() != "" && stored.Current().ID() != ready.ImageID {
 				storedLabels, storedErr := inspectContainerImageLabels(ctx, deps, stored.Current().ID(), experienceImage{})
 				if storedErr != nil {
@@ -389,7 +332,7 @@ func anotherExperienceAvailable(ctx context.Context, deps openDeps, channel conf
 		target, err := experience.ResolveIdentity(current.ID(), image, nil)
 		return err == nil && target.Digest() != "" && target.Digest() != current.Digest()
 	}
-	id, err := deps.dockerInspectImage(ctx, image.Ref)
+	id, err := deps.port().DockerInspectImageID(ctx, image.Ref)
 	return err == nil && id != current.ID()
 }
 
@@ -417,16 +360,14 @@ func resolveLaneGitImage(
 	existing *local.ContainerInfo,
 	containersObserved bool,
 ) (laneGitImage, error) {
+	port := deps.port()
 	if !containersObserved {
-		if err := deps.dockerCheck(ctx); err != nil {
-			if errors.Is(err, local.ErrDockerUnavailable) {
-				return laneGitImage{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-			}
-			return laneGitImage{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+		if err := port.DockerCheck(ctx); err != nil {
+			return laneGitImage{}, mapContainerLookupError(err)
 		}
 	}
 
-	stored, err := readWorkspaceExperience(wsDir, wsID)
+	stored, err := readStoredExperience(port, wsDir, wsID)
 	if err != nil {
 		return laneGitImage{}, err
 	}
@@ -463,7 +404,7 @@ func resolveLaneGitImage(
 		}
 	}
 
-	details, err := deps.dockerImageDetails(ctx, imageID)
+	details, err := port.DockerImageDetails(ctx, imageID)
 	if err != nil {
 		if errors.Is(err, local.ErrDockerUnavailable) {
 			return laneGitImage{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)

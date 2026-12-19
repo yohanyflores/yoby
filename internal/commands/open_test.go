@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/yohanyflores/yoby/internal/sys/remote"
+	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,8 +26,10 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -906,10 +913,11 @@ func TestAttachPreflightChecksAndNotRunning(t *testing.T) {
 			t.Fatalf("esperaba workspace.not_found, obtuvo %#v", err)
 		}
 
-		// 2. Target remoto
+		// 2. Target remoto con el servidor apagado
+		stubRemoteDialDown(t)
 		_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-remoto"}, deps)
-		if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "target.remote_unsupported" {
-			t.Fatalf("esperaba target.remote_unsupported, obtuvo %#v", err)
+		if cmdErr, ok := AsError(err); !ok || cmdErr.Code != "target.ssh_failed" {
+			t.Fatalf("esperaba target.ssh_failed, obtuvo %#v", err)
 		}
 
 		// 3. Sin terminal interactiva (antes que Docker)
@@ -1224,18 +1232,11 @@ func TestOpenProfileSyncWaitsForProfileLock(t *testing.T) {
 	}
 
 	// La otra apertura: toma el candado y deja el temporal de su escritura.
-	lockPath, _ := workspaceLockPath("laptop", profileLockName, deps0UID)
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	other, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	other, err := acquireSharedLock(context.Background(), makeTestDeps(fx, nil, nil).workspaceLockBase, fx.rootDir, profileLockName, deps0UID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
 	tmp := filepath.Join(profileDir, ".yoby-atomic-123.tmp")
 	if err := os.WriteFile(tmp, []byte("# perfil\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -3135,4 +3136,1172 @@ func TestOpenResolvesRelativeLocalOrigin(t *testing.T) {
 	if len(urls) == 0 || urls[0] != filepath.Join(base, "src", "api") {
 		t.Fatalf("el origen relativo debía llegar absoluto al plan: %v", urls)
 	}
+}
+
+// Los candados del target van bajo /tmp/yoby-<uid>/locks/ aunque cambien
+// XDG_RUNTIME_DIR y TMPDIR (design.md decisión 8).
+func TestTargetLockPathsIgnoreEnv(t *testing.T) {
+	want := filepath.Join("/tmp", "yoby-"+strconv.Itoa(os.Getuid()))
+	for _, env := range [][2]string{{"", ""}, {filepath.Join(t.TempDir(), "run"), filepath.Join(t.TempDir(), "tmp")}} {
+		t.Setenv("XDG_RUNTIME_DIR", env[0])
+		t.Setenv("TMPDIR", env[1])
+		if got := defaultWorkspaceLockBase(); got != want {
+			t.Fatalf("con XDG_RUNTIME_DIR=%q y TMPDIR=%q, base = %q, esperaba %q", env[0], env[1], got, want)
+		}
+		if got := sharedLockPath(want, "/srv/yoby/", profileLockName); !strings.HasPrefix(got, want+"/locks/"+profileLockName+"-") {
+			t.Fatalf("candado del perfil = %q", got)
+		}
+	}
+	if sharedLockPath("/b", "/srv/yoby", "x") != sharedLockPath("/b", "/srv/yoby/", "x") {
+		t.Fatal("la raíz limpia y la que termina en barra deben dar el mismo candado")
+	}
+}
+
+// Dos open del mismo workspace: el segundo falla con workspace.busy con o
+// sin las variables, porque el candado no depende de ellas.
+func TestOpenBusyWithAndWithoutRuntimeVars(t *testing.T) {
+	for name, env := range map[string][2]string{
+		"sin variables": {"", ""},
+		"con variables": {"run", "tmp"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := setupOpenFixture(t, "", "", "")
+			if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			deps := makeTestDeps(fx, &openRecordingApplier{}, &openRecordingApplier{})
+			// El primer open tomó el candado sin las variables.
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			t.Setenv("TMPDIR", "")
+			first, err := deps.localTarget().LockWorkspace(testProject)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first()
+			if env[0] != "" {
+				t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), env[0]))
+				t.Setenv("TMPDIR", filepath.Join(t.TempDir(), env[1]))
+			}
+			_, err = openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			requireCode(t, err, "workspace.busy", CategoryGeneral)
+		})
+	}
+}
+
+// Los candados del perfil de dos raíces no se excluyen; los de la misma
+// raíz, sí, y la espera de un flock real ocupado se cancela con el contexto.
+func TestSharedLocksTwoRootsAndCancel(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "yoby")
+	port := localTarget{info: targetInfo{UID: os.Getuid()}, workspaceLockBase: base}
+	ctx := context.Background()
+	r1, err := port.LockShared(ctx, "/srv/uno", profileLockName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1()
+	quick, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	r2, err := port.LockShared(quick, "/srv/dos", profileLockName)
+	if err != nil {
+		t.Fatalf("la otra raíz no debía esperar: %v", err)
+	}
+	r2()
+
+	waiting, cancelWait := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := port.LockShared(waiting, "/srv/uno", profileLockName)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("la misma raíz no esperó: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancelWait()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("espera cancelada = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("la espera no terminó al cancelar el contexto")
+	}
+}
+
+// Con --here, el candado del workspace se suelta antes de conectar la
+// terminal: el AttachStep corre con el candado libre.
+func TestOpenHereReleasesLockBeforeAttach(t *testing.T) {
+	fx := setupOpenFixture(t, "", "", "")
+	if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var deps openDeps
+	freeAtAttach := false
+	hostApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if hasStep(p, plan.KindAttach) {
+			release, err := deps.localTarget().LockWorkspace(testProject)
+			if err == nil {
+				freeAtAttach = true
+				release()
+			}
+		}
+		return nil
+	}}
+	deps = makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+	deps.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{} }
+	if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+		t.Fatalf("openAt --here: %v", err)
+	}
+	if !freeAtAttach {
+		t.Fatal("el candado del workspace seguía tomado al conectar la terminal")
+	}
+}
+
+// openFormatFixture es un workspace listo para abrir con --here.
+func openFormatFixture(t *testing.T) (openFixture, *openRecordingApplier, openDeps) {
+	t.Helper()
+	fx := setupOpenFixture(t, "", "", "")
+	if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetApp := &openRecordingApplier{}
+	deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+	deps.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{} }
+	return fx, targetApp, deps
+}
+
+// Spec targets, «Formato de la raíz del target», en la máquina actual.
+func TestOpenRootFormat(t *testing.T) {
+	for name, c := range map[string]struct{ content, code string }{
+		"Raíz de una versión más nueva": {"format = 2\n", "target.format_unsupported"},
+		"Declaración inválida":          {"format = \"uno\"\n", "target.format_invalid"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, targetApp, deps := openFormatFixture(t)
+			decl := filepath.Join(fx.rootDir, "yoby.toml")
+			if err := os.WriteFile(decl, []byte(c.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+			requireCode(t, err, c.code, CategoryGeneral)
+			if len(targetApp.plans) != 0 {
+				t.Errorf("no debía aplicar nada: %d planes", len(targetApp.plans))
+			}
+			if got, _ := os.ReadFile(decl); string(got) != c.content {
+				t.Errorf("la declaración cambió: %q", got)
+			}
+		})
+	}
+	t.Run("Raíz anterior a la declaración", func(t *testing.T) {
+		fx, targetApp, deps := openFormatFixture(t)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		// Se trata como formato 1 y la preparación escribe la declaración.
+		want := target.RootFormatStep(fx.rootDir)
+		found := false
+		for _, p := range targetApp.plans {
+			for _, s := range p.Steps {
+				if s == plan.Step(want) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("la preparación debía declarar el formato de la raíz")
+		}
+	})
+}
+
+// Dos procesos que crean la raíz a la vez escriben la declaración una sola
+// vez y ninguno falla; una declaración que ya existe no se reemplaza.
+func TestRootFormatConcurrentCreation(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		root := filepath.Join(t.TempDir(), "yoby")
+		p := plan.Plan{Steps: []plan.Step{plan.MkdirStep{Path: root, Perm: 0o700}, target.RootFormatStep(root)}}
+		errs := make(chan error, 2)
+		for j := 0; j < 2; j++ {
+			go func() { errs <- local.NewExecutor().Apply(context.Background(), p) }()
+		}
+		for j := 0; j < 2; j++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("creación concurrente: %v", err)
+			}
+		}
+		data, err := os.ReadFile(target.RootFormatPath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f, err := target.ParseRootFormat(data); err != nil || f != target.RootFormat {
+			t.Fatalf("declaración = %q: %d, %v", data, f, err)
+		}
+	}
+	root := t.TempDir()
+	other := "format = 1\n# escrita por otro proceso\n"
+	if err := os.WriteFile(target.RootFormatPath(root), []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{target.RootFormatStep(root)}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(target.RootFormatPath(root)); string(got) != other {
+		t.Fatalf("se reemplazó la declaración: %q", got)
+	}
+	// Un plan que falla después de escribirla la retira al deshacer.
+	fresh := filepath.Join(t.TempDir(), "yoby")
+	failing := plan.Plan{Steps: []plan.Step{plan.MkdirStep{Path: fresh, Perm: 0o700}, target.RootFormatStep(fresh),
+		plan.MkdirStep{Path: filepath.Join(fresh, "a", "b"), Perm: 0o700, Exclusive: true}, plan.MkdirStep{Path: filepath.Join(fresh, "a", "b"), Perm: 0o700, Exclusive: true}}}
+	if err := local.NewExecutor().Apply(context.Background(), failing); err == nil {
+		t.Fatal("el plan debía fallar")
+	}
+	if _, err := os.Stat(target.RootFormatPath(fresh)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("la declaración debía retirarse al deshacer: %v", err)
+	}
+}
+
+// agentFixture es api-fix con su repositorio por clonar y llaves declaradas,
+// y un segundo workspace, api-otro, del mismo perfil.
+func agentOpenFixture(t *testing.T) openFixture {
+	t.Helper()
+	keyFile := filepath.Join(t.TempDir(), "fake_key")
+	if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+keyFile+"\"]\n", "", "")
+	if err := os.MkdirAll(fx.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCatalog(t, fx, map[string]string{
+		"workspaces/api-otro.toml": "id = \"api-otro\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+	})
+	return fx
+}
+
+func agentDirOf(fx openFixture) string {
+	return filepath.Join(fx.rootDir, "user", "ssh-agents", "cliente")
+}
+
+// Diseño, decisiones 6 y 8: la exclusión del workspace va antes de observar
+// y antes del candado del agente.
+func TestOpenWorkspaceExclusionFirst(t *testing.T) {
+	t.Run("un segundo open falla con workspace.busy sin esperar al agente", func(t *testing.T) {
+		fx := agentOpenFixture(t)
+		targetApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+		ws, err := acquireWorkspaceLock(deps.workspaceLockBase, testProject, os.Getuid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseWorkspaceLock(ws)
+		releaseAgent, err := acquireSharedLock(context.Background(), deps.workspaceLockBase, agentDirOf(fx), agentLockName, os.Getuid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseWorkspaceLock(releaseAgent)
+		observed := false
+		deps.agentIsAlive = func(context.Context, string) bool { observed = true; return false }
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "workspace.busy", CategoryGeneral)
+		if observed || len(targetApp.plans) != 0 {
+			t.Errorf("no debía observar el agente ni aplicar nada: observado %v, %d planes", observed, len(targetApp.plans))
+		}
+	})
+
+	t.Run("el workspace desaparece del catálogo antes de la exclusión", func(t *testing.T) {
+		fx := agentOpenFixture(t)
+		targetApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, &openRecordingApplier{})
+		docker := 0
+		deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			docker++
+			return nil, nil
+		}
+		openBeforeLockHook = func() {
+			if err := os.Remove(filepath.Join(fx.catalogDir, "workspaces", "api-fix.toml")); err != nil {
+				t.Error(err)
+			}
+		}
+		t.Cleanup(func() { openBeforeLockHook = nil })
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "workspace.not_found", CategoryGeneral)
+		if len(targetApp.plans) != 0 || docker != 0 {
+			t.Errorf("sin clones ni Compose: %d planes, %d consultas a Docker", len(targetApp.plans), docker)
+		}
+		if _, err := os.Stat(fx.wsDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía crearse la carpeta del workspace: %v", err)
+		}
+	})
+}
+
+// Dos open del mismo perfil: el segundo observa el agente solo cuando el
+// primero terminó la preparación, que lo detiene. Así ninguno detiene el
+// agente del otro.
+func TestOpenAgentLockCoversObservationToStop(t *testing.T) {
+	fx := agentOpenFixture(t)
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, e)
+	}
+	seen := func(e string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(events, e)
+	}
+
+	inPrepare := make(chan struct{})
+	release := make(chan struct{})
+	firstApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if hasStep(p, plan.KindGitClone) {
+			if !slices.ContainsFunc(p.AlwaysSteps, func(s plan.Step) bool { return s.Kind() == plan.KindAgentStop }) {
+				t.Error("la detención del agente debía cerrar la preparación")
+			}
+			record("1:preparación")
+			close(inPrepare)
+			<-release
+			record("1:detenido")
+		}
+		return nil
+	}}
+	first := makeTestDeps(fx, firstApp, &openRecordingApplier{})
+	first.agentIsAlive = func(context.Context, string) bool { record("1:observa"); return false }
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, first)
+		firstDone <- err
+	}()
+	<-inPrepare
+
+	errStop := errors.New("fin de la prueba")
+	secondApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if hasStep(p, plan.KindGitClone) {
+			return errStop
+		}
+		return nil
+	}}
+	second := makeTestDeps(fx, secondApp, &openRecordingApplier{})
+	second.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) { return nil, nil }
+	second.agentIsAlive = func(context.Context, string) bool { record("2:observa"); return false }
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-otro"}, second)
+		secondDone <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if seen("2:observa") {
+		t.Fatal("el segundo observó el agente mientras el primero lo usaba")
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("primer open: %v", err)
+	}
+	if err := <-secondDone; !errors.Is(err, errStop) {
+		t.Fatalf("segundo open: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(events, []string{"1:observa", "1:preparación", "1:detenido", "2:observa"}) {
+		t.Fatalf("orden = %v", events)
+	}
+}
+
+// hostAgentTestDeps usa el ejecutor real con una carpeta de ejecución corta.
+func hostAgentTestDeps(t *testing.T) (hostAgentDeps, string) {
+	t.Helper()
+	run, err := os.MkdirTemp("", "yb-run-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(run) })
+	return hostAgentDeps{
+		applier:    local.NewExecutor(),
+		lockBase:   filepath.Join(run, "locks"),
+		runtimeDir: run,
+		uid:        os.Getuid(),
+		alive:      local.AgentIsAlive,
+	}, filepath.Join(run, "yoby", "agents", "cliente")
+}
+
+// Spec identidades, «Agente del perfil para un target remoto»: el agente
+// dedicado del host, con las mismas reglas que en la máquina actual.
+func TestHostAgentSession(t *testing.T) {
+	id, _ := catalog.ParseID("cliente")
+	ctx := context.Background()
+
+	t.Run("agente temporal del host que el cierre detiene", func(t *testing.T) {
+		d, dir := hostAgentTestDeps(t)
+		key := generateSSHKey(t, t.TempDir(), "cliente")
+		s, err := startHostAgentSession(ctx, d, id, []string{key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.LinkPath != filepath.Join(dir, "agent.sock") || !local.AgentIsAlive(ctx, s.LinkPath) {
+			t.Fatalf("el agente debía vivir en %s: %+v", dir, s)
+		}
+		// El candado de la carpeta del agente queda tomado mientras dura.
+		lctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		if f, err := acquireSharedLock(lctx, d.lockBase, dir, agentLockName, d.uid); err == nil {
+			releaseWorkspaceLock(f)
+			t.Fatal("el candado del agente debía estar tomado durante la sesión")
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if local.AgentIsAlive(ctx, s.LinkPath) {
+			t.Fatal("el cierre debía detener el agente temporal")
+		}
+		f, err := acquireSharedLock(ctx, d.lockBase, dir, agentLockName, d.uid)
+		if err != nil {
+			t.Fatalf("el cierre debía soltar el candado: %v", err)
+		}
+		releaseWorkspaceLock(f)
+	})
+
+	t.Run("Dos clonados del mismo perfil a la vez", func(t *testing.T) {
+		d, _ := hostAgentTestDeps(t)
+		key := generateSSHKey(t, t.TempDir(), "cliente")
+		first, err := startHostAgentSession(ctx, d, id, []string{key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondStarted := make(chan *hostAgentSession, 1)
+		secondErr := make(chan error, 1)
+		go func() {
+			s, err := startHostAgentSession(ctx, d, id, []string{key})
+			secondErr <- err
+			secondStarted <- s
+		}()
+		select {
+		case <-secondErr:
+			t.Fatal("el segundo no debía usar el agente mientras el primero clona")
+		case <-time.After(300 * time.Millisecond):
+		}
+		if !local.AgentIsAlive(ctx, first.LinkPath) {
+			t.Fatal("el agente del primero debía seguir vivo")
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-secondErr; err != nil {
+			t.Fatalf("el segundo debía terminar bien: %v", err)
+		}
+		second := <-secondStarted
+		if !local.AgentIsAlive(ctx, second.LinkPath) {
+			t.Fatal("el segundo debía tener su agente")
+		}
+		if err := second.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if local.AgentIsAlive(ctx, second.LinkPath) {
+			t.Fatal("al terminar los dos no debía quedar el agente que yoby arrancó")
+		}
+	})
+
+	t.Run("agente vivo reutilizado", func(t *testing.T) {
+		d, dir := hostAgentTestDeps(t)
+		d.alive = func(context.Context, string) bool { return true }
+		s, err := startHostAgentSession(ctx, d, id, []string{"/no/se/usa"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía arrancar otro agente: %v", err)
+		}
+	})
+
+	t.Run("un ssh-add que falla detiene el agente", func(t *testing.T) {
+		d, dir := hostAgentTestDeps(t)
+		bad := filepath.Join(t.TempDir(), "rota")
+		if err := os.WriteFile(bad, []byte("no es una llave"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := startHostAgentSession(ctx, d, id, []string{bad})
+		var stepErr *local.StepError
+		if !errors.As(err, &stepErr) || stepErr.Step.Kind() != plan.KindAgentAddKey {
+			t.Fatalf("debía fallar ssh-add: %v", err)
+		}
+		socket, link := identity.AgentPaths(dir)
+		if local.AgentIsAlive(ctx, link) || local.AgentIsAlive(ctx, socket) {
+			t.Fatal("el agente debía detenerse")
+		}
+		if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía quedar el socket: %v", err)
+		}
+		f, err := acquireSharedLock(ctx, d.lockBase, dir, agentLockName, d.uid)
+		if err != nil {
+			t.Fatalf("el fallo debía soltar el candado: %v", err)
+		}
+		releaseWorkspaceLock(f)
+	})
+
+	t.Run("socket del host de más de 107 bytes", func(t *testing.T) {
+		d, _ := hostAgentTestDeps(t)
+		d.runtimeDir = "/run/" + strings.Repeat("x", 90)
+		_, err := startHostAgentSession(ctx, d, id, nil)
+		requireCode(t, err, "identity.socket_path_too_long", CategoryGeneral)
+		if !strings.Contains(err.Error(), d.runtimeDir) || !strings.Contains(err.Error(), "XDG_RUNTIME_DIR") {
+			t.Errorf("debía indicar la ruta y sugerir XDG_RUNTIME_DIR: %v", err)
+		}
+	})
+}
+
+// stubRemoteDialDown simula un servidor apagado: la conexión falla sin
+// ejecutar el ssh real.
+func stubRemoteDialDown(t *testing.T) {
+	t.Helper()
+	remoteDial = func(_ context.Context, r target.Resolved) (*remoteTarget, error) {
+		return nil, NewError(CategoryGeneral, "target.ssh_failed",
+			fmt.Sprintf("falló la conexión SSH con el target %s\nssh: connect to host %s port 22: Connection refused", r.SSH, r.SSH))
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+}
+
+// dockerlessKinds son los pasos que en los tests remotos no se ejecutan: los
+// de Docker del target.
+var dockerlessKinds = map[plan.StepKind]bool{
+	plan.KindComposeUp: true, plan.KindExec: true, plan.KindMiseLock: true,
+	plan.KindImagePull: true, plan.KindContainerRemove: true, plan.KindImageRemove: true,
+}
+
+func dockerless(p plan.Plan) plan.Plan {
+	keep := func(steps []plan.Step) []plan.Step {
+		var out []plan.Step
+		for _, s := range steps {
+			if !dockerlessKinds[s.Kind()] {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return plan.Plan{Steps: keep(p.Steps), AlwaysSteps: keep(p.AlwaysSteps)}
+}
+
+// serverApplier es el aplicador del target en los tests remotos: anota cada
+// plan y lo aplica de verdad, sin los pasos de Docker.
+type serverApplier struct {
+	real  *local.Executor
+	mu    sync.Mutex
+	plans []plan.Plan
+	// onCompose corre al aplicar el plan que levanta Compose.
+	onCompose func()
+	// onApply, si no es nil, corre antes de aplicar cada plan sin retener.
+	onApply func(p plan.Plan)
+}
+
+func (a *serverApplier) record(p plan.Plan) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.plans = append(a.plans, p)
+}
+
+func (a *serverApplier) Apply(ctx context.Context, p plan.Plan) error {
+	a.record(p)
+	if a.onApply != nil {
+		a.onApply(p)
+	}
+	if a.onCompose != nil && hasStep(p, plan.KindComposeUp) {
+		a.onCompose()
+	}
+	return a.real.Apply(ctx, dockerless(p))
+}
+
+func (a *serverApplier) ApplyRetained(ctx context.Context, p plan.Plan) (*local.Retained, error) {
+	a.record(p)
+	return a.real.ApplyRetained(ctx, dockerless(p))
+}
+
+func (a *serverApplier) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.plans)
+}
+
+// remoteOpenEnv es api-fix en el target remoto «remoto» (alias srv-remoto,
+// raíz ~/yoby), con un servidor del target en el proceso, su propio home y
+// Docker simulado, y el `ssh -t` del attach reemplazado.
+type remoteOpenEnv struct {
+	fx                  openFixture
+	deps                openDeps
+	host                *openRecordingApplier
+	srv                 *serverApplier
+	srvDeps             openDeps
+	port                *hookPort
+	conn                *remoteConn
+	fwd                 *forwardRunner
+	targetHome, rootDir string
+	wsDir               string
+	dials               int
+	attachArgs          [][]string
+	attachErr           error
+	onAttach            func()
+}
+
+func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
+	t.Helper()
+	keyFile := filepath.Join(t.TempDir(), "fake_key")
+	if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+keyFile+"\"]\n", projectTOML, "")
+	run, err := os.MkdirTemp("", "yb-run-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(run) })
+	t.Setenv("XDG_RUNTIME_DIR", run)
+	wsTOML := "id = \"api-fix\"\nproject = \"api\"\ntarget = \"remoto\"\nidentity = \"cliente\"\n"
+	if branch != "" {
+		wsTOML += "branch = \"" + branch + "\"\n"
+	}
+	writeCatalog(t, fx, map[string]string{
+		"targets/remoto.toml":     "id = \"remoto\"\nssh = \"srv-remoto\"\nroot = \"~/yoby\"\n",
+		"workspaces/api-fix.toml": wsTOML,
+	})
+	targetHome := t.TempDir()
+	e := &remoteOpenEnv{
+		fx: fx, host: &openRecordingApplier{}, srv: &serverApplier{real: local.NewExecutor()},
+		fwd: &forwardRunner{}, targetHome: targetHome, rootDir: filepath.Join(targetHome, "yoby"),
+	}
+	e.wsDir = filepath.Join(e.rootDir, "workspaces", "api-fix")
+	e.deps = makeTestDeps(fx, &openRecordingApplier{}, e.host)
+	e.deps.workspaceLockBase = filepath.Join(run, "host-locks")
+	srvFx := fx
+	srvFx.rootDir, srvFx.wsDir = e.rootDir, e.wsDir
+	e.srvDeps = makeTestDeps(srvFx, e.srv, nil)
+	e.srvDeps.workspaceLockBase = filepath.Join(run, "target-locks")
+	lt := e.srvDeps.localTarget()
+	lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: 1000, GID: 1000, Home: targetHome}
+	e.port = &hookPort{localTarget: lt}
+	remoteDial = func(_ context.Context, r target.Resolved) (*remoteTarget, error) {
+		e.dials++
+		e.conn = connectRemote(t, e.port)
+		conn := e.conn
+		rt := conn.port
+		rt.alias, rt.copyPath, rt.runner = r.SSH, "/home/u/.cache/yoby/bin/yoby-ab", e.fwd
+		var once sync.Once
+		rt.closeConn = func() error {
+			once.Do(func() {
+				_ = conn.toSrv.Close()
+				<-conn.done
+			})
+			return nil
+		}
+		rt.attachRun = func(alias string, args []string) error {
+			e.attachArgs = append(e.attachArgs, args)
+			if e.onAttach != nil {
+				e.onAttach()
+			}
+			return e.attachErr
+		}
+		return rt, nil
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	return e
+}
+
+// setDocker cambia el Docker simulado del target (el puerto ya armado).
+func (e *remoteOpenEnv) setDocker(fn func(d *openDeps)) {
+	fn(&e.srvDeps)
+	lt := e.srvDeps.localTarget()
+	lt.info = e.port.info
+	e.port.localTarget = lt
+}
+
+func (e *remoteOpenEnv) open(t *testing.T, opts OpenOptions) (OpenResult, error) {
+	t.Helper()
+	if opts.Workspace == "" {
+		opts.Workspace = "api-fix"
+	}
+	res, err := openAt(context.Background(), e.fx.catalogDir, e.fx.localFile, opts, e.deps)
+	e.waitServer(t)
+	return res, err
+}
+
+func (e *remoteOpenEnv) waitServer(t *testing.T) {
+	t.Helper()
+	if e.conn == nil {
+		return
+	}
+	select {
+	case <-e.conn.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("el servidor no terminó")
+	}
+}
+
+// rootTree lista la raíz del target, para comprobar que no cambió.
+func rootTree(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out
+}
+
+// Spec workspaces, «Abrir un workspace en un target remoto» y «Conectarse a
+// un workspace de un target remoto»; spec targets, los escenarios de open.
+func TestOpenRemote(t *testing.T) {
+	bareProject := func(t *testing.T, url string) string {
+		return "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"" + url + "\"\n"
+	}
+
+	t.Run("Abrir en un servidor: clona con el reenvío y abre la ventana en el host", func(t *testing.T) {
+		bare := createBareRepo(t, t.TempDir(), "api")
+		e := newRemoteOpenEnv(t, bareProject(t, bare), "fix/x")
+		e.srv.onCompose = func() {
+			if entries, _ := os.ReadDir(filepath.Join(e.srvDeps.workspaceLockBase, "fwd")); len(entries) != 0 {
+				t.Errorf("el reenvío debía cerrarse antes de Compose: %v", entries)
+			}
+		}
+		res, err := e.open(t, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Terminal != "kitty" || res.Container.ID != "cid-new" || !slices.Equal(res.ClonedRepos, []string{"api"}) {
+			t.Errorf("resultado = %+v", res)
+		}
+		repo := filepath.Join(e.wsDir, "repositories", "api")
+		if got := strings.TrimSpace(runGit(t, repo, "rev-parse", "--abbrev-ref", "HEAD")); got != "fix/x" {
+			t.Errorf("la rama del workspace debía quedar: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(e.wsDir, ".yoby", "compose.json")); err != nil {
+			t.Errorf("la configuración de Compose va en el target: %v", err)
+		}
+		if _, err := os.Stat(e.fx.wsDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("nada del workspace en la máquina actual: %v", err)
+		}
+		if entries, err := os.ReadDir(filepath.Join(e.rootDir, "user", "ssh-agents", "cliente")); err != nil || len(entries) != 0 {
+			t.Errorf("la carpeta del agente del target se crea vacía: %v, %v", entries, err)
+		}
+		if len(e.fwd.cmds) != 1 {
+			t.Errorf("el clonado debía usar un reenvío: %d", len(e.fwd.cmds))
+		}
+		if entries, _ := os.ReadDir(filepath.Join(e.srvDeps.workspaceLockBase, "fwd")); len(entries) != 0 {
+			t.Errorf("no debía quedar la carpeta del reenvío: %v", entries)
+		}
+		// Git clona con el config SSH del reenvío.
+		fwdPrefix := filepath.Join(e.srvDeps.workspaceLockBase, "fwd") + "/"
+		cloned := false
+		for _, p := range e.srv.plans {
+			for _, st := range p.Steps {
+				if c, ok := st.(plan.GitCloneStep); ok {
+					cloned = true
+					if !strings.Contains(fmt.Sprint(c.Env), fwdPrefix) {
+						t.Errorf("el clon debía usar el entorno del reenvío (%s): %v", fwdPrefix, c.Env)
+					}
+				}
+			}
+		}
+		if !cloned {
+			t.Error("debía haber un clon")
+		}
+		// El clon va antes de Compose.
+		cloneAt, composeAt := -1, -1
+		for i, p := range e.srv.plans {
+			if hasStep(p, plan.KindGitClone) && cloneAt < 0 {
+				cloneAt = i
+			}
+			if hasStep(p, plan.KindComposeUp) {
+				composeAt = i
+			}
+		}
+		if cloneAt < 0 || composeAt < cloneAt {
+			t.Errorf("el clonado debía ir antes de Compose: clon %d, compose %d", cloneAt, composeAt)
+		}
+		// La ventana ejecuta `yoby attach api-fix` en el host.
+		if len(e.host.plans) == 0 || !hasStep(e.host.plans[len(e.host.plans)-1], plan.KindTerminalLaunch) {
+			t.Errorf("la ventana se abre en el host: %+v", e.host.plans)
+		}
+		if len(e.attachArgs) != 0 {
+			t.Errorf("sin --here no hay ssh -t: %v", e.attachArgs)
+		}
+	})
+
+	t.Run("Abrir en la terminal actual: ssh -t sin la conexión ni la exclusión", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.onAttach = func() {
+			select {
+			case <-e.conn.done:
+			default:
+				t.Error("la conexión del protocolo debía cerrarse antes del attach")
+			}
+			f, err := acquireWorkspaceLock(e.srvDeps.workspaceLockBase, testProject, os.Getuid())
+			if err != nil {
+				t.Errorf("la exclusión del workspace debía soltarse antes del attach: %v", err)
+				return
+			}
+			releaseWorkspaceLock(f)
+		}
+		if _, err := e.open(t, OpenOptions{Here: true}); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.attachArgs) != 1 {
+			t.Fatalf("un ssh -t: %v", e.attachArgs)
+		}
+		enc, err := encodeAttachStep(workspace.PlanAttach("cid-new", catalogID(t, "api-fix"), apiProject(t, e)).Steps[0].(plan.AttachStep))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := remote.AttachArgs("srv-remoto", "/home/u/.cache/yoby/bin/yoby-ab", TargetAttachHiddenSubcommand, enc)
+		if !slices.Equal(e.attachArgs[0], want) {
+			t.Errorf("args = %q\nwant %q", e.attachArgs[0], want)
+		}
+		if len(e.fwd.cmds) != 0 {
+			t.Errorf("sin repos que clonar no hay reenvío")
+		}
+	})
+
+	t.Run("Conectarse a un servidor y los códigos del ssh -t", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+			code string
+		}{
+			{"código 0", nil, ""},
+			{"255 de SSH", &remote.Error{Kind: remote.ErrSSHFailed, Message: "falló la conexión SSH con el target srv-remoto"}, "target.ssh_failed"},
+			{"255 del paso, que la copia devuelve como 1", &remote.AttachExitError{Code: 1}, "workspace.attach_failed"},
+			{"otro código", &remote.AttachExitError{Code: 2}, "workspace.attach_failed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newRemoteOpenEnv(t, "", "")
+				e.attachErr = tc.err
+				e.setDocker(func(d *openDeps) {
+					d.dockerFindContainers = findSequence(e.wsDir, []local.ContainerInfo{projectContainer("cid-ready", true, "healthy")})
+				})
+				_, err := attachAt(context.Background(), e.fx.catalogDir, e.fx.localFile, AttachOptions{Workspace: "api-fix"}, e.deps)
+				e.waitServer(t)
+				if tc.code == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					requireCode(t, err, tc.code, CategoryGeneral)
+					if ae := (*remote.AttachExitError)(nil); errors.As(tc.err, &ae) && !strings.Contains(err.Error(), fmt.Sprintf("código %d", ae.Code)) {
+						t.Errorf("el mensaje debía dar el código: %v", err)
+					}
+				}
+				if len(e.attachArgs) != 1 || e.attachArgs[0][0] != "-t" {
+					t.Errorf("args = %v", e.attachArgs)
+				}
+			})
+		}
+	})
+
+	t.Run("Contenedor detenido en el servidor", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		e.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = findSequence(e.wsDir, []local.ContainerInfo{projectContainer("cid", false, "")})
+		})
+		_, err := attachAt(context.Background(), e.fx.catalogDir, e.fx.localFile, AttachOptions{Workspace: "api-fix"}, e.deps)
+		e.waitServer(t)
+		requireCode(t, err, "workspace.not_running", CategoryGeneral)
+		if len(e.attachArgs) != 0 {
+			t.Errorf("no debía conectarse")
+		}
+	})
+
+	t.Run("Docker no disponible en el servidor: la raíz no cambia", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		if err := os.MkdirAll(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before := rootTree(t, e.rootDir)
+		e.setDocker(func(d *openDeps) { d.dockerCheck = func(context.Context) error { return local.ErrDockerUnavailable } })
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "docker.unavailable", CategoryGeneral)
+		if after := rootTree(t, e.rootDir); !slices.Equal(before, after) {
+			t.Errorf("la raíz cambió:\nantes %v\ndespués %v", before, after)
+		}
+	})
+
+	t.Run("Corte durante una consulta a Docker", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		e.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+				e.conn.cut()
+				return nil, errors.New("docker ps: la consulta no terminó")
+			}
+		})
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+	})
+
+	t.Run("Primera operación sobre una raíz incompatible", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		writeFixture(t, filepath.Join(e.rootDir, "yoby.toml"), "format = 2\n", 0o600)
+		before := rootTree(t, e.rootDir)
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "target.format_unsupported", CategoryGeneral)
+		if after := rootTree(t, e.rootDir); !slices.Equal(before, after) {
+			t.Errorf("la raíz cambió: %v", after)
+		}
+	})
+
+	t.Run("Reapertura después de un create interrumpido: clona con la rama antes de Compose", func(t *testing.T) {
+		bare := createBareRepo(t, t.TempDir(), "api")
+		e := newRemoteOpenEnv(t, bareProject(t, bare), "fix/reabre")
+		// Lo que dejó la limpieza que no pudo borrar la carpeta.
+		writeFixture(t, filepath.Join(e.wsDir, "ajeno"), "lo que el usuario dejó", 0o600)
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.open(t, OpenOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(e.wsDir, "repositories", "api")
+		if got := strings.TrimSpace(runGit(t, repo, "rev-parse", "--abbrev-ref", "HEAD")); got != "fix/reabre" {
+			t.Errorf("rama = %q", got)
+		}
+		if data, _ := os.ReadFile(filepath.Join(e.wsDir, "ajeno")); string(data) != "lo que el usuario dejó" {
+			t.Errorf("lo ajeno debía conservarse: %q", data)
+		}
+	})
+
+	t.Run("El reenvío se corta durante el clonado", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, createBareRepo(t, t.TempDir(), "api")), "")
+		cut := filepath.Join(t.TempDir(), "cortar")
+		e.fwd.env = []string{"YOBY_TEST_FORWARD_CUT_FILE=" + cut}
+		e.port.beforeClone = func(ctx context.Context) error {
+			writeFixture(t, cut, "", 0o600)
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+			}
+			return errors.New("fatal: Could not read from remote repository")
+		}
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !strings.Contains(err.Error(), "Broken pipe") || strings.Contains(err.Error(), "Could not read") {
+			t.Errorf("debía informarse el corte del reenvío: %v", err)
+		}
+		for _, p := range e.srv.plans {
+			if hasStep(p, plan.KindComposeUp) {
+				t.Error("no debía levantar Compose")
+			}
+		}
+		if entries, _ := os.ReadDir(filepath.Join(e.srvDeps.workspaceLockBase, "fwd")); len(entries) != 0 {
+			t.Errorf("no debía quedar la carpeta del reenvío: %v", entries)
+		}
+	})
+
+	t.Run("Origen relativo de un repositorio ya clonado: se abre", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, "../api.git"), "")
+		if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.open(t, OpenOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("Origen relativo de un repositorio que falta: falla sin Git", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, "../api.git"), "")
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+		for _, p := range e.srv.plans {
+			if hasStep(p, plan.KindGitClone) {
+				t.Error("no debía clonar")
+			}
+		}
+		if len(e.fwd.cmds) != 0 {
+			t.Error("no debía abrir el reenvío")
+		}
+	})
+
+	t.Run("Una ruta y un file:// con %20 se resuelven en el target", func(t *testing.T) {
+		// Sin t.TempDir(): su nombre sale del test y tiene un %20 propio.
+		dir, err := os.MkdirTemp("", "yb-pct-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		seed := func(name, text string) string {
+			bare := filepath.Join(dir, name)
+			runGit(t, dir, "init", "--bare", bare)
+			work := filepath.Join(t.TempDir(), "w")
+			runGit(t, dir, "clone", bare, work)
+			writeFixture(t, filepath.Join(work, "ORIGEN"), text, 0o644)
+			runGit(t, work, "add", "ORIGEN")
+			runGit(t, work, "commit", "-m", text)
+			runGit(t, work, "push", "origin", "HEAD")
+			return bare
+		}
+		literal := seed("a%20b.git", "literal")
+		seed("a b.git", "decodificado")
+		proj := "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"uno\"\nurl = \"" + literal + "\"\n\n[[repositories]]\nname = \"dos\"\nurl = \"file://" + literal + "\"\n"
+		e := newRemoteOpenEnv(t, proj, "")
+		if _, err := e.open(t, OpenOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{"uno": "literal", "dos": "decodificado"} {
+			data, err := os.ReadFile(filepath.Join(e.wsDir, "repositories", name, "ORIGEN"))
+			if err != nil || string(data) != want {
+				t.Errorf("%s debía venir de %s: %q, %v", name, want, data, err)
+			}
+		}
+	})
+
+	t.Run("Socket del host demasiado largo", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, createBareRepo(t, t.TempDir(), "api")), "")
+		long := filepath.Join(t.TempDir(), strings.Repeat("x", 100))
+		if err := os.MkdirAll(long, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", long)
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "identity.socket_path_too_long", CategoryGeneral)
+		if !containsAll(err.Error(), long, "XDG_RUNTIME_DIR") || strings.Contains(err.Error(), "raíz") {
+			t.Errorf("mensaje = %v", err)
+		}
+		if n := e.srv.count(); n != 0 {
+			t.Errorf("no debía aplicar nada en el target: %d planes", n)
+		}
+	})
+
+	t.Run("Raíz larga en un servidor", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, createBareRepo(t, t.TempDir(), "api")), "")
+		long := filepath.Join(e.targetHome, strings.Repeat("r", 100))
+		writeCatalog(t, e.fx, map[string]string{"targets/remoto.toml": "id = \"remoto\"\nssh = \"srv-remoto\"\nroot = \"" + long + "\"\n"})
+		e.wsDir = filepath.Join(long, "workspaces", "api-fix")
+		e.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = findSequence(e.wsDir, nil, []local.ContainerInfo{projectContainer("cid-new", true, "healthy")})
+		})
+		if _, err := e.open(t, OpenOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(e.wsDir, "repositories", "api")); err != nil {
+			t.Errorf("el repositorio debía clonarse: %v", err)
+		}
+	})
+
+	t.Run("Abrir desde la laptop y en el servidor a la vez", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		f, err := acquireWorkspaceLock(e.srvDeps.workspaceLockBase, testProject, os.Getuid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseWorkspaceLock(f)
+		_, err = e.open(t, OpenOptions{})
+		requireCode(t, err, "workspace.busy", CategoryGeneral)
+	})
+}
+
+func catalogID(t *testing.T, s string) catalog.ID {
+	t.Helper()
+	id, err := catalog.ParseID(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func apiProject(t *testing.T, e *remoteOpenEnv) catalog.Project {
+	t.Helper()
+	cat, err := loadValidCatalog(e.fx.catalogDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cat.Projects()[catalogID(t, "api")]
+}
+
+// Diseño, decisión 7: un AttachStep con espacios y comillas llega igual a la
+// copia del target a través de la shell de login.
+func TestRemoteAttachStepArrivesIntact(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "paso")
+	copyPath := filepath.Join(dir, "copia")
+	if err := os.WriteFile(copyPath, []byte("#!/bin/sh\nprintf '%s' \"$2\" > "+out+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	step := plan.AttachStep{
+		Container: "cid", User: "yoby", WorkDir: "/workspace/mi repo",
+		Env:         map[string]string{"SALUDO": `hola "mundo" y 'todos' $HOME \n`},
+		SessionName: "api fix",
+	}
+	var captured []string
+	rt := &remoteTarget{alias: "srv", copyPath: copyPath, attachRun: func(_ string, args []string) error {
+		captured = args
+		return exec.Command("sh", "-c", args[len(args)-1]).Run()
+	}}
+	if err := rt.attach(plan.Plan{Steps: []plan.Step{step}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(captured) == 0 || captured[0] != "-t" {
+		t.Fatalf("args = %q", captured)
+	}
+	encoded, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &openRecordingApplier{}
+	if err := targetAttach(context.Background(), string(encoded), rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.plans) != 1 || !reflect.DeepEqual(rec.plans[0].Steps[0], step) {
+		t.Fatalf("llegó %+v, se envió %+v", rec.plans, step)
+	}
+}
+
+// Spec targets, «Motor de Docker soportado»: rootless o Podman, en la
+// máquina actual y en un servidor, fallan sin crear ningún contenedor.
+func TestOpenUnsupportedEngine(t *testing.T) {
+	unsupported := fmt.Errorf("%w: Docker corre en modo rootless", local.ErrDockerUnsupportedEngine)
+	noCompose := func(t *testing.T, plans []plan.Plan) {
+		t.Helper()
+		for _, p := range plans {
+			if hasStep(p, plan.KindComposeUp) {
+				t.Error("no debía levantar ningún contenedor")
+			}
+		}
+	}
+	t.Run("en la máquina actual", func(t *testing.T) {
+		fx := readyFixture(t)
+		target := &openRecordingApplier{}
+		deps := makeTestDeps(fx, target, &openRecordingApplier{})
+		deps.dockerCheck = func(context.Context) error { return unsupported }
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "docker.unsupported_engine", CategoryGeneral)
+		noCompose(t, target.plans)
+	})
+	t.Run("en un servidor", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		e.setDocker(func(d *openDeps) { d.dockerCheck = func(context.Context) error { return unsupported } })
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "docker.unsupported_engine", CategoryGeneral)
+		noCompose(t, e.srv.plans)
+		if !strings.Contains(err.Error(), "rootless") {
+			t.Errorf("el mensaje debía decir el motor: %v", err)
+		}
+	})
 }

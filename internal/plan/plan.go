@@ -107,6 +107,10 @@ type WriteFileStep struct {
 	Content string      `json:"content"`
 	Perm    fs.FileMode `json:"perm,omitempty"`
 	Atomic  bool        `json:"atomic,omitempty"`
+	// IfMissing escribe el archivo solo si no existe: si otro proceso lo
+	// escribió primero, lo deja como está (la declaración de formato de la
+	// raíz).
+	IfMissing bool `json:"if_missing,omitempty"`
 }
 
 func (s WriteFileStep) Kind() StepKind   { return KindWriteFile }
@@ -617,6 +621,7 @@ type stepEnvelope struct {
 	Clone                  string            `json:"clone,omitempty"`
 	Name                   string            `json:"name,omitempty"`
 	Exclusive              bool              `json:"exclusive,omitempty"`
+	IfMissing              bool              `json:"if_missing,omitempty"`
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -713,7 +718,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case MkdirStep:
 		return stepEnvelope{Kind: KindMkdir, Path: s.Path, Perm: s.Perm, Exclusive: s.Exclusive}, nil
 	case WriteFileStep:
-		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm, Atomic: s.Atomic}, nil
+		return stepEnvelope{Kind: KindWriteFile, Path: s.Path, Content: s.Content, Perm: s.Perm, Atomic: s.Atomic, IfMissing: s.IfMissing}, nil
 	case SymlinkStep:
 		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link, Replace: s.Replace}, nil
 	case RemoveStep:
@@ -841,7 +846,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindMkdir:
 		return MkdirStep{Path: env.Path, Perm: env.Perm, Exclusive: env.Exclusive}, nil
 	case KindWriteFile:
-		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm, Atomic: env.Atomic}, nil
+		return WriteFileStep{Path: env.Path, Content: env.Content, Perm: env.Perm, Atomic: env.Atomic, IfMissing: env.IfMissing}, nil
 	case KindSymlink:
 		return SymlinkStep{Target: env.Target, Link: env.Link, Replace: env.Replace}, nil
 	case KindRemove:

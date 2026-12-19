@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 // Status dice qué le pasó a un agente (o a Node) en `yoby agent install` o
@@ -39,6 +40,7 @@ func PlanAgentsDir(root string, l Layout) plan.Plan {
 	var p plan.Plan
 	p.Add(
 		plan.MkdirStep{Path: root, Perm: 0o700},
+		target.RootFormatStep(root),
 		plan.MkdirStep{Path: filepath.Dir(l.Dir), Perm: 0o700},
 		plan.MkdirStep{Path: l.Dir, Perm: 0o700},
 	)

@@ -3,11 +3,14 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"github.com/yohanyflores/yoby/internal/target"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -42,6 +45,8 @@ func newImportFixture(t *testing.T, files map[string]string) *importFixture {
 		"projects/web/project.toml":    "identities = [\"cliente\"]\nrepositories = [{ url = \"git@example.com:org/web.git\" }]\n",
 		"workspaces/api-fix.toml":      "project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
 		"workspaces/api-remoto.toml":   "project = \"api\"\ntarget = \"servidor\"\nidentity = \"cliente\"\n",
+		"targets/otra.toml":            "id = \"otra\"\n",
+		"workspaces/api-otra.toml":     "project = \"api\"\ntarget = \"otra\"\nidentity = \"cliente\"\n",
 		"workspaces/web-fix.toml":      "project = \"web\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
 		"workspaces/api-sin-repo.toml": "project = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
 	}
@@ -354,7 +359,7 @@ dir = "ausente/../real"
 		setup                  func(t *testing.T, fx *importFixture)
 	}{
 		{"workspace de otro proyecto", "web-fix", "mise.import_source_invalid", "proyecto web", nil},
-		{"workspace no local", "api-remoto", "mise.import_source_invalid", "no es esta máquina", nil},
+		{"target inalcanzable", "api-otra", "mise.import_source_invalid", "no declara alias SSH", nil},
 		{"sin checkout", "api-sin-repo", "mise.import_source_invalid", "falta mise.toml", nil},
 		{"workspace inexistente", "nadie", "workspace.not_found", "nadie", nil},
 		{"mise.toml que no es regular", "api-fix", "mise.import_source_invalid", "no es un archivo regular", func(t *testing.T, fx *importFixture) {
@@ -849,4 +854,159 @@ func mustProjectID(t *testing.T, raw string) catalog.ID {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// readHookPort corta la conexión al leer del checkout, si onRead lo pide.
+type readHookPort struct {
+	localTarget
+	onRead func(rel string)
+}
+
+func (p readHookPort) CheckoutReadFile(root string, ws catalog.ID, repo, rel string) ([]byte, error) {
+	if p.onRead != nil {
+		p.onRead(rel)
+	}
+	return p.localTarget.CheckoutReadFile(root, ws, repo, rel)
+}
+
+// remoteImport prepara api-remoto en el target `servidor` (alias SSH
+// servidor, raíz por defecto) con un servidor en el proceso; cada lectura es una
+// conexión nueva.
+func remoteImport(t *testing.T) (fx *importFixture, checkout string, dials *atomic.Int32, onRead *func(string)) {
+	t.Helper()
+	fx = newImportFixture(t, nil)
+	home := t.TempDir()
+	checkout = filepath.Join(home, ".local", "share", "yoby", "workspaces", "api-remoto", "repositories", "api")
+	if err := os.MkdirAll(checkout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dials = &atomic.Int32{}
+	var hook func(string)
+	onRead = &hook
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		dials.Add(1)
+		lt := fx.deps.localTarget()
+		lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: os.Getuid(), GID: os.Getgid(), Home: home}
+		var conn *remoteConn
+		port := readHookPort{localTarget: lt, onRead: func(rel string) {
+			if hook != nil && conn != nil {
+				hook(rel)
+			}
+		}}
+		conn = connectRemote(t, port)
+		c := conn
+		var once sync.Once
+		c.port.closeConn = func() error {
+			once.Do(func() { _ = c.toSrv.Close(); <-c.done })
+			return nil
+		}
+		lastConn = c
+		return c.port, nil
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget; lastConn = nil })
+	return fx, checkout, dials, onRead
+}
+
+// lastConn es la última conexión de remoteImport, para cortarla.
+var lastConn *remoteConn
+
+// Spec capas, «Revisar el checkout de un workspace remoto» y «Aplicar la
+// importación desde un workspace remoto».
+func TestImportMiseRemote(t *testing.T) {
+	t.Run("revisar y aplicar desde un servidor", func(t *testing.T) {
+		fx, checkout, dials, _ := remoteImport(t)
+		writeTree(t, checkout, map[string]string{"mise.toml": "[tools]\nnode = \"22\"\n"})
+		tree := rootTree(t, checkout)
+		head := fx.head(t)
+		res, err := fx.run(ProjectImportMiseOptions{From: "api-remoto"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := entryNames(res.Added); !slices.Equal(got, []string{"tool:node"}) {
+			t.Fatalf("altas = %v", got)
+		}
+		if fx.head(t) != head {
+			t.Fatal("la revisión no debía tocar el catálogo")
+		}
+		res, err = fx.run(ProjectImportMiseOptions{From: "api-remoto", Yes: true})
+		if err != nil || res.Status != MiseImportCreated || fx.head(t) == head {
+			t.Fatalf("aplicar: %+v, %v", res, err)
+		}
+		if rec, ok := fx.record(t); !ok || !strings.Contains(rec, "node") {
+			t.Fatalf("registro: %q", rec)
+		}
+		if after := rootTree(t, checkout); !slices.Equal(tree, after) {
+			t.Errorf("el checkout del servidor cambió: %v", after)
+		}
+		if n := dials.Load(); n != 3 {
+			t.Errorf("revisión + dos lecturas de --yes: %d conexiones", n)
+		}
+	})
+
+	t.Run("carpeta que existe en el host y no en el target", func(t *testing.T) {
+		fx, checkout, _, _ := remoteImport(t)
+		writeTree(t, checkout, map[string]string{"mise.toml": "[tasks.web]\nrun = \"npm start\"\ndir = \"web\"\n"})
+		hostCheckout := filepath.Join(fx.rootDir, "workspaces", "api-remoto", "repositories", "api")
+		writeTree(t, hostCheckout, map[string]string{"web/package.json": "{}"})
+		res, err := fx.run(ProjectImportMiseOptions{From: "api-remoto"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Added) != 0 || !strings.Contains(res.Text(), "directorio de trabajo") {
+			t.Fatalf("la tarea debía quedar no importable: %+v\n%s", res.Added, res.Text())
+		}
+	})
+
+	t.Run("enlace en el checkout del target", func(t *testing.T) {
+		fx, checkout, _, _ := remoteImport(t)
+		writeTree(t, checkout, map[string]string{
+			"mise.toml":       "[tasks.build]\nfile = \"scripts/build.sh\"\n",
+			"scripts/real.sh": "#!/bin/sh\necho build\n",
+		})
+		if err := os.Symlink("real.sh", filepath.Join(checkout, "scripts", "build.sh")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := fx.run(ProjectImportMiseOptions{From: "api-remoto"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Added) != 0 || !strings.Contains(res.Text(), "enlace simbólico") {
+			t.Fatalf("el script enlazado no debía importarse: %+v\n%s", res.Added, res.Text())
+		}
+	})
+
+	t.Run("cambio entre las dos lecturas", func(t *testing.T) {
+		fx, checkout, _, _ := remoteImport(t)
+		writeTree(t, checkout, map[string]string{"mise.toml": "[tools]\nnode = \"22\"\n"})
+		fx.deps.afterReview = func() {
+			writeTree(t, checkout, map[string]string{"mise.toml": "[tools]\nnode = \"24\"\n"})
+		}
+		res, err := fx.run(ProjectImportMiseOptions{From: "api-remoto", Yes: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := fx.record(t)
+		if !strings.Contains(rec, `"24"`) || strings.Contains(rec, `"22"`) {
+			t.Fatalf("debía registrar la segunda lectura: %+v\n%s", res, rec)
+		}
+	})
+
+	t.Run("corte durante la lectura", func(t *testing.T) {
+		fx, checkout, _, onRead := remoteImport(t)
+		writeTree(t, checkout, map[string]string{
+			"mise.toml":        "[tasks.build]\nfile = \"scripts/build.sh\"\n",
+			"scripts/build.sh": "#!/bin/sh\necho build\n",
+		})
+		*onRead = func(rel string) {
+			if rel == "scripts/build.sh" {
+				lastConn.cut()
+			}
+		}
+		head := fx.head(t)
+		_, err := fx.run(ProjectImportMiseOptions{From: "api-remoto", Yes: true})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if fx.head(t) != head {
+			t.Error("no debía haber commit")
+		}
+	})
 }

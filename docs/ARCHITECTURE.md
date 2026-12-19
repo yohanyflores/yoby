@@ -2,11 +2,11 @@
 
 > **Regla de mantenimiento:** Este documento es un **mapa vivo del sistema actual** (máximo 1–2 páginas), no un tutorial ni un registro histórico. Debe revisarse y actualizarse antes de archivar cualquier cambio que altere módulos, límites o flujos.
 
-> **Estado:** núcleo CLI, catálogo, targets, perfiles de identidad, `workspace create`, `yoby open` y `yoby attach` en local con el motor de compose, capas de mise con sus lockfiles e importación de herramientas y tareas desde el repositorio principal, imagen completa de la experiencia publicada en GHCR con canales, agentes de código (`yoby agent`) y lanes locales con integración en la copia principal (`yoby lane open|list|diff|apply|close`, `attach --lane`, congeladas desde el 2026-12-17) con su Git en un contenedor desechable, implementados (ADR-0001 a ADR-0011 y ADR-0013 a ADR-0022); targets remotos, interacción y TUI pendientes.
+> **Estado:** núcleo CLI, catálogo, targets locales y remotos (copia de yoby en el target, ADR-0023), perfiles de identidad, `workspace create`, `yoby open` y `yoby attach` con el motor de compose, capas de mise con sus lockfiles e importación de herramientas y tareas desde el repositorio principal, imagen completa de la experiencia publicada en GHCR con canales, agentes de código (`yoby agent`, con `--target`), detección de Docker rootless y Podman, y lanes solo locales con integración en la copia principal (`yoby lane open|list|diff|apply|close`, `attach --lane`, congeladas desde el 2026-12-17) con su Git en un contenedor desechable, implementados (ADR-0001 a ADR-0011 y ADR-0013 a ADR-0024); interacción, identidades en el workspace remoto y TUI pendientes.
 
 ## 1. Visión del Sistema
 
-Yoby es una plataforma *terminal-first* de gestión de workspaces: entornos de trabajo aislados que corren en contenedores, en la máquina local o en servidores remotos, con la misma experiencia en ambos casos. Un launcher en el host personal orquesta los targets: el local de forma directa y los remotos por SSH. En cada target, `docker compose` crea el contenedor como un proyecto por workspace, a partir de una configuración que genera yoby. El estado durable vive en carpetas del target y el contenedor es desechable.
+Yoby es una plataforma *terminal-first* de gestión de workspaces: entornos de trabajo aislados que corren en contenedores, en la máquina local o en servidores remotos, con la misma experiencia en ambos casos. Un launcher en el host personal orquesta los targets: el local de forma directa y los remotos por SSH, donde una copia del mismo binario observa y aplica los planes con el mismo ejecutor. En cada target, `docker compose` crea el contenedor como un proyecto por workspace, a partir de una configuración que genera yoby. El estado durable vive en carpetas del target y el contenedor es desechable.
 
 ```mermaid
 flowchart LR
@@ -16,6 +16,7 @@ flowchart LR
         T["kitty / ghostty"]
     end
     subgraph TG["Target (local o remoto)"]
+        SRV["yoby en el target (remoto: ~/.cache/yoby/bin/)"]
         DC["Docker + plugin de compose"]
         F["Carpetas de yoby (user/, projects/, workspaces/)"]
         AG["user/agents/ (agentes de código)"]
@@ -29,12 +30,14 @@ flowchart LR
     end
     REG["GHCR (experiencia: versiones y canal main)"]
     L --> CAT
-    L -- "directo (local) / ssh (remoto)" --> DC
+    L -- "mismo proceso (local) / ssh: mensajes (remoto)" --> SRV
+    SRV --> DC
+    SRV --> F
     DC --> PJ
     F -- "bind mounts" --> WS
     REG -- "docker pull (yoby, antes de compose)" --> DC
     AG -- "solo lectura" --> WS
-    T -- "docker exec (vía ssh en remoto)" --> Z
+    T -- "docker exec (remoto: ssh -t a la copia)" --> Z
     L -- "Git sobre repos expuestos" --> RL
     F -- "repositories/ y lanes/" --> RL
 ```
@@ -47,10 +50,11 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 
 | Componente | Dónde vive | Responsabilidad | Depende de |
 | :--- | :--- | :--- | :--- |
-| Launcher (`yoby`, CLI) | Host personal | Comandos, generación de configuración y orquestación de targets (directa en local, por SSH en remoto); salida `--json` | `ssh`, `git`, catálogo |
+| Launcher (`yoby`, CLI) | Host personal | Comandos, catálogo, terminal, llaves y planes; habla con el target por un puerto (en el mismo proceso en local, por SSH en remoto); salida `--json` | `ssh`, `git`, catálogo |
+| yoby en el target | Target remoto (`~/.cache/yoby/bin/yoby-<huella>`, fuera de toda raíz) | Copia del binario del host, subida sin reemplazar y verificada en el saludo: observa, aplica planes (también retenidos hasta confirmar o revertir), toma los candados en `/tmp/yoby-<uid>/locks/` y sostiene el reenvío del agente; muere con su entrada ([ADR-0023](adr/0023-yoby-en-el-target-remoto.md)) | Docker, raíz de yoby |
 | TUI | Host personal (mismo binario) | Interfaz interactiva; solo invoca comandos del CLI | CLI |
 | Adaptadores del host | Host personal | Abrir la terminal con la identidad del workspace, portapapeles, atajos e integración de escritorio | SO y escritorio |
-| Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, publicado una vez por (target, perfil) en `user/ssh-agents/<perfil>/`, fuera de la carpeta del perfil y montada en solo lectura: con `ssh-agent -a` dentro de ella (local) o con `ssh -R` (remoto) ([ADR-0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md)) | `ssh-agent` |
+| Agentes SSH por perfil | Host personal | Un `ssh-agent` por perfil de identidad, en local publicado en `user/ssh-agents/<perfil>/`, fuera de la carpeta del perfil y montada en solo lectura ([ADR-0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md)); para un target remoto corre en el host y se reenvía con `ssh -R` a `/tmp/yoby-<uid>/fwd/<id>/` solo mientras dura el clonado ([ADR-0023](adr/0023-yoby-en-el-target-remoto.md)) | `ssh-agent` |
 | Motor (Docker Compose) | Target | Un proyecto por workspace con la configuración de `.yoby/compose.json`: crear, arrancar y recrear | Docker con el plugin de compose |
 | Experiencia | GHCR → target | Imagen versionada (amd64 y arm64) con herramientas fijadas por un lockfile de mise, shell en `/etc`, defaults con `merge = "missing"`, `config.kdl` de zellij y el *entrypoint* que ajusta el UID; declara su contrato, sus herramientas y sus dotfiles. Un workflow la publica: canal `main` y versiones `experience-vN`, que yoby fija por digest | — |
 | Agentes de código | Target (`user/agents/`) | Instalaciones oficiales por versión, envoltorios en el `PATH` del workspace y el Node de los agentes; montados en solo lectura | Experiencia (contenedor efímero) |
@@ -66,7 +70,7 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `cmd/yoby` | Entrada | Arma y ejecuta el CLI | `internal/cli` |
 | `internal/cli` | Driver | Flags, subcomandos, presentación en texto o JSON y códigos de salida | `internal/commands` |
 | `internal/tui` | Driver | Reservado (`doc.go`) para la TUI; sujeto a fronteras desde el inicio | `internal/commands` |
-| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes; resuelve, descarga y comprueba la imagen de experiencia | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/target`, `internal/terminal`, `internal/workspace` |
+| `internal/commands` | Fachada | Casos de uso con resultado o error tipado; único que aplica planes; resuelve, descarga y comprueba la imagen de experiencia; puerto del target (local o remoto), servidor de la copia en el target y traducción de sus errores | `internal/agent`, `internal/catalog`, `internal/config`, `internal/experience`, `internal/identity`, `internal/plan`, `internal/sys/local`, `internal/sys/remote`, `internal/target`, `internal/terminal`, `internal/workspace` |
 | `internal/catalog` | Slice | Tipos de dominio válidos por construcción, validación, carga (incluidos los archivos de mise del proyecto y del perfil, sus dotfiles, la importación de mise y los agentes propios), refs de `local.toml`, capa efectiva del proyecto, revisión pura de una importación y planes del catálogo, incluidos los del lockfile y del registro | `internal/config`, `internal/misetools`, `internal/plan` |
 | `internal/experience` | Slice | Núcleo puro de canales, identidades de imagen, registro y transiciones de cada workspace, diferencias, retención, contrato y capacidad `relative-worktrees` de la imagen | `internal/misetools` |
 | `internal/agent` | Slice | Borde de solo lectura (versiones instaladas) y núcleo puro de los agentes: definiciones incorporadas y del catálogo, planes de instalación, activación y Node, y el envoltorio | `internal/catalog`, `internal/config`, `internal/plan` |
@@ -78,17 +82,20 @@ Los términos del dominio (host personal, catálogo, experiencia, perfil, proyec
 | `internal/config` | Base compartida | Rutas XDG (config y caché), esquema estricto (`this_target`, `terminal`, `experience`, identidades) y edición atómica de `local.toml` | — |
 | `internal/plan` | Base compartida | Pasos de plan (puntos de control, `compose up`, attach con `Env`/`LiveOnly`, terminal, `exec`, `mise lock` efímero, `docker pull`, agentes efímeros, enlaces atómicos, pasos anclados a una raíz y pasos de worktrees e integración Git de lanes) y `AlwaysSteps` | — |
 | `internal/sys/local` | Adaptador | Ejecutor local con `AlwaysSteps`, puntos de control, deshacer en orden inverso, pasos anclados (`openat` sin seguir enlaces), sesión del relevo de Git (contenedor desechable) y su servidor, operaciones Git de worktrees con reversión segura e integración de lanes por el relevo, clonado privado en `.yoby/clones` con publicación sin reemplazo (`RENAME_NOREPLACE`), identidad global y origen local leídos en el target, detección de TTY y reexportación de observaciones | `internal/plan`, `internal/sys/docker`, `internal/sys/git`, `internal/sys/gitrelay`, `internal/sys/sshagent`, `internal/sys/terminal` |
-| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info`, `compose up --wait`, `image inspect`, `pull`, búsqueda por etiqueta con montajes y `RW`, `exec` interactivo con señales y `Env`, `exec` no interactivo, `run --rm` y los argumentos del contenedor del relevo); clasifica sus errores | — |
+| `internal/sys/docker` | Adaptador | Invocación de `docker` y `docker compose` (`info` con el rechazo de Docker rootless y de Podman, `compose up --wait`, `image inspect`, `pull`, búsqueda por etiqueta con montajes y `RW`, `exec` interactivo con señales y `Env`, `exec` no interactivo, `run --rm` y los argumentos del contenedor del relevo); clasifica sus errores | — |
 | `internal/sys/terminal` | Adaptador | Detección en `PATH` y lanzamiento independiente (`Setsid`) de `kitty` o `ghostty` | — |
 | `internal/sys/git` | Adaptador | Invocación de `git` (`init`, `clone`, `switch`, `ls-files`, `commit --only`, versión, `worktree list/add/remove`, estado completo sin ocultar archivos, `rev-parse`, `for-each-ref`, `show-ref --exists`, `merge-tree`, `commit-tree`, `merge --ff-only`, `update-ref` y transacciones `--stdin`) por `os/exec`, con un ejecutor en el contexto: el del relevo para los repos expuestos, y el del target, con entorno limpio, solo donde `AllowTargetExecution` lo permite (clonado privado, identidad y catálogo) | — |
 | `internal/sys/gitrelay` | Adaptador | Protocolo versionado del relevo (mensajes con tamaño), servidor y cliente: Git, procesos como `update-ref --stdin` y operaciones con nombre sobre los archivos de los repos expuestos | `internal/sys/git` |
 | `internal/sys/sshagent` | Adaptador | Invocación de `ssh-agent` y `ssh-add` por `os/exec` | — |
-| `internal/archtest` | Pruebas | Verifica fronteras de importación, `os/exec` solo en `internal/sys/*`, paquetes prohibidos y que solo las funciones permitidas accedan al target (`AllowTargetExecution` y lecturas por ruta) | — |
+| `internal/sys/remote` | Adaptador de transporte | Arranque por `ssh` (sondeo, subida de la copia, saludo con huella), protocolo con tamaño y JSON (cliente y servidor), sesión de reenvío con `-R` y `attach` con `ssh -t`; un corte es `target.ssh_failed`. No conoce tipos de dominio | — |
+| `internal/archtest` | Pruebas | Verifica fronteras de importación, `os/exec` solo en `internal/sys/*`, paquetes prohibidos, que `internal/sys/remote` no importe el módulo y que solo el puerto y las funciones permitidas accedan al target (`AllowTargetExecution` y lecturas por ruta) | — |
 
 ## 4. Límites e Invariantes Globales
 
-- **Transporte según target:** el local se opera directo y los remotos por SSH; la capacidad es la misma ([ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md)).
-- **Clonado:** en el target, fuera del contenedor, con el agente del perfil del workspace ([ADR-0008](adr/0008-clonado-de-repositorios.md)), en la carpeta privada `.yoby/clones` que no se monta; el repo se publica en `repositories/<nombre>` sin reemplazar nada, y un origen local dentro de `workspaces/` se rechaza ([ADR-0021](adr/0021-git-del-workspace-en-un-contenedor-desechable.md)).
+- **Transporte según target:** la capa de comandos accede al target solo por su puerto: en local, en el mismo proceso; en remoto, por mensajes a la copia de yoby en el target, que usa el mismo ejecutor. Un corte de la conexión tiene prioridad sobre cualquier otro error (`target.ssh_failed`). El target remoto tiene el mismo sistema y arquitectura que el host ([ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md) · [ADR-0023](adr/0023-yoby-en-el-target-remoto.md)).
+- **Candados y concurrencia:** en cualquier target, en `/tmp/yoby-<uid>/locks/` (workspace, perfil sincronizado, agentes, agente de una identidad), así que se excluyen el yoby local del target y los que llegan por SSH; el del catálogo, en el host. El alcance es el del [ADR-0024](adr/0024-modelo-de-uso-y-concurrencia.md).
+- **Formato de la raíz:** `yoby.toml` (`format = <n>`) se lee antes de tocar la raíz; uno más nuevo que el binario detiene el comando sin escribir ([ADR-0023](adr/0023-yoby-en-el-target-remoto.md)).
+- **Clonado:** en el target, fuera del contenedor, con el agente del perfil del workspace ([ADR-0008](adr/0008-clonado-de-repositorios.md)); en remoto, el agente del host reenviado solo durante el clonado, y un origen local relativo se rechaza ([ADR-0023](adr/0023-yoby-en-el-target-remoto.md)), en la carpeta privada `.yoby/clones` que no se monta; el repo se publica en `repositories/<nombre>` sin reemplazar nada, y un origen local dentro de `workspaces/` se rechaza ([ADR-0021](adr/0021-git-del-workspace-en-un-contenedor-desechable.md)).
 - **Git sobre repos expuestos:** un repo en `repositories/` o `lanes/` lo escribe el contenedor, así que yoby nunca corre Git en el target sobre él. Ese Git, y lo que yoby lee o escribe dentro de esos repos, pasa por el relevo, en un contenedor desechable con la imagen del workspace. Sin relevo, el comando falla: nunca vuelve al target ni reporta el fallo como estado de los repos ([ADR-0021](adr/0021-git-del-workspace-en-un-contenedor-desechable.md)).
 - **Aislamiento SSH por perfil:** toda conexión en nombre de un perfil usa un config temporal con `ssh -F` (`IdentityFile none`, `IdentityAgent` del perfil y `UserKnownHostsFile` absoluto), ignorando `~/.ssh/config` y las llaves por defecto ([ADR-0011](adr/0011-configuracion-ssh-generada-por-perfil.md)).
 - **Fuente de verdad:** el catálogo guarda lo deseado. El estado de Docker se consulta en el target. yoby mantiene la elección de experiencia del workspace en su registro del target.
@@ -122,7 +129,7 @@ sequenceDiagram
     L->>L: perfil sin herramientas ni reemplazos de dotfiles de la experiencia, y lockfiles al día
     L->>T: con el candado del perfil del target, sincroniza profile/ del catálogo a user/profile/
     L->>T: prepara la estructura y confirma la experiencia si el workspace aún no tiene registro
-    L->>T: publica el agente del perfil (local: monta / remoto: ssh -R)
+    L->>T: agente del perfil (local: en la raíz / remoto: el del host, ssh -R solo durante el clonado)
     opt primera vez o faltan repos
         T->>T: git clone en .yoby/clones/ (privada) con el agente del perfil
         T->>T: publica en repositories/<repo> sin reemplazar (RENAME_NOREPLACE)
@@ -136,12 +143,12 @@ sequenceDiagram
         L->>W: docker exec: flock + mise install --locked, mise dot apply
     end
     L->>U: abre kitty/ghostty con la identidad del workspace
-    U->>W: docker exec (remoto: vía ssh) → zellij attach
+    U->>W: docker exec (remoto: ssh -t a la copia de yoby) → zellij attach
 ```
 
 ### Actualizar la experiencia (`yoby experience upgrade` / `rollback`)
 
-La revisión compara el origen con la experiencia actual de yoby o con la anterior registrada. Informa las diferencias de contrato y herramientas, los choques con el perfil y el contenedor afectado. Con `--yes`, yoby toma los candados del lote, vuelve a revisar y confirma el origen si faltaba. Elimina por ID el contenedor propio y escribe el registro nuevo de forma atómica. El siguiente `open` crea el contenedor. Tras un upgrade, yoby retira las imágenes publicadas que salieron de `previous` según el inventario de la raíz y las restricciones de Docker. [ADR-0018](adr/0018-experiencia-de-cada-workspace.md).
+Opera sobre el target de `--target` (sin él, la máquina actual); un workspace nombrado de otro target se rechaza antes de conectarse. La revisión compara el origen con la experiencia actual de yoby o con la anterior registrada. Informa las diferencias de contrato y herramientas, los choques con el perfil y el contenedor afectado. Con `--yes`, yoby toma los candados del lote, vuelve a revisar y confirma el origen si faltaba. Elimina por ID el contenedor propio y escribe el registro nuevo de forma atómica. El siguiente `open` crea el contenedor. Tras un upgrade, yoby retira las imágenes publicadas que salieron de `previous` según el inventario de la raíz y las restricciones de Docker. [ADR-0018](adr/0018-experiencia-de-cada-workspace.md).
 
 ### Fijar herramientas (`yoby project lock` / `yoby profile lock`)
 
@@ -149,11 +156,11 @@ Con el catálogo válido, la configuración y la identidad de git comprobadas, y
 
 ### Importar mise (`yoby project import-mise`)
 
-La revisión lee el `mise.toml` del repositorio principal en el checkout de un workspace local del proyecto y lo compara con lo aprobado y con el TOML manual: altas, cambios, bajas, conflictos y entradas fuera del subconjunto importable. No escribe nada. Con `--yes`, bajo el candado del proyecto, relee el origen y el catálogo y registra `projects/<id>/mise-imports.toml` (o su retiro con `--clear`) en un commit local que solo lo incluye a él. [ADR-0019](adr/0019-importacion-mise-al-catalogo.md).
+La revisión lee el `mise.toml` del repositorio principal en el checkout de un workspace del proyecto, leído por el puerto de su target (local o remoto), y lo compara con lo aprobado y con el TOML manual: altas, cambios, bajas, conflictos y entradas fuera del subconjunto importable. No escribe nada. Con `--yes`, bajo el candado del proyecto, relee el origen y el catálogo y registra `projects/<id>/mise-imports.toml` (o su retiro con `--clear`) en un commit local que solo lo incluye a él. [ADR-0019](adr/0019-importacion-mise-al-catalogo.md).
 
 ### Instalar o actualizar agentes (`yoby agent install` / `yoby agent upgrade`)
 
-Con el catálogo y `local.toml` válidos, los agentes definidos y la raíz segura, yoby solo usa Docker si queda algo por instalar o actualizar. Con el candado de los agentes del target, instala primero Node si algún agente lo pide y después cada agente en una carpeta nueva, `user/agents/<agente>/releases/<n>/`: ejecuta su instalador oficial y `--version` en contenedores efímeros de la imagen de experiencia. Si la versión cambió, registra la versión, cambia `current` de forma atómica, escribe el envoltorio en `user/agents/bin/` y borra lo anterior a la versión previa; si no, borra la carpeta nueva. Un agente que falla no detiene a los demás. Los workspaces en marcha ven el cambio sin recrearse.
+Sobre el target de `--target` (sin él, la máquina actual), con el catálogo y `local.toml` válidos, los agentes definidos (antes de conectarse) y la raíz segura, yoby solo usa Docker si queda algo por instalar o actualizar. Con el candado de los agentes del target, instala primero Node si algún agente lo pide y después cada agente en una carpeta nueva, `user/agents/<agente>/releases/<n>/`: ejecuta su instalador oficial y `--version` en contenedores efímeros de la imagen de experiencia. Si la versión cambió, registra la versión, cambia `current` de forma atómica, escribe el envoltorio en `user/agents/bin/` y borra lo anterior a la versión previa; si no, borra la carpeta nueva. Un agente que falla no detiene a los demás. Los workspaces en marcha ven el cambio sin recrearse.
 
 ### Gestionar e integrar lanes (`yoby lane open` / `list` / `diff` / `apply` / `close` y `yoby attach --lane`)
 
@@ -172,7 +179,7 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0005](adr/0005-mise-como-motor-de-capas.md) | mise como motor de capas y reglas de personalización |
 | [0006](adr/0006-interaccion-entre-host-y-workspace.md) | Portapapeles, archivos, forwarding, túneles y agente SSH |
 | [0007](adr/0007-formato-del-catalogo.md) | Catálogo en TOML, un archivo por entidad, en git |
-| [0008](adr/0008-clonado-de-repositorios.md) | Clonado en el target con el agente del perfil |
+| [0008](adr/0008-clonado-de-repositorios.md) | Clonado en el target con el agente del perfil (en remoto, el del host reenviado: 0023) |
 | [0009](adr/0009-organizacion-del-codigo-y-dependencias-base.md) | Slices, núcleo que produce planes, adaptadores; cobra, go-toml/v2, testscript |
 | [0010](adr/0010-un-target-es-una-maquina.md) | Un target es una máquina; `local.toml` declara cuál es la actual |
 | [0011](adr/0011-configuracion-ssh-generada-por-perfil.md) | Configuración SSH generada (`ssh -F`) al actuar en nombre de un perfil |
@@ -187,3 +194,5 @@ Detalle y *trade-offs* en [`adr/`](adr/) (plantilla: `adr/0000-plantilla.md`).
 | [0020](adr/0020-integracion-de-lanes.md) | Integración de lanes en la copia principal: base registrada, destino virtual con `merge-tree`, marca `Yoby-Lane` y avance verificado |
 | [0021](adr/0021-git-del-workspace-en-un-contenedor-desechable.md) | Git sobre los repos expuestos en un contenedor desechable con un relevo, sin red; clonado privado y publicación sin reemplazo |
 | [0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md) | Carpetas que el contenedor puede escribir: agente SSH en `user/ssh-agents/<perfil>/` en solo lectura, sin montajes anidados ni escrituras por ruta dentro de ellas |
+| [0023](adr/0023-yoby-en-el-target-remoto.md) | yoby en el target remoto: copia del binario como servidor por SSH, protocolo con tamaño y JSON, aplicación retenida, candados en `/tmp/yoby-<uid>/locks/` y formato de la raíz |
+| [0024](adr/0024-modelo-de-uso-y-concurrencia.md) | Modelo de uso y concurrencia: una cuenta = una persona y su catálogo, uno o varios hosts, comandos a mano |

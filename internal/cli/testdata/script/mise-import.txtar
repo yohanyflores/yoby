@@ -60,6 +60,30 @@ exec yoby project import-mise api --clear --yes --json
 stdout '"status":"removed"'
 ! exists $XDG_CONFIG_HOME/yoby/catalog/projects/api/mise-imports.toml
 
+# Escenario: Revisar el checkout de un workspace remoto, leído en el target
+# por el ssh falso; el catálogo no cambia. Con el servidor apagado,
+# target.ssh_failed.
+exec yoby target add server --ssh server --root '~/yoby'
+cp ws-srv.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-srv.toml
+mkdir $WORK/target-home/yoby/workspaces/api-srv/repositories/api
+cp origen.toml $WORK/target-home/yoby/workspaces/api-srv/repositories/api/mise.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cp stdout $WORK/head-antes
+exec yoby project import-mise api --from api-srv --json
+stdout '"status":"review"'
+stdout '"workspace":"api-srv"'
+exists $WORK/ssh.log
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cmp stdout $WORK/head-antes
+env YOBY_FAKESSH_FAIL=1
+exitcode 1 yoby project import-mise api --from api-srv --json
+stdout '"code":"target.ssh_failed"'
+env YOBY_FAKESSH_FAIL=
+
+-- ws-srv.toml --
+project = "api"
+target = "server"
+identity = "cliente"
 -- ws.toml --
 project = "api"
 target = "laptop"

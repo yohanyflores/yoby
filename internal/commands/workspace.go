@@ -74,7 +74,8 @@ func WorkspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	return workspaceCreateAt(ctx, catalogDir, localFile, opts, local.NewExecutor())
 }
 
-func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts WorkspaceCreateOptions, applier planApplier) (WorkspaceCreateResult, error) {
+func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts WorkspaceCreateOptions, applier planApplier) (_ WorkspaceCreateResult, err error) {
+	defer func() { err = preferTransport(err) }()
 	// Fase 1: comprobaciones previas sin tocar el disco.
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
@@ -145,13 +146,11 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
 	}
 
-	resolvedTarget := target.Resolve(tgt, localCfg, homeDir)
-	switch resolvedTarget.Kind {
-	case target.KindRemote:
-		return WorkspaceCreateResult{}, NewError(CategoryGeneral, "target.remote_unsupported", resolvedTarget.Reason)
-	case target.KindUnreachable:
+	resolvedTarget := target.Classify(tgt, localCfg)
+	if resolvedTarget.Kind == target.KindUnreachable {
 		return WorkspaceCreateResult{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
 	}
+	isRemote := resolvedTarget.Kind == target.KindRemote
 
 	// Resolver identidad (flag --identity o única permitida por el proyecto).
 	identID, err := resolveWorkspaceIdentity(cat, proj, opts.Identity)
@@ -159,11 +158,31 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, err
 	}
 
-	// Comprobaciones previas del perfil de identidad: largo del socket y llaves utilizables.
-	agentDir := resolvedTarget.SSHAgentDir(identID)
-	_, linkPath, err := identity.ValidateSocketPath(agentDir)
+	// En un target remoto, un origen local relativo se rechaza antes de
+	// conectarse (design.md decisión 13).
+	clones := clonesOf(proj.Repositories(), func(string) bool { return true })
+	if isRemote {
+		if err := rejectRelativeOrigins(clones); err != nil {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+		}
+	}
+
+	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, localTarget{
+		info: targetInfo{UID: os.Getuid(), GID: os.Getgid()}, applier: applier, workspaceLockBase: workspaceCreateLockBase(),
+	})
 	if err != nil {
-		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+		return WorkspaceCreateResult{}, err
+	}
+	defer port.Close()
+
+	// Comprobaciones previas del perfil de identidad: largo del socket (en
+	// la máquina actual; en remoto, el del host) y llaves utilizables.
+	agentDir := resolvedTarget.SSHAgentDir(identID)
+	var linkPath string
+	if !isRemote {
+		if _, linkPath, err = identity.ValidateSocketPath(agentDir); err != nil {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+		}
 	}
 
 	// Exigir siempre llaves declaradas y existentes en local.toml, incluso si ya hay
@@ -179,25 +198,75 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, err
 	}
 
-	agentAlive := local.AgentIsAlive(ctx, linkPath)
+	// La exclusión del workspace, en el target, durante toda la creación
+	// (design.md decisiones 6, 8 y 12).
+	unlock, err := port.LockWorkspace(workspace.ComposeProjectName(port.Info().UID, wsID))
+	if err != nil {
+		return WorkspaceCreateResult{}, err
+	}
+	defer unlock()
 
 	// Observar la raíz y la carpeta del workspace en el target.
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
-	obs, err := workspace.ObserveTarget(resolvedTarget.RootDir, wsDir)
+	obs, err := port.ObserveTarget(resolvedTarget.RootDir, wsDir)
 	if err != nil {
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 
-	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
-
 	// Orígenes de clonado: un local relativo se resuelve contra la carpeta
 	// actual y uno dentro de workspaces/ se rechaza antes de ejecutar Git.
-	origins, err := resolveCloneOrigins(proj.Repositories(), func(string) bool { return true }, resolvedTarget.RootDir)
+	origins, err := port.ResolveCloneOrigins(clones, resolvedTarget.RootDir)
 	if err != nil {
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
 
-	// Fase 2 y 3: armar el plan puro y aplicarlo (con AlwaysSteps y deshacer ante fallo).
+	// El agente del perfil. En la máquina actual, su candado y la
+	// observación bajo él; el plan del target lo arranca y lo detiene. En
+	// remoto, una sesión del agente en el host y el reenvío hacia el target.
+	var agentAlive bool
+	var cloneEnv map[string]string
+	var hostAgent *hostAgentSession
+	var fwd *agentForward
+	closeAgent := func() {
+		if fwd != nil {
+			_ = fwd.Close()
+			fwd = nil
+		}
+		if hostAgent != nil {
+			_ = hostAgent.Close()
+			hostAgent = nil
+		}
+	}
+	defer closeAgent()
+	needAgent := len(proj.Repositories()) > 0
+	switch {
+	case !isRemote:
+		releaseAgent, err := port.LockShared(ctx, agentDir, agentLockName)
+		if err != nil {
+			return WorkspaceCreateResult{}, err
+		}
+		defer releaseAgent()
+		agentAlive = local.AgentIsAlive(ctx, linkPath)
+	case needAgent:
+		rt, _ := port.(*remoteTarget)
+		if hostAgent, err = startHostAgentSession(ctx, hostAgentDeps{
+			applier:    applier,
+			lockBase:   workspaceCreateLockBase(),
+			runtimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+			uid:        os.Getuid(),
+			alive:      local.AgentIsAlive,
+		}, identID, expandedKeys); err != nil {
+			return WorkspaceCreateResult{}, mapCreateApplyError(err)
+		}
+		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, hostAgent.LinkPath); err != nil {
+			return WorkspaceCreateResult{}, err
+		}
+		cloneEnv = fwd.Dir.GitEnv
+	}
+
+	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
+
+	// Los tres planes: raíz compartida, target y host.
 	planRes, err := workspace.PlanCreate(workspace.CreatePlanInput{
 		CatalogDir:   catalogDir,
 		WorkspaceID:  wsID,
@@ -209,9 +278,10 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		AgentAlive:   agentAlive,
 		IdentityKeys: expandedKeys,
 		SSHConfigDir: sshConfigDir,
-		HomeDir:      homeDir,
+		HomeDir:      port.Info().Home,
 		Origins:      origins,
 		CloneNonce:   randomSuffix(),
+		CloneEnv:     cloneEnv,
 	})
 	if err != nil {
 		switch {
@@ -226,37 +296,58 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		}
 	}
 
-	// La rama de cada repo la lee el ejecutor en la carpeta privada, antes de
-	// publicarlo (ADR-0021).
+	// Fase 1: la raíz compartida, aplicada y cerrada antes del plan
+	// retenido. Si falla se deshace; una vez cerrada no se revierte aunque
+	// después falle la creación (design.md decisión 12).
+	if err := port.Apply(ctx, planRes.Shared); err != nil {
+		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
+	}
+
+	// Fase 2: el plan del target, retenido. La rama de cada repo la lee el
+	// ejecutor en la carpeta privada, antes de publicarlo (ADR-0021). En
+	// remoto, con el reenvío supervisado.
 	branches := map[string]string{}
 	applyCtx := local.WithClonedBranchObserver(ctx, func(repo, branch string) { branches[repo] = branch })
+	var retained retainedPlan
+	applyTarget := func(ctx context.Context) error {
+		var err error
+		retained, err = port.ApplyRetained(ctx, planRes.Target, wsID.String())
+		return err
+	}
+	if fwd != nil {
+		err = fwd.Run(applyCtx, applyTarget)
+	} else {
+		err = applyTarget(applyCtx)
+	}
+	// El reenvío y el agente del host terminan con el clonado.
+	closeAgent()
+	if err != nil {
+		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
+	}
 
-	var warnings []string
-	if err := applier.Apply(applyCtx, planRes.Plan); err != nil {
-		var cleanErr *local.CleanupError
-		if errors.As(err, &cleanErr) {
-			// El workspace ya quedó creado y commiteado: informar como aviso sin fallar.
-			warnings = append(warnings, cleanErr.Error())
-		} else {
-			if errors.Is(err, local.ErrPassphraseRequired) {
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
+	// Fase 3: el plan del host (la ficha y el commit). El commit decide el
+	// resultado: si falla, el target se revierte.
+	if err := applier.Apply(ctx, planRes.Host); err != nil {
+		if revertErr := retained.Revert(err); revertErr != nil {
+			var rb *local.RollbackError
+			if errors.As(revertErr, &rb) {
+				err = revertErr
+			} else if e, ok := AsError(revertErr); ok && e.Code == "target.ssh_failed" {
+				return WorkspaceCreateResult{}, remoteCreateError(port, wsID, revertErr, false)
 			}
-			if errors.Is(err, local.ErrMissingGitIdentity) {
-				msg := local.ErrMissingGitIdentity.Error()
-				// Con fallos de limpieza, el mensaje los informa con la
-				// causa: el workspace puede haber quedado a medias (B3R2-M1).
-				var rbErr *local.RollbackError
-				if errors.As(err, &rbErr) {
-					msg = formatWorkspaceApplyError(err)
-				}
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "git.identity_missing", msg, err)
-			}
-			// Otro `create` reservó la carpeta después de observarla libre.
-			if errors.Is(err, local.ErrDirExists) {
-				return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.dir_exists", formatWorkspaceApplyError(err), err)
-			}
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.create_failed", formatWorkspaceApplyError(err), err)
 		}
+		return WorkspaceCreateResult{}, mapCreateApplyError(err)
+	}
+
+	// Fase 4: confirmar en el target. Un fallo de los pasos finales es un
+	// aviso: el workspace ya quedó creado y commiteado.
+	var warnings []string
+	if err := retained.Confirm(); err != nil {
+		var cleanErr *local.CleanupError
+		if !errors.As(err, &cleanErr) {
+			return WorkspaceCreateResult{}, remoteCreateError(port, wsID, err, true)
+		}
+		warnings = append(warnings, cleanErr.Error())
 	}
 
 	repoResults := make([]WorkspaceRepoResult, 0, len(planRes.Repositories))
@@ -279,6 +370,63 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		Warnings:     warnings,
 	}, nil
 }
+
+// workspaceCreateLockBase es la carpeta de los candados del target de
+// workspace create. Los tests la apuntan a una carpeta propia.
+var workspaceCreateLockBase = defaultWorkspaceLockBase
+
+// remoteCreateError completa un target.ssh_failed de create en un target
+// remoto: la limpieza del target no se pudo confirmar, si el workspace quedó
+// registrado (y entonces `yoby open`) y el registro del servidor (design.md
+// decisión 12). Cualquier otro error vuelve igual.
+func remoteCreateError(port targetPort, wsID catalog.ID, err error, registered bool) error {
+	e, ok := AsError(err)
+	rt, remote := port.(*remoteTarget)
+	if !ok || !remote || e.Code != "target.ssh_failed" {
+		return err
+	}
+	logPath := filepath.Join(rt.Info().Home, serverLogRel)
+	msg := e.Message + fmt.Sprintf("\nla limpieza del target %s no se pudo confirmar; si falló, el detalle queda en %s de %s", rt.alias, logPath, rt.alias)
+	if registered {
+		msg += fmt.Sprintf("\nel workspace %s quedó registrado en el catálogo; ejecuta `yoby open %s` para completar su estructura y sus repositorios", wsID, wsID)
+	} else {
+		msg += fmt.Sprintf("\nel workspace %s no quedó registrado en el catálogo", wsID)
+	}
+	return WrapError(CategoryGeneral, "target.ssh_failed", msg, err)
+}
+
+// mapCreateApplyError traduce el fallo de un plan de create a su error.
+func mapCreateApplyError(err error) error {
+	if _, ok := AsError(err); ok {
+		return err
+	}
+	if errors.Is(err, local.ErrPassphraseRequired) {
+		return WrapError(CategoryGeneral, "identity.passphrase_required", formatWorkspaceApplyError(err), err)
+	}
+	var rbErr *local.RollbackError
+	hasRollback := errors.As(err, &rbErr)
+	if errors.Is(err, local.ErrMissingGitIdentity) {
+		msg := local.ErrMissingGitIdentity.Error()
+		// Con fallos de limpieza, el mensaje los informa con la causa: el
+		// workspace puede haber quedado a medias (B3R2-M1).
+		if hasRollback {
+			msg = formatWorkspaceApplyError(err) + createRecovery
+		}
+		return WrapError(CategoryGeneral, "git.identity_missing", msg, err)
+	}
+	msg := formatWorkspaceApplyError(err)
+	if hasRollback {
+		msg += createRecovery
+	}
+	// Otro proceso reservó la carpeta después de observarla libre.
+	if errors.Is(err, local.ErrDirExists) {
+		return WrapError(CategoryGeneral, "workspace.dir_exists", msg, err)
+	}
+	return WrapError(CategoryGeneral, "workspace.create_failed", msg, err)
+}
+
+// createRecovery es la acción ante una limpieza que falla en create.
+const createRecovery = "; aparta lo que quedó (renómbralo, sin sobrescribir nada) y repite `yoby workspace create`"
 
 func resolveWorkspaceIdentity(cat catalog.Catalog, proj catalog.Project, rawIdentity string) (catalog.ID, error) {
 	if rawIdentity == "" {

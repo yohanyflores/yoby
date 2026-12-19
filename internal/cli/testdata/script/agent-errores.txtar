@@ -64,5 +64,23 @@ exitcode 1 yoby agent install codex --json
 stdout '"code":"docker.unavailable"'
 ! exists $YOBY_TEST_ROOT/user/agents/codex
 
+# Escenarios con un servidor (agentes, «Target desconocido»; targets, «Agente
+# desconocido en un servidor apagado»): los dos fallan antes de conectarse.
+exec yoby target add server --ssh server --root '~/yoby'
+exitcode 1 yoby agent install claude --target nada --json
+stdout '"code":"target.not_found"'
+env YOBY_FAKESSH_FAIL=1
+exitcode 1 yoby agent install nada --target server --json
+stdout '"code":"agent.not_found"'
+! exists $WORK/ssh.log
+exitcode 1 yoby agent list --target server --json
+stdout '"code":"target.ssh_failed"'
+env YOBY_FAKESSH_FAIL=
+
+# Listar los agentes de un servidor: ve su raíz, no la de la máquina actual.
+exec yoby agent list --target server --json
+stdout '"id":"claude","name":"Claude Code","origin":"yoby","installed":false'
+exists $WORK/ssh.log
+
 -- version.txt --
 2.1.336

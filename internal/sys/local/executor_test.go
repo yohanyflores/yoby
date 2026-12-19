@@ -4701,3 +4701,189 @@ func canonicalPath(p string) string {
 	}
 	return filepath.Clean(p)
 }
+
+// Aplicación retenida (design.md decisión 12): se cierra una sola vez, con
+// el mismo cierre que Apply.
+func TestRetainedConfirmAndRevert(t *testing.T) {
+	ctx := context.Background()
+	t.Run("confirmar corre los AlwaysSteps y conserva lo aplicado", func(t *testing.T) {
+		base := t.TempDir()
+		dir := filepath.Join(base, "d")
+		marker := filepath.Join(base, "always")
+		var p plan.Plan
+		p.Add(plan.MkdirStep{Path: dir, Perm: 0o700}, plan.WriteFileStep{Path: filepath.Join(dir, "f"), Content: "x"})
+		p.AddAlways(plan.WriteFileStep{Path: marker, Content: "fin"})
+		r, err := NewExecutor().ApplyRetained(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("los AlwaysSteps no deben correr antes de cerrar")
+		}
+		if err := r.Confirm(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("confirmar debía correr los AlwaysSteps: %v", err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(dir, "f")); string(data) != "x" {
+			t.Fatalf("lo aplicado debía quedar: %q", data)
+		}
+		if err := r.Confirm(); !errors.Is(err, ErrRetainedClosed) {
+			t.Fatalf("confirmar dos veces = %v", err)
+		}
+		if err := r.Revert(errors.New("tarde")); !errors.Is(err, ErrRetainedClosed) {
+			t.Fatalf("revertir después de confirmar = %v", err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(dir, "f")); string(data) != "x" {
+			t.Fatal("revertir un estado cerrado no debía tocar nada")
+		}
+	})
+
+	t.Run("revertir corre los AlwaysSteps y deshace en orden inverso", func(t *testing.T) {
+		base := t.TempDir()
+		dir := filepath.Join(base, "d")
+		var p plan.Plan
+		p.Add(plan.MkdirStep{Path: dir, Perm: 0o700}, plan.MkdirStep{Path: filepath.Join(dir, "sub"), Perm: 0o700},
+			plan.WriteFileStep{Path: filepath.Join(dir, "sub", "f"), Content: "x"})
+		// Un paso final que quita un archivo dentro de una carpeta a deshacer:
+		// corre antes de deshacer, así la carpeta se puede borrar.
+		sock := filepath.Join(dir, "agent.sock")
+		p.AddAlways(plan.RemoveStep{Path: sock})
+		r, err := NewExecutor().ApplyRetained(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Un archivo editado dentro de una carpeta creada: se retira con ella.
+		if err := os.WriteFile(filepath.Join(dir, "sub", "f"), []byte("editado"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Revert(errors.New("el commit falló")); err != nil {
+			t.Fatalf("Revert: %v", err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la carpeta creada debía retirarse: %v", err)
+		}
+		if err := r.Revert(nil); !errors.Is(err, ErrRetainedClosed) {
+			t.Fatalf("revertir dos veces = %v", err)
+		}
+	})
+
+	t.Run("un paso que falla revierte como Apply", func(t *testing.T) {
+		base := t.TempDir()
+		dir := filepath.Join(base, "d")
+		var p plan.Plan
+		p.Add(plan.MkdirStep{Path: dir, Perm: 0o700}, plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")})
+		r, err := NewExecutor().ApplyRetained(ctx, p)
+		var stepErr *StepError
+		if r != nil || !errors.As(err, &stepErr) || stepErr.Index != 1 {
+			t.Fatalf("ApplyRetained = %v, %v", r, err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("lo aplicado antes del fallo debía deshacerse")
+		}
+	})
+}
+
+// Una reversión que falla informa la causa y la ruta de cada fallo, y los
+// conserva todos.
+func TestRetainedRevertFailures(t *testing.T) {
+	base := t.TempDir()
+	a := filepath.Join(base, "a")
+	b := filepath.Join(base, "b")
+	var p plan.Plan
+	p.Add(plan.MkdirStep{Path: a, Perm: 0o700}, plan.MkdirStep{Path: b, Perm: 0o700})
+	r, err := NewExecutor().ApplyRetained(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{a, b} {
+		if err := os.WriteFile(filepath.Join(d, "ajeno"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cause := errors.New("el commit falló")
+	err = r.Revert(cause)
+	var rb *RollbackError
+	if !errors.As(err, &rb) || !errors.Is(err, cause) || len(rb.Failures) != 2 {
+		t.Fatalf("Revert = %v", err)
+	}
+	if rb.Failures[0].Path != b || rb.Failures[1].Path != a {
+		t.Fatalf("fallos = %+v, esperaba b y a en orden inverso", rb.Failures)
+	}
+	if !strings.Contains(err.Error(), a) || !strings.Contains(err.Error(), b) || !strings.Contains(err.Error(), "el commit falló") {
+		t.Fatalf("el mensaje debía nombrar la causa y las rutas: %v", err)
+	}
+}
+
+// Una reversión diferida con la carpeta sustituida entre medio conserva la
+// sustituta y revierte la original (identidad, no ruta).
+func TestRetainedRevertKeepsSubstitutedDir(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("anterior"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var p plan.Plan
+	p.Add(plan.AnchoredWriteStep{Root: root, Rel: "d/config.toml", Data: []byte("nuevo"), Perm: 0o644})
+	r, err := NewExecutor().ApplyRetained(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("sustituto"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Revert(errors.New("falló")); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "config.toml")); string(data) != "sustituto" {
+		t.Errorf("la carpeta sustituta cambió: %q", data)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir+"-original", "config.toml")); string(data) != "anterior" {
+		t.Errorf("la original debía revertirse: %q", data)
+	}
+}
+
+// Revertir después de arrancar un agente lo detiene (el AlwaysStep encuentra
+// el PID que guardó el estado retenido).
+func TestRetainedRevertStopsAgent(t *testing.T) {
+	ctx := context.Background()
+	base, err := os.MkdirTemp("", "yoby-rt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	agentDir := filepath.Join(base, "agents")
+	sock := filepath.Join(agentDir, "agent-local.sock")
+	var p plan.Plan
+	p.Add(plan.MkdirStep{Path: agentDir, Perm: 0o700}, plan.AgentStartStep{SocketPath: sock, LifetimeSeconds: 900})
+	p.AddAlways(plan.AgentStopStep{SocketPath: sock})
+	r, err := NewExecutor().ApplyRetained(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !AgentIsAlive(ctx, sock) {
+		t.Fatal("el agente debía estar vivo mientras se retiene")
+	}
+	if err := r.Revert(errors.New("falló")); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if AgentIsAlive(ctx, sock) {
+		t.Fatal("el agente debía detenerse al revertir")
+	}
+	if _, err := os.Lstat(agentDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("la carpeta del agente debía retirarse: %v", err)
+	}
+}

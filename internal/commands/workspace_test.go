@@ -9,14 +9,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	_ "unsafe" // go:linkname de los ganchos de prueba de sys/local
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -392,10 +396,17 @@ func TestWorkspaceCreateValidationsAndDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Servidor apagado: sin conectar al ssh real.
+		dialed := ""
+		remoteDial = func(_ context.Context, r target.Resolved) (*remoteTarget, error) {
+			dialed = r.SSH
+			return nil, NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target server: Connection refused")
+		}
+		t.Cleanup(func() { remoteDial = dialRemoteTarget })
 		_, err := WorkspaceCreate(ctx, WorkspaceCreateOptions{ID: "ws-rem", Project: "api", Target: "server"})
 		cmdErr, ok := AsError(err)
-		if !ok || cmdErr.Code != "target.remote_unsupported" {
-			t.Fatalf("esperaba target.remote_unsupported, obtuvo: %#v", err)
+		if !ok || cmdErr.Code != "target.ssh_failed" || dialed != "server" {
+			t.Fatalf("esperaba target.ssh_failed con el alias server, obtuvo: %#v (alias %q)", err, dialed)
 		}
 
 		_, err = WorkspaceCreate(ctx, WorkspaceCreateOptions{ID: "ws-unr", Project: "api", Target: "otra"})
@@ -411,15 +422,14 @@ type cleanupFailApplier struct {
 }
 
 func (a cleanupFailApplier) Apply(ctx context.Context, p plan.Plan) error {
-	if err := a.real.Apply(ctx, p); err != nil {
-		return err
-	}
-	return &local.CleanupError{
-		Failures: []local.RollbackFailure{{
-			Path: "/tmp/yoby-ssh-atascado",
-			Err:  os.ErrPermission,
-		}},
-	}
+	return a.real.Apply(ctx, p)
+}
+
+// ApplyRetained retiene el plan del target; al confirmarlo, sus pasos
+// finales fallan después de que el commit terminó.
+func (a cleanupFailApplier) ApplyRetained(ctx context.Context, p plan.Plan) (*local.Retained, error) {
+	p.AddAlways(plan.RemoveStep{Path: "/proc/version/atascado"})
+	return a.real.ApplyRetained(ctx, p)
 }
 
 func TestWorkspaceCreateWarnsInsteadOfFailingOnPostCommitCleanupError(t *testing.T) {
@@ -453,10 +463,10 @@ func TestWorkspaceCreateWarnsInsteadOfFailingOnPostCommitCleanupError(t *testing
 	if res.Workspace != "ws-warn" {
 		t.Errorf("Workspace = %q, esperaba ws-warn", res.Workspace)
 	}
-	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "/tmp/yoby-ssh-atascado") {
-		t.Errorf("esperaba aviso mencionando /tmp/yoby-ssh-atascado, obtuvo: %v", res.Warnings)
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "/proc/version/atascado") {
+		t.Errorf("esperaba aviso mencionando /proc/version/atascado, obtuvo: %v", res.Warnings)
 	}
-	if !strings.Contains(res.Text(), "/tmp/yoby-ssh-atascado") {
+	if !strings.Contains(res.Text(), "/proc/version/atascado") {
 		t.Errorf("Text() debe incluir el aviso de limpieza: %q", res.Text())
 	}
 }
@@ -935,58 +945,704 @@ func writeProjectTOML(t *testing.T, catDir, content string) {
 func TestWorkspaceCreateConcurrentSameID(t *testing.T) {
 	reposBase := t.TempDir()
 	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "api"))
-	clonesDir := filepath.Join(targetRoot, "workspaces", "api-fix", ".yoby", "clones")
 	realExec := local.NewExecutor()
 
-	secondPlanned := make(chan struct{})
-	secondGo := make(chan struct{})
-	secondDone := make(chan error, 1)
-	second := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-		close(secondPlanned)
-		<-secondGo
+	// El primero queda detenido dentro de su plan, con la exclusión tomada.
+	firstPlanned := make(chan struct{})
+	firstGo := make(chan struct{})
+	firstDone := make(chan error, 1)
+	var once sync.Once
+	first := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		once.Do(func() {
+			close(firstPlanned)
+			<-firstGo
+		})
 		return realExec.Apply(ctx, withoutAgent(p))
 	}}
 	go func() {
-		_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, second)
-		secondDone <- err
+		_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, first)
+		firstDone <- err
 	}()
-	<-secondPlanned
+	<-firstPlanned
 
-	var secondErr error
-	var clonesDuringRace []string
-	first := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-		p = withoutAgent(p)
-		cut := len(p.Steps)
-		for i, s := range p.Steps {
-			if s.Kind() == plan.KindPublishRepo {
-				cut = i
-				break
-			}
-		}
-		if err := realExec.Apply(ctx, plan.Plan{Steps: p.Steps[:cut]}); err != nil {
-			return err
-		}
-		// Con el clon del primero en la carpeta privada, corre el segundo.
-		close(secondGo)
-		secondErr = <-secondDone
-		entries, _ := os.ReadDir(clonesDir)
-		for _, e := range entries {
-			clonesDuringRace = append(clonesDuringRace, e.Name())
-		}
-		return realExec.Apply(ctx, plan.Plan{Steps: p.Steps[cut:], AlwaysSteps: p.AlwaysSteps})
-	}}
-	res, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, first)
-	if err != nil {
+	// El segundo falla al instante, sin aplicar nada ni esperar al primero.
+	second := &openRecordingApplier{}
+	start := time.Now()
+	_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, second)
+	requireCode(t, err, "workspace.busy", CategoryGeneral)
+	if len(second.plans) != 0 {
+		t.Errorf("el perdedor no debía aplicar nada: %d planes", len(second.plans))
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("el perdedor debía fallar sin esperar: %v", d)
+	}
+	close(firstGo)
+	if err := <-firstDone; err != nil {
 		t.Fatalf("el primer create debía ganar: %v", err)
-	}
-	requireCode(t, secondErr, "workspace.dir_exists", CategoryGeneral)
-	if len(clonesDuringRace) != 1 || !strings.HasPrefix(clonesDuringRace[0], "api-") {
-		t.Errorf("el segundo no debía tocar .yoby/clones del primero: %v", clonesDuringRace)
-	}
-	if len(res.Repositories) != 1 || res.Repositories[0].Branch != "main" {
-		t.Errorf("repositorios = %+v", res.Repositories)
 	}
 	if _, err := os.Stat(filepath.Join(targetRoot, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
 		t.Errorf("api debía publicarse: %v", err)
 	}
+}
+
+// La reserva exclusiva del ejecutor, sin la exclusión del workspace: dos
+// planes de create del mismo workspace en carrera; el segundo no toca la
+// carpeta privada del primero y falla con la carpeta ya reservada.
+func TestWorkspaceCreatePlansRaceWithoutExclusion(t *testing.T) {
+	reposBase := t.TempDir()
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, reposBase, "api"))
+	clonesDir := filepath.Join(targetRoot, "workspaces", "api-fix", ".yoby", "clones")
+	realExec := local.NewExecutor()
+	errCaptured := errors.New("plan capturado")
+	capture := func() plan.Plan {
+		// Graba los tres planes sin aplicarlos y falla en el del host.
+		rec := &openRecordingApplier{fn: func(_ context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindGitCommit) {
+				return errCaptured
+			}
+			return nil
+		}}
+		if _, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, rec); !errors.Is(err, errCaptured) {
+			t.Fatalf("capturar el plan: %v", err)
+		}
+		var all plan.Plan
+		for _, p := range rec.plans {
+			p = withoutAgent(p)
+			all.Add(p.Steps...)
+			all.AddAlways(p.AlwaysSteps...)
+		}
+		return all
+	}
+	firstPlan, secondPlan := capture(), capture()
+
+	cut := len(firstPlan.Steps)
+	for i, s := range firstPlan.Steps {
+		if s.Kind() == plan.KindPublishRepo {
+			cut = i
+			break
+		}
+	}
+	if err := realExec.Apply(ctx, plan.Plan{Steps: firstPlan.Steps[:cut]}); err != nil {
+		t.Fatal(err)
+	}
+	// Con el clon del primero en la carpeta privada, corre el segundo.
+	secondErr := realExec.Apply(ctx, secondPlan)
+	if !errors.Is(secondErr, local.ErrDirExists) {
+		t.Fatalf("el segundo debía fallar con la carpeta reservada: %v", secondErr)
+	}
+	entries, _ := os.ReadDir(clonesDir)
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "api-") {
+		t.Errorf("el segundo no debía tocar .yoby/clones del primero: %v", entries)
+	}
+	if err := realExec.Apply(ctx, plan.Plan{Steps: firstPlan.Steps[cut:], AlwaysSteps: firstPlan.AlwaysSteps}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(targetRoot, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
+		t.Errorf("api debía publicarse: %v", err)
+	}
+
+	// Si otro reservó la carpeta después de observarla libre, create lo
+	// informa como workspace.dir_exists.
+	reserved := &openRecordingApplier{fn: func(context.Context, plan.Plan) error {
+		return &local.StepError{Index: 0, Step: plan.MkdirStep{Path: "/x"}, Err: fmt.Errorf("%w: /x", local.ErrDirExists)}
+	}}
+	_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-otro", Project: "api"}, reserved)
+	requireCode(t, err, "workspace.dir_exists", CategoryGeneral)
+}
+
+// phaseApplier aplica de verdad (sin el agente) y deja intervenir en cada
+// fase de create: la raíz compartida, el plan del target retenido y el del
+// host.
+type phaseApplier struct {
+	real *local.Executor
+	// shared, target y host, si no son nil, corren antes de aplicar su plan;
+	// si devuelven un error, el plan falla con él.
+	shared, host func(p plan.Plan) error
+	// failSharedAfter agrega a la raíz compartida un paso que falla al final.
+	failSharedAfter bool
+	// afterHost corre después de aplicar el plan del host, con el del
+	// target todavía retenido.
+	afterHost func()
+	// breakClone hace fallar el primer clonado del plan del target.
+	breakClone bool
+}
+
+func isSharedPlan(p plan.Plan) bool {
+	for _, s := range p.Steps {
+		if w, ok := s.(plan.WriteFileStep); ok && w.IfMissing && strings.HasSuffix(w.Path, "/yoby.toml") {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *phaseApplier) Apply(ctx context.Context, p plan.Plan) error {
+	p = withoutAgent(p)
+	switch {
+	case isSharedPlan(p):
+		if a.shared != nil {
+			if err := a.shared(p); err != nil {
+				return err
+			}
+		}
+		if a.failSharedAfter {
+			p.Add(plan.WriteBytesStep{Path: "/proc/version/no-es-carpeta", Data: []byte("x")})
+		}
+	case hasStep(p, plan.KindGitCommit):
+		if a.host != nil {
+			if err := a.host(p); err != nil {
+				return err
+			}
+		}
+		if err := a.real.Apply(ctx, p); err != nil {
+			return err
+		}
+		if a.afterHost != nil {
+			a.afterHost()
+		}
+		return nil
+	}
+	return a.real.Apply(ctx, p)
+}
+
+func (a *phaseApplier) ApplyRetained(ctx context.Context, p plan.Plan) (*local.Retained, error) {
+	p = withoutAgent(p)
+	if a.breakClone {
+		for i, s := range p.Steps {
+			if c, ok := s.(plan.GitCloneStep); ok {
+				c.URL = "/no/existe/api.git"
+				p.Steps[i] = c
+				break
+			}
+		}
+	}
+	return a.real.ApplyRetained(ctx, p)
+}
+
+// requireNotCreated exige que no quede nada del workspace ni commit nuevo.
+func requireNotCreated(t *testing.T, catDir, targetRoot, head string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(targetRoot, "workspaces", "api-fix")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no debía quedar la carpeta del workspace: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(catDir, "workspaces", "api-fix.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no debía quedar la ficha: %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD")); got != head {
+		t.Errorf("no debía haber commit nuevo: %s, antes %s", got, head)
+	}
+}
+
+// requireSharedRoot exige la raíz con su formato y las carpetas de user/.
+func requireSharedRoot(t *testing.T, targetRoot string) {
+	t.Helper()
+	for _, rel := range []string{"yoby.toml", "user/mise", "user/profile", "user/agents", "user/identities/cliente", "user/ssh-agents/cliente"} {
+		if _, err := os.Stat(filepath.Join(targetRoot, rel)); err != nil {
+			t.Errorf("la raíz compartida debía quedar: %v", err)
+		}
+	}
+}
+
+// Diseño, decisión 12, en la máquina actual: create en fases.
+func TestWorkspaceCreatePhasesLocal(t *testing.T) {
+	opts := WorkspaceCreateOptions{ID: "api-fix", Project: "api"}
+
+	t.Run("Falla en una raíz nueva: la raíz compartida queda", func(t *testing.T) {
+		ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		head := strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD"))
+		if _, err := os.Lstat(targetRoot); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la raíz debía ser nueva: %v", err)
+		}
+		_, err := workspaceCreateAt(ctx, catDir, localFile, opts, &phaseApplier{real: local.NewExecutor(), breakClone: true})
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		requireNotCreated(t, catDir, targetRoot, head)
+		requireSharedRoot(t, targetRoot)
+	})
+
+	t.Run("un fallo en la preparación compartida se deshace", func(t *testing.T) {
+		ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		head := strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD"))
+		_, err := workspaceCreateAt(ctx, catDir, localFile, opts, &phaseApplier{real: local.NewExecutor(), failSharedAfter: true})
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		requireNotCreated(t, catDir, targetRoot, head)
+		if _, err := os.Lstat(targetRoot); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("la raíz nueva debía deshacerse: %v", err)
+		}
+	})
+
+	t.Run("el commit falla: el target se revierte", func(t *testing.T) {
+		ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		head := strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD"))
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error {
+			return &local.StepError{Index: 2, Step: plan.GitCommitStep{Dir: catDir}, Err: errors.New("git commit falló")}
+		}}
+		_, err := workspaceCreateAt(ctx, catDir, localFile, opts, app)
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		requireNotCreated(t, catDir, targetRoot, head)
+		requireSharedRoot(t, targetRoot)
+	})
+
+	t.Run("la ficha a medio escribir no queda y create se puede repetir", func(t *testing.T) {
+		ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		head := strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD"))
+		// Un corte durante la escritura atómica deja, como mucho, el temporal.
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error {
+			writeFixture(t, filepath.Join(catDir, "workspaces", ".yoby-atomic-123.tmp"), "id = \"api", 0o644)
+			return errors.New("corte durante la escritura de la ficha")
+		}}
+		_, err := workspaceCreateAt(ctx, catDir, localFile, opts, app)
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		requireNotCreated(t, catDir, targetRoot, head)
+		if _, err := loadValidCatalog(catDir); err != nil {
+			t.Fatalf("el catálogo debía cargar: %v", err)
+		}
+		res, err := workspaceCreateAt(ctx, catDir, localFile, opts, &phaseApplier{real: local.NewExecutor()})
+		if err != nil || res.Workspace != "api-fix" {
+			t.Fatalf("repetir create: %+v, %v", res, err)
+		}
+	})
+
+	t.Run("un open del mismo workspace durante la retención falla con workspace.busy", func(t *testing.T) {
+		ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		var openErr error
+		app := &phaseApplier{real: local.NewExecutor()}
+		app.afterHost = func() {
+			// Barrera: la ficha ya está en el catálogo y el plan del target
+			// sigue retenido, con la exclusión tomada.
+			deps := defaultOpenDeps()
+			deps.workspaceLockBase = workspaceCreateLockBase()
+			deps.hasInteractiveTTY = func() bool { return true }
+			_, openErr = openAt(ctx, catDir, localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+		}
+		if _, err := workspaceCreateAt(ctx, catDir, localFile, opts, app); err != nil {
+			t.Fatal(err)
+		}
+		requireCode(t, openErr, "workspace.busy", CategoryGeneral)
+		if _, err := os.Stat(filepath.Join(targetRoot, "workspaces", "api-fix", "repositories", "api", "README.md")); err != nil {
+			t.Errorf("create debía terminar: %v", err)
+		}
+	})
+}
+
+// hookPort es el puerto de la máquina "remota" con ganchos en el plan
+// retenido: después de aplicarlo y después de confirmarlo en el servidor.
+type hookPort struct {
+	localTarget
+	afterApply, afterConfirm func()
+	// beforeApply, si no es nil, reemplaza la aplicación por su error.
+	beforeApply func(ctx context.Context) error
+	// beforeClone, si no es nil, corre antes de aplicar (sin retener) un
+	// plan que clona; si devuelve un error, el plan falla con él.
+	beforeClone func(ctx context.Context) error
+}
+
+func (h hookPort) Apply(ctx context.Context, p plan.Plan) error {
+	if h.beforeClone != nil && hasStep(p, plan.KindGitClone) {
+		if err := h.beforeClone(ctx); err != nil {
+			return err
+		}
+	}
+	return h.localTarget.Apply(ctx, p)
+}
+
+func (h hookPort) ApplyRetained(ctx context.Context, p plan.Plan, ws string) (retainedPlan, error) {
+	if h.beforeApply != nil {
+		return nil, h.beforeApply(ctx)
+	}
+	r, err := h.localTarget.ApplyRetained(ctx, p, ws)
+	if err != nil {
+		return nil, err
+	}
+	if h.afterApply != nil {
+		h.afterApply()
+	}
+	return hookRetained{retainedPlan: r, afterConfirm: h.afterConfirm}, nil
+}
+
+type hookRetained struct {
+	retainedPlan
+	afterConfirm func()
+}
+
+func (h hookRetained) Confirm() error {
+	err := h.retainedPlan.Confirm()
+	if h.afterConfirm != nil {
+		h.afterConfirm()
+	}
+	return err
+}
+
+// remoteCreateEnv es un catálogo con el target remoto server (raíz ~/yoby)
+// y un servidor del target en el proceso, con su propio home.
+type remoteCreateEnv struct {
+	ctx                 context.Context
+	catDir, localFile   string
+	targetHome, rootDir string
+	head                string
+	conn                *remoteConn
+	port                *hookPort
+	dials               int
+	fwd                 *forwardRunner
+	branch              string
+}
+
+func newRemoteCreateEnv(t *testing.T, repos ...string) *remoteCreateEnv {
+	t.Helper()
+	ctx, catDir, localFile, _ := createOriginEnv(t, repos...)
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "server", SSH: "server", Root: "~/yoby"}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := os.MkdirTemp("", "yb-run-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(run) })
+	t.Setenv("XDG_RUNTIME_DIR", run)
+	targetHome := t.TempDir()
+	e := &remoteCreateEnv{
+		ctx: ctx, catDir: catDir, localFile: localFile,
+		targetHome: targetHome, rootDir: filepath.Join(targetHome, "yoby"),
+		head: strings.TrimSpace(runGit(t, catDir, "rev-parse", "HEAD")),
+		fwd:  &forwardRunner{},
+	}
+	lt := localTarget{applier: local.NewExecutor(), workspaceLockBase: filepath.Join(run, "target-locks")}
+	lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: os.Getuid(), GID: os.Getgid(), Home: targetHome}
+	e.port = &hookPort{localTarget: lt}
+	remoteDial = func(_ context.Context, r target.Resolved) (*remoteTarget, error) {
+		e.dials++
+		e.conn = connectRemote(t, e.port)
+		rt := e.conn.port
+		rt.runner = e.fwd
+		rt.closeConn = func() error {
+			_ = e.conn.toSrv.Close()
+			<-e.conn.done
+			return nil
+		}
+		return rt, nil
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	return e
+}
+
+func (e *remoteCreateEnv) create(t *testing.T, app *phaseApplier) (WorkspaceCreateResult, error) {
+	t.Helper()
+	res, err := workspaceCreateAt(e.ctx, e.catDir, e.localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api", Target: "server", Branch: e.branch}, app)
+	if e.conn != nil {
+		select {
+		case <-e.conn.done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("el servidor no terminó")
+		}
+	}
+	return res, err
+}
+
+func (e *remoteCreateEnv) wsDir() string { return filepath.Join(e.rootDir, "workspaces", "api-fix") }
+
+func (e *remoteCreateEnv) requireNotRegistered(t *testing.T) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(e.catDir, "workspaces", "api-fix.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no debía quedar la ficha: %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, e.catDir, "rev-parse", "HEAD")); got != e.head {
+		t.Errorf("no debía haber commit nuevo")
+	}
+}
+
+func (e *remoteCreateEnv) requireRegistered(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(e.catDir, "workspaces", "api-fix.toml")); err != nil {
+		t.Errorf("la ficha debía quedar: %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, e.catDir, "rev-parse", "HEAD")); got == e.head {
+		t.Errorf("el commit debía quedar")
+	}
+}
+
+// requireNoForward exige que no queden carpetas ni procesos del reenvío.
+func (e *remoteCreateEnv) requireNoForward(t *testing.T) {
+	t.Helper()
+	entries, _ := os.ReadDir(filepath.Join(e.port.workspaceLockBase, "fwd"))
+	if len(entries) != 0 {
+		t.Errorf("quedó una carpeta de reenvío: %v", entries)
+	}
+	for _, cmd := range e.fwd.cmds {
+		if cmd.ProcessState == nil {
+			t.Errorf("el reenvío %d no terminó", cmd.Process.Pid)
+		}
+	}
+}
+
+// requireBranchInTOML exige la rama declarada en la ficha.
+func (e *remoteCreateEnv) requireBranchInTOML(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(e.catDir, "workspaces", "api-fix.toml"))
+	if err != nil || !strings.Contains(string(data), fmt.Sprintf("branch = %q", e.branch)) {
+		t.Errorf("la ficha debía declarar la rama %s: %q, %v", e.branch, data, err)
+	}
+}
+
+func readServerLog(t *testing.T, e *remoteCreateEnv) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(e.targetHome, serverLogRel))
+	if err != nil {
+		t.Fatalf("el registro del servidor: %v", err)
+	}
+	return string(data)
+}
+
+// Spec targets y workspaces: workspace create en un target remoto.
+func TestWorkspaceCreateRemote(t *testing.T) {
+	t.Run("Workspace en un target remoto", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		// El reenvío y el agente del host terminan con el clonado, antes
+		// del plan del host.
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error {
+			if entries, _ := os.ReadDir(filepath.Join(e.port.workspaceLockBase, "fwd")); len(entries) != 0 {
+				t.Errorf("el reenvío debía cerrarse antes del commit: %v", entries)
+			}
+			return nil
+		}}
+		res, err := e.create(t, app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Path != e.wsDir() || len(res.Repositories) != 1 || res.Repositories[0].Branch != "main" {
+			t.Errorf("resultado = %+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(e.wsDir(), "repositories", "api", "README.md")); err != nil {
+			t.Errorf("el repositorio debía quedar en la raíz del target: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(e.rootDir, "yoby.toml")); err != nil || !strings.Contains(string(data), "format = 1") {
+			t.Errorf("la raíz del target debía declarar su formato: %q, %v", data, err)
+		}
+		if entries, _ := os.ReadDir(filepath.Join(e.rootDir, "user", "ssh-agents", "cliente")); len(entries) != 0 {
+			t.Errorf("la carpeta del agente del target queda vacía: %v", entries)
+		}
+		e.requireRegistered(t)
+		e.requireNoForward(t)
+		if len(e.fwd.cmds) != 1 {
+			t.Errorf("el clonado debía usar un reenvío: %d", len(e.fwd.cmds))
+		}
+	})
+
+	t.Run("Origen relativo en un servidor: falla antes de conectarse", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, "../api.git")
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+		if e.dials != 0 {
+			t.Errorf("no debía conectarse: %d", e.dials)
+		}
+	})
+
+	t.Run("Origen que apunta a un workspace del servidor", func(t *testing.T) {
+		mirror := filepath.Join(t.TempDir(), "espejo")
+		e := newRemoteCreateEnv(t, mirror)
+		other := filepath.Join(e.rootDir, "workspaces", "otro", "repositories", "api")
+		if err := os.MkdirAll(other, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, mirror); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "workspace.plan_failed", CategoryGeneral)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía crearse nada: %v", err)
+		}
+	})
+
+	t.Run("Corte durante el clonado", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.port.afterApply = func() { e.conn.cut() }
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "no quedó registrado", serverLogRel) {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireNotRegistered(t)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("el target debía revertirse: %v", err)
+		}
+		e.requireNoForward(t)
+	})
+
+	t.Run("El reenvío se corta durante el clonado", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		cut := filepath.Join(t.TempDir(), "cortar")
+		e.fwd.env = []string{"YOBY_TEST_FORWARD_CUT_FILE=" + cut}
+		e.port.beforeApply = func(ctx context.Context) error {
+			writeFixture(t, cut, "", 0o600)
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+			}
+			return errors.New("fatal: Could not read from remote repository")
+		}
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "Broken pipe", "no quedó registrado") || strings.Contains(err.Error(), "Could not read") {
+			t.Errorf("debía informarse el corte del reenvío: %v", err)
+		}
+		e.requireNotRegistered(t)
+		e.requireNoForward(t)
+	})
+
+	t.Run("Corte mientras se hace el commit, y el commit termina", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.branch = "fix/corte"
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error { e.conn.cut(); return nil }}
+		_, err := e.create(t, app)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "quedó registrado", "yoby open api-fix") {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireRegistered(t)
+		e.requireBranchInTOML(t)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sin confirmar, el target debía revertirse: %v", err)
+		}
+	})
+
+	t.Run("Acuse de la confirmación perdido", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.branch = "fix/acuse"
+		e.port.afterConfirm = func() { e.conn.cut() }
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !strings.Contains(err.Error(), "yoby open api-fix") {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireRegistered(t)
+		e.requireBranchInTOML(t)
+		repo := filepath.Join(e.wsDir(), "repositories", "api")
+		if got := strings.TrimSpace(runGit(t, repo, "rev-parse", "--abbrev-ref", "HEAD")); got != "fix/acuse" {
+			t.Errorf("el servidor ya había confirmado el repo en fix/acuse: %q", got)
+		}
+	})
+
+	t.Run("El commit falla: sin restos en el target", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error { return errors.New("git commit falló") }}
+		_, err := e.create(t, app)
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		e.requireNotRegistered(t)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("el target debía revertirse: %v", err)
+		}
+	})
+
+	t.Run("Reversión que falla con canal: causa, ruta y acción", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.port.afterApply = func() { writeFixture(t, filepath.Join(e.wsDir(), "ajeno"), "x", 0o600) }
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error { return errors.New("git commit falló") }}
+		_, err := e.create(t, app)
+		requireCode(t, err, "workspace.create_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "git commit falló", e.wsDir(), "aparta") {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireNotRegistered(t)
+	})
+
+	t.Run("Limpieza que falla después de un corte", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.port.afterApply = func() {
+			writeFixture(t, filepath.Join(e.wsDir(), "ajeno"), "lo que el usuario dejó", 0o600)
+			e.conn.cut()
+		}
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "no quedó registrado", filepath.Join(e.targetHome, serverLogRel)) {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireNotRegistered(t)
+		log := readServerLog(t, e)
+		if !containsAll(log, "causa:", "antes de confirmar", e.wsDir(), "yoby open api-fix", "aparta") {
+			t.Errorf("registro:\n%s", log)
+		}
+		// Recuperación: apartar la carpeta y repetir la orden original.
+		aside := e.wsDir() + "-apartado"
+		if err := os.Rename(e.wsDir(), aside); err != nil {
+			t.Fatal(err)
+		}
+		e.port.afterApply = nil
+		if _, err := e.create(t, &phaseApplier{real: local.NewExecutor()}); err != nil {
+			t.Fatalf("repetir create: %v", err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(aside, "ajeno")); string(data) != "lo que el usuario dejó" {
+			t.Errorf("lo apartado debía conservarse: %q", data)
+		}
+	})
+
+	t.Run("Limpieza que falla después del commit", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.port.afterApply = func() { writeFixture(t, filepath.Join(e.wsDir(), "ajeno"), "x", 0o600) }
+		app := &phaseApplier{real: local.NewExecutor(), afterHost: func() { e.conn.cut() }}
+		_, err := e.create(t, app)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "quedó registrado", "yoby open api-fix") || strings.Contains(err.Error(), "no quedó") {
+			t.Errorf("mensaje = %v", err)
+		}
+		e.requireRegistered(t)
+	})
+
+	t.Run("Socket del host demasiado largo", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		long := filepath.Join(t.TempDir(), strings.Repeat("x", 100))
+		if err := os.MkdirAll(long, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", long)
+		_, err := e.create(t, &phaseApplier{real: local.NewExecutor()})
+		requireCode(t, err, "identity.socket_path_too_long", CategoryGeneral)
+		if !containsAll(err.Error(), long, "XDG_RUNTIME_DIR") || strings.Contains(err.Error(), "raíz") {
+			t.Errorf("debía sugerir otro XDG_RUNTIME_DIR, no otra raíz: %v", err)
+		}
+		e.requireNotRegistered(t)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía clonarse nada: %v", err)
+		}
+	})
+
+	t.Run("Agente local del servidor: agent.sock no cambia", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		agents := filepath.Join(e.rootDir, "user", "ssh-agents", "cliente")
+		if err := os.MkdirAll(agents, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("agent-local.sock", filepath.Join(agents, "agent.sock")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.create(t, &phaseApplier{real: local.NewExecutor()}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.Readlink(filepath.Join(agents, "agent.sock")); err != nil || got != "agent-local.sock" {
+			t.Errorf("agent.sock debía seguir igual: %q, %v", got, err)
+		}
+		if entries, _ := os.ReadDir(agents); len(entries) != 1 {
+			t.Errorf("la carpeta del agente del servidor no debía cambiar: %v", entries)
+		}
+	})
+
+	t.Run("Raíz larga en un servidor", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		long := filepath.Join(e.targetHome, strings.Repeat("r", 100))
+		if _, err := TargetAdd(e.ctx, TargetAddOptions{ID: "largo", SSH: "largo", Root: long}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := workspaceCreateAt(e.ctx, e.catDir, e.localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api", Target: "largo"}, &phaseApplier{real: local.NewExecutor()})
+		if err != nil {
+			t.Fatalf("la raíz larga del target no limita el socket del host: %v", err)
+		}
+		<-e.conn.done
+		if _, err := os.Stat(filepath.Join(long, "workspaces", "api-fix", "repositories", "api")); err != nil {
+			t.Errorf("el repositorio debía clonarse: %v", err)
+		}
+	})
 }

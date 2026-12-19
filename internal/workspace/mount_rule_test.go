@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -303,8 +304,30 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 			if err != nil {
 				t.Fatalf("PlanCreate: %v", err)
 			}
-			plans[fmt.Sprintf("create (agente vivo %v)", alive)] = created.Plan
+			for phase, cp := range createPhases(created) {
+				plans[fmt.Sprintf("create, %s (agente vivo %v)", phase, alive)] = cp
+			}
 		}
+	}
+	// En un target remoto, el plan del target clona con el agente reenviado.
+	remoteTarget := resolved
+	remoteTarget.Kind = target.KindRemote
+	remoteCreated, err := PlanCreate(CreatePlanInput{
+		CatalogDir:  "/tmp/catalogo",
+		WorkspaceID: ws.ID(),
+		Project:     proj,
+		Target:      remoteTarget,
+		IdentityID:  ws.Identity(),
+		Branch:      ws.Branch(),
+		HomeDir:     "/home/ana",
+		CloneNonce:  "n0",
+		CloneEnv:    map[string]string{"SSH_AUTH_SOCK": "/tmp/yoby-1000/fwd/ab/agent.sock"},
+	})
+	if err != nil {
+		t.Fatalf("PlanCreate remoto: %v", err)
+	}
+	for phase, cp := range createPhases(remoteCreated) {
+		plans["create remoto, "+phase] = cp
 	}
 	if repos := proj.Repositories(); len(repos) > 0 {
 		var obs []LaneRepoObservation
@@ -333,6 +356,42 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 		plans["lane open"] = lane.Plan
 	}
 	return plans, composes
+}
+
+// createPhases son los tres planes de create, por nombre.
+func createPhases(r CreatePlanResult) map[string]plan.Plan {
+	return map[string]plan.Plan{"raíz compartida": r.Shared, "target": r.Target, "host": r.Host}
+}
+
+// La regla alcanza a cada fase de create: una escritura bajo un montaje con
+// escritura en cualquiera de los tres planes se detecta.
+func TestMountRuleCoversCreatePhases(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	tgtID, _ := catalog.ParseID("laptop")
+	laneID, _ := catalog.ParseID("fix-login")
+	wsID, _ := catalog.ParseID("api-fix")
+	ws := cat.Workspaces()[wsID]
+	proj := cat.Projects()[ws.Project()]
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, "/home/ana")
+	resolved.RootDir = "/tmp/yb"
+	plans, composes := mountRulePlans(t, ws, proj, resolved, laneID)
+	compose := composes["open (agente vivo false, faltan repos false)"]
+	if compose == "" {
+		t.Fatalf("sin compose de open: %v", slices.Sorted(maps.Keys(composes)))
+	}
+	bad := plan.WriteFileStep{Path: filepath.Join(resolved.IdentityDir(ws.Identity()), "plantado"), Content: "x"}
+	for _, phase := range []string{"raíz compartida", "target", "host"} {
+		for _, prefix := range []string{"create, " + phase + " (agente vivo false)", "create remoto, " + phase} {
+			mutated := maps.Clone(plans)
+			p := mutated[prefix]
+			p.Steps = append(slices.Clone(p.Steps), bad)
+			mutated[prefix] = p
+			err := checkMountRule(compose, mutated)
+			if err == nil || !strings.Contains(err.Error(), prefix+": ") {
+				t.Errorf("%s: la escritura bajo un montaje debía detectarse: %v", prefix, err)
+			}
+		}
+	}
 }
 
 // checkMountRule aplica las dos reglas del ADR-0022 a la configuración de

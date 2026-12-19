@@ -29,16 +29,22 @@ type Resolved struct {
 	Reason  string
 }
 
-// Resolve clasifica t según local.ThisTarget y, si corresponde a la máquina actual,
-// expande "~/" en su raíz usando homeDir.
+// Resolve clasifica t según local.ThisTarget y expande su raíz con homeDir.
+// Equivale a Classify seguido de Expand; sirve cuando el home del target ya
+// se conoce (la máquina actual, los tests).
 func Resolve(t catalog.Target, local config.LocalConfig, homeDir string) Resolved {
+	return Classify(t, local).Expand(homeDir)
+}
+
+// Classify clasifica t según local.ThisTarget, sin E/S: máquina actual,
+// remoto (con alias SSH) o inalcanzable. La raíz queda sin resolver hasta
+// Expand, que necesita el home del usuario en el target (ADR-0023).
+func Classify(t catalog.Target, local config.LocalConfig) Resolved {
 	id := t.ID().String()
 	if local.ThisTarget != "" && local.ThisTarget == id {
-		root := filepath.Clean(config.ExpandHome(t.Root(), homeDir))
 		return Resolved{
-			Target:  t,
-			Kind:    KindThisMachine,
-			RootDir: root,
+			Target: t,
+			Kind:   KindThisMachine,
 		}
 	}
 
@@ -68,6 +74,16 @@ func Resolve(t catalog.Target, local config.LocalConfig, homeDir string) Resolve
 		Kind:   KindUnreachable,
 		Reason: reason,
 	}
+}
+
+// Expand devuelve r con la raíz expandida ("~/" con homeDir, el home del
+// usuario en el target) y limpia. Un target inalcanzable no tiene raíz.
+func (r Resolved) Expand(homeDir string) Resolved {
+	if r.Kind == KindUnreachable {
+		return r
+	}
+	r.RootDir = filepath.Clean(config.ExpandHome(r.Target.Root(), homeDir))
+	return r
 }
 
 // WorkspaceDir devuelve la ruta del directorio del workspace dentro de la raíz resuelta.

@@ -282,9 +282,12 @@ type OpenPlanInput struct {
 	SSHConfigDir   string
 	HomeDir        string
 	Recreate       bool
-	// Origins y CloneNonce: ver CreatePlanInput.
+	// Origins, CloneNonce y CloneEnv: ver CreatePlanInput. En un target
+	// remoto, CloneEnv es el entorno del reenvío del agente del host y el
+	// plan no arma ni detiene un agente.
 	Origins    map[string]string
 	CloneNonce string
+	CloneEnv   map[string]string
 	// Mise es la capa efectiva del proyecto que se publica; nil publica el
 	// TOML manual tal cual (ManualProjectMise).
 	Mise *ProjectMise
@@ -316,8 +319,9 @@ type OpenPlanResult struct {
 //
 // La copia del perfil en user/profile/ va en un plan aparte (PlanProfileSync).
 func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
-	if in.Target.Kind != target.KindThisMachine {
-		return OpenPlanResult{}, fmt.Errorf("el target %q no es la máquina actual", in.Target.Target.ID())
+	remote := in.Target.Kind == target.KindRemote
+	if in.Target.Kind != target.KindThisMachine && !remote {
+		return OpenPlanResult{}, fmt.Errorf("el target %q no es alcanzable", in.Target.Target.ID())
 	}
 	wsID := in.Workspace.ID()
 	rootDir := in.Target.RootDir
@@ -328,8 +332,12 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	if err := ValidateRootObservation(rootDir, in.Observation.RootExists, in.Observation.RootIsDir, in.Observation.RootPerm); err != nil {
 		return OpenPlanResult{}, err
 	}
-	if _, _, err := identity.ValidateSocketPath(agentDir); err != nil {
-		return OpenPlanResult{}, err
+	// En remoto, el largo que importa es el del socket del host (diseño,
+	// decisión 6): el del target no se usa.
+	if !remote {
+		if _, _, err := identity.ValidateSocketPath(agentDir); err != nil {
+			return OpenPlanResult{}, err
+		}
 	}
 
 	cfgContent, cfgHash, legacyHash, err := renderComposeJSON(ComposeConfigInput{
@@ -364,6 +372,8 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		RootDir:      rootDir,
 		Origins:      in.Origins,
 		CloneNonce:   in.CloneNonce,
+		Remote:       remote,
+		CloneEnv:     in.CloneEnv,
 	})
 	if err != nil {
 		return OpenPlanResult{}, err

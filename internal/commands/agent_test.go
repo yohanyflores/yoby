@@ -3,10 +3,15 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/yohanyflores/yoby/internal/target"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,6 +127,7 @@ func newAgentFixture(t *testing.T, catalogFiles map[string]string) *agentFixture
 			}}, nil
 		},
 		dockerReadImageFile: testReadExperienceLockfile,
+		lockBase:            filepath.Join(t.TempDir(), "yoby"),
 		ownerUID:            os.Getuid(),
 		ownerGID:            os.Getgid(),
 	}
@@ -140,12 +146,12 @@ func agentOf(dir string) string {
 
 func (fx *agentFixture) install(t *testing.T, names ...string) (AgentResult, error) {
 	t.Helper()
-	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, names, false, fx.deps)
+	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, "", names, false, fx.deps)
 }
 
 func (fx *agentFixture) upgrade(t *testing.T, names ...string) (AgentResult, error) {
 	t.Helper()
-	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, names, true, fx.deps)
+	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, "", names, true, fx.deps)
 }
 
 func (fx *agentFixture) layout() agent.Layout { return agent.NewLayout(fx.root) }
@@ -173,7 +179,7 @@ func outcome(t *testing.T, res AgentResult, id string) AgentOutcome {
 func TestAgentList(t *testing.T) {
 	t.Run("Lista inicial", func(t *testing.T) {
 		fx := newAgentFixture(t, map[string]string{"agents/mi-agente.toml": "install = \"i\"\nbin = \"b\"\n"})
-		res, err := agentListAt(fx.catalogDir, fx.localFile)
+		res, err := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +209,7 @@ func TestAgentList(t *testing.T) {
 		if err := os.WriteFile(fx.localFile, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := agentListAt(fx.catalogDir, fx.localFile)
+		_, err := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
 		requireCode(t, err, "target.not_declared", CategoryGeneral)
 	})
 }
@@ -235,7 +241,7 @@ func TestAgentInstall(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(fx.layout().ReleaseDir("claude", 1), ".yoby-version-output")); !os.IsNotExist(err) {
 			t.Error("la salida de --version no debe quedar en la versión")
 		}
-		list, _ := agentListAt(fx.catalogDir, fx.localFile)
+		list, _ := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
 		if list.Agents[0].Version != "2.1.336" || !list.Agents[0].Installed {
 			t.Errorf("list = %+v", list.Agents[0])
 		}
@@ -302,7 +308,7 @@ func TestAgentInstall(t *testing.T) {
 		if _, err := fx.install(t, "mi-agente"); err != nil {
 			t.Fatal(err)
 		}
-		list, _ := agentListAt(fx.catalogDir, fx.localFile)
+		list, _ := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
 		last := list.Agents[len(list.Agents)-1]
 		if last.ID != "mi-agente" || last.Origin != agent.OriginCatalog || last.Version != "0.3.0" {
 			t.Errorf("list = %+v", last)
@@ -546,7 +552,7 @@ func TestAgentUpgrade(t *testing.T) {
 // por otro proceso, el comando espera.
 func TestAgentInstallWaitsForLock(t *testing.T) {
 	fx := newAgentFixture(t, nil)
-	lockFile, err := acquireLockFile("laptop", agentsLockName, fx.deps.ownerUID, true)
+	lockFile, err := acquireSharedLock(context.Background(), fx.deps.lockBase, fx.root, agentsLockName, fx.deps.ownerUID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +586,7 @@ func TestAgentUpgradeReobservesUnderLock(t *testing.T) {
 	if _, err := fx.install(t, "claude"); err != nil {
 		t.Fatal(err)
 	}
-	lockFile, err := acquireLockFile("laptop", agentsLockName, fx.deps.ownerUID, true)
+	lockFile, err := acquireSharedLock(context.Background(), fx.deps.lockBase, fx.root, agentsLockName, fx.deps.ownerUID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,4 +628,192 @@ func TestAgentUpgradeReobservesUnderLock(t *testing.T) {
 	if _, err := os.Stat(l.ReleaseDir("claude", 2)); err != nil {
 		t.Error("la versión que dejó activa el otro proceso es la anterior inmediata y se conserva")
 	}
+}
+
+// El candado de los agentes va bajo <base>/locks/ con la raíz como clave,
+// sin depender de XDG_RUNTIME_DIR ni de TMPDIR, y la espera se cancela.
+func TestAgentLockUnderBaseWithRootKey(t *testing.T) {
+	fx := newAgentFixture(t, nil)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "otro-run"))
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "otro-tmp"))
+	held, err := acquireSharedLock(context.Background(), fx.deps.lockBase, fx.root, agentsLockName, fx.deps.ownerUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if _, err := os.Stat(sharedLockPath(fx.deps.lockBase, fx.root, agentsLockName)); err != nil {
+		t.Fatalf("el candado no está bajo la base: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = fx.deps.localTarget().LockShared(ctx, fx.root, agentsLockName)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Fatalf("la espera de un flock ocupado no se canceló: %v (%v)", err, time.Since(start))
+	}
+}
+
+// Spec targets, «Lectura de una raíz de una versión más nueva».
+func TestAgentListRootFormatUnsupported(t *testing.T) {
+	fx := newAgentFixture(t, nil)
+	if err := os.MkdirAll(fx.root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fx.root, "yoby.toml"), []byte("format = 7\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
+	requireCode(t, err, "target.format_unsupported", CategoryGeneral)
+}
+
+// remoteAgentFixture es newAgentFixture con un target remoto `server` cuyo
+// servidor corre en el proceso, con su propio home y la raíz ~/yoby. Cada
+// conexión es nueva, como dos hosts distintos.
+type remoteAgentFixture struct {
+	*agentFixture
+	srvRoot string
+	dials   atomic.Int32
+	down    bool
+}
+
+func newRemoteAgentFixture(t *testing.T) *remoteAgentFixture {
+	t.Helper()
+	fx := &remoteAgentFixture{agentFixture: newAgentFixture(t, map[string]string{
+		"targets/server.toml": "id = \"server\"\nssh = \"srv\"\nroot = \"~/yoby\"\n",
+	})}
+	home := t.TempDir()
+	fx.srvRoot = filepath.Join(home, "yoby")
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		fx.dials.Add(1)
+		if fx.down {
+			return nil, NewError(CategoryGeneral, "target.ssh_failed", "ssh: connect to host srv: Connection refused")
+		}
+		lt := fx.deps.localTarget()
+		lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: os.Getuid(), GID: os.Getgid(), Home: home}
+		conn := connectRemote(t, lt)
+		var once sync.Once
+		conn.port.closeConn = func() error {
+			once.Do(func() { _ = conn.toSrv.Close(); <-conn.done })
+			return nil
+		}
+		return conn.port, nil
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	return fx
+}
+
+func (fx *remoteAgentFixture) installOn(tgt string, names ...string) (AgentResult, error) {
+	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, tgt, names, false, fx.deps)
+}
+
+// Spec agentes, «Target de los comandos de agentes», y targets, «Agente
+// desconocido en un servidor apagado» y «Dos instalaciones de agentes desde
+// dos hosts».
+func TestAgentRemoteTarget(t *testing.T) {
+	ctx := context.Background()
+	t.Run("instalar y listar en un servidor", func(t *testing.T) {
+		fx := newRemoteAgentFixture(t)
+		fx.versions["claude"] = []string{"2.1.0"}
+		res, err := fx.installOn("server", "claude")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o := outcome(t, res, "claude"); o.Version != "2.1.0" {
+			t.Fatalf("resultado: %+v", o)
+		}
+		if _, err := os.Stat(filepath.Join(fx.srvRoot, "user", "agents", "claude")); err != nil {
+			t.Fatalf("claude debía quedar en user/agents/ del servidor: %v", err)
+		}
+		if _, err := os.Stat(fx.root); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la raíz de la máquina actual no debía cambiar: %v", err)
+		}
+		remote, err := agentListAt(ctx, fx.catalogDir, fx.localFile, "server", fx.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := agentListAt(ctx, fx.catalogDir, fx.localFile, "", fx.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range remote.Agents {
+			if e.ID == "claude" && e.Version != "2.1.0" {
+				t.Errorf("list --target server: %+v", e)
+			}
+		}
+		for _, e := range local.Agents {
+			if e.ID == "claude" && e.Installed {
+				t.Errorf("list sin --target no debía ver el agente del servidor: %+v", e)
+			}
+		}
+	})
+	t.Run("target desconocido", func(t *testing.T) {
+		fx := newRemoteAgentFixture(t)
+		_, err := fx.installOn("nada", "claude")
+		requireCode(t, err, "target.not_found", CategoryGeneral)
+		_, err = agentListAt(ctx, fx.catalogDir, fx.localFile, "nada", fx.deps)
+		requireCode(t, err, "target.not_found", CategoryGeneral)
+		if fx.dials.Load() != 0 || len(fx.installs) != 0 {
+			t.Errorf("sin conexión ni instalación: %d conexiones, %d instalaciones", fx.dials.Load(), len(fx.installs))
+		}
+	})
+	t.Run("agente desconocido en un servidor apagado", func(t *testing.T) {
+		fx := newRemoteAgentFixture(t)
+		fx.down = true
+		_, err := fx.installOn("server", "nada")
+		requireCode(t, err, "agent.not_found", CategoryGeneral)
+		if fx.dials.Load() != 0 {
+			t.Error("no debía conectarse")
+		}
+		_, err = fx.installOn("server", "claude")
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+	})
+	t.Run("upgrade de un agente que no está en el servidor", func(t *testing.T) {
+		fx := newRemoteAgentFixture(t)
+		_, err := agentInstallAt(ctx, fx.catalogDir, fx.localFile, "server", []string{"claude"}, true, fx.deps)
+		requireCode(t, err, "agent.not_installed", CategoryGeneral)
+		if !strings.Contains(err.Error(), "--target server") {
+			t.Errorf("la sugerencia debía repetir --target: %v", err)
+		}
+	})
+	t.Run("dos instalaciones desde dos hosts", func(t *testing.T) {
+		fx := newRemoteAgentFixture(t)
+		// La primera instalación se detiene dentro del candado.
+		inside, resume := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		rec := fx.deps.applier.(*openRecordingApplier)
+		inner := rec.fn
+		rec.fn = func(ctx context.Context, p plan.Plan) error {
+			for _, s := range p.Steps {
+				if st, ok := s.(plan.AgentInstallStep); ok && agentOf(st.Dir) == "claude" {
+					once.Do(func() { close(inside); <-resume })
+				}
+			}
+			return inner(ctx, p)
+		}
+		first := make(chan error, 1)
+		go func() { _, err := fx.installOn("server", "claude"); first <- err }()
+		<-inside
+		second := make(chan error, 1)
+		go func() { _, err := fx.installOn("server", "codex"); second <- err }()
+		select {
+		case err := <-second:
+			t.Fatalf("la segunda no esperó a la primera: %v", err)
+		case <-timeAfter():
+		}
+		close(resume)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"claude", "codex"} {
+			if _, err := os.Stat(filepath.Join(fx.srvRoot, "user", "agents", id)); err != nil {
+				t.Errorf("%s debía quedar instalado: %v", id, err)
+			}
+		}
+		if fx.dials.Load() != 2 {
+			t.Errorf("esperaba dos conexiones, hubo %d", fx.dials.Load())
+		}
+	})
 }

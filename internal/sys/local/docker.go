@@ -17,6 +17,7 @@ var (
 	ErrDockerComposeUnavailable        = docker.ErrComposeUnavailable
 	ErrDockerPullFailed                = docker.ErrPullFailed
 	ErrDockerTemporaryContainerCleanup = docker.ErrTemporaryContainerCleanup
+	ErrDockerUnsupportedEngine         = docker.ErrUnsupportedEngine
 )
 
 type ContainerInfo = docker.ContainerInfo
@@ -32,9 +33,13 @@ type CommandError = docker.CommandError
 // monta la carpeta temporal del host (ADR-0014).
 const MiseLockMount = "/lock"
 
-// DockerCheckAvailable verifica que docker esté en el PATH y que el daemon responda.
+// DockerCheckAvailable verifica que docker esté en el PATH, que el daemon
+// responda y que no sea un motor no soportado (rootless o Podman).
 func DockerCheckAvailable(ctx context.Context) error {
-	return docker.CheckAvailable(ctx)
+	if err := docker.CheckAvailable(ctx); err != nil {
+		return err
+	}
+	return docker.CheckEngine(ctx)
 }
 
 // DockerInspectImageID devuelve el ID local de imageRef o ErrDockerImageMissing.

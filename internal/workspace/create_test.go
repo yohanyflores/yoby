@@ -107,10 +107,10 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 	}
 
 	// El último paso del plan debe ser GitCommitStep con solo workspaces/api-fix.toml.
-	if len(res.Plan.Steps) == 0 {
+	if len(res.All().Steps) == 0 {
 		t.Fatal("el plan no tiene pasos")
 	}
-	last := res.Plan.Steps[len(res.Plan.Steps)-1]
+	last := res.All().Steps[len(res.All().Steps)-1]
 	commitStep, ok := last.(plan.GitCommitStep)
 	if !ok {
 		t.Fatalf("el último paso debe ser GitCommitStep, obtuvo %T", last)
@@ -121,7 +121,7 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 
 	// Debe tener pasos Always para detener agente y borrar config SSH temporal.
 	var hasStop, hasRemoveSSH bool
-	for _, s := range res.Plan.AlwaysSteps {
+	for _, s := range res.All().AlwaysSteps {
 		if s.Kind() == plan.KindAgentStop {
 			hasStop = true
 		}
@@ -137,7 +137,7 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 	// ahí, cambiar de rama solo el principal y publicar sin reemplazar. Nada
 	// de Git apunta a repositories/.
 	var cloneSeq []string
-	for _, s := range res.Plan.Steps {
+	for _, s := range res.All().Steps {
 		switch st := s.(type) {
 		case plan.PrepareClonesStep:
 			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" {
@@ -178,7 +178,7 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 
 	// La carpeta del workspace se reserva en exclusiva (B3-M1).
 	var exclusive bool
-	for _, s := range res.Plan.Steps {
+	for _, s := range res.All().Steps {
 		if mk, ok := s.(plan.MkdirStep); ok && mk.Path == res.WorkspaceDir {
 			exclusive = mk.Exclusive
 		}
@@ -189,7 +189,7 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 
 	// lanes/ debe crearse anclada a la raíz del target con permisos 0755.
 	var hasAnchoredLanes bool
-	for _, s := range res.Plan.Steps {
+	for _, s := range res.All().Steps {
 		if am, ok := s.(plan.AnchoredMkdirStep); ok &&
 			am.Root == resolved.RootDir && am.Rel == "workspaces/api-fix/lanes" && am.Perm == 0o755 {
 			hasAnchoredLanes = true
@@ -292,7 +292,7 @@ func TestPlanCreateUserDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyUserDirs(t, res.Plan, resolved, identID)
+	applyUserDirs(t, res.Shared, resolved, identID)
 }
 
 func TestLocalOriginPath(t *testing.T) {
@@ -385,7 +385,7 @@ func TestPlanCreateOrigins(t *testing.T) {
 	}
 	clones := func(res CreatePlanResult) map[string]string {
 		out := map[string]string{}
-		for _, s := range res.Plan.Steps {
+		for _, s := range res.All().Steps {
 			if c, ok := s.(plan.GitCloneStep); ok {
 				out[filepath.Base(c.Dir)] = c.URL
 			}
@@ -420,6 +420,129 @@ func TestPlanCreateOrigins(t *testing.T) {
 			in.Origins = map[string]string{"api": origin}
 			if _, err := PlanCreate(in); !errors.Is(err, ErrRelativeLocalOrigin) {
 				t.Fatalf("esperaba ErrRelativeLocalOrigin, obtuvo %v", err)
+			}
+		})
+	}
+}
+
+// Raíz nueva: el plan de create declara el formato del binario justo después
+// de crear la raíz, sin reemplazar otra declaración.
+func TestPlanCreateDeclaresRootFormat(t *testing.T) {
+	catDir, cat := loadTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	tgtID, _ := catalog.ParseID("laptop")
+	identID, _ := catalog.ParseID("cliente")
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
+	res, err := PlanCreate(CreatePlanInput{
+		CatalogDir:   catDir,
+		WorkspaceID:  wsID,
+		Project:      cat.Projects()[projID],
+		Target:       resolved,
+		IdentityID:   identID,
+		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+		SSHConfigDir: "/tmp/yoby-ssh-test",
+		HomeDir:      "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := res.All().Steps
+	if len(steps) < 2 {
+		t.Fatalf("plan corto: %#v", steps)
+	}
+	if m, ok := steps[0].(plan.MkdirStep); !ok || m.Path != resolved.RootDir {
+		t.Fatalf("primer paso = %#v, esperaba crear la raíz", steps[0])
+	}
+	w, ok := steps[1].(plan.WriteFileStep)
+	if !ok || w.Path != filepath.Join(resolved.RootDir, "yoby.toml") || !w.IfMissing || w.Perm != 0o600 {
+		t.Fatalf("segundo paso = %#v, esperaba la declaración sin reemplazo", steps[1])
+	}
+	if f, err := target.ParseRootFormat([]byte(w.Content)); err != nil || f != target.RootFormat {
+		t.Fatalf("la declaración escrita es %q: %d, %v", w.Content, f, err)
+	}
+}
+
+// Diseño, decisión 12: create en tres planes. La raíz compartida va aparte,
+// el plan del target no vuelve a crearla y el del host solo registra.
+func TestPlanCreatePhases(t *testing.T) {
+	catDir, cat := loadTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	tgtID, _ := catalog.ParseID("laptop")
+	identID, _ := catalog.ParseID("cliente")
+	local := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	remote := local
+	remote.Kind = target.KindRemote
+	// Una raíz que en la máquina actual daría un socket demasiado largo:
+	// en remoto el agente vive en el host.
+	remote.RootDir = "/srv/" + strings.Repeat("r", 100)
+	cloneEnv := map[string]string{"SSH_AUTH_SOCK": "/tmp/yoby-1001/fwd/ab/agent.sock", "GIT_SSH_COMMAND": "ssh -F '/tmp/yoby-1001/fwd/ab/config'"}
+	for name, in := range map[string]CreatePlanInput{
+		"máquina actual": {Target: local, IdentityKeys: []string{"/home/ana/.ssh/cliente"}, SSHConfigDir: "/tmp/yoby-ssh-test"},
+		"remoto":         {Target: remote, CloneEnv: cloneEnv},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in.CatalogDir, in.WorkspaceID, in.Project, in.IdentityID, in.HomeDir, in.CloneNonce = catDir, wsID, cat.Projects()[projID], identID, "/home/ana", "n0"
+			res, err := PlanCreate(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := in.Target.RootDir
+			agentDir := in.Target.SSHAgentDir(identID)
+			for _, s := range res.Shared.Steps {
+				switch st := s.(type) {
+				case plan.MkdirStep:
+					if st.Path != root && !strings.HasPrefix(st.Path, root+"/user/") {
+						t.Errorf("la raíz compartida no debe crear %s", st.Path)
+					}
+				case plan.WriteFileStep:
+					if st != target.RootFormatStep(root) {
+						t.Errorf("la raíz compartida solo escribe la declaración de formato: %+v", st)
+					}
+				default:
+					t.Errorf("paso inesperado en la raíz compartida: %s", s.Describe())
+				}
+			}
+			if len(res.Shared.AlwaysSteps) != 0 {
+				t.Errorf("la raíz compartida no tiene pasos finales: %v", res.Shared.AlwaysSteps)
+			}
+			for _, s := range res.Target.Steps {
+				switch st := s.(type) {
+				case plan.MkdirStep:
+					// En la máquina actual, el agente arma su carpeta, que ya existe.
+					if st.Path == root || (strings.HasPrefix(st.Path, root+"/user/") && st.Path != agentDir) {
+						t.Errorf("el plan del target no debe volver a crear %s", st.Path)
+					}
+					if name == "remoto" && st.Path == agentDir {
+						t.Errorf("en remoto no se toca la carpeta del agente del target")
+					}
+				case plan.WriteFileStep:
+					if strings.HasPrefix(st.Path, catDir) || st.Path == target.RootFormatPath(root) {
+						t.Errorf("el plan del target no escribe %s", st.Path)
+					}
+				case plan.AgentStartStep, plan.AgentAddKeyStep:
+					if name == "remoto" {
+						t.Errorf("en remoto el agente vive en el host: %s", s.Describe())
+					}
+				case plan.GitCloneStep:
+					if name == "remoto" && st.Env["SSH_AUTH_SOCK"] != cloneEnv["SSH_AUTH_SOCK"] {
+						t.Errorf("el clonado remoto debía usar el agente reenviado: %v", st.Env)
+					}
+				case plan.GitCommitStep:
+					t.Error("el commit va en el plan del host")
+				}
+			}
+			var host []string
+			for _, s := range res.Host.Steps {
+				host = append(host, string(s.Kind()))
+				if w, ok := s.(plan.WriteFileStep); ok && (!w.Atomic || w.Path != res.CatalogFile) {
+					t.Errorf("la ficha del catálogo se escribe de forma atómica: %+v", w)
+				}
+			}
+			if strings.Join(host, ",") != "mkdir,write_file,git_commit" {
+				t.Errorf("plan del host = %v", host)
 			}
 		})
 	}

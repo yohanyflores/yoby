@@ -1,0 +1,77 @@
+# yoby workspace create en un target remoto, con el ssh falso: la primera
+# conexión sube la copia del binario y la segunda no, un .bashrc que escribe
+# en la salida, un yoby propio del target que no se toca, el clonado con el
+# agente del host reenviado y la recuperación de «Limpieza remota sin
+# conexión».
+exec yoby init
+exec yoby target add server --ssh server --root '~/yoby'
+
+mkdir $HOME/.ssh
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+
+exec git init --bare $WORK/repos/api.git
+exec git clone $WORK/repos/api.git $WORK/seed-api
+cp readme.md $WORK/seed-api/README.md
+exec git -C $WORK/seed-api add README.md
+exec git -C $WORK/seed-api commit -m 'init api'
+exec git -C $WORK/seed-api push -u origin HEAD
+exec yoby project create api --identity cliente --repo file://$WORK/repos/api.git
+
+# El target: un .bashrc ruidoso y un yoby propio que no se toca.
+cp bashrc $WORK/target-home/.bashrc
+mkdir $WORK/target-home/.local/bin
+cp propio $WORK/target-home/.local/bin/yoby
+
+# Primera conexión: sube la copia y crea el workspace en la raíz del target.
+exec yoby workspace create api-fix --project api --target server --json
+stdout '"workspace":"api-fix"'
+stdout '"target":"server"'
+stdout '"branch":"main"'
+exists $WORK/target-home/yoby/yoby.toml
+exists $WORK/target-home/yoby/workspaces/api-fix/repositories/api/README.md
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+grep 'target = "server"' $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^workspaces/api-fix.toml$'
+cmp $WORK/target-home/.local/bin/yoby propio
+exec sh -c 'grep -c subida "$WORK/ssh.log"'
+stdout '^1$'
+# El clonado pasó por un reenvío del agente, que no deja nada.
+exec sh -c 'grep -c "StreamLocalBindUnlink" "$WORK/ssh.log"'
+stdout '^1$'
+
+# Segunda conexión: la copia ya está y no se vuelve a subir.
+exec yoby workspace create api-dos --project api --target server
+stdout 'api-dos'
+exec sh -c 'grep -c subida "$WORK/ssh.log"'
+stdout '^1$'
+exists $WORK/target-home/yoby/workspaces/api-dos/repositories/api/README.md
+
+# Limpieza remota sin conexión: la conexión cae durante el clonado y la
+# carpeta tiene algo ajeno, así que el servidor no la puede borrar.
+env YOBY_FAKESSH_HANGUP='"retained":'$WORK/target-home/yoby/workspaces/api-tres/ajeno
+! exec yoby workspace create api-tres --project api --target server --json
+stdout '"code":"target.ssh_failed"'
+stdout 'no quedó registrado'
+stdout '.cache/yoby/log/server.log'
+env YOBY_FAKESSH_HANGUP=
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-tres.toml
+grep 'no se pudo deshacer' $WORK/target-home/.cache/yoby/log/server.log
+grep 'aparta' $WORK/target-home/.cache/yoby/log/server.log
+exists $WORK/target-home/yoby/workspaces/api-tres/ajeno
+
+# Recuperación: apartar la carpeta y repetir la orden original.
+mv $WORK/target-home/yoby/workspaces/api-tres $WORK/target-home/yoby/workspaces/api-tres-apartado
+exec yoby workspace create api-tres --project api --target server
+exists $WORK/target-home/yoby/workspaces/api-tres/repositories/api/README.md
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-tres.toml
+grep 'lo que el usuario dejó' $WORK/target-home/yoby/workspaces/api-tres-apartado/ajeno
+
+-- readme.md --
+# api
+-- bashrc --
+echo 'bienvenido al servidor'
+-- propio --
+#!/bin/sh
+echo 'yoby propio del target'

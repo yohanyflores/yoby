@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -126,41 +125,9 @@ type openDeps struct {
 	readyPollInterval     time.Duration
 	sessionStopTimeout    time.Duration
 	sessionPollInterval   time.Duration
-}
-
-func defaultOpenDeps() openDeps {
-	exec := local.NewExecutor()
-	return openDeps{
-		targetApplier:         exec,
-		hostApplier:           exec,
-		hasInteractiveTTY:     local.HasInteractiveTerminal,
-		detectTerminals:       local.DetectTerminals,
-		dockerCheck:           local.DockerCheckAvailable,
-		dockerCheckCompose:    local.DockerCheckCompose,
-		dockerInspectImage:    local.DockerInspectImageID,
-		dockerImageDetails:    local.DockerInspectImage,
-		dockerReadImageFile:   local.DockerReadImageFile,
-		dockerFindContainers:  local.DockerFindContainersByLabels,
-		dockerExec:            local.DockerExec,
-		readGlobalGitIdentity: local.ReadGlobalGitIdentity,
-		openGitRelay:          local.OpenGitRelaySession,
-		gitListWorktrees:      local.GitListWorktrees,
-		gitResolveCommit:      local.GitResolveCommit,
-		gitLookupRef:          local.GitLookupRef,
-		gitInspectStatus:      local.GitInspectWorktreeStatus,
-		gitInspectPaths:       local.GitInspectWorktreeGitPaths,
-		gitWorktreeMissing:    local.GitWorktreeCheckoutMissing,
-		agentIsAlive:          local.AgentIsAlive,
-		executable:            os.Executable,
-		ownerUID:              os.Getuid(),
-		ownerGID:              os.Getgid(),
-		publishedImage:        experience.PublishedImage,
-		workspaceLockBase:     filepath.Join("/tmp", fmt.Sprintf("yoby-%d", os.Getuid())),
-		readyWaitTimeout:      65 * time.Second,
-		readyPollInterval:     200 * time.Millisecond,
-		sessionStopTimeout:    5 * time.Second,
-		sessionPollInterval:   50 * time.Millisecond,
-	}
+	// target es el puerto del target que conectó el comando en curso; sin
+	// él, los ayudantes usan la versión local (las lanes).
+	target targetPort
 }
 
 // Open prepara el workspace, levanta su contenedor y abre su terminal (o se conecta con --here).
@@ -181,7 +148,8 @@ func Attach(ctx context.Context, opts AttachOptions) (AttachResult, error) {
 	return attachAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultOpenDeps())
 }
 
-func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions, deps openDeps) (OpenResult, error) {
+func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions, deps openDeps) (_ OpenResult, err error) {
+	defer func() { err = preferTransport(err) }()
 	// 1. Catálogo y local.toml válidos.
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
@@ -209,19 +177,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	proj := cat.Projects()[ws.Project()]
 	tgt := cat.Targets()[ws.Target()]
 
-	// 3. El target es la máquina actual.
+	// 3. El target es la máquina actual. El home del host sirve para las
+	// llaves; el del target, para la raíz.
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "config.paths_error",
 			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
 	}
-	resolvedTarget := target.Resolve(tgt, localCfg, homeDir)
-	switch resolvedTarget.Kind {
-	case target.KindRemote:
-		return OpenResult{}, NewError(CategoryGeneral, "target.remote_unsupported", resolvedTarget.Reason)
-	case target.KindUnreachable:
+	resolvedTarget := target.Classify(tgt, localCfg)
+	if resolvedTarget.Kind == target.KindUnreachable {
 		return OpenResult{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
 	}
+	isRemote := resolvedTarget.Kind == target.KindRemote
 
 	// 4. La terminal (ANTES que Docker, según specs/workspaces "Comprobaciones antes de abrir").
 	var termChoice terminal.Choice
@@ -250,24 +217,66 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		termChoice = choice
 	}
 
+	// El puerto del target, después de las comprobaciones que no lo necesitan.
+	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, deps.localTarget())
+	if err != nil {
+		return OpenResult{}, err
+	}
+	defer port.Close()
+	deps.target = port
+	targetHome := port.Info().Home
+	ownerUID, ownerGID := port.Info().UID, port.Info().GID
+
+	// La exclusión del workspace, no bloqueante, antes de observarlo
+	// (design.md decisión 6): un segundo open o un create en curso del mismo
+	// workspace falla al instante con workspace.busy, y todo lo que sigue se
+	// decide con observaciones hechas bajo ella.
+	project := workspace.ComposeProjectName(ownerUID, wsID)
+	if openBeforeLockHook != nil {
+		openBeforeLockHook()
+	}
+	unlock, err := port.LockWorkspace(project)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	lockReleased := false
+	releaseLock := func() {
+		if !lockReleased {
+			lockReleased = true
+			unlock()
+		}
+	}
+	defer releaseLock()
+
+	// Bajo la exclusión se vuelve a leer el catálogo: el workspace pudo
+	// desaparecer mientras tanto.
+	if cat, err = loadValidCatalog(catalogDir); err != nil {
+		return OpenResult{}, err
+	}
+	if ws, ok = cat.Workspaces()[wsID]; !ok {
+		return OpenResult{}, NewError(CategoryGeneral, "workspace.not_found",
+			fmt.Sprintf("el workspace %q no existe en el catálogo", opts.Workspace))
+	}
+	proj = cat.Projects()[ws.Project()]
+
 	// 5. Permisos de la raíz y observación de repositorios faltantes (solo lectura).
 	// Primero los permisos de la raíz, que no dependen de lo que haya dentro.
-	if info, statErr := os.Stat(resolvedTarget.RootDir); statErr == nil && info.IsDir() {
-		if err := workspace.ValidateRootObservation(resolvedTarget.RootDir, true, true, info.Mode().Perm()); err != nil {
+	if info, statErr := port.Stat(resolvedTarget.RootDir); statErr == nil && info.IsDir {
+		if err := workspace.ValidateRootObservation(resolvedTarget.RootDir, true, true, info.Perm); err != nil {
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
 		}
 	}
 	// Antes de observar los repositorios, las carpetas del workspace no pueden ser enlaces ni archivos: la preparación, el
 	// clonado y .yoby/ escriben por ruta (ADR-0019). El contenedor no controla las carpetas madre de esos puntos de
 	// montaje, así que no puede dejar ahí un enlace (ADR-0022, «Alcance»).
-	if err := workspace.CheckWorkspacePaths(resolvedTarget.RootDir, wsID); err != nil {
+	if err := port.CheckWorkspacePaths(resolvedTarget.RootDir, wsID); err != nil {
 		if errors.Is(err, workspace.ErrWorkspaceLink) {
 			return OpenResult{}, WrapError(CategoryGeneral, "workspace.symlink", err.Error(), err)
 		}
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
-	obs, err := workspace.ObserveForOpen(resolvedTarget.RootDir, wsDir, proj)
+	obs, err := port.ObserveForOpen(resolvedTarget.RootDir, wsDir, repoNames(proj))
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
@@ -278,16 +287,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
 	}
 
-	// 6. Largo de la ruta del socket del agente.
+	// 6. Largo de la ruta del socket del agente: en la máquina actual, el de
+	// la raíz; en remoto, el del host, solo si hay que clonar (decisión 6).
 	agentDir := resolvedTarget.SSHAgentDir(ws.Identity())
-	_, linkPath, err := identity.ValidateSocketPath(agentDir)
-	if err != nil {
-		return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+	var linkPath string
+	if !isRemote {
+		if _, linkPath, err = identity.ValidateSocketPath(agentDir); err != nil {
+			return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+		}
 	}
 
 	// 7. Llaves del perfil (SOLO si faltan repositorios por clonar).
 	var expandedKeys []string
-	agentAlive := false
 	missingRepos := obs.MissingReposCount(proj)
 	if missingRepos > 0 {
 		keys, keyErr := identity.ResolveKeys(ws.Identity(), localCfg, homeDir)
@@ -301,40 +312,25 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			return OpenResult{}, err
 		}
 		expandedKeys = keys
-		agentAlive = deps.agentIsAlive(ctx, linkPath)
-	}
-
-	// Tomar el lock exclusivo no bloqueante del workspace en el host antes de modificar nada.
-	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
-	lockFile, err := acquireWorkspaceLock(deps.workspaceLockBase, project, os.Getuid())
-	if err != nil {
-		return OpenResult{}, err
-	}
-	lockReleased := false
-	releaseLock := func() {
-		if !lockReleased && lockFile != nil {
-			lockReleased = true
-			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-			_ = lockFile.Close()
+		if isRemote {
+			if err := checkHostAgentSocket(deps.hostAgentDeps(), ws.Identity()); err != nil {
+				return OpenResult{}, err
+			}
 		}
 	}
-	defer releaseLock()
 
-	stored, err := readWorkspaceExperience(wsDir, wsID)
+	stored, err := readStoredExperience(port, wsDir, wsID)
 	if err != nil {
 		return OpenResult{}, err
 	}
 
 	// 8. Docker responde.
-	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return OpenResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	if err := port.DockerCheck(ctx); err != nil {
+		return OpenResult{}, mapContainerLookupError(err)
 	}
 
 	// 9. El plugin de compose responde.
-	if err := deps.dockerCheckCompose(ctx); err != nil {
+	if err := port.DockerCheckCompose(ctx); err != nil {
 		switch {
 		case errors.Is(err, local.ErrDockerUnavailable):
 			return OpenResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
@@ -360,14 +356,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 	}
 	existing := pickCurrentContainer(beforeContainers)
-	image, err := workspaceExperienceForOpen(ctx, imageDeps{
-		applier:   deps.targetApplier,
-		inspect:   deps.dockerInspectImage,
-		details:   deps.dockerImageDetails,
-		readFile:  deps.dockerReadImageFile,
-		published: deps.publishedImage,
-		progress:  opts.Progress,
-	}, localCfg.Experience, wsID, stored, existing)
+	image, err := workspaceExperienceForOpen(ctx, portImageDeps(port, deps.publishedImage, opts.Progress), localCfg.Experience, wsID, stored, existing)
 	if err != nil {
 		return OpenResult{}, err
 	}
@@ -376,7 +365,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// Compatibilidad del contenedor y de la experiencia con worktrees relativos
 	// y el montaje `/workspace/lanes` (ADR-0017), antes de sincronizar el perfil,
 	// confirmar el registro o arrancar Compose.
-	repoFormat, err := observeWorkspaceReposFormat(resolvedTarget.RootDir, wsID)
+	repoFormat, err := observeWorkspaceReposFormat(port, resolvedTarget.RootDir, wsID)
 	if err != nil {
 		return OpenResult{}, err
 	}
@@ -397,17 +386,24 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		warnings = append(warnings, fmt.Sprintf(
 			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s` para revisarla", wsID, wsID))
 	}
-	profileCatalog, err := workspace.ObserveTree(filepath.Join(catalogDir, catalog.ProfileDir), workspace.SkipGitkeep)
+	profileCatalog, err := observeCatalogProfile(catalogDir)
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 
-	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
+	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
 
 	// Orígenes de los repos que faltan: un local relativo se resuelve contra
 	// la carpeta actual y uno dentro de workspaces/ se rechaza antes de
-	// modificar nada (ADR-0021).
-	origins, err := resolveCloneOrigins(proj.Repositories(), func(name string) bool { return !obs.ExistingRepos[name] }, resolvedTarget.RootDir)
+	// modificar nada (ADR-0021). En remoto, uno relativo se rechaza: en el
+	// target no hay una carpeta actual que tenga sentido (decisión 13).
+	missingClones := clonesOf(proj.Repositories(), func(name string) bool { return !obs.ExistingRepos[name] })
+	if isRemote {
+		if err := rejectRelativeOrigins(missingClones); err != nil {
+			return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+		}
+	}
+	origins, err := port.ResolveCloneOrigins(missingClones, resolvedTarget.RootDir)
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
@@ -416,6 +412,52 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// del target: se observa y se aplica con el candado del perfil tomado.
 	if err := syncProfile(ctx, deps, ws.Target().String(), resolvedTarget.RootDir, profileCatalog); err != nil {
 		return OpenResult{}, err
+	}
+
+	// El candado del agente, con espera y después de la exclusión del
+	// workspace, cubre desde observar si el agente vive hasta que la
+	// preparación lo detiene (design.md decisión 6).
+	// En remoto, la sesión del agente del host (con su candado) y el
+	// reenvío hacia el target cubren el clonado.
+	agentAlive := false
+	releaseAgent := func() {}
+	var cloneEnv map[string]string
+	var hostAgent *hostAgentSession
+	var fwd *agentForward
+	closeAgent := func() {
+		if fwd != nil {
+			_ = fwd.Close()
+			fwd = nil
+		}
+		if hostAgent != nil {
+			_ = hostAgent.Close()
+			hostAgent = nil
+		}
+	}
+	defer closeAgent()
+	if missingRepos > 0 && isRemote {
+		rt, _ := port.(*remoteTarget)
+		if hostAgent, err = startHostAgentSession(ctx, deps.hostAgentDeps(), ws.Identity(), expandedKeys); err != nil {
+			return OpenResult{}, mapTargetApplyError(err)
+		}
+		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, hostAgent.LinkPath); err != nil {
+			return OpenResult{}, err
+		}
+		cloneEnv = fwd.Dir.GitEnv
+	} else if missingRepos > 0 {
+		release, err := port.LockShared(ctx, agentDir, agentLockName)
+		if err != nil {
+			return OpenResult{}, err
+		}
+		agentReleased := false
+		releaseAgent = func() {
+			if !agentReleased {
+				agentReleased = true
+				release()
+			}
+		}
+		defer releaseAgent()
+		agentAlive = deps.agentIsAlive(ctx, linkPath)
 	}
 
 	legacyRef := ""
@@ -427,17 +469,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		Project:        proj,
 		Target:         resolvedTarget,
 		Observation:    obs,
-		OwnerUID:       deps.ownerUID,
-		OwnerGID:       deps.ownerGID,
+		OwnerUID:       ownerUID,
+		OwnerGID:       ownerGID,
 		ImageRef:       imageRef,
 		LegacyImageRef: legacyRef,
 		AgentAlive:     agentAlive,
 		IdentityKeys:   expandedKeys,
 		SSHConfigDir:   sshConfigDir,
-		HomeDir:        homeDir,
+		HomeDir:        targetHome,
 		Recreate:       opts.Recreate,
 		Origins:        origins,
 		CloneNonce:     randomSuffix(),
+		CloneEnv:       cloneEnv,
 	})
 	if err != nil {
 		switch {
@@ -473,23 +516,34 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	prepare := plan.Plan{Steps: planRes.Plan.Steps[:planRes.PrepareSteps], AlwaysSteps: planRes.Plan.AlwaysSteps}
 	if stored.Current().ID() == "" {
 		structure := plan.Plan{Steps: prepare.Steps[:planRes.StructureSteps]}
-		if err := deps.targetApplier.Apply(ctx, structure); err != nil {
+		if err := port.Apply(ctx, structure); err != nil {
 			return OpenResult{}, mapTargetApplyError(err)
 		}
-		if err := writeWorkspaceExperience(ctx, deps.targetApplier, wsDir, stored.Upgrade(image.Identity)); err != nil {
+		if err := writeWorkspaceExperience(ctx, port, wsDir, stored.Upgrade(image.Identity)); err != nil {
 			return OpenResult{}, invalidWorkspaceExperience(wsID, err)
 		}
 		prepare.Steps = prepare.Steps[planRes.StructureSteps:]
 	}
 	if len(prepare.Steps) > 0 || len(prepare.AlwaysSteps) > 0 {
-		if err := applyTargetPlan(ctx, deps, prepare, &warnings); err != nil {
+		applyPrepare := func(ctx context.Context) error { return applyTargetPlan(ctx, deps, prepare, &warnings) }
+		var err error
+		if fwd != nil {
+			err = fwd.Run(ctx, applyPrepare)
+		} else {
+			err = applyPrepare(ctx)
+		}
+		if err != nil {
 			return OpenResult{}, err
 		}
 	}
+	// El reenvío, el agente del host y el candado del agente terminan con el
+	// clonado, antes de Compose.
+	closeAgent()
+	releaseAgent()
 
 	// Segunda fase: con el checkout ya clonado, se observa la importación de
 	// mise y se publican las capas y compose.
-	projectMise, importWarnings, err := openProjectMise(resolvedTarget.RootDir, wsID, proj)
+	projectMise, importWarnings, err := openProjectMise(port, resolvedTarget.RootDir, wsID, proj)
 	if err != nil {
 		return OpenResult{}, err
 	}
@@ -498,8 +552,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		Workspace:      ws,
 		Project:        proj,
 		Target:         resolvedTarget,
-		OwnerUID:       deps.ownerUID,
-		OwnerGID:       deps.ownerGID,
+		OwnerUID:       ownerUID,
+		OwnerGID:       ownerGID,
 		ImageRef:       imageRef,
 		LegacyImageRef: legacyRef,
 		Recreate:       opts.Recreate,
@@ -538,7 +592,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		if opts.Progress != nil {
 			_, _ = fmt.Fprintln(opts.Progress, "Aplicando las capas de mise…")
 		}
-		if err := deps.targetApplier.Apply(ctx, layersPlan); err != nil {
+		if err := port.Apply(ctx, layersPlan); err != nil {
 			return OpenResult{}, mapLayersError(err, wsID, proj)
 		}
 	} else {
@@ -563,9 +617,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
-		hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)
-		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
-			return OpenResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
+		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj)); err != nil {
+			return OpenResult{}, err
 		}
 		return OpenResult{
 			Workspace:   wsID.String(),
@@ -597,7 +650,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	}, nil
 }
 
-func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (AttachResult, error) {
+func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (_ AttachResult, err error) {
+	defer func() { err = preferTransport(err) }()
 	if opts.Lane != "" {
 		return attachLaneAt(ctx, catalogDir, localFile, opts, deps)
 	}
@@ -629,15 +683,8 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	tgt := cat.Targets()[ws.Target()]
 
 	// 3. El target es la máquina actual.
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return AttachResult{}, WrapError(CategoryGeneral, "config.paths_error",
-			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
-	}
-	resolvedTarget := target.Resolve(tgt, localCfg, homeDir)
+	resolvedTarget := target.Classify(tgt, localCfg)
 	switch resolvedTarget.Kind {
-	case target.KindRemote:
-		return AttachResult{}, NewError(CategoryGeneral, "target.remote_unsupported", resolvedTarget.Reason)
 	case target.KindUnreachable:
 		return AttachResult{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
 	}
@@ -648,17 +695,21 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 			"se requiere una terminal interactiva en la entrada y la salida estándar para conectarse a un workspace")
 	}
 
+	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, deps.localTarget())
+	if err != nil {
+		return AttachResult{}, err
+	}
+	defer port.Close()
+	deps.target = port
+
 	// 5. Docker disponible.
-	if err := deps.dockerCheck(ctx); err != nil {
-		if errors.Is(err, local.ErrDockerUnavailable) {
-			return AttachResult{}, WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
-		}
-		return AttachResult{}, WrapError(CategoryGeneral, "docker.error", err.Error(), err)
+	if err := port.DockerCheck(ctx); err != nil {
+		return AttachResult{}, mapContainerLookupError(err)
 	}
 
 	// 6. Contenedor propio, en marcha y listo.
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
-	project := workspace.ComposeProjectName(deps.ownerUID, wsID)
+	project := workspace.ComposeProjectName(port.Info().UID, wsID)
 	containers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
 		return AttachResult{}, err
@@ -679,11 +730,40 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, err
 	}
 
-	hostPlan := workspace.PlanAttach(ready.ID, wsID, proj)
-	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
-		return AttachResult{}, WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
+	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj)); err != nil {
+		return AttachResult{}, err
 	}
 	return AttachResult{}, nil
+}
+
+// attachWorkspace conecta la terminal con la sesión del workspace: en la
+// máquina actual, con el plan del host; en un target remoto, cierra antes la
+// conexión del protocolo y se conecta por `ssh -t` (design.md decisión 7).
+func attachWorkspace(ctx context.Context, deps openDeps, port targetPort, hostPlan plan.Plan) error {
+	if rt, ok := port.(*remoteTarget); ok {
+		_ = rt.Close()
+		return rt.attach(hostPlan)
+	}
+	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
+		return WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
+	}
+	return nil
+}
+
+// hostAgentDeps son las dependencias del agente del host de un clonado
+// remoto, con el aplicador y los candados de la máquina actual.
+func (d openDeps) hostAgentDeps() hostAgentDeps {
+	base := d.workspaceLockBase
+	if base == "" {
+		base = defaultWorkspaceLockBase()
+	}
+	return hostAgentDeps{
+		applier:    d.hostApplier,
+		lockBase:   base,
+		runtimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+		uid:        os.Getuid(),
+		alive:      d.agentIsAlive,
+	}
 }
 
 // checkMiseLayers hace las comprobaciones de las capas de mise de `yoby open`,
@@ -786,14 +866,14 @@ func projectMiseSource(proj catalog.Project, eff catalog.EffectiveProjectMise, t
 // openProjectMise observa el checkout del workspace, ya preparado y clonado, y
 // arma la capa efectiva que publica `open`, con los archivos de imported/ y
 // los avisos de la importación. Nunca modifica lo aprobado.
-func openProjectMise(rootDir string, wsID catalog.ID, proj catalog.Project) (workspace.ProjectMise, []string, error) {
-	obs := workspace.ObserveImport(rootDir, wsID, proj)
+func openProjectMise(port targetPort, rootDir string, wsID catalog.ID, proj catalog.Project) (workspace.ProjectMise, []string, error) {
+	obs := observeImport(port, rootDir, wsID, proj)
 	assessment := workspace.AssessImport(wsID, proj, obs)
 	eff, err := effectiveProjectMise(proj, assessment.Unavailable)
 	if err != nil {
 		return workspace.ProjectMise{}, nil, err
 	}
-	existing, err := workspace.ObserveImportedDir(rootDir, wsID)
+	existing, err := port.ObserveImportedDir(rootDir, wsID)
 	if err != nil {
 		return workspace.ProjectMise{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
@@ -869,7 +949,7 @@ func mapLayersError(err error, wsID catalog.ID, proj catalog.Project) error {
 // applyTargetPlan aplica un plan del target de `open`: un fallo de la
 // limpieza posterior (CleanupError) no lo hace fallar y queda como aviso.
 func applyTargetPlan(ctx context.Context, deps openDeps, p plan.Plan, warnings *[]string) error {
-	if err := deps.targetApplier.Apply(ctx, p); err != nil {
+	if err := deps.port().Apply(ctx, p); err != nil {
 		var cleanErr *local.CleanupError
 		if !errors.As(err, &cleanErr) {
 			return mapTargetApplyError(err)
@@ -892,6 +972,9 @@ func mapTargetApplyError(err error) error {
 }
 
 func mapContainerLookupError(err error) error {
+	if errors.Is(err, local.ErrDockerUnsupportedEngine) {
+		return WrapError(CategoryGeneral, "docker.unsupported_engine", err.Error(), err)
+	}
 	if errors.Is(err, local.ErrDockerUnavailable) {
 		return WrapError(CategoryGeneral, "docker.unavailable", err.Error(), err)
 	}
@@ -925,65 +1008,18 @@ func pickCurrentContainer(containers []local.ContainerInfo) *local.ContainerInfo
 	return nil
 }
 
-func workspaceLockPath(targetID, wsID string, uid int) (lockPath string, fallbackBaseDir string) {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
-		locksDir := filepath.Join(filepath.Clean(xdg), "yoby", "locks")
-		return filepath.Join(locksDir, fmt.Sprintf("%s-%s.lock", targetID, wsID)), ""
-	}
-	baseDir := filepath.Join(os.TempDir(), fmt.Sprintf("yoby-%d", uid))
-	locksDir := filepath.Join(baseDir, "locks")
-	return filepath.Join(locksDir, fmt.Sprintf("%s-%s.lock", targetID, wsID)), baseDir
-}
-
-// ensureOwnedPrivateDir verifica con Lstat que dir sea un directorio real (no un enlace),
-// propiedad de uid y con permisos exactos 0700; si no existe, lo crea con 0700.
-func ensureOwnedPrivateDir(dir string, uid int) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return WrapError(CategoryGeneral, "workspace.lock_failed",
-				fmt.Sprintf("no se pudo inspeccionar el directorio de locks %s: %v", dir, err), err)
-		}
-		if mkErr := os.Mkdir(dir, 0o700); mkErr != nil {
-			if !errors.Is(mkErr, os.ErrExist) {
-				return WrapError(CategoryGeneral, "workspace.lock_failed",
-					fmt.Sprintf("no se pudo crear el directorio de locks %s: %v", dir, mkErr), mkErr)
-			}
-			// Otra ejecución lo creó en paralelo: validar lo que quedó en disco.
-			info, err = os.Lstat(dir)
-			if err != nil {
-				return WrapError(CategoryGeneral, "workspace.lock_failed",
-					fmt.Sprintf("no se pudo inspeccionar el directorio de locks %s: %v", dir, err), err)
-			}
-		} else {
-			return nil
-		}
-	}
-
-	if info.Mode()&os.ModeSymlink != 0 {
-		return NewError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("el directorio de respaldo de locks %s no puede ser un enlace simbólico", dir))
-	}
-	if !info.IsDir() {
-		return NewError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("la ruta de respaldo de locks %s no es un directorio", dir))
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != uid {
-		return NewError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("el directorio de respaldo de locks %s no pertenece al usuario actual (UID %d)", dir, uid))
-	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		return NewError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("el directorio de respaldo de locks %s tiene permisos %04o (debe ser 0700)", dir, perm))
-	}
-	return nil
-}
-
 // profileLockName es el nombre del candado del perfil del target en la carpeta
 // de locks (<target>-_perfil.lock). El guion bajo no es válido en un ID, así
 // que no choca con el lock de ningún workspace.
 const profileLockName = "_perfil"
+
+// agentLockName es el candado del agente de un perfil: su clave es la
+// carpeta del agente (design.md decisiones 6 y 8).
+const agentLockName = "_agente"
+
+// openBeforeLockHook, si no es nil, corre justo antes de que open tome la
+// exclusión del workspace. Solo para tests.
+var openBeforeLockHook func()
 
 // syncProfile deja user/profile/ igual que el perfil del catálogo. Toma el
 // candado del perfil del target (esperando a que lo suelte otra apertura),
@@ -991,32 +1027,25 @@ const profileLockName = "_perfil"
 // apertura de otro workspace podría ver el temporal de una escritura atómica y
 // fallar al leerlo o borrarlo antes de su rename.
 func syncProfile(ctx context.Context, deps openDeps, targetID, rootDir string, want workspace.Tree) error {
-	lockFile, err := acquireLockFile(targetID, profileLockName, deps.ownerUID, true)
+	port := deps.port()
+	release, err := port.LockShared(ctx, rootDir, profileLockName)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-		_ = lockFile.Close()
-	}()
-	have, err := workspace.ObserveTree(workspace.ProfileDir(rootDir), nil)
+	defer release()
+	have, err := port.ObserveProfile(rootDir)
 	if err != nil {
 		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
-	if err := deps.targetApplier.Apply(ctx, workspace.PlanProfileSync(rootDir, want, have)); err != nil {
+	if err := port.Apply(ctx, workspace.PlanProfileSync(rootDir, want, have)); err != nil {
 		return mapTargetApplyError(err)
 	}
 	return nil
 }
 
-// releaseWorkspaceLock suelta el candado que tomó acquireWorkspaceLock y
-// cierra su archivo.
-func releaseWorkspaceLock(lockFile *os.File) {
-	if lockFile == nil {
-		return
-	}
-	_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-	_ = lockFile.Close()
+// observeCatalogProfile lee el perfil del catálogo, en el host.
+func observeCatalogProfile(catalogDir string) (workspace.Tree, error) {
+	return workspace.ObserveTree(filepath.Join(catalogDir, catalog.ProfileDir), workspace.SkipGitkeep)
 }
 
 // checkIdentityKeys comprueba que cada llave privada del perfil exista y sea
@@ -1035,72 +1064,4 @@ func checkIdentityKeys(identityID catalog.ID, keys []string) error {
 		}
 	}
 	return nil
-}
-
-// fileDevIno devuelve el `dev:ino` de info, si el sistema lo informa.
-func fileDevIno(info os.FileInfo) (string, bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", false
-	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino), true
-}
-
-func acquireWorkspaceLock(baseDir, project string, uid int) (*os.File, error) {
-	if err := ensureOwnedPrivateDir(baseDir, uid); err != nil {
-		return nil, err
-	}
-	dir := filepath.Join(baseDir, "locks")
-	if err := ensureOwnedPrivateDir(dir, uid); err != nil {
-		return nil, err
-	}
-	return acquireFlock(filepath.Join(dir, project+".lock"), project, false)
-}
-
-// acquireLockFile toma el lock exclusivo <target>-<name>.lock. Sin wait falla
-// con workspace.busy si otro proceso lo tiene; con wait, espera a que lo suelte.
-func acquireLockFile(targetID, name string, uid int, wait bool) (*os.File, error) {
-	lockPath, fallbackBaseDir := workspaceLockPath(targetID, name, uid)
-	locksDir := filepath.Dir(lockPath)
-	if fallbackBaseDir != "" {
-		if err := ensureOwnedPrivateDir(fallbackBaseDir, uid); err != nil {
-			return nil, err
-		}
-		if err := ensureOwnedPrivateDir(locksDir, uid); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := os.MkdirAll(locksDir, 0o700); err != nil {
-			return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
-				fmt.Sprintf("no se pudo crear el directorio de locks %s: %v", locksDir, err), err)
-		}
-	}
-	return acquireFlock(lockPath, name, wait)
-}
-
-func acquireFlock(lockPath, name string, wait bool) (*os.File, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("no se pudo abrir el lock %s: %v", lockPath, err), err)
-	}
-	how := syscall.LOCK_EX | syscall.LOCK_NB
-	if wait {
-		how = syscall.LOCK_EX
-	}
-	err = syscall.Flock(int(f.Fd()), how)
-	// La espera puede cortarla una señal del runtime de Go.
-	for wait && errors.Is(err, syscall.EINTR) {
-		err = syscall.Flock(int(f.Fd()), how)
-	}
-	if err != nil {
-		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, NewError(CategoryGeneral, "workspace.busy",
-				fmt.Sprintf("el workspace %q está ocupado por otra ejecución", name))
-		}
-		return nil, WrapError(CategoryGeneral, "workspace.lock_failed",
-			fmt.Sprintf("no se pudo tomar el lock %s: %v", lockPath, err), err)
-	}
-	return f, nil
 }

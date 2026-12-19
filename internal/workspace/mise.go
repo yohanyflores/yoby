@@ -13,6 +13,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/misetools"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 // Rutas de las capas de mise dentro del contenedor (ADR-0014).
@@ -205,6 +206,7 @@ func PlanProfileSync(rootDir string, want, have Tree) plan.Plan {
 	var p plan.Plan
 	p.Add(
 		plan.MkdirStep{Path: rootDir, Perm: 0o700},
+		target.RootFormatStep(rootDir),
 		plan.MkdirStep{Path: ProfileDir(rootDir), Perm: 0o700},
 	)
 	addProfileSync(&p, ProfileDir(rootDir), want, have)

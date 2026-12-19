@@ -298,7 +298,8 @@ func TestProfileSync(t *testing.T) {
 	}
 }
 
-// PlanProfileSync crea la raíz (0700) y user/profile/ (0700) antes de copiar.
+// PlanProfileSync crea la raíz (0700), declara su formato sin reemplazar otra
+// declaración y crea user/profile/ (0700) antes de copiar.
 func TestPlanProfileSync(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "yoby")
 	want := Tree{"config.toml": {Kind: EntryFile, Data: []byte("[env]\n"), Perm: 0o644}}
@@ -314,12 +315,15 @@ func TestPlanProfileSync(t *testing.T) {
 			got = append(got, "remove "+st.Path)
 		case plan.WriteBytesStep:
 			got = append(got, "write "+st.Path)
+		case plan.WriteFileStep:
+			got = append(got, fmt.Sprintf("format %s %o %v", st.Path, st.Perm, st.IfMissing))
 		default:
 			got = append(got, fmt.Sprintf("%T", s))
 		}
 	}
 	wantSteps := []string{
 		"mkdir " + root + " 700",
+		"format " + root + "/yoby.toml 600 true",
 		"mkdir " + profile + " 700",
 		"remove " + profile + "/viejo.toml",
 		"write " + profile + "/config.toml",

@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yohanyflores/yoby/internal/commands"
+	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/remote"
 )
 
 type dummyResult struct {
@@ -871,5 +875,59 @@ func TestLaneDiffAndApplyCLI(t *testing.T) {
 	if len(applyCalls) != 2 || !applyCalls[0].Strict || applyCalls[0].Message != "mensaje" || len(applyCalls[0].Base) != 1 ||
 		applyCalls[1].Strict || applyCalls[1].Message != "" || len(applyCalls[1].Base) != 0 {
 		t.Fatalf("reset de flags en apply falló: %+v", applyCalls)
+	}
+}
+
+// Los subcomandos ocultos del target remoto no aparecen en la ayuda y se
+// pueden invocar: el servidor saluda y termina con la entrada vacía, y el
+// attach rechaza lo que no es un único paso attach.
+func TestTargetHiddenSubcommands(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(stdin string, args ...string) (int, string, string) {
+		stdout.Reset()
+		stderr.Reset()
+		app.root.SetIn(strings.NewReader(stdin))
+		code := app.Execute(args)
+		return code, stdout.String(), stderr.String()
+	}
+
+	code, help, _ := run("", "--help")
+	if code != ExitOK {
+		t.Fatalf("--help: código %d", code)
+	}
+	for _, hidden := range []string{commands.TargetServeHiddenSubcommand, commands.TargetAttachHiddenSubcommand} {
+		if strings.Contains(help, hidden) {
+			t.Errorf("--help no debe listar %q:\n%s", hidden, help)
+		}
+	}
+
+	code, out, errOut := run("", commands.TargetServeHiddenSubcommand)
+	if code != ExitOK {
+		t.Fatalf("servidor: código %d, stderr=%s", code, errOut)
+	}
+	client, err := remote.NewClient(strings.NewReader(out), io.Discard)
+	if err != nil {
+		t.Fatalf("el servidor no saludó: %v (salida %q)", err, out)
+	}
+	hello := client.Hello()
+	home, _ := os.UserHomeDir()
+	if len(hello.Fingerprint) != 64 || hello.Home != home || hello.UID != os.Getuid() || hello.OS == "" || hello.Arch == "" {
+		t.Fatalf("saludo = %+v", hello)
+	}
+
+	mkdir, _ := plan.MarshalStep(plan.MkdirStep{Path: "/tmp/x"})
+	for name, arg := range map[string]string{
+		"no es base64url": "%%%",
+		"no es un paso":   base64.RawURLEncoding.EncodeToString([]byte(`{"kind":"nada"}`)),
+		"otro paso":       base64.RawURLEncoding.EncodeToString(mkdir),
+	} {
+		code, out, _ := run("", commands.TargetAttachHiddenSubcommand, arg, "--json")
+		if code != ExitUsage || !strings.Contains(out, `"code":"target.attach_invalid"`) {
+			t.Errorf("attach %s: código %d, stdout=%s", name, code, out)
+		}
+	}
+	if code, _, _ := run("", commands.TargetAttachHiddenSubcommand); code != ExitUsage {
+		t.Errorf("attach sin paso: código %d", code)
 	}
 }

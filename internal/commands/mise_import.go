@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
+	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
-	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
-	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
 // ProjectImportMiseOptions agrupa los parámetros de
@@ -288,10 +285,6 @@ type miseImportDeps struct {
 	afterReview func()
 }
 
-func defaultMiseImportDeps() miseImportDeps {
-	return miseImportDeps{applier: local.NewExecutor(), ownerUID: os.Getuid()}
-}
-
 // ProjectImportMise revisa o aplica la importación de mise de un proyecto (ADR-0019).
 func ProjectImportMise(ctx context.Context, opts ProjectImportMiseOptions) (MiseImportResult, error) {
 	paths, err := config.DefaultPaths()
@@ -301,24 +294,8 @@ func ProjectImportMise(ctx context.Context, opts ProjectImportMiseOptions) (Mise
 	return importMiseAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultMiseImportDeps())
 }
 
-// catalogProjectLockTarget es el "target" de los candados del catálogo: el
-// guion bajo no es válido en un ID, así que no choca con ningún target.
-const catalogProjectLockTarget = "_catalogo"
-
-// acquireProjectLock toma, esperando, el candado del proyecto en el catálogo
-// que comparten la confirmación de una importación y `project lock`.
-func acquireProjectLock(projectID catalog.ID, uid int) (func(), error) {
-	f, err := acquireLockFile(catalogProjectLockTarget, projectID.String(), uid, true)
-	if err != nil {
-		return nil, err
-	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
-}
-
-func importMiseAt(ctx context.Context, catalogDir, localFile string, opts ProjectImportMiseOptions, deps miseImportDeps) (MiseImportResult, error) {
+func importMiseAt(ctx context.Context, catalogDir, localFile string, opts ProjectImportMiseOptions, deps miseImportDeps) (_ MiseImportResult, err error) {
+	defer func() { err = preferTransport(err) }()
 	fromGiven := opts.From != "" || opts.FromSet
 	if opts.FromSet && opts.From == "" {
 		return MiseImportResult{}, NewError(CategoryUsage, "cli.usage", "--from necesita el nombre de un workspace")
@@ -334,7 +311,7 @@ func importMiseAt(ctx context.Context, catalogDir, localFile string, opts Projec
 	if err != nil {
 		return MiseImportResult{}, err
 	}
-	review, origin, err := reviewImport(cat, localCfg, proj, opts)
+	review, origin, err := reviewImport(ctx, cat, localCfg, proj, opts, deps)
 	if err != nil {
 		return MiseImportResult{}, err
 	}
@@ -360,7 +337,7 @@ func importMiseAt(ctx context.Context, catalogDir, localFile string, opts Projec
 	if err != nil {
 		return MiseImportResult{}, err
 	}
-	review, origin, err = reviewImport(cat, localCfg, proj, opts)
+	review, origin, err = reviewImport(ctx, cat, localCfg, proj, opts, deps)
 	if err != nil {
 		return MiseImportResult{}, err
 	}
@@ -486,8 +463,10 @@ func sourceInvalid(ws, reason string) error {
 		fmt.Sprintf("el origen %s no sirve para importar mise: %s", ws, reason))
 }
 
-// reviewImport lee el origen (con --from) o describe el retiro (--clear).
-func reviewImport(cat catalog.Catalog, localCfg config.LocalConfig, proj catalog.Project, opts ProjectImportMiseOptions) (catalog.MiseReview, *importOrigin, error) {
+// reviewImport lee el origen (con --from) o describe el retiro (--clear). El
+// checkout se lee por el puerto de su target, la máquina actual o uno remoto;
+// la conexión se cierra al terminar la lectura.
+func reviewImport(ctx context.Context, cat catalog.Catalog, localCfg config.LocalConfig, proj catalog.Project, opts ProjectImportMiseOptions, deps miseImportDeps) (catalog.MiseReview, *importOrigin, error) {
 	if opts.Clear {
 		return catalog.ReviewMiseClear(proj), nil, nil
 	}
@@ -504,18 +483,22 @@ func reviewImport(cat catalog.Catalog, localCfg config.LocalConfig, proj catalog
 	if !ok {
 		return catalog.MiseReview{}, nil, sourceInvalid(opts.From, fmt.Sprintf("el proyecto %s no declara un repositorio principal", proj.ID()))
 	}
-	homeDir, err := os.UserHomeDir()
+	resolved := target.Classify(cat.Targets()[ws.Target()], localCfg)
+	if resolved.Kind == target.KindUnreachable {
+		return catalog.MiseReview{}, nil, sourceInvalid(opts.From, resolved.Reason)
+	}
+	port, resolved, err := connectAnyTarget(ctx, resolved, deps.localTarget())
 	if err != nil {
-		return catalog.MiseReview{}, nil, WrapError(CategoryGeneral, "config.paths_error",
-			fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
+		return catalog.MiseReview{}, nil, err
 	}
-	resolved := target.Resolve(cat.Targets()[ws.Target()], localCfg, homeDir)
-	if resolved.Kind != target.KindThisMachine {
-		return catalog.MiseReview{}, nil, sourceInvalid(opts.From, fmt.Sprintf("su target %s no es esta máquina", ws.Target()))
-	}
-	checkout := workspace.WorkspaceCheckout(resolved.RootDir, wsID, repo.Name())
+	defer port.Close()
+	checkout := portCheckout{port: port, root: resolved.RootDir, ws: wsID, repo: repo.Name(),
+		path: filepath.Join(resolved.WorkspaceDir(wsID), "repositories", repo.Name())}
 	data, err := checkout.ReadFile(catalog.MiseSourceFile)
 	if err != nil {
+		if cut := findTransport(err); cut != nil {
+			return catalog.MiseReview{}, nil, cut
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return catalog.MiseReview{}, nil, sourceInvalid(opts.From, fmt.Sprintf("falta %s en el checkout de %s (%s)", catalog.MiseSourceFile, repo.Name(), checkout.Path()))
 		}
@@ -525,7 +508,9 @@ func reviewImport(cat catalog.Catalog, localCfg config.LocalConfig, proj catalog
 	if err != nil {
 		return catalog.MiseReview{}, nil, sourceInvalid(opts.From, fmt.Sprintf("%s del checkout de %s: %v", catalog.MiseSourceFile, repo.Name(), err))
 	}
-	observeSourceTasks(checkout, &parsed)
+	if err := observeSourceTasks(checkout, &parsed); err != nil {
+		return catalog.MiseReview{}, nil, err
+	}
 
 	review, err := catalog.ReviewMiseImport(catalog.MiseReviewInput{
 		Project:     proj,
@@ -561,14 +546,18 @@ func nonNil(s []string) []string {
 
 // observeSourceTasks lee, dentro del checkout, los scripts y directorios de
 // las tareas importables: agrega la huella de cada script y marca como no
-// importable la tarea cuyo script o directorio no se puede verificar.
-func observeSourceTasks(checkout workspace.Checkout, parsed *catalog.MiseSource) {
+// importable la tarea cuyo script o directorio no se puede verificar. Un
+// corte de la conexión con el target no es un motivo: detiene la revisión.
+func observeSourceTasks(checkout portCheckout, parsed *catalog.MiseSource) error {
 	for i, entry := range parsed.Tasks {
 		if entry.Reason != "" {
 			continue
 		}
 		task := entry.Task
 		if err := checkout.CheckDir(task.Dir()); err != nil {
+			if cut := findTransport(err); cut != nil {
+				return cut
+			}
 			parsed.Tasks[i].Reason = "el directorio de trabajo no se puede verificar: " + checkoutReason(err)
 			continue
 		}
@@ -577,11 +566,33 @@ func observeSourceTasks(checkout workspace.Checkout, parsed *catalog.MiseSource)
 		}
 		data, err := checkout.ReadFile(task.File())
 		if err != nil {
+			if cut := findTransport(err); cut != nil {
+				return cut
+			}
 			parsed.Tasks[i].Reason = "el script no se puede verificar: " + checkoutReason(err)
 			continue
 		}
 		parsed.Tasks[i].Task = task.WithFileSHA256(catalog.SHA256Hex(data))
 	}
+	return nil
 }
 
 func checkoutReason(err error) string { return err.Error() }
+
+// portCheckout es el checkout de un repositorio del workspace, leído por el
+// puerto del target: sin enlaces en ningún componente.
+type portCheckout struct {
+	port targetPort
+	root string
+	ws   catalog.ID
+	repo string
+	path string
+}
+
+func (c portCheckout) Path() string { return c.path }
+func (c portCheckout) ReadFile(rel string) ([]byte, error) {
+	return c.port.CheckoutReadFile(c.root, c.ws, c.repo, rel)
+}
+func (c portCheckout) CheckDir(rel string) error {
+	return c.port.CheckoutCheckDir(c.root, c.ws, c.repo, rel)
+}

@@ -1,6 +1,6 @@
 # ADR-0008: Clonado de repositorios
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0022](./0022-carpetas-que-el-contenedor-puede-escribir.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0022](./0022-carpetas-que-el-contenedor-puede-escribir.md) y por [ADR-0023](./0023-yoby-en-el-target-remoto.md)
 - **Fecha:** 2026-11-28
 
 ## Contexto
