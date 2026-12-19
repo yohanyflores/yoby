@@ -64,7 +64,11 @@ func observeWorkspaceContainers(ctx context.Context, deps openDeps, project, dir
 	}
 	expected := filepath.Join(dir, "repositories")
 	for _, info := range infos {
-		if !ownsWorkspaceContainer(port, info, expected) {
+		owns, err := ownsWorkspaceContainer(port, info, expected)
+		if err != nil {
+			return nil, err
+		}
+		if !owns {
 			return nil, NewError(CategoryGeneral, "workspace.foreign_container",
 				fmt.Sprintf("el contenedor %s del proyecto %s pertenece a otra raíz del workspace %s", info.ID, project, id))
 		}
@@ -101,25 +105,30 @@ func rejectUnsafeMounts(containers []local.ContainerInfo, id catalog.ID) error {
 	return nil
 }
 
-func ownsWorkspaceContainer(port targetPort, container local.ContainerInfo, repositories string) bool {
+// ownsWorkspaceContainer dice si el contenedor monta repositories. Un error
+// (por ejemplo, el corte de SSH) no es «no»: vuelve tal cual.
+func ownsWorkspaceContainer(port targetPort, container local.ContainerInfo, repositories string) (bool, error) {
 	for _, mount := range container.Mounts {
 		if mount.Type == "bind" && mount.Destination == workspace.ContainerRepositoriesDir {
 			return port.MountMatches(mount.Source, repositories)
 		}
 	}
-	return false
+	return false, nil
 }
 
 // hasValidLanesMount comprueba que el contenedor monte `/workspace/lanes`
 // como bind escribible cuyo origen real coincide con `lanes/` de workspaceDir.
-func hasValidLanesMount(port targetPort, container local.ContainerInfo, workspaceDir string) bool {
+func hasValidLanesMount(port targetPort, container local.ContainerInfo, workspaceDir string) (bool, error) {
 	lanesDir := filepath.Join(workspaceDir, "lanes")
 	for _, mount := range container.Mounts {
 		if mount.Type == "bind" && mount.Destination == workspace.ContainerLanesDir {
-			return mount.RW && port.MountMatches(mount.Source, lanesDir)
+			if !mount.RW {
+				return false, nil
+			}
+			return port.MountMatches(mount.Source, lanesDir)
 		}
 	}
-	return false
+	return false, nil
 }
 
 // checkLanesMount comprueba el bind mount `/workspace/lanes` tanto en los
@@ -129,7 +138,11 @@ func hasValidLanesMount(port targetPort, container local.ContainerInfo, workspac
 func checkLanesMount(ctx context.Context, deps openDeps, container local.ContainerInfo, workspaceDir string, wsID catalog.ID) error {
 	lanesDir := filepath.Join(workspaceDir, "lanes")
 	port := deps.port()
-	if !hasValidLanesMount(port, container, workspaceDir) {
+	valid, err := hasValidLanesMount(port, container, workspaceDir)
+	if err != nil {
+		return err
+	}
+	if !valid {
 		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
 			"el contenedor de %s no monta %s de forma escribible desde %s; ejecuta `yoby open %s --recreate`",
 			wsID, workspace.ContainerLanesDir, lanesDir, wsID))
@@ -138,10 +151,13 @@ func checkLanesMount(ctx context.Context, deps openDeps, container local.Contain
 		return nil
 	}
 	wantID, ok, err := port.DirIdentity(lanesDir)
+	if cut := findTransport(err); cut != nil {
+		return cut
+	}
 	if err != nil {
-		return NewError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
+		return WrapError(CategoryGeneral, "lane.mount_missing", fmt.Sprintf(
 			"el montaje %s del contenedor de %s apunta a un directorio inexistente u obsoleto de %s; ejecuta `yoby open %s --recreate`",
-			workspace.ContainerLanesDir, wsID, lanesDir, wsID))
+			workspace.ContainerLanesDir, wsID, lanesDir, wsID), err)
 	}
 	if !ok {
 		return nil
@@ -274,13 +290,13 @@ func workspaceExperienceForOpen(ctx context.Context, deps imageDeps, channel con
 	src := experience.Image{Ref: existing.ImageRef, Local: existing.ImageRef == experience.LocalImageRef}
 	details, err := deps.details(ctx, existing.ImageID)
 	if err != nil {
-		return experienceImage{}, mapWorkspaceImageError(wsID, existing.ImageID, err)
+		return experienceImage{}, mapWorkspaceImageError(wsID, existing.ImageID, err, deps.targetFlag)
 	}
 	adopted, err := experience.ResolveIdentity(existing.ImageID, src, details.RepoDigests)
 	if err != nil {
 		return experienceImage{}, mapImageError(err, src)
 	}
-	return validateWorkspaceExperience(wsID, adopted, details.Labels)
+	return validateWorkspaceExperience(wsID, adopted, details.Labels, deps.targetFlag)
 }
 
 func loadStoredExperience(ctx context.Context, deps imageDeps, wsID catalog.ID, stored experience.Identity) (experienceImage, error) {
@@ -297,27 +313,29 @@ func loadStoredExperience(ctx context.Context, deps imageDeps, wsID catalog.ID, 
 		}
 	}
 	if err != nil {
-		return experienceImage{}, mapWorkspaceImageError(wsID, stored.Ref(), err)
+		return experienceImage{}, mapWorkspaceImageError(wsID, stored.Ref(), err, deps.targetFlag)
 	}
 	identity, err := experience.ParseIdentity(id, stored.Digest())
 	if err != nil {
 		return experienceImage{}, mapImageError(err, experience.Image{Ref: stored.Ref()})
 	}
-	return validateWorkspaceExperience(wsID, identity, details.Labels)
+	return validateWorkspaceExperience(wsID, identity, details.Labels, deps.targetFlag)
 }
 
-func validateWorkspaceExperience(wsID catalog.ID, identity experience.Identity, labels map[string]string) (experienceImage, error) {
+func validateWorkspaceExperience(wsID catalog.ID, identity experience.Identity, labels map[string]string, targetFlag string) (experienceImage, error) {
 	if err := checkImageContract(experience.Image{Ref: identity.Ref()}, labels); err != nil {
 		return experienceImage{}, WrapError(CategoryGeneral, "experience.image_incompatible",
-			fmt.Sprintf("la experiencia %s de %s es incompatible; ejecuta `yoby experience upgrade %s`", identity.Ref(), wsID, wsID), err)
+			fmt.Sprintf("la experiencia %s de %s es incompatible; ejecuta `yoby experience upgrade %s%s`", identity.Ref(), wsID, wsID, targetFlag), err)
 	}
 	return experienceImage{Identity: identity, Labels: labels}, nil
 }
 
-func mapWorkspaceImageError(wsID catalog.ID, reference string, err error) error {
+// mapWorkspaceImageError traduce el fallo de leer la imagen de un workspace.
+// targetFlag repite el target en la sugerencia, en un target remoto.
+func mapWorkspaceImageError(wsID catalog.ID, reference string, err error, targetFlag string) error {
 	if errors.Is(err, local.ErrDockerImageMissing) {
 		return WrapError(CategoryGeneral, "experience.image_missing",
-			fmt.Sprintf("falta la experiencia %s de %s; ejecuta `yoby experience upgrade %s`", reference, wsID, wsID), err)
+			fmt.Sprintf("falta la experiencia %s de %s; ejecuta `yoby experience upgrade %s%s`", reference, wsID, wsID, targetFlag), err)
 	}
 	return mapImageError(err, experience.Image{Ref: reference})
 }

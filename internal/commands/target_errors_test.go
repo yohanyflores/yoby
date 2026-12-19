@@ -57,7 +57,7 @@ func commandsView(t *testing.T, err error) map[string]string {
 		"descarga":    mapPullError(err, img),
 		"capas":       mapLayersError(err, ws, catalog.Project{}),
 		"contenedor":  mapContainerLookupError(err),
-		"experiencia": mapWorkspaceImageError(ws, img.Ref, err), // lote de experience
+		"experiencia": mapWorkspaceImageError(ws, img.Ref, err, ""), // lote de experience
 	}
 	for name, m := range mapped {
 		cmdErr, ok := AsError(m)

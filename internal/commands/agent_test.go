@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/agent"
+	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
@@ -674,6 +675,9 @@ type remoteAgentFixture struct {
 	srvRoot string
 	dials   atomic.Int32
 	down    bool
+	// cutOn corta la conexión al instalar esos agentes (o node) en el
+	// servidor.
+	cutOn map[string]bool
 }
 
 func newRemoteAgentFixture(t *testing.T) *remoteAgentFixture {
@@ -690,7 +694,18 @@ func newRemoteAgentFixture(t *testing.T) *remoteAgentFixture {
 		}
 		lt := fx.deps.localTarget()
 		lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: os.Getuid(), GID: os.Getgid(), Home: home}
-		conn := connectRemote(t, lt)
+		var conn *remoteConn
+		inner := lt.applier
+		lt.applier = applierFunc(func(ctx context.Context, p plan.Plan) error {
+			for _, s := range p.Steps {
+				if st, ok := s.(plan.AgentInstallStep); ok && fx.cutOn[agentOf(st.Dir)] {
+					conn.cut()
+					return errors.New("docker run: la instalación no terminó")
+				}
+			}
+			return inner.Apply(ctx, p)
+		})
+		conn = connectRemote(t, lt)
 		var once sync.Once
 		conn.port.closeConn = func() error {
 			once.Do(func() { _ = conn.toSrv.Close(); <-conn.done })
@@ -704,6 +719,59 @@ func newRemoteAgentFixture(t *testing.T) *remoteAgentFixture {
 
 func (fx *remoteAgentFixture) installOn(tgt string, names ...string) (AgentResult, error) {
 	return agentInstallAt(context.Background(), fx.catalogDir, fx.localFile, tgt, names, false, fx.deps)
+}
+
+// Un corte de SSH al instalar un agente o Node interrumpe el lote con
+// target.ssh_failed, no con agent.install_failed, y no sigue con el resto.
+func TestAgentRemoteInstallCut(t *testing.T) {
+	for _, tc := range []struct{ name, cut, first string }{{"agente", "claude", "claude"}, {"node", agent.NodeID, "pi"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRemoteAgentFixture(t)
+			fx.cutOn = map[string]bool{tc.cut: true}
+			_, err := fx.installOn("server", tc.first, "codex")
+			requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+			typed, _ := AsError(err)
+			if typed == nil || typed.Details == nil {
+				t.Fatalf("el error debía llevar el resultado parcial: %#v", err)
+			}
+			for _, s := range fx.installs {
+				if agentOf(s.Dir) == "codex" {
+					t.Error("después del corte no debía seguir con codex")
+				}
+			}
+		})
+	}
+}
+
+// Las sugerencias de un agente ya instalado en un servidor repiten su target.
+func TestAgentRemoteSuggestionRepeatsTarget(t *testing.T) {
+	fx := newRemoteAgentFixture(t)
+	if _, err := fx.installOn("server", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := fx.installOn("server", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Text(), "`yoby agent upgrade claude --target server`") {
+		t.Errorf("la sugerencia debía repetir el target:\n%s", res.Text())
+	}
+}
+
+// En un servidor, la sugerencia de una experiencia incompatible repite su
+// target.
+func TestIncompatibleExperienceSuggestionRepeatsTarget(t *testing.T) {
+	wsID, _ := catalog.ParseID("api-fix")
+	_, err := validateWorkspaceExperience(wsID, testExperienceIdentity(t, "4", false), nil, " --target remoto")
+	requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
+	if !strings.Contains(err.Error(), "`yoby experience upgrade api-fix --target remoto`") {
+		t.Errorf("mensaje = %v", err)
+	}
+	err = mapWorkspaceImageError(wsID, "ghcr.io/x@sha256:1", local.ErrDockerImageMissing, " --target remoto")
+	requireCode(t, err, "experience.image_missing", CategoryGeneral)
+	if !strings.Contains(err.Error(), "`yoby experience upgrade api-fix --target remoto`") {
+		t.Errorf("mensaje = %v", err)
+	}
 }
 
 // Spec agentes, «Target de los comandos de agentes», y targets, «Agente

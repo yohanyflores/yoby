@@ -60,6 +60,14 @@ func CheckAvailable(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return fmt.Errorf("docker info: %w", ctx.Err())
 		}
+		// La CLI de Podman con el nombre docker (podman-docker) no tiene
+		// ServerVersion: si se identifica, el motor no está soportado.
+		if podmanCLI(ctx) {
+			return fmt.Errorf("%w: la CLI docker es Podman; yoby necesita Docker", ErrUnsupportedEngine)
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("docker info: %w", ctx.Err())
+		}
 		detail := strings.TrimSpace(stderr)
 		if detail != "" {
 			return fmt.Errorf("%w: el daemon de Docker no responde: %s", ErrUnavailable, detail)

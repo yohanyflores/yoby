@@ -1065,6 +1065,9 @@ type phaseApplier struct {
 	afterHost func()
 	// breakClone hace fallar el primer clonado del plan del target.
 	breakClone bool
+	// agentPlans cuenta los planes que arrancan un agente o le agregan
+	// llaves (ssh-agent y ssh-add).
+	agentPlans int
 }
 
 func isSharedPlan(p plan.Plan) bool {
@@ -1077,6 +1080,9 @@ func isSharedPlan(p plan.Plan) bool {
 }
 
 func (a *phaseApplier) Apply(ctx context.Context, p plan.Plan) error {
+	if hasStep(p, plan.KindAgentStart) || hasStep(p, plan.KindAgentAddKey) {
+		a.agentPlans++
+	}
 	p = withoutAgent(p)
 	switch {
 	case isSharedPlan(p):
@@ -1106,6 +1112,9 @@ func (a *phaseApplier) Apply(ctx context.Context, p plan.Plan) error {
 }
 
 func (a *phaseApplier) ApplyRetained(ctx context.Context, p plan.Plan) (*local.Retained, error) {
+	if hasStep(p, plan.KindAgentStart) || hasStep(p, plan.KindAgentAddKey) {
+		a.agentPlans++
+	}
 	p = withoutAgent(p)
 	if a.breakClone {
 		for i, s := range p.Steps {
@@ -1234,6 +1243,33 @@ type hookPort struct {
 	// beforeClone, si no es nil, corre antes de aplicar (sin retener) un
 	// plan que clona; si devuelve un error, el plan falla con él.
 	beforeClone func(ctx context.Context) error
+	// beforeRemoveForward, si no es nil, corre en el servidor antes de
+	// borrar una carpeta de reenvío.
+	beforeRemoveForward func()
+	// beforeMountQuery, si no es nil, corre en el servidor antes de
+	// MountMatches ("mount") y de DirIdentity ("dir").
+	beforeMountQuery func(op string)
+}
+
+func (h hookPort) MountMatches(source, want string) (bool, error) {
+	if h.beforeMountQuery != nil {
+		h.beforeMountQuery("mount")
+	}
+	return h.localTarget.MountMatches(source, want)
+}
+
+func (h hookPort) DirIdentity(dir string) (string, bool, error) {
+	if h.beforeMountQuery != nil {
+		h.beforeMountQuery("dir")
+	}
+	return h.localTarget.DirIdentity(dir)
+}
+
+func (h hookPort) RemoveForward(dir string) error {
+	if h.beforeRemoveForward != nil {
+		h.beforeRemoveForward()
+	}
+	return h.localTarget.RemoveForward(dir)
 }
 
 func (h hookPort) Apply(ctx context.Context, p plan.Plan) error {
@@ -1490,6 +1526,64 @@ func TestWorkspaceCreateRemote(t *testing.T) {
 		e.requireNotRegistered(t)
 		e.requireNoForward(t)
 	})
+
+	t.Run("Corte al cerrar el reenvío, antes del plan del host", func(t *testing.T) {
+		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+		e.port.beforeRemoveForward = func() { e.conn.cut() }
+		hostRan := false
+		app := &phaseApplier{real: local.NewExecutor(), host: func(plan.Plan) error { hostRan = true; return nil }}
+		_, err := e.create(t, app)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "no quedó registrado", serverLogRel) {
+			t.Errorf("mensaje = %v", err)
+		}
+		if hostRan {
+			t.Error("el plan del host no debía correr después del corte")
+		}
+		e.requireNotRegistered(t)
+		if _, err := os.Lstat(e.wsDir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("el servidor debía revertir el target: %v", err)
+		}
+		e.requireNoForward(t)
+
+		// Reintento: la misma orden completa la creación.
+		e.port.beforeRemoveForward = nil
+		if _, err := e.create(t, &phaseApplier{real: local.NewExecutor()}); err != nil {
+			t.Fatalf("reintento: %v", err)
+		}
+		e.requireRegistered(t)
+		e.requireNoForward(t)
+	})
+
+	// La raíz y la carpeta del workspace se validan antes de exponer el
+	// agente: sin ssh-add ni reenvío (design.md decisión 12).
+	for _, tc := range []struct{ name, code string }{
+		{"raíz insegura", "workspace.insecure_root"},
+		{"carpeta ocupada", "workspace.dir_exists"},
+	} {
+		t.Run(tc.name+": sin agente ni reenvío", func(t *testing.T) {
+			e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))
+			perm := os.FileMode(0o700)
+			if tc.code == "workspace.insecure_root" {
+				perm = 0o777
+			} else if err := os.MkdirAll(e.wsDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(e.rootDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(e.rootDir, perm); err != nil {
+				t.Fatal(err)
+			}
+			app := &phaseApplier{real: local.NewExecutor()}
+			_, err := e.create(t, app)
+			requireCode(t, err, tc.code, CategoryGeneral)
+			if app.agentPlans != 0 || len(e.fwd.cmds) != 0 {
+				t.Errorf("no debía exponer el agente: %d planes del agente, %d reenvíos", app.agentPlans, len(e.fwd.cmds))
+			}
+			e.requireNotRegistered(t)
+		})
+	}
 
 	t.Run("Corte mientras se hace el commit, y el commit termina", func(t *testing.T) {
 		e := newRemoteCreateEnv(t, createBareRepo(t, t.TempDir(), "api"))

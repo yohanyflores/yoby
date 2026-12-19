@@ -72,7 +72,7 @@ type targetPort interface {
 	ReadExperienceRecord(workspaceDir string) ([]byte, error)
 	// MountMatches dice si la fuente de un montaje es la carpeta want,
 	// comparando rutas reales (o, si las dos faltan, la ruta literal).
-	MountMatches(source, want string) bool
+	MountMatches(source, want string) (bool, error)
 	// DirIdentity devuelve el `dev:ino` de la carpeta dir, si es una carpeta.
 	DirIdentity(dir string) (devIno string, known bool, err error)
 

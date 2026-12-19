@@ -125,6 +125,8 @@ type targetServer struct {
 	retained map[uint64]retainedEntry
 	sessions []func()
 	fwdDirs  []string
+	// pending corre si la respuesta del pedido en curso no llega al host.
+	pending func()
 
 	closeOnce sync.Once
 }
@@ -177,7 +179,7 @@ func (s *targetServer) serve(ctx context.Context, r io.Reader, w io.Writer, fing
 		Home:        info.Home,
 		TempDir:     s.port.TempDir(),
 	}
-	err := remote.Serve(ctx, r, w, hello, s.handle)
+	err := remote.ServeNotifying(ctx, r, w, hello, s.handle, s.undelivered)
 	var cause error
 	switch {
 	case context.Cause(ctx) != nil:
@@ -308,6 +310,20 @@ func (s *targetServer) logRevertFailure(workspace string, cause, err error) {
 	_, _ = f.WriteString(b.String())
 }
 
+// logRollbackFailure registra un apply retenido que falló y no pudo
+// deshacerse. La causa es el corte si lo hubo.
+func (s *targetServer) logRollbackFailure(ctx context.Context, workspace string, err error) {
+	var rb *local.RollbackError
+	if !errors.As(err, &rb) {
+		return
+	}
+	cause := rb.Cause
+	if ctx.Err() != nil {
+		cause = fmt.Errorf("la conexión con el host terminó durante la aplicación: %w", rb.Cause)
+	}
+	s.logRevertFailure(workspace, cause, err)
+}
+
 func (s *targetServer) hold(release func()) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -336,7 +352,28 @@ func (s *targetServer) releaseAll() {
 	}
 }
 
+// undelivered corre lo que el pedido en curso dejó pendiente para el caso
+// en que su respuesta no llegue al host.
+func (s *targetServer) undelivered() {
+	s.mu.Lock()
+	pending := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+	if pending != nil {
+		pending()
+	}
+}
+
+// onUndelivered deja pendiente fn hasta saber si la respuesta del pedido en
+// curso llega al host: corre solo si no llega.
+func (s *targetServer) onUndelivered(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = fn
+}
+
 func (s *targetServer) handle(ctx context.Context, op string, raw json.RawMessage) (any, any) {
+	s.onUndelivered(nil)
 	var a targetArgs
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -389,6 +426,10 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		})
 		r, err := p.ApplyRetained(applyCtx, *a.Plan, a.Workspace)
 		if err != nil {
+			// Un deshacer que falló queda en el registro del servidor si
+			// la respuesta no llega al host (por ejemplo, por el corte que
+			// canceló la aplicación).
+			s.onUndelivered(func() { s.logRollbackFailure(ctx, a.Workspace, err) })
 			return nil, err
 		}
 		res.Retained = s.retain(r, a.Workspace)
@@ -404,7 +445,13 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		if err != nil {
 			return nil, err
 		}
-		return nil, e.plan.Revert(errRevertRequested)
+		if err := e.plan.Revert(errRevertRequested); err != nil {
+			// La entrada ya salió del registro: si la respuesta no llega,
+			// el fallo queda en el registro del servidor.
+			s.onUndelivered(func() { s.logRevertFailure(e.workspace, errRevertRequested, err) })
+			return nil, err
+		}
+		return nil, nil
 	case opPrepareForward:
 		dir, err := p.PrepareForward()
 		if err != nil {
@@ -415,8 +462,13 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 	case opWaitForwardSocket:
 		return nil, p.WaitForwardSocket(ctx, a.Path)
 	case opRemoveForward:
+		// Se quita del registro solo si se borró: si no, el cierre lo
+		// reintenta.
+		if err := p.RemoveForward(a.Dir); err != nil {
+			return nil, err
+		}
 		s.removeFwdDir(a.Dir)
-		return nil, p.RemoveForward(a.Dir)
+		return nil, nil
 	case opDockerCheck:
 		return nil, p.DockerCheck(ctx)
 	case opDockerCheckCompose:
@@ -489,7 +541,7 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 	case opReadExperienceRecord:
 		return p.ReadExperienceRecord(a.Dir)
 	case opMountMatches:
-		return p.MountMatches(a.Path, a.Want), nil
+		return p.MountMatches(a.Path, a.Want)
 	case opDirIdentity:
 		devIno, known, err := p.DirIdentity(a.Dir)
 		if err != nil {

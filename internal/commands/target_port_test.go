@@ -126,17 +126,17 @@ func TestLocalTargetObservations(t *testing.T) {
 		if err := os.Symlink(real, alias); err != nil {
 			t.Fatal(err)
 		}
-		if !port.MountMatches(alias, real) {
+		if ok, _ := port.MountMatches(alias, real); !ok {
 			t.Error("un enlace a la misma carpeta debe coincidir")
 		}
-		if port.MountMatches(base, real) {
+		if ok, _ := port.MountMatches(base, real); ok {
 			t.Error("otra carpeta no debe coincidir")
 		}
 		gone := filepath.Join(base, "borrada")
-		if !port.MountMatches(gone+"/", gone) {
+		if ok, _ := port.MountMatches(gone+"/", gone); !ok {
 			t.Error("si las dos faltan, coincide la misma ruta literal")
 		}
-		if port.MountMatches(filepath.Join(base, "otra-borrada"), gone) {
+		if ok, _ := port.MountMatches(filepath.Join(base, "otra-borrada"), gone); ok {
 			t.Error("si las dos faltan, otra ruta no coincide")
 		}
 	})

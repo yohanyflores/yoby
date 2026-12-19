@@ -52,9 +52,11 @@ type AgentOutcome struct {
 // AgentResult describe el resultado de `yoby agent install` y `yoby agent
 // upgrade`. Node aparece solo si hubo que instalarlo o actualizarlo.
 type AgentResult struct {
-	Upgrade bool           `json:"-"`
-	Agents  []AgentOutcome `json:"agents"`
-	Node    *AgentOutcome  `json:"node,omitempty"`
+	Upgrade bool `json:"-"`
+	// TargetFlag repite el target de la orden en las sugerencias.
+	TargetFlag string         `json:"-"`
+	Agents     []AgentOutcome `json:"agents"`
+	Node       *AgentOutcome  `json:"node,omitempty"`
 }
 
 // Text devuelve la representación legible del resultado.
@@ -64,15 +66,15 @@ func (r AgentResult) Text() string {
 	}
 	var lines []string
 	if r.Node != nil {
-		lines = append(lines, outcomeLine(*r.Node, false))
+		lines = append(lines, outcomeLine(*r.Node, false, r.TargetFlag))
 	}
 	for _, o := range r.Agents {
-		lines = append(lines, outcomeLine(o, r.Upgrade))
+		lines = append(lines, outcomeLine(o, r.Upgrade, r.TargetFlag))
 	}
 	return strings.Join(lines, "\n")
 }
 
-func outcomeLine(o AgentOutcome, upgrade bool) string {
+func outcomeLine(o AgentOutcome, upgrade bool, targetFlag string) string {
 	switch o.Status {
 	case agent.StatusInstalled:
 		return fmt.Sprintf("%s: instalado (%s)", o.ID, o.Version)
@@ -82,7 +84,7 @@ func outcomeLine(o AgentOutcome, upgrade bool) string {
 		if upgrade || o.ID == agent.NodeID {
 			return fmt.Sprintf("%s: ya estaba en la última versión (%s)", o.ID, o.Version)
 		}
-		return fmt.Sprintf("%s: ya estaba instalado (%s); para actualizarlo, ejecuta `yoby agent upgrade %s`", o.ID, o.Version, o.ID)
+		return fmt.Sprintf("%s: ya estaba instalado (%s); para actualizarlo, ejecuta `yoby agent upgrade %s%s`", o.ID, o.Version, o.ID, targetFlag)
 	}
 	return fmt.Sprintf("%s: falló: %s", o.ID, o.Error)
 }
@@ -281,7 +283,7 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 	}
 	defer ac.port.Close()
 	port := ac.port
-	result := AgentResult{Upgrade: upgrade, Agents: []AgentOutcome{}}
+	result := AgentResult{Upgrade: upgrade, TargetFlag: targetFlagSuffix(rawTarget), Agents: []AgentOutcome{}}
 	before := map[string]agent.Installation{}
 	var notInstalled []string
 	var pending []agent.Definition
@@ -365,8 +367,20 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 	nodeReq := agent.NodeRequirement(pending)
 	nodeOK := true
 	nodeErr := ""
+	// Un corte de SSH interrumpe el lote: el comando falla con
+	// target.ssh_failed y el resultado parcial dice qué quedó hecho.
+	stopOnCut := func(cut *Error) (AgentResult, error) {
+		slices.SortStableFunc(result.Agents, func(a, b AgentOutcome) int {
+			return indexOf(ac.defs, a.ID) - indexOf(ac.defs, b.ID)
+		})
+		return AgentResult{}, WrapError(cut.Category, cut.Code, cut.Message, cut).WithDetails(result)
+	}
 	if nodeReq != "" {
-		result.Node, nodeOK = ensureNode(ctx, port, ac.layout, runner, nodeReq, upgrade)
+		var cut *Error
+		result.Node, nodeOK, cut = ensureNode(ctx, port, ac.layout, runner, nodeReq, upgrade)
+		if cut != nil {
+			return stopOnCut(cut)
+		}
 		if !nodeOK && result.Node != nil {
 			nodeErr = result.Node.Error
 		}
@@ -379,7 +393,11 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 				PreviousVersion: prev.Version, Error: "no hay un Node de los agentes que cumpla " + d.Node + ": " + nodeErr})
 			continue
 		}
-		result.Agents = append(result.Agents, installOne(ctx, port, ac.layout, runner, d, prev))
+		outcome, cut := installOne(ctx, port, ac.layout, runner, d, prev)
+		result.Agents = append(result.Agents, outcome)
+		if cut != nil {
+			return stopOnCut(cut)
+		}
 	}
 
 	slices.SortStableFunc(result.Agents, func(a, b AgentOutcome) int {
@@ -409,15 +427,19 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 
 // installOne instala una versión nueva de un agente y la activa. Si algo
 // falla, borra la carpeta nueva y la versión que estaba en uso sigue intacta.
-func installOne(ctx context.Context, port targetPort, l agent.Layout, r agent.Runner, d agent.Definition, prev agent.Installation) AgentOutcome {
+// Devuelve además el corte de SSH, si lo hubo (al instalar o al descartar).
+func installOne(ctx context.Context, port targetPort, l agent.Layout, r agent.Runner, d agent.Definition, prev agent.Installation) (AgentOutcome, *Error) {
 	out := AgentOutcome{ID: d.ID, PreviousVersion: prev.Version}
 	n := prev.Next()
 	dir := l.ReleaseDir(d.ID, n)
-	fail := func(err error) AgentOutcome {
-		_ = port.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir))
+	fail := func(err error) (AgentOutcome, *Error) {
+		cut := findTransport(err)
+		if cut == nil {
+			cut = findTransport(port.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir)))
+		}
 		out.Status = agent.StatusFailed
 		out.Error = agentDiagnostic(err)
-		return out
+		return out, cut
 	}
 	if err := port.Apply(ctx, agent.PlanRelease(l, d, n, r, d.Node != "")); err != nil {
 		return fail(err)
@@ -435,29 +457,33 @@ func installOne(ctx context.Context, port targetPort, l agent.Layout, r agent.Ru
 	if status == agent.StatusInstalled {
 		out.PreviousVersion = ""
 	}
-	return out
+	return out, nil
 }
 
 // ensureNode instala el Node de los agentes si falta o no cumple el mínimo, o
 // lo actualiza en upgrade (ADR-0015). Devuelve el resultado de Node (nil si no
-// hizo nada) y si hay un Node activo que cumple el mínimo.
-func ensureNode(ctx context.Context, port targetPort, l agent.Layout, r agent.Runner, req string, upgrade bool) (*AgentOutcome, bool) {
+// hizo nada), si hay un Node activo que cumple el mínimo y el corte de SSH,
+// si lo hubo.
+func ensureNode(ctx context.Context, port targetPort, l agent.Layout, r agent.Runner, req string, upgrade bool) (*AgentOutcome, bool, *Error) {
 	prev, err := port.ObserveNode(l)
 	if err != nil {
-		return &AgentOutcome{ID: agent.NodeID, Status: agent.StatusFailed, Error: err.Error()}, false
+		return &AgentOutcome{ID: agent.NodeID, Status: agent.StatusFailed, Error: err.Error()}, false, findTransport(err)
 	}
 	if !upgrade && prev.Installed() && agent.NodeSatisfies(prev.Version, req) {
-		return nil, true
+		return nil, true, nil
 	}
 	out := &AgentOutcome{ID: agent.NodeID, PreviousVersion: prev.Version}
 	n := prev.Next()
 	dir := l.NodeRelease(n)
-	fail := func(err error) (*AgentOutcome, bool) {
-		_ = port.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir))
+	fail := func(err error) (*AgentOutcome, bool, *Error) {
+		cut := findTransport(err)
+		if cut == nil {
+			cut = findTransport(port.Apply(context.WithoutCancel(ctx), agent.PlanDiscard(dir)))
+		}
 		out.Status = agent.StatusFailed
 		out.Error = agentDiagnostic(err)
 		// En upgrade, el Node anterior sigue sirviendo si cumple el mínimo.
-		return out, prev.Installed() && agent.NodeSatisfies(prev.Version, req)
+		return out, prev.Installed() && agent.NodeSatisfies(prev.Version, req), cut
 	}
 	if err := port.Apply(ctx, agent.PlanNodeRelease(l, n, r)); err != nil {
 		return fail(err)
@@ -478,7 +504,7 @@ func ensureNode(ctx context.Context, port targetPort, l agent.Layout, r agent.Ru
 	if status == agent.StatusInstalled {
 		out.PreviousVersion = ""
 	}
-	return out, true
+	return out, true, nil
 }
 
 // agentDiagnostic resume el fallo de una instalación con las últimas líneas

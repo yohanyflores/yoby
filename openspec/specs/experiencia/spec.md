@@ -244,7 +244,7 @@ Si la experiencia actual del workspace no es la experiencia actual de yoby, `yob
 - **THEN** el comando termina con código 0, no descarga ninguna imagen y no incluye el aviso de otra experiencia disponible
 
 ### Requirement: Revisar la actualización de la experiencia
-`yoby experience upgrade [ws…]` sin `--yes` SHALL informar, por cada workspace de la máquina actual (o solo de los nombrados), su experiencia de origen y la de destino, y MUST NOT modificar ningún workspace ni su contenedor. Puede descargar la experiencia actual de yoby. Un workspace sin contenedor ni experiencia registrada está al día: recibirá la actual en su primer `yoby open`.
+`yoby experience upgrade [ws…]` sin `--yes` SHALL informar, por cada workspace del target de la operación (o solo de los nombrados), su experiencia de origen y la de destino, y MUST NOT modificar ningún workspace ni su contenedor. Puede descargar la experiencia actual de yoby. Un workspace sin contenedor ni experiencia registrada está al día: recibirá la actual en su primer `yoby open`.
 
 #### Scenario: Revisión sin cambios
 - **WHEN** `api-fix` tiene la experiencia `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade api-fix`
@@ -373,7 +373,7 @@ yoby SHALL observar todo contenedor del servicio `workspace` del proyecto de com
 - **THEN** el contenedor se reconoce como de `api-fix` y se elimina
 
 ### Requirement: Comprobaciones antes de actualizar la experiencia
-`yoby experience upgrade` y `rollback` MUST comprobar, antes de modificar nada y en este orden: catálogo y `local.toml` válidos, la máquina actual declarada (`target.not_declared`), que cada workspace nombrado existe (`workspace.not_found`) y su target es la máquina actual (los mismos errores que `yoby open`), los permisos de la raíz, que Docker y su plugin de compose responden, y que el destino está presente o se pudo descargar, y es compatible.
+`yoby experience upgrade` y `rollback` MUST comprobar, antes de modificar nada y en este orden: catálogo y `local.toml` válidos, el target (`--target` o la máquina actual declarada, `target.not_declared`), que cada workspace nombrado existe (`workspace.not_found`) y es de ese target (`workspace.other_target`), los permisos de la raíz, que Docker y su plugin de compose responden, y que el destino está presente o se pudo descargar, y es compatible.
 
 #### Scenario: Workspace inexistente
 - **WHEN** no existe `workspaces/nada.toml` y el usuario ejecuta `yoby experience upgrade nada`
@@ -493,3 +493,22 @@ Las imágenes publicadas o construidas para L1 SHALL declarar mediante una etiqu
 #### Scenario: Lanes con una experiencia de otro contrato
 - **WHEN** la experiencia de `api-fix` declara un contrato anterior y la capacidad de worktrees relativos, y el usuario ejecuta `yoby lane list api-fix`
 - **THEN** el contenedor de Git usa esa experiencia y el comando no falla por el contrato
+
+### Requirement: Target de la actualización de la experiencia
+`yoby experience upgrade` y `rollback` SHALL operar sobre el target que indica `--target <id>`, la máquina actual o uno remoto, y sin la opción, sobre la máquina actual. Un target que no existe en el catálogo MUST fallar con código 1 y `target.not_found`. Un workspace nombrado de otro target MUST fallar con código 1 y `workspace.other_target`, indicando su target. En los dos casos, MUST NOT modificar nada ni conectarse a ningún target, aunque otros workspaces nombrados sean del target elegido.
+
+#### Scenario: Actualizar en un servidor
+- **WHEN** `api-fix` está en el target remoto `server` con la `v1`, yoby trae fijada la `v2`, y el usuario ejecuta `yoby experience upgrade --target server --yes`
+- **THEN** `api-fix` queda con la `v2` en `server` y los workspaces de la máquina actual no cambiaron
+
+#### Scenario: Workspace de otro target
+- **WHEN** `api-fix` está en `server` y el usuario ejecuta `yoby experience upgrade api-fix` sin `--target`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.other_target`, el mensaje sugiere `--target server` y no hubo conexión SSH a `server`
+
+#### Scenario: Lote con un workspace de otro target
+- **WHEN** `api-fix` está en `server`, `web` está en la máquina actual, y el usuario ejecuta `yoby experience upgrade api-fix web --target server --yes`
+- **THEN** el comando falla con código 1, `error.code` vale `workspace.other_target`, no hubo conexión SSH a `server` y ningún workspace cambió
+
+#### Scenario: Target desconocido
+- **WHEN** no existe `targets/nada.toml` y el usuario ejecuta `yoby experience upgrade --target nada`
+- **THEN** el comando falla con código 1, `error.code` vale `target.not_found` y no hubo ninguna conexión SSH

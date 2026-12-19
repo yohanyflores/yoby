@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Salidas con la forma documentada (fuentes en engine.go); las versiones son
@@ -55,6 +56,52 @@ func engineFake(t *testing.T, secOpts, comps string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+}
+
+// scriptDocker deja en el PATH (aislado) un docker que responde con script.
+func scriptDocker(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+// La CLI de Podman con el nombre docker (podman-docker) falla al pedir
+// ServerVersion; si responde la plantilla propia de podman info, el motor no
+// está soportado. Sin identificación positiva sigue siendo un Docker que no
+// responde.
+func TestCheckAvailablePodmanCLI(t *testing.T) {
+	ctx := context.Background()
+	t.Run("podman-docker", func(t *testing.T) {
+		scriptDocker(t, `case "$1 $3" in
+'info {{.Host.Arch}}') echo amd64 ;;
+*) echo 'Error: template: info:1:2: executing "info" at <.ServerVersion>: can'"'"'t evaluate field ServerVersion' >&2; exit 125 ;;
+esac
+`)
+		if err := CheckAvailable(ctx); !errors.Is(err, ErrUnsupportedEngine) || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v, esperaba ErrUnsupportedEngine", err)
+		}
+	})
+	t.Run("daemon de Docker caído", func(t *testing.T) {
+		scriptDocker(t, `case "$1 $3" in
+'info {{.Host.Arch}}') echo 'template: :1:7: executing "" at <.Host.Arch>: can'"'"'t evaluate field Host' >&2; exit 1 ;;
+*) echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1 ;;
+esac
+`)
+		if err := CheckAvailable(ctx); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnsupportedEngine) {
+			t.Fatalf("err = %v, esperaba ErrUnavailable", err)
+		}
+	})
+	t.Run("cancelación", func(t *testing.T) {
+		scriptDocker(t, "exec /usr/bin/sleep 5\n")
+		cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		if err := CheckAvailable(cctx); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnsupportedEngine) {
+			t.Fatalf("err = %v, esperaba la cancelación", err)
+		}
+	})
 }
 
 func TestCheckEngine(t *testing.T) {

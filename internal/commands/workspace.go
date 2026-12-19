@@ -220,6 +220,36 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
 
+	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
+	planInput := workspace.CreatePlanInput{
+		CatalogDir:   catalogDir,
+		WorkspaceID:  wsID,
+		Project:      proj,
+		Target:       resolvedTarget,
+		IdentityID:   identID,
+		Branch:       opts.Branch,
+		Observation:  obs,
+		IdentityKeys: expandedKeys,
+		SSHConfigDir: sshConfigDir,
+		HomeDir:      port.Info().Home,
+		Origins:      origins,
+		CloneNonce:   randomSuffix(),
+	}
+
+	// Fase 1: la raíz compartida, aplicada y cerrada antes de exponer el
+	// agente y antes del plan retenido. El plan es puro: esta primera
+	// construcción valida la raíz y la carpeta del workspace sin el agente
+	// ni el reenvío, que todavía no existen. Si falla se deshace; una vez
+	// cerrada no se revierte aunque después falle la creación (design.md
+	// decisión 12).
+	prePlan, err := workspace.PlanCreate(planInput)
+	if err != nil {
+		return WorkspaceCreateResult{}, mapPlanCreateError(err)
+	}
+	if err := port.Apply(ctx, prePlan.Shared); err != nil {
+		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
+	}
+
 	// El agente del perfil. En la máquina actual, su candado y la
 	// observación bajo él; el plan del target lo arranca y lo detiene. En
 	// remoto, una sesión del agente en el host y el reenvío hacia el target.
@@ -227,17 +257,21 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	var cloneEnv map[string]string
 	var hostAgent *hostAgentSession
 	var fwd *agentForward
-	closeAgent := func() {
+	// closeAgent devuelve el error de cerrar el reenvío: un corte ahí se
+	// informa como tal (design.md decisión 12).
+	closeAgent := func() error {
+		var err error
 		if fwd != nil {
-			_ = fwd.Close()
+			err = fwd.Close()
 			fwd = nil
 		}
 		if hostAgent != nil {
 			_ = hostAgent.Close()
 			hostAgent = nil
 		}
+		return err
 	}
-	defer closeAgent()
+	defer func() { _ = closeAgent() }()
 	needAgent := len(proj.Repositories()) > 0
 	switch {
 	case !isRemote:
@@ -264,43 +298,13 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		cloneEnv = fwd.Dir.GitEnv
 	}
 
-	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
-
-	// Los tres planes: raíz compartida, target y host.
-	planRes, err := workspace.PlanCreate(workspace.CreatePlanInput{
-		CatalogDir:   catalogDir,
-		WorkspaceID:  wsID,
-		Project:      proj,
-		Target:       resolvedTarget,
-		IdentityID:   identID,
-		Branch:       opts.Branch,
-		Observation:  obs,
-		AgentAlive:   agentAlive,
-		IdentityKeys: expandedKeys,
-		SSHConfigDir: sshConfigDir,
-		HomeDir:      port.Info().Home,
-		Origins:      origins,
-		CloneNonce:   randomSuffix(),
-		CloneEnv:     cloneEnv,
-	})
+	// Los planes del target y del host, ahora con el agente observado y
+	// las variables del reenvío.
+	planInput.AgentAlive = agentAlive
+	planInput.CloneEnv = cloneEnv
+	planRes, err := workspace.PlanCreate(planInput)
 	if err != nil {
-		switch {
-		case errors.Is(err, workspace.ErrInsecureRoot):
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
-		case errors.Is(err, workspace.ErrWorkspaceDirExists):
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.dir_exists", err.Error(), err)
-		case errors.Is(err, identity.ErrSocketPathTooLong):
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
-		default:
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
-		}
-	}
-
-	// Fase 1: la raíz compartida, aplicada y cerrada antes del plan
-	// retenido. Si falla se deshace; una vez cerrada no se revierte aunque
-	// después falle la creación (design.md decisión 12).
-	if err := port.Apply(ctx, planRes.Shared); err != nil {
-		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
+		return WorkspaceCreateResult{}, mapPlanCreateError(err)
 	}
 
 	// Fase 2: el plan del target, retenido. La rama de cada repo la lee el
@@ -319,8 +323,16 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	} else {
 		err = applyTarget(applyCtx)
 	}
-	// El reenvío y el agente del host terminan con el clonado.
-	closeAgent()
+	// El reenvío y el agente del host terminan con el clonado. Un corte al
+	// cerrar el reenvío detiene la creación antes del plan del host: se
+	// pide la reversión, que el servidor hace igual al recibir EOF si el
+	// canal ya no responde.
+	if closeErr := findTransport(closeAgent()); closeErr != nil && err == nil {
+		if retained != nil {
+			_ = retained.Revert(closeErr)
+		}
+		err = closeErr
+	}
 	if err != nil {
 		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
 	}
@@ -393,6 +405,20 @@ func remoteCreateError(port targetPort, wsID catalog.ID, err error, registered b
 		msg += fmt.Sprintf("\nel workspace %s no quedó registrado en el catálogo", wsID)
 	}
 	return WrapError(CategoryGeneral, "target.ssh_failed", msg, err)
+}
+
+// mapPlanCreateError traduce el fallo de construir el plan de create.
+func mapPlanCreateError(err error) error {
+	switch {
+	case errors.Is(err, workspace.ErrInsecureRoot):
+		return WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+	case errors.Is(err, workspace.ErrWorkspaceDirExists):
+		return WrapError(CategoryGeneral, "workspace.dir_exists", err.Error(), err)
+	case errors.Is(err, identity.ErrSocketPathTooLong):
+		return WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+	default:
+		return WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
+	}
 }
 
 // mapCreateApplyError traduce el fallo de un plan de create a su error.

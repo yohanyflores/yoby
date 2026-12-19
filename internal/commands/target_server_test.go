@@ -253,7 +253,9 @@ func TestTargetServerRoundTrip(t *testing.T) {
 		r, re := rt.ReadExperienceRecord(wsDir)
 		requireSame(t, "ReadExperienceRecord", l, r, le, re)
 	}
-	if !lt.MountMatches(wsDir, wsDir) || !rt.MountMatches(wsDir, wsDir) {
+	lok, lerr := lt.MountMatches(wsDir, wsDir)
+	rok, rerr := rt.MountMatches(wsDir, wsDir)
+	if !lok || !rok || lerr != nil || rerr != nil {
 		t.Fatal("MountMatches no coincide con la misma carpeta")
 	}
 	{
@@ -786,6 +788,13 @@ func runForwardChild() int {
 		fmt.Fprintf(os.Stderr, "Error: remote port forwarding failed for listen path %s\n", remoteSock)
 		return 255
 	}
+	if os.Getenv("YOBY_TEST_FORWARD_NO_SOCKET") == "1" {
+		// Vivo, pero sin abrir el socket en el target.
+		fmt.Fprintln(os.Stderr, "debug1: remote forward pendiente")
+		for {
+			time.Sleep(time.Second)
+		}
+	}
 	_ = os.Remove(remoteSock) // StreamLocalBindUnlink=yes
 	ln, err := net.Listen("unix", remoteSock)
 	if err != nil {
@@ -950,6 +959,34 @@ func TestAgentForwardSession(t *testing.T) {
 		}
 		requireNoForwardLeft(t, base, r)
 	})
+	t.Run("ssh vivo sin socket a tiempo", func(t *testing.T) {
+		saved := forwardSocketTimeout
+		forwardSocketTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { forwardSocketTimeout = saved })
+		c, base := forwardFixture(t)
+		r := &forwardRunner{env: []string{"YOBY_TEST_FORWARD_NO_SOCKET=1"}}
+		_, err := openAgentForward(ctx, c.port, r, "srv", hostEchoAgent(t))
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		if !containsAll(err.Error(), "srv", "no apareció", "remote forward pendiente") {
+			t.Errorf("mensaje = %v, esperaba el alias, la causa y el diagnóstico", err)
+		}
+		requireNoForwardLeft(t, base, r)
+	})
+	t.Run("cancelación del usuario mientras espera el socket", func(t *testing.T) {
+		c, base := forwardFixture(t)
+		r := &forwardRunner{env: []string{"YOBY_TEST_FORWARD_NO_SOCKET=1"}}
+		cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		_, err := openAgentForward(cctx, c.port, r, "srv", hostEchoAgent(t))
+		if isCode(err, "target.ssh_failed") || err == nil {
+			t.Fatalf("la cancelación no es un corte: %v", err)
+		}
+		// El comando cancelado cierra la conexión y el servidor borra la
+		// carpeta de reenvío.
+		_ = c.toSrv.Close()
+		<-c.done
+		requireNoForwardLeft(t, base, r)
+	})
 	t.Run("clonado fallido", func(t *testing.T) {
 		c, base := forwardFixture(t)
 		r := &forwardRunner{}
@@ -1021,5 +1058,100 @@ func TestAgentForwardSession(t *testing.T) {
 		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
 		_ = s.Close() // cierra el reenvío aunque no pueda hablar con el servidor
 		requireNoForwardLeft(t, base, r)
+	})
+}
+
+// undoFailPort es un puerto cuya aplicación retenida falla y no logra
+// deshacer dir; con wait, espera antes el corte de la conexión.
+type undoFailPort struct {
+	localTarget
+	wait    bool
+	started chan struct{}
+	dir     string
+}
+
+func (p undoFailPort) ApplyRetained(ctx context.Context, _ plan.Plan, _ string) (retainedPlan, error) {
+	close(p.started)
+	cause := error(errors.New("git clone falló"))
+	if p.wait {
+		<-ctx.Done()
+		cause = ctx.Err()
+	}
+	return nil, &local.RollbackError{Cause: cause, Failures: []local.RollbackFailure{{Path: p.dir, Err: errors.New("directory not empty")}}}
+}
+
+// Un deshacer que falla queda en el registro del servidor solo si su
+// respuesta no llega al host: con el corte que cancela la aplicación, o al
+// perder la respuesta de una reversión pedida. Con canal, el host recibe el
+// fallo y no se registra nada.
+func TestTargetServerLogsUndeliveredUndo(t *testing.T) {
+	newPort := func(t *testing.T, wait bool) (undoFailPort, string) {
+		home := t.TempDir()
+		return undoFailPort{
+			localTarget: localTarget{info: targetInfo{Home: home}},
+			wait:        wait, started: make(chan struct{}), dir: filepath.Join(home, "ws", "repositories", "b"),
+		}, filepath.Join(home, serverLogRel)
+	}
+	t.Run("corte dentro del clon con deshacer fallido", func(t *testing.T) {
+		p, logPath := newPort(t, true)
+		conn := connectRemote(t, p)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := conn.port.ApplyRetained(context.Background(), plan.Plan{}, "ws")
+			errc <- err
+		}()
+		<-p.started
+		conn.cut()
+		if err := <-errc; !isCode(err, "target.ssh_failed") {
+			t.Fatalf("error = %v, esperaba target.ssh_failed", err)
+		}
+		select {
+		case <-conn.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("el servidor no terminó con el corte")
+		}
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("el fallo debía quedar en el registro: %v", err)
+		}
+		if log := string(data); strings.Count(log, "no se pudo revertir") != 1 ||
+			!containsAll(log, "workspace ws", "terminó durante la aplicación", "no se pudo deshacer "+p.dir, "aparta "+p.dir) {
+			t.Errorf("registro incompleto:\n%s", log)
+		}
+	})
+	t.Run("deshacer fallido con canal", func(t *testing.T) {
+		p, logPath := newPort(t, false)
+		conn := connectRemote(t, p)
+		_, err := conn.port.ApplyRetained(context.Background(), plan.Plan{}, "ws")
+		var rb *local.RollbackError
+		if !errors.As(err, &rb) || len(rb.Failures) != 1 || rb.Failures[0].Path != p.dir {
+			t.Fatalf("ApplyRetained = %#v, esperaba el fallo del deshacer", err)
+		}
+		conn.cut()
+		<-conn.done
+		if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("con canal no se registra nada: %v", err)
+		}
+	})
+	t.Run("respuesta perdida de una reversión que falla", func(t *testing.T) {
+		c := startServerChild(t)
+		var p plan.Plan
+		p.Add(plan.MkdirStep{Path: c.dir, Perm: 0o700})
+		r, err := c.rt.ApplyRetained(context.Background(), p, "ws")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, filepath.Join(c.dir, "ajeno"), "x", 0o600)
+		_ = c.stdout.Close()
+		c.sendRaw(t, opRevert, targetArgs{Retained: r.(*remoteRetained).id})
+		_ = c.stdin.Close()
+		c.waitExit(t)
+		data, err := os.ReadFile(c.log)
+		if err != nil {
+			t.Fatalf("el fallo debía quedar en el registro: %v", err)
+		}
+		if log := string(data); strings.Count(log, "no se pudo revertir") != 1 || !containsAll(log, "no se pudo deshacer "+c.dir, "yoby open ws") {
+			t.Errorf("registro incompleto:\n%s", log)
+		}
 	})
 }

@@ -76,6 +76,10 @@ func (f *Forward) Failure() error {
 	return &Error{Kind: ErrSSHFailed, Message: msg, Diagnostic: f.proc.Stderr(), Err: f.err}
 }
 
+// Diagnostic devuelve lo que el ssh del reenvío escribió hasta ahora en su
+// salida de errores.
+func (f *Forward) Diagnostic() string { return f.proc.Stderr() }
+
 // Close termina el reenvío y espera a que el proceso termine.
 func (f *Forward) Close() {
 	f.mu.Lock()

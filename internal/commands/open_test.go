@@ -4054,6 +4054,43 @@ func TestOpenRemote(t *testing.T) {
 		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
 	})
 
+	t.Run("Corte al comparar el montaje del contenedor: no es un contenedor ajeno", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		e.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = findSequence(e.wsDir, []local.ContainerInfo{projectContainer("cid", true, "healthy")})
+		})
+		e.port.beforeMountQuery = func(op string) {
+			if op == "mount" {
+				e.conn.cut()
+			}
+		}
+		_, err := attachAt(context.Background(), e.fx.catalogDir, e.fx.localFile, AttachOptions{Workspace: "api-fix"}, e.deps)
+		e.waitServer(t)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+	})
+
+	t.Run("Corte al comparar el montaje de las lanes: sin diagnóstico de montaje", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, "", "")
+		container := projectContainer("cid", true, "healthy")
+		container.Mounts = []local.ContainerMount{{Type: "bind", Source: filepath.Join(e.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true}}
+		if err := os.MkdirAll(filepath.Join(e.wsDir, "lanes"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range []string{"mount", "dir"} {
+			conn := connectRemote(t, e.port)
+			e.port.beforeMountQuery = func(got string) {
+				if got == op {
+					conn.cut()
+				}
+			}
+			deps := e.srvDeps
+			deps.target = conn.port
+			wsID, _ := catalog.ParseID("api-fix")
+			err := checkLanesMount(context.Background(), deps, container, e.wsDir, wsID)
+			requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		}
+	})
+
 	t.Run("Primera operación sobre una raíz incompatible", func(t *testing.T) {
 		e := newRemoteOpenEnv(t, "", "")
 		writeFixture(t, filepath.Join(e.rootDir, "yoby.toml"), "format = 2\n", 0o600)
@@ -4109,6 +4146,24 @@ func TestOpenRemote(t *testing.T) {
 		}
 		if entries, _ := os.ReadDir(filepath.Join(e.srvDeps.workspaceLockBase, "fwd")); len(entries) != 0 {
 			t.Errorf("no debía quedar la carpeta del reenvío: %v", entries)
+		}
+	})
+
+	t.Run("Corte al cerrar el reenvío: no sigue a Compose", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, createBareRepo(t, t.TempDir(), "api")), "")
+		if err := os.MkdirAll(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.port.beforeRemoveForward = func() { e.conn.cut() }
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		for _, p := range e.srv.plans {
+			if hasStep(p, plan.KindComposeUp) {
+				t.Error("no debía levantar Compose después del corte")
+			}
+		}
+		if entries, _ := os.ReadDir(filepath.Join(e.srvDeps.workspaceLockBase, "fwd")); len(entries) != 0 {
+			t.Errorf("el servidor debía borrar la carpeta del reenvío al cerrar: %v", entries)
 		}
 	})
 
@@ -4187,6 +4242,20 @@ func TestOpenRemote(t *testing.T) {
 		if n := e.srv.count(); n != 0 {
 			t.Errorf("no debía aplicar nada en el target: %d planes", n)
 		}
+	})
+
+	t.Run("Socket del host demasiado largo y perfil sin llaves: primero el socket", func(t *testing.T) {
+		e := newRemoteOpenEnv(t, bareProject(t, createBareRepo(t, t.TempDir(), "api")), "")
+		if err := os.WriteFile(e.fx.localFile, []byte("this_target = \"laptop\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		long := filepath.Join(t.TempDir(), strings.Repeat("x", 100))
+		if err := os.MkdirAll(long, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", long)
+		_, err := e.open(t, OpenOptions{})
+		requireCode(t, err, "identity.socket_path_too_long", CategoryGeneral)
 	})
 
 	t.Run("Raíz larga en un servidor", func(t *testing.T) {

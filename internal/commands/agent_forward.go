@@ -19,8 +19,9 @@ type agentForward struct {
 
 // openAgentForward prepara la carpeta de reenvío, arranca el reenvío del
 // socket del agente del host y espera a que el socket exista en el target.
-// Si el reenvío termina antes (por ejemplo, el servidor lo rechaza), el
-// error es target.ssh_failed con su diagnóstico.
+// Si el reenvío termina antes (por ejemplo, el servidor lo rechaza), o sigue
+// vivo pero el socket no aparece a tiempo, el error es target.ssh_failed con
+// su diagnóstico. Una cancelación del usuario vuelve tal cual.
 func openAgentForward(ctx context.Context, port targetPort, runner remote.Runner, alias, hostSocket string) (*agentForward, error) {
 	dir, err := port.PrepareForward()
 	if err != nil {
@@ -35,6 +36,9 @@ func openAgentForward(ctx context.Context, port targetPort, runner remote.Runner
 	err = s.Run(ctx, func(ctx context.Context) error { return port.WaitForwardSocket(ctx, dir.Socket) })
 	if err != nil {
 		_ = s.Close()
+		if findTransport(err) == nil && ctx.Err() == nil {
+			err = forwardFailed(alias, &remote.Error{Kind: remote.ErrSSHFailed, Message: err.Error(), Diagnostic: fwd.Diagnostic(), Err: err})
+		}
 		return nil, err
 	}
 	return s, nil

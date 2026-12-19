@@ -861,6 +861,60 @@ func TestExperienceRemoteTarget(t *testing.T) {
 		}
 	})
 
+	t.Run("corte al retirar la imagen final", func(t *testing.T) {
+		e, old, _ := setup(t)
+		var once sync.Once
+		e.srv.onApply = func(p plan.Plan) {
+			if hasStep(p, plan.KindImageRemove) {
+				once.Do(e.conn.cut)
+			}
+		}
+		res, err := upgrade(t, e)
+		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		for _, w := range res.Workspaces {
+			if (w.Workspace == "api-fix" || w.Workspace == "api-dos") && w.Status != experienceUpdated {
+				t.Errorf("el resultado parcial debía decir que %s quedó actualizado: %+v", w.Workspace, w)
+			}
+		}
+		if typed, _ := AsError(err); typed == nil || typed.Details == nil {
+			t.Errorf("el error debía llevar el resultado parcial: %#v", err)
+		}
+		for _, ws := range []string{"api-fix", "api-dos"} {
+			if rec := testExperienceRecord(t, filepath.Join(e.rootDir, "workspaces", ws)); rec.Previous() != old {
+				t.Errorf("%s debía quedar actualizado: %+v", ws, rec)
+			}
+		}
+	})
+
+	// En la revisión, un corte al consultar la imagen de origen o su
+	// lockfile no se degrada a «metadatos desconocidos».
+	for _, stage := range []string{"detalles", "lockfile"} {
+		t.Run("corte en la revisión al leer los "+stage+" del origen", func(t *testing.T) {
+			e, old, _ := setup(t)
+			e.setDocker(func(d *openDeps) {
+				details, readFile := d.dockerImageDetails, d.dockerReadImageFile
+				d.dockerImageDetails = func(ctx context.Context, ref string) (local.ImageInfo, error) {
+					if stage == "detalles" && ref == old.ID() {
+						e.conn.cut()
+						return local.ImageInfo{}, errors.New("docker image inspect falló")
+					}
+					return details(ctx, ref)
+				}
+				d.dockerReadImageFile = func(ctx context.Context, ref, file string) ([]byte, error) {
+					if stage == "lockfile" && ref == old.ID() {
+						e.conn.cut()
+						return nil, errors.New("no se pudo leer")
+					}
+					return readFile(ctx, ref, file)
+				}
+			})
+			_, err := experienceChangeAt(ctx, e.fx.catalogDir, e.fx.localFile,
+				ExperienceOptions{Target: "remoto", Workspaces: []string{"api-fix"}}, false, e.deps)
+			e.waitServer(t)
+			requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+		})
+	}
+
 	t.Run("lote con un corte", func(t *testing.T) {
 		e, old, _ := setup(t)
 		var once sync.Once

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/sys/remote"
 )
 
 // TestRemoteSSH es la suite optativa con un servidor real (design.md,
@@ -56,6 +58,13 @@ func TestRemoteSSH(t *testing.T) {
 	originDir := remoteHome + "/" + marker + "-origin"
 	project := "yoby-" + remoteUID + "-" + ws
 	binsBefore := sshMust("ls -1 ~/.cache/yoby/bin 2>/dev/null; true")
+	// La carpeta de reenvío del servidor (defaultWorkspaceLockBase, sin
+	// yobytest): lo que la prueba deje ahí debe desaparecer.
+	fwdDir := "/tmp/yoby-" + remoteUID + "/fwd"
+	fwdBefore := sshMust(fmt.Sprintf("ls -1 %q 2>/dev/null; true", fwdDir))
+	// El nombre de la copia del binario de la prueba, que se conoce al
+	// compilarlo; la limpieza borra solo esa, si no estaba al empezar.
+	var copyName string
 
 	t.Cleanup(func() {
 		script := fmt.Sprintf(`docker compose -p %[1]s down --remove-orphans --timeout 1 >/dev/null 2>&1
@@ -67,15 +76,8 @@ true`, project, ws, rootAbs, originDir, marker)
 		if out, err := sshOut(script); err != nil {
 			t.Errorf("limpiar el servidor: %v\n%s", err, out)
 		}
-		before := map[string]bool{}
-		for _, b := range strings.Fields(binsBefore) {
-			before[b] = true
-		}
-		after, _ := sshOut("ls -1 ~/.cache/yoby/bin 2>/dev/null; true")
-		for _, b := range strings.Fields(after) {
-			if !before[b] && !strings.ContainsAny(b, "/'") {
-				_, _ = sshOut("rm -f ~/.cache/yoby/bin/'" + b + "'")
-			}
+		if copyName != "" && !slices.Contains(strings.Fields(binsBefore), copyName) {
+			_, _ = sshOut("rm -f ~/.cache/yoby/bin/'" + copyName + "'")
 		}
 		left, _ := sshOut(fmt.Sprintf("ls -d %q %q 2>/dev/null; grep -c ' %s$' ~/.ssh/authorized_keys ~/.ssh/known_hosts 2>/dev/null | grep -v ':0$'; docker ps -aq --filter label=yoby.workspace=%s; true", rootAbs, originDir, marker, ws))
 		if left != "" {
@@ -112,6 +114,11 @@ true`, project, ws, rootAbs, originDir, marker)
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("compilar yoby: %v\n%s", err, out)
 	}
+	fingerprint, err := remote.FileFingerprint(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyName = "yoby-" + fingerprint
 	for _, name := range append(append([]string{"ssh"}, defaultAllowedBinaries...), "yoby") {
 		src := binPath
 		if name != "yoby" {
@@ -257,6 +264,12 @@ git clone -q --bare src api.git`, originDir))
 	t.Run("sin reenvío vivo al terminar", func(t *testing.T) {
 		if out := sshMust(fmt.Sprintf("find %q -type s 2>/dev/null; true", rootAbs)); out != "" {
 			t.Fatalf("quedaron sockets en la raíz del servidor: %s", out)
+		}
+		before := strings.Fields(fwdBefore)
+		for _, d := range strings.Fields(sshMust(fmt.Sprintf("ls -1 %q 2>/dev/null; true", fwdDir))) {
+			if !slices.Contains(before, d) {
+				t.Errorf("quedó la carpeta de reenvío %s/%s en el servidor", fwdDir, d)
+			}
 		}
 	})
 }

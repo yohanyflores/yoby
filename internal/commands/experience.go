@@ -192,7 +192,12 @@ func reviewWorkspaceExperience(ctx context.Context, deps openDeps, work *workspa
 		if stored.Current().ID() == "" {
 			observed := work.observed
 			src := experience.Image{Ref: observed.ImageRef, Local: observed.ImageRef == experience.LocalImageRef}
-			info, _ := deps.port().DockerImageDetails(ctx, observed.ImageID)
+			// Sin detalles, la identidad se resuelve sin digest; un corte
+			// no se degrada así.
+			info, err := deps.port().DockerImageDetails(ctx, observed.ImageID)
+			if cut := findTransport(err); cut != nil {
+				return cut
+			}
 			adopted, err = experience.ResolveIdentity(observed.ImageID, src, info.RepoDigests)
 			if err != nil {
 				return mapImageError(err, src)
@@ -211,6 +216,9 @@ func observeExperienceOrigin(ctx context.Context, deps imageDeps, id string) (ex
 	if err != nil {
 		if ctx.Err() != nil {
 			return experience.Metadata{}, ctx.Err()
+		}
+		if cut := findTransport(err); cut != nil {
+			return experience.Metadata{}, cut
 		}
 		return experience.Metadata{}, nil
 	}
@@ -318,6 +326,7 @@ func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts 
 		return ExperienceResult{}, err
 	}
 	imageIO := experienceImageDeps(deps, opts.Progress)
+	imageIO.targetFlag = targetFlagSuffix(opts.Target)
 	changes, reviewErr := collectExperienceChanges(ctx, scope, deps, opts.Yes)
 	if reviewErr != nil {
 		result := experienceOutput(changes)

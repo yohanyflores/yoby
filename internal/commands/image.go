@@ -27,6 +27,9 @@ type imageDeps struct {
 	// progress recibe el aviso de la descarga, que puede tardar minutos; nil
 	// lo calla (con --json).
 	progress io.Writer
+	// targetFlag repite el target en las sugerencias (" --target <id>"),
+	// en un target remoto; vacío en la máquina actual.
+	targetFlag string
 }
 
 // experienceImage es la imagen de experiencia lista para usar: presente en el
@@ -119,9 +122,13 @@ func pullExperienceImage(ctx context.Context, deps imageDeps, image experience.I
 }
 
 // observeExperienceVersions trata un lockfile ausente o ilegible como versiones
-// desconocidas. Una cancelación o un fallo de limpieza sí se propaga.
+// desconocidas. Una cancelación, un corte de SSH o un fallo de limpieza sí se
+// propaga.
 func observeExperienceVersions(ctx context.Context, deps imageDeps, id string) (map[string][]string, error) {
 	data, err := deps.readFile(ctx, id, experienceLockfile)
+	if cut := findTransport(err); cut != nil {
+		return nil, cut
+	}
 	switch {
 	case err == nil:
 		versions, _ := experience.ParseToolVersions(data)

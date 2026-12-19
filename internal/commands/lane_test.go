@@ -818,8 +818,20 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		if err := os.WriteFile(fx.localFile, []byte(localCfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Usar agentAlive=true para no lanzar ssh-agent real sobre la llave dummy.
-		deps.agentIsAlive = func(context.Context, string) bool { return true }
+		// Usar agentAlive=true para no lanzar ssh-agent real sobre la llave
+		// dummy. Al observarlo, el candado del agente del perfil ya debe
+		// estar tomado (otro open del mismo perfil podría detenerlo).
+		observedAgent, agentLockFree := false, false
+		deps.agentIsAlive = func(context.Context, string) bool {
+			observedAgent = true
+			probe, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if f, err := acquireSharedLock(probe, deps.workspaceLockBase, agentDirOf(fx), agentLockName, os.Getuid()); err == nil {
+				releaseWorkspaceLock(f)
+				agentLockFree = true
+			}
+			return true
+		}
 
 		// Un origen local dentro de workspaces/ se rechaza antes de clonar.
 		writeCatalog(t, fx, map[string]string{
@@ -846,6 +858,9 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		}
 		if !slices.Equal(res.ClonedRepos, []string{"shared"}) {
 			t.Errorf("ClonedRepos = %v, esperaba [shared]", res.ClonedRepos)
+		}
+		if !observedAgent || agentLockFree {
+			t.Errorf("el agente debía observarse con su candado tomado: observado %v, candado libre %v", observedAgent, agentLockFree)
 		}
 		if len(targetPlans) == 0 {
 			t.Fatal("no se aplicó el plan de preparación")

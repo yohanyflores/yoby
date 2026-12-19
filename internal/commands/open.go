@@ -301,6 +301,13 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	var expandedKeys []string
 	missingRepos := obs.MissingReposCount(proj)
 	if missingRepos > 0 {
+		// En remoto, el largo del socket del host va antes que las llaves
+		// («Comprobaciones antes de abrir»).
+		if isRemote {
+			if err := checkHostAgentSocket(deps.hostAgentDeps(), ws.Identity()); err != nil {
+				return OpenResult{}, err
+			}
+		}
 		keys, keyErr := identity.ResolveKeys(ws.Identity(), localCfg, homeDir)
 		if keyErr != nil {
 			if errors.Is(keyErr, identity.ErrNoKeys) {
@@ -312,11 +319,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			return OpenResult{}, err
 		}
 		expandedKeys = keys
-		if isRemote {
-			if err := checkHostAgentSocket(deps.hostAgentDeps(), ws.Identity()); err != nil {
-				return OpenResult{}, err
-			}
-		}
 	}
 
 	stored, err := readStoredExperience(port, wsDir, wsID)
@@ -356,7 +358,15 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 	}
 	existing := pickCurrentContainer(beforeContainers)
-	image, err := workspaceExperienceForOpen(ctx, portImageDeps(port, deps.publishedImage, opts.Progress), localCfg.Experience, wsID, stored, existing)
+	// En un servidor, las sugerencias de experience upgrade repiten su
+	// target: sin él, el comando rechazaría un workspace de otro target.
+	upgradeTarget := ""
+	if isRemote {
+		upgradeTarget = targetFlagSuffix(resolvedTarget.Target.ID().String())
+	}
+	imgDeps := portImageDeps(port, deps.publishedImage, opts.Progress)
+	imgDeps.targetFlag = upgradeTarget
+	image, err := workspaceExperienceForOpen(ctx, imgDeps, localCfg.Experience, wsID, stored, existing)
 	if err != nil {
 		return OpenResult{}, err
 	}
@@ -384,7 +394,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	warnings = append(warnings, layerWarnings...)
 	if (stored.Current().ID() != "" || existing != nil) && anotherExperienceAvailable(ctx, deps, localCfg.Experience, image.Identity) {
 		warnings = append(warnings, fmt.Sprintf(
-			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s` para revisarla", wsID, wsID))
+			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s%s` para revisarla", wsID, wsID, upgradeTarget))
 	}
 	profileCatalog, err := observeCatalogProfile(catalogDir)
 	if err != nil {
@@ -424,17 +434,19 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	var cloneEnv map[string]string
 	var hostAgent *hostAgentSession
 	var fwd *agentForward
-	closeAgent := func() {
+	closeAgent := func() error {
+		var err error
 		if fwd != nil {
-			_ = fwd.Close()
+			err = fwd.Close()
 			fwd = nil
 		}
 		if hostAgent != nil {
 			_ = hostAgent.Close()
 			hostAgent = nil
 		}
+		return err
 	}
-	defer closeAgent()
+	defer func() { _ = closeAgent() }()
 	if missingRepos > 0 && isRemote {
 		rt, _ := port.(*remoteTarget)
 		if hostAgent, err = startHostAgentSession(ctx, deps.hostAgentDeps(), ws.Identity(), expandedKeys); err != nil {
@@ -537,9 +549,13 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 	}
 	// El reenvío, el agente del host y el candado del agente terminan con el
-	// clonado, antes de Compose.
-	closeAgent()
+	// clonado, antes de Compose. Un corte al cerrar el reenvío se informa
+	// como tal.
+	closeErr := findTransport(closeAgent())
 	releaseAgent()
+	if closeErr != nil {
+		return OpenResult{}, closeErr
+	}
 
 	// Segunda fase: con el checkout ya clonado, se observa la importación de
 	// mise y se publican las capas y compose.

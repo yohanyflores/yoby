@@ -55,6 +55,20 @@ func CheckEngine(ctx context.Context) error {
 	return nil
 }
 
+// podmanCLIFormat es un campo que solo tiene `podman info`: Info.Host
+// (*HostInfo) con su Arch, en libpod/define/info.go; la documentación de
+// podman-info lista las plantillas {{.Host.…}}. El `docker info` de Docker no
+// tiene el campo Host y la plantilla falla.
+const podmanCLIFormat = "{{.Host.Arch}}"
+
+// podmanCLI dice si la CLI docker es en realidad Podman (podman-docker), que
+// no necesita un daemon para responder `info`. Sin identificación positiva,
+// devuelve false.
+func podmanCLI(ctx context.Context) bool {
+	out, _, err := runDocker(ctx, "info", "--format", podmanCLIFormat)
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
 func dockerQueryError(ctx context.Context, what, stderr string, err error) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("%s: %w", what, ctx.Err())

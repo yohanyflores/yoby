@@ -76,7 +76,7 @@
 ## 6. Motor, lanes y verificación del núcleo
 
 - [x] 6.1 Detectar Docker rootless y Podman (diseño, decisión 10) en `internal/sys/docker`, con su mapeo a `docker.unsupported_engine` en los comandos. Anotar en el handoff la fuente que confirma el formato de cada salida. Probar las dos salidas documentadas y una de Docker normal, en local y en remoto.
-- [x] Tests: internal/sys/docker/docker_test.go
+- [x] Tests: internal/sys/docker/engine_test.go
 - [x] Tests: internal/commands/open_test.go
 - [x] 6.2 Comprobar que los seis comandos de lanes rechazan un target remoto sin conectarse: con el `ssh` falso, ninguna invocación registrada.
 - [x] Tests: internal/commands/lane_test.go
@@ -105,4 +105,4 @@
 - [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
 - [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
 - [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

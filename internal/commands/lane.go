@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -817,7 +818,6 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			return LaneOpenResult{}, err
 		}
 		expandedKeys = keys
-		agentAlive = deps.agentIsAlive(ctx, linkPath)
 	}
 
 	// 4. Candado compartido del workspace.
@@ -917,6 +917,18 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		legacyRef = existing.ImageRef
 	}
 	if missingRepos > 0 {
+		// El candado del agente, con espera y después de la exclusión del
+		// workspace, cubre desde observar si el agente vive hasta que la
+		// preparación lo detiene, como en open (design.md decisión 6).
+		release, err := deps.port().LockShared(ctx, agentDir, agentLockName)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
+		var agentOnce sync.Once
+		releaseAgent := func() { agentOnce.Do(release) }
+		defer releaseAgent()
+		agentAlive = deps.agentIsAlive(ctx, linkPath)
+
 		// Orígenes de los repos que faltan: un local relativo se resuelve
 		// contra la carpeta actual y uno dentro de workspaces/ se rechaza
 		// antes de clonar (ADR-0021).
@@ -951,6 +963,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if err := applyTargetPlan(ctx, deps, prepare, &warnings); err != nil {
 			return LaneOpenResult{}, err
 		}
+		releaseAgent()
 		structurePrepared = true
 		for _, r := range planRes.ClonedRepos {
 			clonedNames = append(clonedNames, r.Name)

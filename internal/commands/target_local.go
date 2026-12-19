@@ -449,8 +449,13 @@ func (t localTarget) ReadExperienceRecord(dir string) ([]byte, error) {
 
 // MountMatches compara la fuente de un montaje con want por su ruta real. El
 // usuario puede haber borrado la carpeta después de crear el contenedor: si
-// falta, se acepta solo el mismo origen literal.
-func (t localTarget) MountMatches(source, want string) bool {
+// falta, se acepta solo el mismo origen literal. En la máquina actual no
+// falla.
+func (t localTarget) MountMatches(source, want string) (bool, error) {
+	return mountMatches(source, want), nil
+}
+
+func mountMatches(source, want string) bool {
 	wantReal, wantErr := filepath.EvalSymlinks(want)
 	sourceReal, sourceErr := filepath.EvalSymlinks(source)
 	if wantErr == nil && sourceErr == nil {

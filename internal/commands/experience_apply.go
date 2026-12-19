@@ -70,7 +70,11 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 		}
 	}
 	result := experienceOutput(changes)
-	cleanRetiredExperienceImages(ctx, deps, scope, retired, destination.Identity, &result)
+	if cut := cleanRetiredExperienceImages(ctx, deps, scope, retired, destination.Identity, &result); cut != nil {
+		// El resultado parcial dice qué workspaces quedaron actualizados y
+		// qué imágenes ya se retiraron.
+		return result, WrapError(cut.Category, cut.Code, cut.Message, cut).WithDetails(result)
+	}
 	return result, experienceBatchError(result)
 }
 
@@ -151,9 +155,12 @@ func applyWorkspaceExperience(ctx context.Context, deps openDeps, change *worksp
 	return nil
 }
 
-func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope experienceContext, retired []experience.Identity, current experience.Identity, result *ExperienceResult) {
+// cleanRetiredExperienceImages retira las imágenes que ya no usa ningún
+// workspace del target. Un fallo es un aviso, salvo el corte de SSH, que
+// devuelve para que el comando falle con él.
+func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope experienceContext, retired []experience.Identity, current experience.Identity, result *ExperienceResult) *Error {
 	if !slices.ContainsFunc(retired, func(image experience.Identity) bool { return image.Digest() != "" }) {
-		return
+		return nil
 	}
 	port := deps.port()
 	workspaces := scope.catalog.Workspaces()
@@ -167,6 +174,9 @@ func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope expe
 			continue
 		}
 		record, err := readStoredExperience(port, scope.target.WorkspaceDir(id), id)
+		if cut := findTransport(err); cut != nil {
+			return cut
+		}
 		if err != nil {
 			unreadable = append(unreadable, err.Error())
 			continue
@@ -176,17 +186,21 @@ func cleanRetiredExperienceImages(ctx context.Context, deps openDeps, scope expe
 	if len(unreadable) > 0 {
 		result.Warnings = append(result.Warnings,
 			"se omitió la limpieza de imágenes por registros ilegibles: "+strings.Join(unreadable, ". "))
-		return
+		return nil
 	}
 	for _, id := range experience.RetiredImageIDs(retired, records, true, current) {
 		var p plan.Plan
 		p.Add(plan.ImageRemoveStep{Image: id})
 		if err := port.Apply(ctx, p); err != nil {
+			if cut := findTransport(err); cut != nil {
+				return cut
+			}
 			result.Warnings = append(result.Warnings, fmt.Sprintf("no se pudo borrar la imagen %s: %v", id, err))
 		} else {
 			result.DeletedImages = append(result.DeletedImages, id)
 		}
 	}
+	return nil
 }
 
 func experienceBatchError(result ExperienceResult) error {

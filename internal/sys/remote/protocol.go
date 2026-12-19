@@ -257,6 +257,19 @@ type Handler func(ctx context.Context, op string, args json.RawMessage) (result 
 // cancela el contexto de la operación en curso y vuelve. Devuelve nil si la
 // entrada terminó entre pedidos.
 func Serve(ctx context.Context, r io.Reader, w io.Writer, hello Hello, handle Handler) error {
+	return ServeNotifying(ctx, r, w, hello, handle, nil)
+}
+
+// ServeNotifying es Serve, y además llama a undelivered (si no es nil)
+// cuando la respuesta de un pedido ya atendido no llega a escribirse: la
+// entrada terminó durante la operación o falló la escritura. Así el
+// servidor puede dejar constancia de un fallo que el cliente no verá.
+func ServeNotifying(ctx context.Context, r io.Reader, w io.Writer, hello Hello, handle Handler, undelivered func()) error {
+	notify := func() {
+		if undelivered != nil {
+			undelivered()
+		}
+	}
 	hello.Protocol = ProtocolVersion
 	if _, err := io.WriteString(w, Marker); err != nil {
 		return fmt.Errorf("%w: %v", ErrTransport, err)
@@ -320,6 +333,7 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, hello Hello, handle Ha
 		// cliente ve el corte, que tiene prioridad sobre el resultado.
 		select {
 		case <-readFailed:
+			notify()
 			if errors.Is(readErr, io.EOF) {
 				return nil
 			}
@@ -330,17 +344,20 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, hello Hello, handle Ha
 		if errPayload != nil {
 			raw, err := json.Marshal(errPayload)
 			if err != nil {
+				notify()
 				return fmt.Errorf("serializar el error de %s: %w", req.Op, err)
 			}
 			resp.Error = raw
 		} else if result != nil {
 			raw, err := json.Marshal(result)
 			if err != nil {
+				notify()
 				return fmt.Errorf("serializar el resultado de %s: %w", req.Op, err)
 			}
 			resp.Result = raw
 		}
 		if err := WriteFrame(w, resp); err != nil {
+			notify()
 			return err
 		}
 	}

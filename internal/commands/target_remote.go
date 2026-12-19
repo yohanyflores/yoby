@@ -390,14 +390,10 @@ func (t *remoteTarget) ReadExperienceRecord(workspaceDir string) ([]byte, error)
 	return data, err
 }
 
-// MountMatches no tiene error en el puerto: con la conexión cortada dice que
-// no coincide, y la operación siguiente informa el corte.
-func (t *remoteTarget) MountMatches(source, want string) bool {
+func (t *remoteTarget) MountMatches(source, want string) (bool, error) {
 	var ok bool
-	if err := t.call(context.Background(), opMountMatches, targetArgs{Path: source, Want: want}, &ok); err != nil {
-		return false
-	}
-	return ok
+	err := t.call(context.Background(), opMountMatches, targetArgs{Path: source, Want: want}, &ok)
+	return ok, err
 }
 
 func (t *remoteTarget) DirIdentity(dir string) (string, bool, error) {
