@@ -1,0 +1,136 @@
+# Integración del entorno propio con Docker real (ADR-0026 y ADR-0027):
+# carpetas del home persistentes de los dos niveles e identidad de git del
+# workspace, con el canal local.
+trackws $IT_WS_ENV
+trackws $IT_WS_ENV2
+
+exec mkdir -p $WORK/repos/api
+cp readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m inicial
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_ENV --project $IT_PROJ
+exec yoby workspace create $IT_WS_ENV2 --project $IT_PROJ
+
+cp yoby-dos.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+cp identidad-a.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exec yoby catalog validate
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_ENV --json
+stdout '"state":"created"'
+checkmounts $IT_WS_ENV user=.local/share/prueba workspace=.local/state/prueba
+
+# Escenario: Carpeta persistente sobrevive a recrear el contenedor, en los dos
+# niveles.
+dexec $IT_WS_ENV sh -c 'echo de-usuario > /home/yoby/.local/share/prueba/u.txt && echo de-workspace > /home/yoby/.local/state/prueba/w.txt'
+savecid $IT_WS_ENV cid1.txt
+exec yoby open $IT_WS_ENV --recreate --json
+stdout '"state":"created"'
+! checkcid $IT_WS_ENV cid1.txt
+dexec $IT_WS_ENV cat /home/yoby/.local/share/prueba/u.txt /home/yoby/.local/state/prueba/w.txt
+stdout '^de-usuario$'
+stdout '^de-workspace$'
+exists $YOBY_TEST_ROOT/user/home/.local/share/prueba/u.txt
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_ENV/home/.local/state/prueba/w.txt
+
+# Escenario: la de nivel user se comparte entre workspaces; la de nivel
+# workspace, no.
+exec yoby open $IT_WS_ENV2 --json
+stdout '"state":"created"'
+dexec $IT_WS_ENV2 cat /home/yoby/.local/share/prueba/u.txt
+stdout '^de-usuario$'
+! dexec $IT_WS_ENV2 test -e /home/yoby/.local/state/prueba/w.txt
+
+# Escenario: Identidad del perfil de identidad.
+dexec $IT_WS_ENV git config user.email
+stdout '^cliente-a@example\.test$'
+dexec $IT_WS_ENV git config user.name
+stdout '^Cliente Prueba$'
+
+# Llega por el include de /etc/gitconfig (con --system, git no sigue los
+# include sin --includes).
+dexec $IT_WS_ENV git config --system --includes --get user.email
+stdout '^cliente-a@example\.test$'
+
+# Escenario: Correo cambiado sin recrear. El mismo contenedor ve el nuevo y no
+# se avisa que esté desactualizado.
+cp identidad-b.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+savecid $IT_WS_ENV cid2.txt
+exec yoby open $IT_WS_ENV --json
+stdout '"state":"running"'
+! stdout 'desactualizado'
+checkcid $IT_WS_ENV cid2.txt
+dexec $IT_WS_ENV git config user.email
+stdout '^cliente-b@example\.test$'
+
+# Escenario: ~/.gitconfig del perfil y la configuración de un repositorio
+# pisan la identidad que pone yoby.
+cp profile-config.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+cp profile-gitconfig $XDG_CONFIG_HOME/yoby/catalog/profile/gitconfig
+exec yoby open $IT_WS_ENV --json
+dexec $IT_WS_ENV git config user.email
+stdout '^perfil@example\.test$'
+dexec $IT_WS_ENV git -C /workspace/repositories/api config user.email repo@example.test
+dexec $IT_WS_ENV git -C /workspace/repositories/api config user.email
+stdout '^repo@example\.test$'
+
+# Escenario: Identidad retirada con el host sin identidad (configuración
+# global aislada): git queda sin identidad puesta por yoby.
+cp identidad-sin-git.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+cp vacio.gitconfig $WORK/vacio.gitconfig
+env GIT_CONFIG_GLOBAL=$WORK/vacio.gitconfig
+exec yoby open $IT_WS_ENV --json
+! stdout 'identidad de git'
+dexec $IT_WS_ENV cat /etc/yoby/git/config
+! stdout .
+! dexec $IT_WS_ENV git config --system --includes --get user.email
+! dexec $IT_WS_ENV git config --system --includes --get user.name
+
+# Escenario: Carpeta quitada del perfil. Al recrear deja de montarse y su
+# contenido sigue en el target.
+cp yoby-uno.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exec yoby open $IT_WS_ENV --recreate --json
+stdout '"state":"created"'
+checkmounts $IT_WS_ENV user=.local/share/prueba
+! dexec $IT_WS_ENV test -e /home/yoby/.local/state/prueba/w.txt
+exists $YOBY_TEST_ROOT/workspaces/$IT_WS_ENV/home/.local/state/prueba/w.txt
+dexec $IT_WS_ENV cat /home/yoby/.local/share/prueba/u.txt
+stdout '^de-usuario$'
+
+-- readme.txt --
+api
+-- yoby-dos.toml --
+[persist]
+"~/.local/share/prueba" = "user"
+"~/.local/state/prueba" = "workspace"
+-- yoby-uno.toml --
+[persist]
+"~/.local/share/prueba" = "user"
+-- identidad-a.toml --
+id = "cliente"
+
+[git]
+name = "Cliente Prueba"
+email = "cliente-a@example.test"
+-- identidad-b.toml --
+id = "cliente"
+
+[git]
+name = "Cliente Prueba"
+email = "cliente-b@example.test"
+-- identidad-sin-git.toml --
+id = "cliente"
+-- profile-config.toml --
+[dotfiles."~/.gitconfig"]
+source = "gitconfig"
+-- profile-gitconfig --
+[user]
+	email = perfil@example.test
+-- vacio.gitconfig --

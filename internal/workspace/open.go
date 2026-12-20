@@ -187,8 +187,9 @@ func ContainerIDLabels(wsID, projID catalog.ID, ownerUID int) map[string]string 
 }
 
 // addUserDirs agrega las carpetas de user/ que comparten los workspaces del
-// target: la del perfil, la de su agente SSH, user/mise/, user/profile/ y
-// user/agents/, con 0700. La del agente va fuera de la del perfil (ADR-0022).
+// target: la del perfil, la de su agente SSH, user/mise/, user/profile/,
+// user/agents/ y user/home/, con 0700. La del agente va fuera de la del
+// perfil (ADR-0022).
 func addUserDirs(p *plan.Plan, rootDir, identityDir, agentDir string) {
 	p.Add(
 		plan.MkdirStep{Path: identityDir, Perm: 0o700},
@@ -196,13 +197,15 @@ func addUserDirs(p *plan.Plan, rootDir, identityDir, agentDir string) {
 		plan.MkdirStep{Path: MiseDataDir(rootDir), Perm: 0o700},
 		plan.MkdirStep{Path: ProfileDir(rootDir), Perm: 0o700},
 		plan.MkdirStep{Path: agent.NewLayout(rootDir).Dir, Perm: 0o700},
+		plan.MkdirStep{Path: UserHomeDir(rootDir), Perm: 0o700},
 	)
 }
 
 // addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
-// raíz con 0700 primero, seguida de un punto de control. `lanes/` se crea
-// anclada a la raíz del target (ADR-0017).
-func addWorkspaceStructure(p *plan.Plan, rootDir, identityDir, agentDir, wsDir string, wsID catalog.ID) {
+// raíz con 0700 primero, y la carpeta de cada carpeta persistente en su nivel,
+// seguida de un punto de control. `lanes/` se crea anclada a la raíz del
+// target (ADR-0017).
+func addWorkspaceStructure(p *plan.Plan, rootDir, identityDir, agentDir, wsDir string, wsID catalog.ID, persist []catalog.PersistDir) {
 	p.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700}, target.RootFormatStep(rootDir))
 	addUserDirs(p, rootDir, identityDir, agentDir)
 	p.Add(
@@ -218,6 +221,11 @@ func addWorkspaceStructure(p *plan.Plan, rootDir, identityDir, agentDir, wsDir s
 			continue
 		}
 		p.Add(plan.MkdirStep{Path: filepath.Join(wsDir, sub), Perm: 0o755})
+	}
+	// Cada carpeta persistente es el punto de montaje: sus madres en
+	// user/home/ o home/ no se montan (ADR-0026).
+	for _, d := range sortedPersist(persist) {
+		p.Add(plan.MkdirStep{Path: PersistSource(rootDir, wsDir, d), Perm: 0o755})
 	}
 	p.Add(plan.CheckpointStep{Label: "estructura"})
 }

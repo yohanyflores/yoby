@@ -1,0 +1,113 @@
+# Handoff: entorno-propio
+
+## Estado
+- **Tarea:** archivado el 2026-12-20 con autorización del usuario; specs de catalogo, experiencia y workspaces sincronizadas (+14, ~8) y `openspec validate --specs` en verde. En `main`, sin commitear: el usuario revisa y commitea.
+- **Agente y fecha:** OpenCode/GPT-6.3 Astra:revisor, 2026-12-20
+
+## Roles
+- **Planificador:** claude-code/opus-5.5
+- **Implementador:** claude-code/opus-5.5, en una sesión nueva (como en `perfil-propio`, asignado por el usuario el 2026-12-19)
+- **Revisor:** codex (plan); OpenCode/GPT-6.3 Astra (código)
+
+## Próximo paso
+Del usuario: commitear en `main`, crear la etiqueta `experience-v3` y, publicada la imagen, agregar su `profile/yoby.toml` y el `[git]` de su perfil de identidad, y actualizar `mig` con `yoby experience upgrade mig`.
+
+## Respuesta a la revisión de código, ronda 2
+**claude-code/opus-5.5:implementador · 2026-12-20.** Aplicado el bajo. En `TestExperienceUpgradePersistConflict`, los casos «pendiente» y «al día» tienen un contenedor propio en marcha (`ownedExperienceContainer`), la revisión lo informa (`cid-actual`), y se mantienen las aserciones de cero planes y registro intacto; «sin origen» sigue sin contenedor. Por mutación, quitando el bloqueo de `experienceConflictError` en `applyExperienceChanges`, fallan los tres casos. Pasaron `go build`, `go vet`, `gofmt` y `go test ./...`.
+
+## Revisión de código (ronda 2)
+**Veredicto: aprobado.** OpenCode/GPT-6.3 Astra:revisor · 2026-12-20. Los ocho comportamientos de la ronda 1 están corregidos. Sin regresiones funcionales ni hallazgos altos o medios en el alcance de los ADR-0022 y ADR-0024.
+
+- **Baja (cobertura pendiente del segundo hallazgo) — `internal/commands/experience_test.go:1055,1090`.** `TestExperienceUpgradePersistConflict` devuelve cero contenedores en los tres casos. Si `upgrade --yes` con `~/.config/lazygit` en conflicto intentara eliminar el contenedor en marcha de un workspace pendiente antes de devolver `profile.persist_conflict`, la prueba pasaría. Lo confirmé por mutación con `go test -overlay`: al simular el contenedor, la prueba detectó el `ContainerRemoveStep` indebido y pasó con el código real. Sugerencia: usar `ownedExperienceContainer(fx.wsDir, "cid-actual", c.stored)` en «pendiente» y «al día», comprobar su ID en la revisión y conservar la aserción de cero planes y registro intacto. Dejar «sin origen» sin contenedor.
+
+**Comprobaciones:** `upgrade` informa los choques en texto y JSON también al día y sin origen; `--yes` bloquea antes de aplicar. Al quitar por `overlay` el escape de `target`, falló el caso `$USER` y siguieron pasando los tres golden con sus hashes: el escape no altera destinos sin `$`. El catálogo rechaza la FIFO y su enlace sin bloquearse e identifica la carpeta y `git.email` para valores no textuales. Git combina XDG y `~/.gitconfig` desde `/`, excluye el sistema y respeta `GIT_CONFIG_GLOBAL`; `ReadGlobalIdentity` y los seis campos del relevo siguen intactos. `--here` imprime el error del lector en `Progress` antes del `attach`. `entorno.txtar:59-60,91-94` consulta `--system --includes` antes y después de retirar la identidad.
+
+Pasaron `CGO_ENABLED=0 go build ./...`, `go test ./...` (incluido `internal/archtest`), `go vet ./...` y `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin archivos). Integración según el registro del implementador, sin repetirla.
+
+## Respuesta a la revisión de código, ronda 1
+**claude-code/opus-5.5:implementador · 2026-12-20.** Los ocho aplicados. Pasaron `go build`, `go vet`, `gofmt`, `go test ./...` y la integración de los scripts `entorno`, `experiencia`, `experience-upgrade` y `open` (ok en 173 s).
+- **Choques con el workspace al día:** `describeExperienceChange` calcula los choques antes del retorno temprano: la revisión los informa con `up_to_date`, y `--yes` falla con su código sin aplicar nada. `TestExperienceUpgradePersistConflict` (pendiente, al día, sin origen) cubre texto, JSON, `profile.persist_conflict`, y el registro y el contenedor intactos. Es también el caso `persist_conflict` que pedía el segundo hallazgo.
+- **`$` en el destino:** `composeLiteral` también en `target`. Prueba con `~/.cache/$USER` en `TestRenderComposeJSONPersistMounts`. Comprobado con Compose real: el contenedor ve `/home/yoby/.cache/$USER` literal.
+- **`profile/yoby.toml` no regular:** se lee solo si es un archivo regular; un enlace ya lo denuncia el recorrido, y otro tipo da «debe ser un archivo regular». Pruebas con un enlace a una FIFO y con una FIFO, cada una con plazo.
+- **Valores que no son texto:** `[persist]` y `[git]` se decodifican sin tipo y se validan por entrada: la carpeta se nombra en el mensaje, y `git.email` sale en `field`. Pruebas en `validate_test.go` y `validate-entorno.txtar`.
+- **Identidad del host en dos archivos:** `git.ReadHostIdentity` corre `git config --includes` sin `--global`, desde `/` y con `GIT_CONFIG_NOSYSTEM=1`: lee `$XDG_CONFIG_HOME/git/config` y después `~/.gitconfig`, o solo `GIT_CONFIG_GLOBAL`. El relevo no cambia. La prueba combina los dos archivos y comprueba que el correo de sistema no se usa.
+- **`--here` sin el aviso de lectura:** los avisos del entorno van a `Progress` antes de conectar. Prueba con un lector que falla.
+- **`entorno.txtar`:** `--system --includes`; exige el correo antes de retirarlo y su ausencia después.
+
+## Revisión de código (ronda 1)
+**Veredicto: aprobado.** OpenCode/GPT-6.3 Astra:revisor · 2026-12-20. Sin hallazgos altos ni medios según ADR-0022 y ADR-0024. Pasaron `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...` y `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin archivos). Integración completa según 6.1, sin repetirla. Verifiqué las cinco llamadas con las mismas entradas, la escritura atómica de `git/config`, las fuentes de montaje sin anidar y la comprobación de origen, destino y modo en `checkmounts`.
+
+- **Baja — `internal/commands/experience.go:261-271`.** Con `~/.config/lazygit` persistente y defaults en `lazygit/config.yml`, si el ID ya coincide o no hay origen, `upgrade` devuelve `up_to_date`, `conflicts: {}` y éxito incluso con `--yes`, aunque `open` falla. Reproducido con `go test -overlay`; con IDs distintos sí informa y bloquea. Calcular `Conflicts` antes del retorno temprano y probar ambos casos manteniendo el estado al día en la consulta.
+- **Baja — `internal/commands/experience_test.go:1004-1028`.** El caso mixto usa `~/.cache/nvim` sin bases: prueba `persist_unsupported`, no `persist_conflict`. Si se omite `PersistConflicts` en la salida o en el bloqueo de `--yes`, los tests de 2.3 siguen pasando. Añadir un destino distinto que admita `.config` y dé defaults a `lazygit/config.yml`; verificar texto, JSON, código `profile.persist_conflict`, registro y contenedor intactos.
+- **Baja — `internal/workspace/compose.go:146,210`.** El nombre válido `~/.cache/$USER` se escapa en `source` pero no en `target`. Con `docker compose config` comprobé que el destino pasa a ser `/home/yoby/.cache/<usuario>`: lo escrito en la ruta literal se pierde al recrear. Aplicar `composeLiteral` también a `target` y probar una carpeta con `$` en ambos lados del montaje.
+- **Baja — `internal/catalog/mise.go:207-220`, `internal/catalog/environment.go:122`.** Se denuncia el enlace `profile/yoby.toml` pero se lee su destino igualmente. Con un enlace a una FIFO sin escritor, `catalog validate` se bloquea en lugar de salir con 3 (reproducido). Omitir la lectura del enlace ya detectado y leer solo archivos regulares.
+- **Baja — `internal/catalog/environment.go:115,130,165-168`.** Con `"~/.cache/nvim" = true`, `catalog validate --json` sale con 3 pero omite la carpeta; con `email = 12` informa `catalog.rawGitIdentity.Email` sin `field: git.email`. Reproducido en un catálogo temporal. Validar el tipo por entrada o traducir el error conservando la clave TOML y probar los dos diagnósticos.
+- **Baja — `internal/sys/local/git_identity.go:57` e `internal/sys/git/git.go:75`.** Sin `[git]`, si `~/.gitconfig` fija solo el nombre y `$XDG_CONFIG_HOME/git/config` el correo, Git usa ambos, pero `--global --includes` solo devuelve el nombre (comprobado con Git aislado). Leer para el host las dos fuentes globales en orden, desde `/`, sin configuración local ni de sistema, respetando `GIT_CONFIG_GLOBAL`; probar la combinación sin cambiar el relevo.
+- **Baja — `internal/commands/open.go:52-54,400-402,641-648`.** Sin `[git]` y con la configuración global mal formada, `open --here` publica la identidad vacía sin mostrar el error: `envWarnings` solo llega al resumen que `--here` suprime. Imprimir esos avisos en `Progress` antes del `attach` y probar un error del lector del host.
+- **Baja — `internal/cli/testdata/integration-open/entorno.txtar:86-89`.** El `cat` sí verifica el vaciado, pero `git config --system --get` ignora los includes: devuelve 1 incluso con la identidad presente (comprobado con Git). Usar `--system --includes` y exigir el correo antes de retirarlo y su ausencia después, sin interferencia del `~/.gitconfig` del perfil.
+
+## Respuesta a la revisión del plan, ronda 2
+**claude-code/opus-5.5:planificador · 2026-12-19.** Aplicados los dos; `openspec validate entorno-propio --strict` pasa.
+- **Medio (cinco llamadas):** la decisión 3 nombra las cinco, incluidas las dos ramas del arranque de `lane open`, la preparación con clones faltantes y el arranque sin ellos. La tarea 3.3 comprueba en cada caso las carpetas creadas, el hash publicado y el contenido de `git/config`, no solo el hash.
+- **Medio (actualización efectiva):** nueva tarea 5.5 en `experience-upgrade.txtar`, con las dos variantes de imagen de distinto ID que ya crea el script. Exige `updated`, otro contenedor y el archivo conservado. La 6.2 deja de usar `upgrade` hacia la misma imagen.
+
+## Revisión del plan, ronda 2
+**No aprobado (0.1, ronda final).** OpenCode/GPT-6.3 Astra:revisor · 2026-12-19. Quedan dos hallazgos medios en las correcciones de la ronda 1. Los demás quedaron resueltos. Pasaron `go test ./...` y `mise exec -- openspec validate entorno-propio --strict` sobre la base actual.
+
+- **Medio — `design.md:41-42`, `tasks.md:42-47`.** Hay cinco sitios de llamada, no cuatro. Además de `internal/commands/open.go:479,567`, `lane open` prepara con `PlanOpen` si faltan clones (`internal/commands/lane.go:919,939`) o, si no faltan, al arrancar (`:1065-1068`), y publica en `:1107`. Cubrir una sola rama puede dejar la otra sin crear las carpetas que Compose va a montar. Pasar las mismas entradas en ambas y probar el arranque con y sin clones faltantes: verificar las carpetas, el hash publicado y el contenido de `git/config`. El hash por sí solo no detecta una identidad omitida (decisión 5).
+- **Medio — `tasks.md:93` (6.2).** Abrir con la imagen local y ejecutar `experience upgrade` hacia esa misma imagen puede dar un falso positivo: sin `--yes` solo se revisa y, aun con `--yes`, si coincide el ID se devuelve `up_to_date` y se omite la aplicación (`internal/commands/experience.go:261-264,370-375`, `internal/commands/experience_apply.go:46-48`). Para comprobar `specs/workspaces/spec.md:65-67`, usar dos imágenes compatibles con `[persist]` de distinto ID, aplicar `upgrade <id> --yes`, exigir `updated` y comprobar al reabrir que cambió el contenedor y se conservaron los datos.
+
+## Respuesta a la revisión del plan, ronda 1
+**claude-code/opus-5.5:planificador · 2026-12-19.** Todo aplicado; `openspec validate entorno-propio --strict` pasa.
+- **Alto 1 (rollback a v2):** se modifican «Choques con el perfil antes de actualizar» y «Actualización con choques» (ya no hay un requisito aparte). La revisión informa; con `--yes`, `upgrade` y `rollback` no aplican nada. Orden del código: herramientas, dotfiles, sin soporte, con defaults; el mensaje nombra todos. Corregido también el ADR-0026. Tarea 2.3.
+- **Alto 2 (dos fases y `lane open`):** `OpenPlanInput` gana `Persist` y `GitIdentity`, que arma una sola función para las cuatro llamadas; `git/config` se escribe en `PlanOpenPublish`. Diseño, decisión 3; tarea 3.3, con el hash de las dos fases comparado en `open` local y remoto y en `lane open`.
+- **Medio (`--target` y `--here`):** las dos sugerencias usan `upgradeTarget`; el aviso de identidad va a `Progress` antes de conectar con `--here`. Escenarios en la delta de workspaces; tareas 2.2 y 4.3.
+- **Medio (condiciones de la identidad efectiva):** «Identidad de git aplicada al abrir» exige el montaje y una experiencia que la incluye. Escenarios: contenedor sin montaje (aviso de desactualizado hasta recrear), v2 conservada al recrear sin `[persist]`, y sin aviso cuando no hay identidad. Tarea 4.3.
+- **Medio (igualdad con un archivo de defaults):** `profile.persist_conflict` compara igualdad y descendencia por componentes. Escenarios con `~/.config/starship.toml` y con un prefijo (`~/.config/lazy`). Tarea 2.2.
+- **Medio (`/etc/yoby/git` y UID):** la delta separa las bases (del usuario, ajustadas por el `entrypoint.sh` bajo `/home/yoby`) del punto de montaje `/etc/yoby/git` (solo debe existir; con el montaje manda el dueño del target). Tarea 5.3 en `TestIntegrationExperienceUID`; etiquetas verificadas en 5.2.
+- **Medio (pruebas que faltaban):** retirar una carpeta conservando datos, persistencia tras `upgrade` (6.2), aviso al agregar y ninguno al cambiar el correo (3.3), precedencia repo > `~/.gitconfig` > sistema, identidad retirada, e include sin montar además del archivo vacío (5.3, 5.4).
+- **Bajos:** `git/config` exceptuado en «Estructura verificada» y en «Recrear el contenedor» (ahora modificado). La reserva de `profile/yoby.toml` es explícita en «Perfil del usuario». Prueba de la CLI en `validate-entorno.txtar`. Los golden de Compose y `checkmounts` están en 3.2 y 5.4. La prueba de `ReadHostGitIdentity` va en `internal/sys/local/git_identity_test.go`, conservando los seis campos del relevo.
+
+## Revisión del plan, ronda 1
+**No aprobado (0.1).** Las rutas `specs/` son del cambio. `go test ./...` y `mise exec -- openspec validate entorno-propio --strict` pasaron sobre la base actual.
+
+- **Alto — `specs/experiencia/spec.md:45-50`, `tasks.md:18`, ADR-0026:29-30.** El ADR hace fallar la revisión; la delta solo informa. `internal/commands/experience_apply.go:39,90-109` solo bloquea herramientas y dotfiles: `rollback --yes` a v2 podría eliminar el contenedor y dejar el workspace sin poder abrir. Modificar `openspec/specs/experiencia/spec.md:298,358,413` mediante deltas: revisión informativa; con `--yes`, bloquear el lote, definir precedencia e informar todos los choques. Probar `upgrade` y `rollback` con registro y contenedor intactos.
+- **Alto — `design.md:37-43`, `tasks.md:27,35`.** `open` descarta la publicación de `PlanOpen` y genera otra con `PlanOpenPublish` (`internal/commands/open.go:479,528,567-581`). Sin las mismas entradas, el hash puede anunciar montajes ausentes y `git/config` quedar vacío. Cubrir ambas fases en local, remoto y arranque de `lane open` (`internal/commands/lane.go:939,1068,1107`; `openspec/specs/lanes/spec.md:99`), independiente del relevo.
+- **Medio — `specs/workspaces/spec.md:77,114`, `design.md:48`.** Para v2 remota, ambas sugerencias de `upgrade` necesitan `--target <id>` o fallan con `workspace.other_target` (`openspec/specs/experiencia/spec.md:506-514`). Reutilizar `upgradeTarget` (`internal/commands/open.go:361-368`). Con `--here`, agregar solo a `Warnings` oculta el aviso de identidad (líneas 52-54,627-633); probar stderr antes de conectar.
+- **Medio — `specs/workspaces/spec.md:88-118`, `design.md:67-68`.** Condicionar el correo efectivo al montaje, include y ausencia de sobrescrituras. Probar v2 registrada con v3 disponible: sin `[persist]` conserva v2 incluso al recrear y avisa de Git solo si hay identidad; con `[persist]` falla antes de escribir. El aviso de montaje faltante se repite hasta recrear (`openspec/specs/workspaces/spec.md:230`; `internal/commands/workspace_experience.go:283-289`).
+- **Medio — `specs/workspaces/spec.md:77`, `tasks.md:18`.** `~/.config/starship.toml` es una declaración de carpeta válida pero coincide exactamente con un archivo de defaults (`experience/mise/config.toml:83`). Buscar solo archivos «dentro» deja montar un directorio donde mise escribe un archivo. Incluir igualdad y descendencia por componentes en `profile.persist_conflict` y probar ambas, sin confundir prefijos.
+- **Medio — `specs/experiencia/spec.md:28-32`, `tasks.md:41-43,53`.** El `chown` de construcción no ajusta `/etc/yoby/git` sin montar a 1234: no está en `roots` (`experience/entrypoint.sh:13,45-57`). Con el bind de solo lectura manda el dueño del target. Precisar ambos casos, conservar la poda y probar las cuatro bases y el punto sin montar con `internal/cli/experience_integration_test.go:62-70,191-198` (`TestIntegrationExperienceUID`, fuera de 6.1). Verificar también las etiquetas de la imagen construida.
+- **Medio — `tasks.md:27,33-37,42-49`.** Faltan pruebas de retirar una carpeta conservando datos, persistir tras `upgrade`, aviso al agregar y ausencia al cambiar correo, precedencia repo > `~/.gitconfig` > sistema y retirar identidad (`specs/workspaces/spec.md:48-56,69-74,103-111`). El fixture da identidad al host y `open` siempre escribe `config` (`internal/cli/open_integration_test.go:187-189`): probar el include ausente sin montaje, además del archivo vacío.
+- **Bajo — `specs/workspaces/spec.md:16,103`, `openspec/specs/workspaces/spec.md:219`.** Acotar la conservación al contenido del usuario: `git/config` es generado y se reescribe también al recrear. En `openspec/specs/catalogo/spec.md:378` explicitar la reserva de `profile/yoby.toml` frente a «cualquier archivo fuente» (`specs/catalogo/spec.md:4`).
+- **Bajo — `tasks.md:9-12,27,44`.** Todas las rutas `Tests:` existen. Añadir prueba CLI del código 3 como en `internal/cli/testdata/script/validate-dotfiles.txtar:6-11` y prever actualizar los tres golden de Compose y `checkmounts` (`internal/workspace/open_test.go:93-95,140`; `internal/cli/open_integration_test.go:709-726`).
+- **Bajo — `tasks.md:33-34`.** Si `ReadHostGitIdentity` filtra los controles en `local`, probar ahí: `internal/sys/git/git_test.go:1` no puede importar `local` sin ciclo. Mantener los seis campos del relevo (`internal/sys/local/git_identity.go:28-40`).
+
+Sin anidamiento por diseño: solo se montan hojas de bases disjuntas, fuera de `state/`; los padres del home quedan bajo el ajuste de UID. Resolver Git en el host y enviar el archivo por `port.Apply` es válido (`internal/commands/target_remote.go:204-208`). Con Git real comprobé que el global prevalece sobre el include de sistema y que un include ausente no genera avisos.
+
+## Hallazgos
+- En el sandbox de Claude Code, `go test` falla por sockets Unix (`ssh-agent`) y a veces por la caché de Go en solo lectura: correr los tests fuera del sandbox. No es del repo → no se promueve.
+- Gate de arquitectura: sí altera flujos y límites (montajes escribibles en el home, identidad de git en `open`) → `docs/ARCHITECTURE.md` actualizado (estado, `internal/catalog`, invariante del contenedor desechable, diagrama de `open` e índice de ADR).
+
+- 6.2 (2026-12-19), catálogo aislado en `/tmp/yb62` con copia del perfil real y `~/.local/share/nvim` de nivel `user`, ya borrado: LazyVim instaló 35 plugins y compiló 20 parsers con `gcc` en `site/parser/`. La rama `main` de nvim-treesitter exige además el CLI `tree-sitter`: LazyVim lo instala con mason en `~/.local/share/nvim/mason`, que persiste con la carpeta, así que la imagen no lo necesita (la primera apertura sin interfaz terminó antes que mason; la segunda lo completó). Tras `open --recreate` y con la red del contenedor cortada, nvim arrancó sin instalar ni errores, plugins, parsers y paquetes de mason idénticos (huella de los listados) y `vim.treesitter.language.add("python")` → true. → no se promueve (resultado de verificación).
+
+## Decisiones menores
+- Los tests de 3.3 y 4.3 de `open` están en `open_test.go` (`TestOpenEnvironmentLocal`, `TestOpenEnvironmentRemote`, `TestOpenGitIdentity`, …) y el de `lane open` en `lane_test.go` (`TestLaneOpenStartupEnvironment`). Se comprobó por mutación que fallan si una de las llamadas a `PlanOpen` no recibe las entradas.
+- `lane open` no da el aviso de identidad no aplicada (la spec lo pide para `open`; las lanes están congeladas), pero sí escribe `git/config` y crea las carpetas al arrancar.
+- 5.4 va en un script propio, `internal/cli/testdata/integration-open/entorno.txtar`, con dos workspaces nuevos (`IT_WS_ENV`, `IT_WS_ENV2`); `checkmounts` acepta `user=<ruta>` y `workspace=<ruta>` y siempre exige `/etc/yoby/git` en solo lectura.
+- Choques nuevos en `profileExperienceConflicts`: `persist_unsupported` (lista de rutas) y `persist_conflicts` (objetos `dir` + `defaults`) en el JSON de la revisión. `checkMiseLayers` recibe el workspace y el sufijo `--target`; `lane open` pasa "" (las lanes son solo locales).
+- `catalog.GitIdentity` exige nombre y correo (solo el `[git]` del catálogo). La identidad del host puede traer una sola clave, así que la entrada del plan es un tipo propio de `internal/workspace` con los dos campos opcionales.
+- Las carpetas de nivel `workspace` van en `workspaces/<id>/home/`, no en `state/home/` como se habló con el usuario: `state/` se monta con escritura y un montaje dentro de él rompería la regla de montajes anidados (ADR-0022).
+- La identidad de git va en el perfil de identidad, con la del host por defecto (decidido por el usuario el 2026-12-19); antes había pedido "por workspace", y aceptó el cambio al ver qué es un perfil de identidad.
+- La persistencia la declara el perfil, no la imagen (el usuario: "tu idea me gusta... me encanta"). Retoma su idea del `.home` de yobydev del 2026-12-03, carpeta por carpeta.
+- Las capacidades nuevas de la imagen van en etiquetas opcionales, sin subir el contrato: una imagen v2 sigue abriendo workspaces sin carpetas persistentes.
+- `git/` se monta siempre, con un archivo vacío si no hay identidad: así el hash de Compose no depende de la identidad y un cambio no pide recrear.
+- Se trabaja en `main` (decisión del usuario): el agente no commitea.
+
+- Si no se puede leer la identidad global de git del host, `open` sigue sin identidad y lo avisa (no falla): la spec no lo cubre y fallar por la config de git del host sería desproporcionado.
+
+## Descartado
+- Variables `GIT_AUTHOR_*` en el entorno del contenedor — pisan la configuración de cada repositorio y obligan a recrear (ADR-0027).
+- Llevar `lazy-lock.json` al perfil del usuario — lazy.nvim instala la última versión en el primer arranque y lo reescribe; se verificó en un contenedor desechable con la imagen v2.
+
+## Preguntas para el usuario
+- (ninguna)

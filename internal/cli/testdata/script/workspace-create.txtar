@@ -48,6 +48,9 @@ exists $YOBY_TEST_ROOT/workspaces/api-fix/sandbox
 exists $YOBY_TEST_ROOT/workspaces/api-fix/state
 exists $YOBY_TEST_ROOT/workspaces/api-fix/mise
 exists $YOBY_TEST_ROOT/workspaces/api-fix/services
+exists $YOBY_TEST_ROOT/workspaces/api-fix/home
+exists $YOBY_TEST_ROOT/workspaces/api-fix/git
+privdir $YOBY_TEST_ROOT/user/home
 
 # El clonado pasó por la carpeta privada .yoby/clones/, que queda vacía y
 # con 0700.

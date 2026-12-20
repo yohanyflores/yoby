@@ -1,6 +1,6 @@
 # ADR-0026: Carpetas del home persistentes
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-19
 
 ## Contexto

@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/config"
 )
@@ -1267,4 +1270,242 @@ func TestNewImportedTaskFromSource(t *testing.T) {
 			t.Errorf("%s: err = %v, se esperaba %q", c.name, err, c.want)
 		}
 	}
+}
+
+// Spec catalogo: "Ajustes del perfil para yoby", "Carpetas persistentes del
+// perfil" y "Carpetas del home que usa yoby" (ADR-0026).
+func TestValidateProfilePersist(t *testing.T) {
+	load := func(t *testing.T, yoby string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/config.toml"] = "[tools]\n"
+		if yoby != "" {
+			files["profile/yoby.toml"] = yoby
+		}
+		writeCatalogFiles(t, root, files)
+		return Load(root)
+	}
+	// wantProblem exige un único problema en profile/yoby.toml que contenga
+	// cada fragmento.
+	wantProblem := func(t *testing.T, err error, field string, fragments ...string) Problem {
+		t.Helper()
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 {
+			t.Fatalf("problemas = %+v, se esperaba uno", ve.Problems)
+		}
+		p := ve.Problems[0]
+		if p.File != "profile/yoby.toml" || p.Field != field {
+			t.Errorf("problema en %q (%q), se esperaba profile/yoby.toml (%q): %+v", p.File, p.Field, field, p)
+		}
+		for _, f := range fragments {
+			if !strings.Contains(p.Message, f) {
+				t.Errorf("el mensaje %q no contiene %q", p.Message, f)
+			}
+		}
+		return p
+	}
+
+	t.Run("carpetas válidas en las cuatro bases y los dos niveles", func(t *testing.T) {
+		cat, err := load(t, `[persist]
+"~/.local/state/nvim" = "workspace"
+"~/.local/share/nvim" = "user"
+"~/.config/git-ai-commit" = "user"
+"~/.cache/zoxide" = "workspace"
+`)
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		var got []string
+		for _, d := range cat.Profile().Persist() {
+			got = append(got, d.Path()+"="+string(d.Level()))
+		}
+		want := []string{
+			"~/.cache/zoxide=workspace",
+			"~/.config/git-ai-commit=user",
+			"~/.local/share/nvim=user",
+			"~/.local/state/nvim=workspace",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("Persist() = %v, se esperaba %v", got, want)
+		}
+		d := cat.Profile().Persist()[2]
+		if d.HomeRel() != ".local/share/nvim" || d.Base() != ".local/share" || d.ContainerPath() != "/home/yoby/.local/share/nvim" {
+			t.Errorf("HomeRel/Base/ContainerPath = %q, %q, %q", d.HomeRel(), d.Base(), d.ContainerPath())
+		}
+	})
+
+	for _, tc := range []struct{ name, dir string }{
+		{"ruta a dos niveles de la base", "~/.local/share/nvim/lazy"},
+		{"~/ sin base", "~/nvim"},
+		{"base desconocida", "~/.var/nvim"},
+		{"base sin nombre", "~/.config/"},
+		{"punto como nombre", "~/.config/."},
+		{"dos puntos como nombre", "~/.config/.."},
+		{"ruta absoluta", "/home/yoby/.config/nvim"},
+		{"nombre con salto de línea", "~/.config/a\nb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(t, "[persist]\n"+strconv.Quote(tc.dir)+" = \"user\"\n")
+			wantProblem(t, err, "persist", strconv.Quote(tc.dir), "~/<base>/<nombre>", "~/.local/state")
+		})
+	}
+
+	t.Run("nivel desconocido", func(t *testing.T) {
+		_, err := load(t, "[persist]\n\"~/.cache/nvim\" = \"global\"\n")
+		wantProblem(t, err, "persist", `"~/.cache/nvim"`, `"global"`, "user", "workspace")
+	})
+
+	for _, dir := range []string{"~/.config/mise", "~/.local/share/mise", "~/.local/share/yoby", "~/.local/state/yoby"} {
+		t.Run("carpeta que usa yoby "+dir, func(t *testing.T) {
+			_, err := load(t, "[persist]\n\""+dir+"\" = \"user\"\n")
+			wantProblem(t, err, "persist", strconv.Quote(dir), "la usa yoby")
+		})
+	}
+
+	t.Run("campo desconocido", func(t *testing.T) {
+		_, err := load(t, "[persists]\n\"~/.cache/nvim\" = \"user\"\n")
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) == 0 || ve.Problems[0].File != "profile/yoby.toml" || !strings.HasPrefix(ve.Problems[0].Field, "persists") {
+			t.Errorf("problemas = %+v, se esperaba el campo persists en profile/yoby.toml", ve.Problems)
+		}
+	})
+
+	t.Run("TOML inválido con su línea", func(t *testing.T) {
+		_, err := load(t, "[persist]\n\"~/.cache/nvim\" = \n")
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 || ve.Problems[0].File != "profile/yoby.toml" || ve.Problems[0].Line != 2 {
+			t.Errorf("problemas = %+v, se esperaba profile/yoby.toml en la línea 2", ve.Problems)
+		}
+	})
+
+	t.Run("nivel que no es texto", func(t *testing.T) {
+		_, err := load(t, "[persist]\n\"~/.cache/nvim\" = true\n")
+		wantProblem(t, err, "persist", `"~/.cache/nvim"`, "debe ser un texto")
+	})
+
+	// Un yoby.toml que no es un archivo regular no se lee: un enlace lo
+	// denuncia el recorrido del perfil, y una FIFO sin escritor bloquearía la
+	// lectura.
+	t.Run("enlace a una FIFO", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/config.toml"] = "[tools]\n"
+		writeCatalogFiles(t, root, files)
+		fifo := filepath.Join(t.TempDir(), "fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(fifo, filepath.Join(root, "profile", "yoby.toml")); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := Load(root); done <- err }()
+		select {
+		case err := <-done:
+			ve := requireValidationError(t, err)
+			if len(ve.Problems) != 1 || ve.Problems[0].File != "profile/yoby.toml" || !strings.Contains(ve.Problems[0].Message, "enlaces simbólicos") {
+				t.Errorf("problemas = %+v, se esperaba solo el del enlace", ve.Problems)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Load se bloqueó leyendo el destino del enlace")
+		}
+	})
+
+	t.Run("FIFO en lugar del archivo", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["profile/config.toml"] = "[tools]\n"
+		writeCatalogFiles(t, root, files)
+		if err := syscall.Mkfifo(filepath.Join(root, "profile", "yoby.toml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := Load(root); done <- err }()
+		select {
+		case err := <-done:
+			wantProblem(t, err, "", "debe ser un archivo regular")
+		case <-time.After(5 * time.Second):
+			t.Fatal("Load se bloqueó leyendo la FIFO")
+		}
+	})
+
+	t.Run("perfil sin yoby.toml", func(t *testing.T) {
+		cat, err := load(t, "")
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		if got := cat.Profile().Persist(); len(got) != 0 {
+			t.Errorf("Persist() = %v, se esperaba vacío", got)
+		}
+	})
+}
+
+// Spec catalogo: "Identidad de git de un perfil de identidad" (ADR-0027).
+func TestValidateIdentityGit(t *testing.T) {
+	load := func(t *testing.T, identity string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["identities/cliente.toml"] = identity
+		writeCatalogFiles(t, root, files)
+		return Load(root)
+	}
+	wantProblem := func(t *testing.T, err error, field, fragment string) {
+		t.Helper()
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 {
+			t.Fatalf("problemas = %+v, se esperaba uno", ve.Problems)
+		}
+		p := ve.Problems[0]
+		if p.File != "identities/cliente.toml" || p.Field != field || !strings.Contains(p.Message, fragment) {
+			t.Errorf("problema = %+v, se esperaba identities/cliente.toml (%s) con %q", p, field, fragment)
+		}
+	}
+
+	t.Run("los dos campos", func(t *testing.T) {
+		cat, err := load(t, "id = \"cliente\"\n[git]\nname = \"Ana Pérez\"\nemail = \"ana@cliente.com\"\n")
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		git, ok := cat.Identities()[mustID(t, "cliente")].Git()
+		if !ok || git.Name() != "Ana Pérez" || git.Email() != "ana@cliente.com" {
+			t.Errorf("Git() = %+v, %v", git, ok)
+		}
+	})
+
+	t.Run("falta el correo", func(t *testing.T) {
+		_, err := load(t, "[git]\nname = \"Ana Pérez\"\n")
+		wantProblem(t, err, "git.email", "falta el campo obligatorio git.email")
+	})
+
+	t.Run("nombre vacío", func(t *testing.T) {
+		_, err := load(t, "[git]\nname = \"  \"\nemail = \"ana@cliente.com\"\n")
+		wantProblem(t, err, "git.name", "vacío")
+	})
+
+	t.Run("correo con salto de línea", func(t *testing.T) {
+		_, err := load(t, "[git]\nname = \"Ana\"\nemail = \"ana@cliente.com\\n[core]\"\n")
+		wantProblem(t, err, "git.email", "caracteres de control")
+	})
+
+	t.Run("correo que no es texto", func(t *testing.T) {
+		_, err := load(t, "[git]\nname = \"Ana\"\nemail = 12\n")
+		wantProblem(t, err, "git.email", "git.email debe ser un texto")
+	})
+
+	t.Run("campo desconocido dentro de [git]", func(t *testing.T) {
+		_, err := load(t, "[git]\nname = \"Ana\"\nemail = \"ana@cliente.com\"\nsigningkey = \"x\"\n")
+		wantProblem(t, err, "git.signingkey", "campo desconocido")
+	})
+
+	t.Run("identidad sin [git]", func(t *testing.T) {
+		cat, err := load(t, "id = \"cliente\"\n")
+		if err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+		if git, ok := cat.Identities()[mustID(t, "cliente")].Git(); ok {
+			t.Errorf("Git() = %+v, se esperaba sin identidad", git)
+		}
+	})
 }

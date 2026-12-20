@@ -14,7 +14,9 @@ import (
 	"github.com/yohanyflores/yoby/internal/target"
 )
 
-// WorkspaceSubdirs enumera las ocho subcarpetas que forman la estructura de un workspace (ADR-0004 y ADR-0017).
+// WorkspaceSubdirs enumera las diez subcarpetas que forman la estructura de un
+// workspace (ADR-0004, ADR-0017, ADR-0026 y ADR-0027): home/ guarda las
+// carpetas persistentes de nivel workspace y git/, la identidad de git.
 var WorkspaceSubdirs = []string{
 	".yoby",
 	"repositories",
@@ -24,6 +26,8 @@ var WorkspaceSubdirs = []string{
 	"state",
 	"mise",
 	"services",
+	"home",
+	"git",
 }
 
 var (

@@ -65,6 +65,15 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/git",
+          "target": "/etc/yoby/git",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/yb/user/mise",
           "target": "/home/yoby/.local/share/mise",
           "bind": {
@@ -108,7 +117,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "4f7fa778436a2e77dc13c00f59c83af633d5b595c5971ff082ec952e731a9373",
+        "yoby.config": "7b9cfb6b4ca9e752fcee4a164b94cebdb47dc3e82a95d2f20839f45e6e69a3f1",
         "yoby.owner": "1000",
         "yoby.project": "vacio",
         "yoby.workspace": "vacio-dev"

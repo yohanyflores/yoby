@@ -91,3 +91,36 @@ func Dotfiles(labels map[string]string) ([]string, bool) {
 func SupportsRelativeWorktrees(labels map[string]string) bool {
 	return strings.TrimSpace(labels[RelativeWorktreesLabel]) == "true"
 }
+
+// PersistBasesLabel es la etiqueta con la que la imagen declara las bases del
+// home que prepara para las carpetas persistentes del perfil: rutas que
+// empiezan con ~/, separadas por comas (ADR-0026). Es opcional: sin ella, la
+// imagen no admite carpetas persistentes.
+const PersistBasesLabel = "dev.yoby.experience.persist-bases"
+
+// GitIdentityLabel es la etiqueta con la que la imagen declara que su
+// /etc/gitconfig incluye la identidad de git que yoby monta en /etc/yoby/git
+// (ADR-0027). Es opcional.
+const GitIdentityLabel = "dev.yoby.experience.git-identity"
+
+// PersistBases devuelve las bases que declara la imagen, relativas al home
+// (por ejemplo, .local/share), en el orden de la etiqueta. Descarta los
+// elementos vacíos y los que no empiezan con ~/. Sin la etiqueta devuelve una
+// lista vacía.
+func PersistBases(labels map[string]string) []string {
+	var out []string
+	for _, b := range strings.Split(labels[PersistBasesLabel], ",") {
+		rel, ok := strings.CutPrefix(strings.TrimSpace(b), "~/")
+		rel = strings.TrimSuffix(rel, "/")
+		if ok && rel != "" {
+			out = append(out, rel)
+		}
+	}
+	return out
+}
+
+// IncludesGitIdentity informa si la imagen declara que incluye la identidad
+// de git (ADR-0027).
+func IncludesGitIdentity(labels map[string]string) bool {
+	return strings.TrimSpace(labels[GitIdentityLabel]) == "true"
+}

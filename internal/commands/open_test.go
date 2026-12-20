@@ -1112,12 +1112,68 @@ const (
 // Comprobaciones de las capas de mise antes de modificar nada (spec capas,
 // "Perfil sin herramientas de la experiencia" y "Lockfile al día").
 func TestOpenMiseLayerChecks(t *testing.T) {
+	// persistLabels es una experiencia que prepara las cuatro bases persistibles.
+	persistLabels := func(dotfiles string) map[string]string {
+		return map[string]string{
+			experience.ContractLabel:     experience.ContractVersion,
+			experience.ToolsLabel:        "git,mise,zellij",
+			experience.DotfilesLabel:     dotfiles,
+			experience.PersistBasesLabel: "~/.config,~/.local/share,~/.local/state,~/.cache",
+		}
+	}
 	cases := []struct {
 		name     string
 		files    map[string]string
+		labels   map[string]string
 		code     string
 		contains []string
 	}{
+		{
+			name:     "Experiencia anterior a las carpetas persistentes: profile.persist_unsupported",
+			files:    map[string]string{"profile/yoby.toml": "[persist]\n\"~/.local/state/nvim\" = \"workspace\"\n"},
+			code:     "profile.persist_unsupported",
+			contains: []string{"profile/yoby.toml", "~/.local/state/nvim", "`yoby experience upgrade api-fix`"},
+		},
+		{
+			name:     "Carpeta con defaults de la experiencia: profile.persist_conflict",
+			files:    map[string]string{"profile/yoby.toml": "[persist]\n\"~/.config/lazygit\" = \"workspace\"\n"},
+			labels:   persistLabels("~/.config/lazygit/config.yml"),
+			code:     "profile.persist_conflict",
+			contains: []string{"~/.config/lazygit", "~/.config/lazygit/config.yml"},
+		},
+		{
+			name:     "Carpeta igual a un archivo con defaults: profile.persist_conflict",
+			files:    map[string]string{"profile/yoby.toml": "[persist]\n\"~/.config/starship.toml\" = \"user\"\n"},
+			labels:   persistLabels("~/.config/lazygit/config.yml,~/.config/starship.toml"),
+			code:     "profile.persist_conflict",
+			contains: []string{"~/.config/starship.toml"},
+		},
+		{
+			name: "carpeta sin soporte y con defaults: primero profile.persist_unsupported",
+			files: map[string]string{
+				"profile/yoby.toml": "[persist]\n\"~/.config/lazygit\" = \"workspace\"\n",
+			},
+			code:     "profile.persist_unsupported",
+			contains: []string{"~/.config/lazygit"},
+		},
+		{
+			name: "dotfile en conflicto y carpeta sin soporte: primero profile.dotfile_conflict",
+			files: map[string]string{
+				"profile/config.toml": "[dotfiles]\n\"~/.config/lazygit/config.yml\" = \"lazygit.yml\"\n",
+				"profile/yoby.toml":   "[persist]\n\"~/.cache/nvim\" = \"user\"\n",
+			},
+			code:     "profile.dotfile_conflict",
+			contains: []string{"lazygit"},
+		},
+		{
+			name: "carpeta sin soporte y proyecto sin lockfile: primero profile.persist_unsupported",
+			files: map[string]string{
+				"profile/yoby.toml":      "[persist]\n\"~/.cache/nvim\" = \"user\"\n",
+				"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n",
+			},
+			code:     "profile.persist_unsupported",
+			contains: []string{"~/.cache/nvim"},
+		},
 		{
 			name: "perfil que redeclara zellij, sin su lockfile: profile.experience_tool",
 			files: map[string]string{
@@ -1196,6 +1252,11 @@ func TestOpenMiseLayerChecks(t *testing.T) {
 			writeCatalog(t, fx, c.files)
 			applier := &openRecordingApplier{}
 			deps := makeTestDeps(fx, applier, applier)
+			if c.labels != nil {
+				deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+					return local.ImageInfo{Labels: c.labels}, nil
+				}
+			}
 			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 			cmdErr, ok := AsError(err)
 			if !ok || cmdErr.Code != c.code || cmdErr.Category != CategoryGeneral {
@@ -1209,12 +1270,50 @@ func TestOpenMiseLayerChecks(t *testing.T) {
 			if len(applier.plans) != 0 {
 				t.Error("no debía aplicar ningún plan")
 			}
-			for _, dir := range []string{filepath.Join(fx.rootDir, "user"), filepath.Join(fx.wsDir, "mise")} {
+			for _, dir := range []string{filepath.Join(fx.rootDir, "user"), filepath.Join(fx.wsDir, "mise"), filepath.Join(fx.wsDir, "home")} {
 				if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
 					t.Errorf("no debía crear %s", dir)
 				}
 			}
 		})
+	}
+
+	// Spec workspaces, «Prefijo que no es la misma carpeta».
+	t.Run("Prefijo que no es la misma carpeta", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, map[string]string{"profile/yoby.toml": "[persist]\n\"~/.config/lazy\" = \"user\"\n"})
+		applier := &openRecordingApplier{}
+		deps := makeTestDeps(fx, applier, applier)
+		deps.dockerImageDetails = func(ctx context.Context, imageRef string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: persistLabels("~/.config/lazygit/config.yml")}, nil
+		}
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("~/.config/lazy no contiene ~/.config/lazygit/config.yml: %v", err)
+		}
+	})
+}
+
+// Spec workspaces, «Sugerencia en un target remoto».
+func TestOpenRemotePersistUnsupportedSuggestsTarget(t *testing.T) {
+	e := newRemoteOpenEnv(t, "", "")
+	writeCatalog(t, e.fx, map[string]string{"profile/yoby.toml": "[persist]\n\"~/.local/share/nvim\" = \"user\"\n"})
+	if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := rootTree(t, e.rootDir)
+	_, err := e.open(t, OpenOptions{})
+	cmdErr, ok := AsError(err)
+	if !ok || cmdErr.Code != "profile.persist_unsupported" {
+		t.Fatalf("error = %#v, esperaba profile.persist_unsupported", err)
+	}
+	if !strings.Contains(cmdErr.Message, "`yoby experience upgrade api-fix --target remoto`") {
+		t.Errorf("la sugerencia debía repetir el target: %q", cmdErr.Message)
+	}
+	if after := rootTree(t, e.rootDir); !slices.Equal(before, after) {
+		t.Errorf("no debía modificar el target:\nantes %v\ndespués %v", before, after)
 	}
 }
 
@@ -4475,4 +4574,362 @@ func TestProfileZellijConfigAttach(t *testing.T) {
 			t.Fatalf("attach: args = %q", a.attachArgs)
 		}
 	})
+}
+
+const (
+	envPersistTOML = "[persist]\n\"~/.local/share/prueba\" = \"user\"\n\"~/.local/state/prueba\" = \"workspace\"\n"
+	envIdentityGit = "id = \"cliente\"\n[git]\nname = \"Ana Pérez\"\nemail = \"ana@cliente.com\"\n"
+	envGitConfig   = "[user]\n\tname = \"Ana Pérez\"\n\temail = \"ana@cliente.com\"\n"
+)
+
+// envLabels es una experiencia con bases persistibles y la identidad de git.
+func envLabels() map[string]string {
+	return map[string]string{
+		experience.ContractLabel:          experience.ContractVersion,
+		experience.ToolsLabel:             "git,mise,zellij",
+		experience.DotfilesLabel:          "~/.config/lazygit/config.yml",
+		experience.RelativeWorktreesLabel: "true",
+		experience.PersistBasesLabel:      "~/.config,~/.local/share,~/.local/state,~/.cache",
+		experience.GitIdentityLabel:       "true",
+	}
+}
+
+// publishedConfigHash lee la etiqueta yoby.config del compose.json publicado.
+func publishedConfigHash(t *testing.T, wsDir string) string {
+	t.Helper()
+	data, err := os.ReadFile(workspace.ComposeFilePath(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	hash := doc.Services[workspace.ComposeService].Labels[workspace.LabelConfig]
+	if hash == "" {
+		t.Fatal("compose.json sin yoby.config")
+	}
+	return hash
+}
+
+// requireEnvironment comprueba las carpetas persistentes y git/config.
+func requireEnvironment(t *testing.T, rootDir, wsDir, gitConfig string) {
+	t.Helper()
+	for _, dir := range []string{
+		filepath.Join(rootDir, "user", "home", ".local", "share", "prueba"),
+		filepath.Join(wsDir, "home", ".local", "state", "prueba"),
+	} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Errorf("falta la carpeta persistente %s: %v", dir, err)
+		}
+	}
+	data, err := os.ReadFile(workspace.GitIdentityPath(wsDir))
+	if err != nil || string(data) != gitConfig {
+		t.Errorf("git/config = %q (%v), se esperaba %q", data, err, gitConfig)
+	}
+}
+
+func hasStaleWarning(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.Contains(w, "desactualizado") {
+			return true
+		}
+	}
+	return false
+}
+
+// Diseño, decisión 3: las dos fases de open reciben las mismas carpetas
+// persistentes e identidad. Spec workspaces, «Declaración cambiada con el
+// contenedor en marcha» y «Cambio sin recrear».
+func TestOpenEnvironmentLocal(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{
+		"profile/yoby.toml":       envPersistTOML,
+		"identities/cliente.toml": envIdentityGit,
+	})
+	realExec := local.NewExecutor()
+	applier := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		return realExec.Apply(ctx, dockerless(p))
+	}}
+	deps := makeTestDeps(fx, applier, &openRecordingApplier{})
+	deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		return local.ImageInfo{Labels: envLabels()}, nil
+	}
+	open := func(t *testing.T) OpenResult {
+		t.Helper()
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		return res
+	}
+	open(t)
+	requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
+
+	// Con el contenedor creado con la configuración publicada, el hash de
+	// PlanOpen coincide: no hay aviso.
+	running := projectContainer("cid-new", true, "healthy")
+	running.Labels[workspace.LabelConfig] = publishedConfigHash(t, fx.wsDir)
+	deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{running})
+	if res := open(t); hasStaleWarning(res.Warnings) {
+		t.Errorf("el hash de PlanOpen debía ser el publicado: %v", res.Warnings)
+	}
+
+	// Cambiar solo el correo no da el aviso y reescribe git/config.
+	writeCatalog(t, fx, map[string]string{"identities/cliente.toml": strings.Replace(envIdentityGit, "ana@cliente.com", "ana@nuevo.com", 1)})
+	if res := open(t); hasStaleWarning(res.Warnings) {
+		t.Errorf("cambiar el correo no debía dar el aviso: %v", res.Warnings)
+	}
+	requireEnvironment(t, fx.rootDir, fx.wsDir, strings.Replace(envGitConfig, "ana@cliente.com", "ana@nuevo.com", 1))
+
+	// Agregar una carpeta persistente sí lo da.
+	writeCatalog(t, fx, map[string]string{"profile/yoby.toml": envPersistTOML + "\"~/.cache/prueba\" = \"user\"\n"})
+	if res := open(t); !hasStaleWarning(res.Warnings) {
+		t.Errorf("agregar una carpeta persistente debía dar el aviso: %v", res.Warnings)
+	}
+}
+
+// Lo mismo en un target remoto: la identidad se resuelve en el host y el
+// archivo y las carpetas se crean en el target.
+func TestOpenEnvironmentRemote(t *testing.T) {
+	e := newRemoteOpenEnv(t, "", "")
+	writeCatalog(t, e.fx, map[string]string{
+		"profile/yoby.toml":       envPersistTOML,
+		"identities/cliente.toml": envIdentityGit,
+	})
+	if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.setDocker(func(d *openDeps) {
+		d.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+			return local.ImageInfo{Labels: envLabels()}, nil
+		}
+	})
+	if _, err := e.open(t, OpenOptions{}); err != nil {
+		t.Fatalf("open remoto: %v", err)
+	}
+	requireEnvironment(t, e.rootDir, e.wsDir, envGitConfig)
+
+	running := projectContainer("cid-new", true, "healthy")
+	running.Labels[workspace.LabelConfig] = publishedConfigHash(t, e.wsDir)
+	e.setDocker(func(d *openDeps) {
+		d.dockerFindContainers = findSequence(e.wsDir, []local.ContainerInfo{running})
+	})
+	res, err := e.open(t, OpenOptions{})
+	if err != nil {
+		t.Fatalf("segundo open remoto: %v", err)
+	}
+	if hasStaleWarning(res.Warnings) {
+		t.Errorf("el hash de PlanOpen debía ser el publicado: %v", res.Warnings)
+	}
+}
+
+// envOpenFixture es api-fix listo para abrir, con un aplicador que escribe
+// de verdad (sin Docker) y la identidad global del host dada.
+func envOpenFixture(t *testing.T, host local.HostGitIdentity, labels map[string]string) (openFixture, openDeps) {
+	t.Helper()
+	fx := readyFixture(t)
+	realExec := local.NewExecutor()
+	applier := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		return realExec.Apply(ctx, dockerless(p))
+	}}
+	deps := makeTestDeps(fx, applier, &openRecordingApplier{})
+	deps.readHostGitIdentity = func(context.Context) (local.HostGitIdentity, error) { return host, nil }
+	deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		return local.ImageInfo{Labels: labels}, nil
+	}
+	return fx, deps
+}
+
+func gitIdentityWarnings(warnings []string) []string {
+	var out []string
+	for _, w := range warnings {
+		if strings.Contains(w, "identidad de git") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// Spec workspaces, «Origen de la identidad de git del workspace», «Identidad
+// retirada» y «Experiencia que no incluye la identidad de git».
+func TestOpenGitIdentity(t *testing.T) {
+	host := local.HostGitIdentity{Name: "Yo", Email: "yo@personal.dev"}
+	hostConfig := "[user]\n\tname = \"Yo\"\n\temail = \"yo@personal.dev\"\n"
+	open := func(t *testing.T, fx openFixture, deps openDeps, opts OpenOptions) OpenResult {
+		t.Helper()
+		opts.Workspace = "api-fix"
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, opts, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		return res
+	}
+	gitConfig := func(t *testing.T, fx openFixture) string {
+		t.Helper()
+		data, err := os.ReadFile(workspace.GitIdentityPath(fx.wsDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	t.Run("el perfil de identidad gana sobre el host", func(t *testing.T) {
+		fx, deps := envOpenFixture(t, host, envLabels())
+		writeCatalog(t, fx, map[string]string{"identities/cliente.toml": envIdentityGit})
+		res := open(t, fx, deps, OpenOptions{})
+		if got := gitConfig(t, fx); got != envGitConfig {
+			t.Errorf("git/config = %q, se esperaba %q", got, envGitConfig)
+		}
+		if w := gitIdentityWarnings(res.Warnings); len(w) != 0 {
+			t.Errorf("con la etiqueta no debía avisar: %v", w)
+		}
+	})
+
+	t.Run("la del host sin [git] en el perfil", func(t *testing.T) {
+		fx, deps := envOpenFixture(t, host, envLabels())
+		open(t, fx, deps, OpenOptions{})
+		if got := gitConfig(t, fx); got != hostConfig {
+			t.Errorf("git/config = %q, se esperaba %q", got, hostConfig)
+		}
+	})
+
+	t.Run("sin ninguna: archivo vacío y sin aviso", func(t *testing.T) {
+		labels := envLabels()
+		delete(labels, experience.GitIdentityLabel)
+		fx, deps := envOpenFixture(t, local.HostGitIdentity{}, labels)
+		res := open(t, fx, deps, OpenOptions{})
+		if got := gitConfig(t, fx); got != "" {
+			t.Errorf("git/config = %q, se esperaba vacío", got)
+		}
+		if w := gitIdentityWarnings(res.Warnings); len(w) != 0 {
+			t.Errorf("sin identidad no debía avisar: %v", w)
+		}
+	})
+
+	t.Run("identidad retirada", func(t *testing.T) {
+		fx, deps := envOpenFixture(t, local.HostGitIdentity{}, envLabels())
+		writeCatalog(t, fx, map[string]string{"identities/cliente.toml": envIdentityGit})
+		open(t, fx, deps, OpenOptions{})
+		writeCatalog(t, fx, map[string]string{"identities/cliente.toml": "id = \"cliente\"\n"})
+		open(t, fx, deps, OpenOptions{})
+		if got := gitConfig(t, fx); got != "" {
+			t.Errorf("git/config = %q, se esperaba vacío al retirar la identidad", got)
+		}
+	})
+
+	t.Run("aviso con una experiencia sin la etiqueta", func(t *testing.T) {
+		labels := envLabels()
+		delete(labels, experience.GitIdentityLabel)
+		fx, deps := envOpenFixture(t, host, labels)
+		res := open(t, fx, deps, OpenOptions{})
+		w := gitIdentityWarnings(res.Warnings)
+		if len(w) != 1 || !strings.Contains(w[0], "no se aplica") || !strings.Contains(w[0], "`yoby experience upgrade api-fix`") {
+			t.Errorf("aviso = %v", w)
+		}
+		if got := gitConfig(t, fx); got != hostConfig {
+			t.Errorf("git/config se escribe igual: %q", got)
+		}
+	})
+
+	t.Run("aviso con --here, en la salida de error antes de conectar", func(t *testing.T) {
+		labels := envLabels()
+		delete(labels, experience.GitIdentityLabel)
+		fx, deps := envOpenFixture(t, host, labels)
+		var progress strings.Builder
+		var atAttach string
+		deps.hostApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindAttach) {
+				atAttach = progress.String()
+			}
+			return nil
+		}}
+		open(t, fx, deps, OpenOptions{Here: true, Progress: &progress})
+		if !strings.Contains(atAttach, "Aviso: la identidad de git de api-fix no se aplica") {
+			t.Errorf("el aviso debía estar en la salida de error antes de conectar:\n%s", atAttach)
+		}
+	})
+
+	t.Run("error del lector del host con --here, en la salida de error antes de conectar", func(t *testing.T) {
+		fx, deps := envOpenFixture(t, local.HostGitIdentity{}, envLabels())
+		deps.readHostGitIdentity = func(context.Context) (local.HostGitIdentity, error) {
+			return local.HostGitIdentity{}, errors.New("bad config line 3")
+		}
+		var progress strings.Builder
+		var atAttach string
+		deps.hostApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindAttach) {
+				atAttach = progress.String()
+			}
+			return nil
+		}}
+		open(t, fx, deps, OpenOptions{Here: true, Progress: &progress})
+		if !strings.Contains(atAttach, "Aviso: no se pudo leer la identidad global de git de esta máquina") || !strings.Contains(atAttach, "bad config line 3") {
+			t.Errorf("el aviso debía estar en la salida de error antes de conectar:\n%s", atAttach)
+		}
+		if got := gitConfig(t, fx); got != "" {
+			t.Errorf("git/config = %q, se esperaba vacío", got)
+		}
+	})
+
+	t.Run("experiencia anterior conservada al recrear", func(t *testing.T) {
+		withoutIdentity := map[string]string{
+			experience.ContractLabel: experience.ContractVersion,
+			experience.ToolsLabel:    "git,mise,zellij",
+			experience.DotfilesLabel: "~/.config/lazygit/config.yml",
+		}
+		for _, identity := range []bool{true, false} {
+			fx, deps := envOpenFixture(t, local.HostGitIdentity{}, envLabels())
+			if identity {
+				writeCatalog(t, fx, map[string]string{"identities/cliente.toml": envIdentityGit})
+			}
+			storeTestExperience(t, fx, testOtherExperienceID, "")
+			deps.dockerImageDetails = func(_ context.Context, ref string) (local.ImageInfo, error) {
+				if ref == testOtherExperienceID {
+					return local.ImageInfo{Labels: withoutIdentity}, nil
+				}
+				return local.ImageInfo{Labels: envLabels()}, nil
+			}
+			res := open(t, fx, deps, OpenOptions{Recreate: true})
+			compose, err := os.ReadFile(workspace.ComposeFilePath(fx.wsDir))
+			if err != nil || !strings.Contains(string(compose), testOtherExperienceID) {
+				t.Errorf("el contenedor nuevo debía usar la experiencia registrada: %v", err)
+			}
+			if w := gitIdentityWarnings(res.Warnings); len(w) != map[bool]int{true: 1, false: 0}[identity] {
+				t.Errorf("identidad %v: avisos de identidad = %v", identity, w)
+			}
+		}
+	})
+}
+
+// Spec workspaces, «Experiencia que no incluye la identidad de git» en un
+// target remoto: la sugerencia repite el target.
+func TestOpenRemoteGitIdentityWarningSuggestsTarget(t *testing.T) {
+	e := newRemoteOpenEnv(t, "", "")
+	writeCatalog(t, e.fx, map[string]string{"identities/cliente.toml": envIdentityGit})
+	if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.open(t, OpenOptions{})
+	if err != nil {
+		t.Fatalf("open remoto: %v", err)
+	}
+	w := gitIdentityWarnings(res.Warnings)
+	if len(w) != 1 || !strings.Contains(w[0], "`yoby experience upgrade api-fix --target remoto`") {
+		t.Errorf("aviso = %v", w)
+	}
+	data, err := os.ReadFile(workspace.GitIdentityPath(e.wsDir))
+	if err != nil || string(data) != envGitConfig {
+		t.Errorf("git/config en el target = %q, %v", data, err)
+	}
 }

@@ -2,9 +2,11 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -946,4 +948,171 @@ func TestExperienceRemoteTarget(t *testing.T) {
 			t.Errorf("los dos debían quedar con la misma experiencia: %v", current)
 		}
 	})
+}
+
+// Spec experiencia, «Volver a una experiencia sin carpetas persistentes» y
+// «Volver atrás con carpetas persistentes»: la revisión informa la carpeta, y
+// con --yes no cambia el registro ni el contenedor.
+func TestExperienceRollbackToImageWithoutPersistBases(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{"profile/yoby.toml": "[persist]\n\"~/.local/share/nvim\" = \"user\"\n"})
+	current := testExperienceIdentity(t, "1", false)
+	previous := testExperienceIdentity(t, "2", false)
+	record := (experience.Record{}).Upgrade(previous).Upgrade(current)
+	putExperienceRecord(t, fx.wsDir, record)
+	app := &openRecordingApplier{fn: testApplyExperienceFileSteps}
+	deps := makeTestDeps(fx, app, app)
+	own := projectContainer("cid-actual", true, "healthy")
+	own.ImageID = current.ID()
+	deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own})
+	deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+		info := compatibleExperienceInfo("git,mise,zellij")
+		if id == current.ID() {
+			info.Labels[experience.PersistBasesLabel] = "~/.config,~/.local/share,~/.local/state,~/.cache"
+		}
+		return info, nil
+	}
+
+	result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+		ExperienceOptions{Workspaces: []string{"api-fix"}}, true, deps)
+	if err != nil || len(result.Workspaces) != 1 {
+		t.Fatalf("revisión = %+v, %v", result, err)
+	}
+	if got := result.Workspaces[0].Conflicts.PersistUnsupported; !slices.Equal(got, []string{"~/.local/share/nvim"}) {
+		t.Errorf("PersistUnsupported = %v", got)
+	}
+	if !strings.Contains(result.Text(), "~/.local/share/nvim") {
+		t.Errorf("el texto debía nombrar la carpeta:\n%s", result.Text())
+	}
+	raw, err := json.Marshal(result)
+	if err != nil || !strings.Contains(string(raw), `"persist_unsupported":["~/.local/share/nvim"]`) {
+		t.Errorf("JSON = %s, %v", raw, err)
+	}
+
+	_, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+		ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, true, deps)
+	detail := requireCode(t, err, "profile.persist_unsupported", CategoryGeneral)
+	if !strings.Contains(detail.Message, "~/.local/share/nvim") {
+		t.Errorf("el mensaje debía nombrar la carpeta: %q", detail.Message)
+	}
+	if len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir) != record {
+		t.Fatalf("rollback con choques modificó el workspace: planes %+v", app.plans)
+	}
+}
+
+// Spec experiencia, «Choques de varios tipos»: el código es el del primer
+// tipo presente y el mensaje nombra todos.
+func TestExperienceUpgradeWithDotfileAndPersistConflicts(t *testing.T) {
+	fx := readyFixture(t)
+	writeCatalog(t, fx, map[string]string{
+		"profile/config.toml": "[dotfiles.\"~/.config/lazygit/config.yml\"]\nsource = \"config.yml\"\n",
+		"profile/config.yml":  "git: {}\n",
+		"profile/yoby.toml":   "[persist]\n\"~/.cache/nvim\" = \"user\"\n",
+	})
+	storeTestExperience(t, fx, testOtherExperienceID, "")
+	app := &openRecordingApplier{}
+	deps := makeTestDeps(fx, app, app)
+	deps.dockerFindContainers = findSequence(fx.wsDir, nil)
+	deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		return compatibleExperienceInfo("git,mise,zellij"), nil
+	}
+	_, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+		ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, false, deps)
+	detail := requireCode(t, err, "profile.dotfile_conflict", CategoryGeneral)
+	for _, want := range []string{"~/.config/lazygit/config.yml", "~/.cache/nvim"} {
+		if !strings.Contains(detail.Message, want) {
+			t.Errorf("el mensaje %q debía nombrar %s", detail.Message, want)
+		}
+	}
+	if len(app.plans) != 0 || testExperienceRecord(t, fx.wsDir).Current().ID() != testOtherExperienceID {
+		t.Fatalf("upgrade con choques modificó el workspace: planes %+v", app.plans)
+	}
+}
+
+// Spec experiencia, «Choques con el perfil antes de actualizar» y
+// «Actualización con choques», con una carpeta persistente donde la
+// experiencia de destino aplica defaults: la revisión la informa (también con
+// el workspace al día) y --yes no aplica nada.
+func TestExperienceUpgradePersistConflict(t *testing.T) {
+	cases := []struct {
+		name   string
+		stored string // experiencia registrada; "" sin registro ni contenedor
+		status string
+	}{
+		{"pendiente", testOtherExperienceID, experiencePending},
+		{"al día", testExperienceID, experienceUpToDate},
+		{"sin origen", "", experienceUpToDate},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			writeCatalog(t, fx, map[string]string{"profile/yoby.toml": "[persist]\n\"~/.config/lazygit\" = \"user\"\n"})
+			if c.stored != "" {
+				storeTestExperience(t, fx, c.stored, "")
+			}
+			app := &openRecordingApplier{fn: testApplyExperienceFileSteps}
+			deps := makeTestDeps(fx, app, app)
+			// Con experiencia registrada, un contenedor propio en marcha: --yes
+			// no debe eliminarlo antes de devolver el choque.
+			var containers []local.ContainerInfo
+			if c.stored != "" {
+				containers = []local.ContainerInfo{ownedExperienceContainer(fx.wsDir, "cid-actual", c.stored)}
+			}
+			deps.dockerFindContainers = findSequence(fx.wsDir, containers)
+			deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+				info := compatibleExperienceInfo("git,mise,zellij")
+				info.Labels[experience.PersistBasesLabel] = "~/.config,~/.local/share,~/.local/state,~/.cache"
+				return info, nil
+			}
+			recordBefore := experienceRecordSnapshot(t, fx.wsDir)
+
+			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Workspaces: []string{"api-fix"}}, false, deps)
+			if err != nil || len(result.Workspaces) != 1 {
+				t.Fatalf("revisión = %+v, %v", result, err)
+			}
+			item := result.Workspaces[0]
+			if item.Status != c.status {
+				t.Errorf("Status = %q, se esperaba %q", item.Status, c.status)
+			}
+			if c.stored != "" && (item.Container == nil || item.Container.ID != "cid-actual") {
+				t.Errorf("Container = %+v, se esperaba cid-actual", item.Container)
+			}
+			want := []persistConflict{{Dir: "~/.config/lazygit", Defaults: []string{"~/.config/lazygit/config.yml"}}}
+			if !reflect.DeepEqual(item.Conflicts.PersistConflicts, want) || len(item.Conflicts.PersistUnsupported) != 0 {
+				t.Errorf("Conflicts = %+v", item.Conflicts)
+			}
+			if text := result.Text(); !strings.Contains(text, "El perfil persiste ~/.config/lazygit (con ~/.config/lazygit/config.yml), donde esa experiencia aplica defaults.") {
+				t.Errorf("el texto debía nombrar el choque:\n%s", text)
+			}
+			raw, err := json.Marshal(result)
+			if err != nil || !strings.Contains(string(raw), `"persist_conflicts":[{"dir":"~/.config/lazygit","defaults":["~/.config/lazygit/config.yml"]}]`) {
+				t.Errorf("JSON = %s, %v", raw, err)
+			}
+
+			_, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+				ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, false, deps)
+			detail := requireCode(t, err, "profile.persist_conflict", CategoryGeneral)
+			if !strings.Contains(detail.Message, "~/.config/lazygit") {
+				t.Errorf("el mensaje debía nombrar la carpeta: %q", detail.Message)
+			}
+			if len(app.plans) != 0 || experienceRecordSnapshot(t, fx.wsDir) != recordBefore {
+				t.Fatalf("upgrade con choques modificó el workspace: planes %+v", app.plans)
+			}
+		})
+	}
+}
+
+// experienceRecordSnapshot devuelve el registro de experiencia tal como está
+// en disco, o "" si no existe.
+func experienceRecordSnapshot(t *testing.T, wsDir string) string {
+	t.Helper()
+	data, err := os.ReadFile(experienceRecordPath(wsDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }

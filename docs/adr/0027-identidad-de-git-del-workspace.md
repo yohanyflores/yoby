@@ -1,6 +1,6 @@
 # ADR-0027: Identidad de git del workspace
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-19
 
 ## Contexto

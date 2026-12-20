@@ -65,6 +65,15 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/yb/workspaces/api-fix/git",
+          "target": "/etc/yoby/git",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/yb/user/mise",
           "target": "/home/yoby/.local/share/mise",
           "bind": {
@@ -108,7 +117,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "c0c87713b8097b557a5f80ff53ae36e3f7ae340b5e4b855a57ed9478e27a538c",
+        "yoby.config": "656f647ed0728efe860717688d7318aeee20120d7bcd03ef9872f44a46401966",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

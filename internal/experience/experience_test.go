@@ -533,3 +533,77 @@ func TestExperienceWorkflowVerifiesLanesPerArchByDigest(t *testing.T) {
 		}
 	}
 }
+
+// ADR-0026: bases persistibles que declara la imagen.
+func TestPersistBases(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   []string
+	}{
+		{"etiqueta ausente", map[string]string{}, nil},
+		{"etiqueta vacía", map[string]string{PersistBasesLabel: ""}, nil},
+		{
+			"las cuatro bases",
+			map[string]string{PersistBasesLabel: "~/.config, ~/.local/share,~/.local/state ,~/.cache"},
+			[]string{".config", ".local/share", ".local/state", ".cache"},
+		},
+		{
+			"base mal escrita",
+			map[string]string{PersistBasesLabel: "~/.confg,.local/share,~/,~/.cache/"},
+			[]string{".confg", ".cache"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PersistBases(tc.labels); !slices.Equal(got, tc.want) {
+				t.Errorf("PersistBases() = %q, se esperaba %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// ADR-0027: la imagen declara que incluye la identidad de git.
+func TestIncludesGitIdentity(t *testing.T) {
+	cases := []struct {
+		labels map[string]string
+		want   bool
+	}{
+		{map[string]string{}, false},
+		{map[string]string{GitIdentityLabel: "true"}, true},
+		{map[string]string{GitIdentityLabel: " true "}, true},
+		{map[string]string{GitIdentityLabel: "yes"}, false},
+		{map[string]string{GitIdentityLabel: ""}, false},
+	}
+	for _, tc := range cases {
+		if got := IncludesGitIdentity(tc.labels); got != tc.want {
+			t.Errorf("IncludesGitIdentity(%v) = %v, se esperaba %v", tc.labels, got, tc.want)
+		}
+	}
+}
+
+// ADR-0026 y ADR-0027: el Dockerfile declara las cuatro bases persistibles y
+// la identidad de git, crea sus carpetas, incluye la identidad desde
+// /etc/gitconfig e instala el compilador de C.
+func TestDockerfileEnvironmentSupport(t *testing.T) {
+	content := string(readDockerfile(t))
+	persistBases := strings.Join([]string{"~/.config", "~/.local/share", "~/.local/state", "~/.cache"}, ",")
+	for _, want := range []string{
+		`LABEL ` + PersistBasesLabel + `="` + persistBases + `"`,
+		`LABEL ` + GitIdentityLabel + `="true"`,
+		`/home/yoby/.local/state`,
+		`/home/yoby/.cache`,
+		`/etc/yoby/git \`,
+		`printf '[include]\n\tpath = /etc/yoby/git/config\n' > /etc/gitconfig`,
+		"        gcc \\\n",
+		"        libc6-dev \\\n",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("el Dockerfile no contiene %q", want)
+		}
+	}
+	labels := map[string]string{PersistBasesLabel: persistBases}
+	if got := PersistBases(labels); !slices.Equal(got, []string{".config", ".local/share", ".local/state", ".cache"}) {
+		t.Errorf("PersistBases de la etiqueta del Dockerfile = %v", got)
+	}
+}

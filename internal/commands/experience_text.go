@@ -33,6 +33,12 @@ func (r ExperienceResult) Text() string {
 		if len(item.Conflicts.Dotfiles) > 0 {
 			fmt.Fprintf(&out, "  El perfil reemplaza %s. Usa ediciones para conservar los defaults de la experiencia.\n", strings.Join(item.Conflicts.Dotfiles, ", "))
 		}
+		if len(item.Conflicts.PersistUnsupported) > 0 {
+			fmt.Fprintf(&out, "  El perfil persiste %s, y esa experiencia no prepara su base.\n", strings.Join(item.Conflicts.PersistUnsupported, ", "))
+		}
+		if len(item.Conflicts.PersistConflicts) > 0 {
+			fmt.Fprintf(&out, "  El perfil persiste %s, donde esa experiencia aplica defaults.\n", joinStrings(item.Conflicts.PersistConflicts))
+		}
 		if item.Status == experiencePending {
 			switch {
 			case item.Container == nil:

@@ -30,6 +30,8 @@ ARG MISE_SHA256_ARM64=b38b571090efbb9058e5048c77e41c092e79daf777afa43c2041e052ee
 # infocmp es un comentario).
 # chafa, ffmpeg, 7zip (comando 7z) y poppler-utils son las previsualizaciones
 # de yazi (ADR-0025). en_US.UTF-8 queda generado, pero LANG sigue en C.UTF-8.
+# gcc y libc6-dev son el compilador de C con su biblioteca estándar: los usan
+# nvim-treesitter y otras herramientas que compilan al instalar.
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -40,9 +42,11 @@ RUN set -eux; \
         curl \
         ffmpeg \
         file \
+        gcc \
         kitty-terminfo \
         less \
         libatomic1 \
+        libc6-dev \
         locales \
         ncurses-term \
         openssh-client \
@@ -94,6 +98,11 @@ ENV LANG=C.UTF-8
 # El home y los padres de ~/.local/share/yoby/agents quedan en 0755: los
 # contenedores efímeros de yoby corren con el UID del usuario del target, sin
 # ajustar el de la imagen, y tienen que atravesarlos (ADR-0016).
+# Las cuatro bases de las carpetas persistentes del perfil existen con el
+# usuario del contenedor, para que sus montajes no creen padres como root
+# (ADR-0026). /etc/yoby/git es el punto de montaje de la identidad de git, que
+# /etc/gitconfig incluye; git ignora el include si el archivo no existe
+# (ADR-0027).
 RUN set -eux; \
     groupadd -g 1000 yoby; \
     useradd -u 1000 -g 1000 -m -s /bin/bash yoby; \
@@ -116,16 +125,21 @@ RUN set -eux; \
         /etc/fish/conf.d \
         /etc/mise \
         /etc/mise/dotfiles \
+        /etc/yoby/git \
         /home/yoby/.config/mise \
         /home/yoby/.local/share/mise \
-        /home/yoby/.local/share/yoby/agents; \
+        /home/yoby/.local/share/yoby/agents \
+        /home/yoby/.local/state \
+        /home/yoby/.cache; \
+    printf '[include]\n\tpath = /etc/yoby/git/config\n' > /etc/gitconfig; \
     chown -R yoby:yoby \
         /workspace \
         /persistent \
         /run/yoby \
         /opt/yoby \
         /home/yoby/.config \
-        /home/yoby/.local; \
+        /home/yoby/.local \
+        /home/yoby/.cache; \
     chmod 0755 \
         /home/yoby \
         /home/yoby/.local \
@@ -150,7 +164,7 @@ RUN set -eux; \
 
 # Aplicaciones de Python (ADR-0016): un entorno propio por aplicación sobre el
 # python3 de Debian, con los hashes de todas sus dependencias y solo wheels
-# (no hay compilador). experience/python/<app>.txt sale de
+# (nada se compila al instalar). experience/python/<app>.txt sale de
 # `uv pip compile --universal --generate-hashes` (experience/lock.sh).
 RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
     --mount=type=bind,source=python,target=/tmp/python \
@@ -204,6 +218,11 @@ LABEL dev.yoby.experience.dotfiles="~/.config/atuin/config.toml,~/.config/lazygi
 # anteriores sin esta etiqueta siguen sirviendo para workspaces sin repos en
 # formato relativo.
 LABEL dev.yoby.experience.relative-worktrees="true"
+# Bases del home que la imagen prepara para las carpetas persistentes del
+# perfil (ADR-0026) e identidad de git incluida desde /etc/gitconfig
+# (ADR-0027). Son opcionales: no cambian el contrato.
+LABEL dev.yoby.experience.persist-bases="~/.config,~/.local/share,~/.local/state,~/.cache"
+LABEL dev.yoby.experience.git-identity="true"
 
 # El entrypoint arranca como root para ajustar el UID y el GID de `yoby`;
 # yoby lanza los procesos del usuario con `docker exec --user yoby`.

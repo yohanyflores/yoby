@@ -79,6 +79,9 @@ type ComposeConfigInput struct {
 	ImageRef string
 	OwnerUID int
 	OwnerGID int
+	// Persist son las carpetas persistentes del perfil, cada una montada con
+	// escritura en su ruta del home (ADR-0026).
+	Persist []catalog.PersistDir
 }
 
 type composeFile struct {
@@ -140,7 +143,7 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 		return composeVolume{
 			Type:   "bind",
 			Source: composeLiteral(source),
-			Target: target,
+			Target: composeLiteral(target),
 			Bind:   composeBind{CreateHostPath: false},
 		}
 	}
@@ -177,6 +180,9 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			// El agente SSH del perfil, en solo lectura: el contenedor usa el
 			// socket pero no reemplaza nada en la carpeta (ADR-0022).
 			readOnly(in.AgentDir, "/run/yoby/agent"),
+			// La identidad de git, en solo lectura y siempre, para que su
+			// contenido no cambie el hash (ADR-0027).
+			readOnly(GitIdentityDir(in.WorkspaceDir), ContainerGitIdentityDir),
 			// Capas de mise (ADR-0014): las instalaciones, compartidas y
 			// escribibles; el proyecto y el workspace, y el perfil, en solo lectura.
 			bind(MiseDataDir(in.RootDir), ContainerMiseDataDir),
@@ -196,6 +202,12 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			StartPeriod:   "60s",
 			StartInterval: "1s",
 		},
+	}
+
+	// Las carpetas persistentes, ordenadas por ruta para que el hash no
+	// dependa del orden de la declaración (ADR-0026).
+	for _, d := range sortedPersist(in.Persist) {
+		svc.Volumes = append(svc.Volumes, bind(PersistSource(in.RootDir, in.WorkspaceDir, d), d.ContainerPath()))
 	}
 
 	hashConfig := svc
@@ -291,6 +303,11 @@ type OpenPlanInput struct {
 	// Mise es la capa efectiva del proyecto que se publica; nil publica el
 	// TOML manual tal cual (ManualProjectMise).
 	Mise *ProjectMise
+	// Persist son las carpetas persistentes del perfil (ADR-0026) y
+	// GitIdentity, la identidad de git del workspace (ADR-0027). Las dos fases
+	// de open reciben las mismas.
+	Persist     []catalog.PersistDir
+	GitIdentity GitIdentity
 }
 
 // OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
@@ -314,7 +331,7 @@ type OpenPlanResult struct {
 //  1. Estructura de carpetas (raíz con 0700 primero) + CheckpointStep.
 //  2. Agente temporal y clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
 //  3. Capas del proyecto y del workspace en mise/, con escritura atómica.
-//  4. Escritura atómica de `.yoby/compose.json` y `.yoby/compose.env`.
+//  4. Escritura atómica de git/config, `.yoby/compose.json` y `.yoby/compose.env`.
 //  5. `docker compose up`.
 //
 // La copia del perfil en user/profile/ va en un plan aparte (PlanProfileSync).
@@ -351,13 +368,14 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		ImageRef:     in.ImageRef,
 		OwnerUID:     in.OwnerUID,
 		OwnerGID:     in.OwnerGID,
+		Persist:      in.Persist,
 	}, in.LegacyImageRef)
 	if err != nil {
 		return OpenPlanResult{}, err
 	}
 
 	var p plan.Plan
-	addWorkspaceStructure(&p, rootDir, identityDir, agentDir, wsDir, wsID)
+	addWorkspaceStructure(&p, rootDir, identityDir, agentDir, wsDir, wsID, in.Persist)
 	structureSteps := len(p.Steps)
 	cloned, err := addMissingClones(&p, cloneInput{
 		Workspace:    in.Workspace,
@@ -412,6 +430,9 @@ func addOpenPublish(p *plan.Plan, in OpenPlanInput, wsDir, cfgContent string) {
 	composePath := ComposeFilePath(wsDir)
 	envPath := ComposeEnvPath(wsDir)
 	p.Add(
+		// La identidad de git, siempre y también vacía, para que una
+		// identidad retirada deje de aplicarse (ADR-0027).
+		plan.WriteFileStep{Path: GitIdentityPath(wsDir), Content: RenderGitIdentity(in.GitIdentity), Perm: 0o644, Atomic: true},
 		plan.WriteFileStep{Path: composePath, Content: cfgContent, Perm: 0o644, Atomic: true},
 		plan.WriteFileStep{Path: envPath, Content: "", Perm: 0o644, Atomic: true},
 		plan.ComposeUpStep{
@@ -441,6 +462,7 @@ func PlanOpenPublish(in OpenPlanInput) (plan.Plan, error) {
 		ImageRef:     in.ImageRef,
 		OwnerUID:     in.OwnerUID,
 		OwnerGID:     in.OwnerGID,
+		Persist:      in.Persist,
 	}, in.LegacyImageRef)
 	if err != nil {
 		return plan.Plan{}, err

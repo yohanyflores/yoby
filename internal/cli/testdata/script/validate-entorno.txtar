@@ -1,0 +1,66 @@
+# Carpetas persistentes del perfil e identidad de git (spec catalogo,
+# "Carpetas persistentes del perfil" e "Identidad de git de un perfil de identidad").
+exec yoby init
+
+# Escenario: Carpetas válidas.
+cp persist-valido.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Escenario: Carpeta a dos niveles de la base.
+cp persist-dos-niveles.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exitcode 3 yoby catalog validate
+stderr 'profile/yoby.toml'
+stderr '~/\.local/share/nvim/lazy'
+exitcode 3 yoby catalog validate --json
+stdout '"code":"catalog.invalid"'
+stdout '"file":"profile/yoby.toml"'
+
+# Un nivel que no es texto se informa con su carpeta.
+cp persist-no-texto.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exitcode 3 yoby catalog validate --json
+stdout '"field":"persist"'
+stdout '~/.cache/nvim'
+
+# Escenario: Perfil con identidad de git.
+rm $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+cp identidad-valida.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Escenario: Falta el correo.
+cp identidad-sin-correo.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exitcode 3 yoby catalog validate
+stderr 'identities/cliente.toml'
+stderr 'git\.email'
+exitcode 3 yoby catalog validate --json
+stdout '"file":"identities/cliente.toml"'
+stdout '"field":"git.email"'
+
+# Un correo que no es texto se informa con su campo.
+cp identidad-correo-numero.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exitcode 3 yoby catalog validate --json
+stdout '"field":"git.email"'
+stdout 'debe ser un texto'
+
+-- persist-no-texto.toml --
+[persist]
+"~/.cache/nvim" = true
+-- persist-valido.toml --
+[persist]
+"~/.local/share/nvim" = "user"
+"~/.local/state/nvim" = "workspace"
+-- persist-dos-niveles.toml --
+[persist]
+"~/.local/share/nvim/lazy" = "user"
+-- identidad-valida.toml --
+[git]
+name = "Ana Pérez"
+email = "ana@cliente.com"
+-- identidad-sin-correo.toml --
+[git]
+name = "Ana Pérez"
+-- identidad-correo-numero.toml --
+[git]
+name = "Ana Pérez"
+email = 12

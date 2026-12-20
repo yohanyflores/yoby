@@ -187,9 +187,11 @@ func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int,
 		t.Errorf("id y HOME de yoby = %q, se esperaba %q", got, want+" /home/yoby")
 	}
 
-	// El home y los padres de los puntos de montaje le pertenecen.
+	// El home y los padres de los puntos de montaje le pertenecen, también
+	// las cuatro bases de las carpetas persistentes (ADR-0026).
 	owned := []string{
 		"/home/yoby", "/home/yoby/.bashrc", "/home/yoby/.local", "/home/yoby/.local/share",
+		"/home/yoby/.config", "/home/yoby/.local/state", "/home/yoby/.cache",
 		"/home/yoby/.local/share/yoby/agents", "/home/yoby/.config/mise",
 		"/workspace", "/workspace/.mise", "/workspace/repositories", "/workspace/lanes",
 		"/persistent", "/persistent/state", "/persistent/identities",
@@ -201,6 +203,12 @@ func runExperienceUIDCase(t *testing.T, image, label, name string, uid, gid int,
 		if owner != want {
 			t.Errorf("dueño de %s = %s, se esperaba %s", path, owner, want)
 		}
+	}
+
+	// El punto de montaje de la identidad de git existe sin montarlo, y git
+	// no da avisos con el include ausente (ADR-0027).
+	if got := dockerExec(t, name, "yoby", `test -d /etc/yoby/git && git init -q /tmp/r && git -C /tmp/r status 2>&1 >/dev/null`); got != "" {
+		t.Errorf("git escribió en la salida de error sin la identidad montada: %q", got)
 	}
 
 	// Ninguna carpeta montada ni lo que tiene dentro cambió de dueño.

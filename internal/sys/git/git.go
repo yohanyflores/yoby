@@ -83,6 +83,26 @@ func ReadGlobalIdentity(ctx context.Context) (GlobalIdentity, error) {
 	return parseGlobalIdentityNull(out), nil
 }
 
+// ReadHostIdentity lee el user.name y el user.email que Git usa en esta
+// máquina fuera de un repositorio, sin la configuración de sistema: las dos
+// fuentes globales en su orden ($XDG_CONFIG_HOME/git/config y después
+// ~/.gitconfig, que gana), o solo GIT_CONFIG_GLOBAL si está definida, con sus
+// include. `--global` no sirve: si existe ~/.gitconfig, Git no lee la otra.
+// Corre desde `/`, donde no hay configuración local (ADR-0027).
+func ReadHostIdentity(ctx context.Context) (name, email string, err error) {
+	out, err := runGitWithOpts(ctx, "", map[string]string{"GIT_CONFIG_NOSYSTEM": "1"}, false, nil,
+		"config", "--includes", "--null", "--get-regexp", `^user\.(name|email)$`)
+	if err != nil {
+		if allowed, ferr := isAllowedExit(ctx, err, "git config", 1); allowed {
+			return "", "", nil
+		} else {
+			return "", "", ferr
+		}
+	}
+	id := parseGlobalIdentityNull(out)
+	return id.UserName, id.UserEmail, nil
+}
+
 func parseGlobalIdentityNull(out string) GlobalIdentity {
 	var id GlobalIdentity
 	for _, entry := range strings.Split(out, "\x00") {

@@ -896,11 +896,15 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	}
 
 	warnings := []string{}
-	layerWarnings, err := checkMiseLayers(lc.cat, lc.proj, image.Labels)
+	layerWarnings, err := checkMiseLayers(lc.cat, lc.proj, image.Labels, lc.wsID, "")
 	if err != nil {
 		return LaneOpenResult{}, err
 	}
 	warnings = append(warnings, layerWarnings...)
+	// Carpetas persistentes e identidad de git, iguales en todas las fases
+	// del arranque, como en open (diseño, decisión 3).
+	env, envWarnings := resolveOpenEnvironment(ctx, deps, lc.cat, lc.ws)
+	warnings = append(warnings, envWarnings...)
 	if (stored.Current().ID() != "" || existing != nil) && anotherExperienceAvailable(ctx, deps, lc.localCfg.Experience, image.Identity) {
 		warnings = append(warnings, fmt.Sprintf(
 			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s` para revisarla", lc.wsID, lc.wsID))
@@ -936,7 +940,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
-		planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
+		planRes, err := workspace.PlanOpen(env.planInput(workspace.OpenPlanInput{
 			Workspace:      lc.ws,
 			Project:        lc.proj,
 			Target:         lc.resolvedTarget,
@@ -951,7 +955,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			HomeDir:        lc.homeDir,
 			Origins:        origins,
 			CloneNonce:     randomSuffix(),
-		})
+		}))
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
@@ -1065,7 +1069,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if preparePlanRes != nil {
 			planRes = *preparePlanRes
 		} else {
-			planRes, err = workspace.PlanOpen(workspace.OpenPlanInput{
+			planRes, err = workspace.PlanOpen(env.planInput(workspace.OpenPlanInput{
 				Workspace:      lc.ws,
 				Project:        lc.proj,
 				Target:         lc.resolvedTarget,
@@ -1075,7 +1079,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 				ImageRef:       image.Identity.Ref(),
 				LegacyImageRef: legacyRef,
 				HomeDir:        lc.homeDir,
-			})
+			}))
 			if err != nil {
 				return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 			}
@@ -1104,7 +1108,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			return LaneOpenResult{}, err
 		}
 		warnings = append(warnings, importWarnings...)
-		publish, err := workspace.PlanOpenPublish(workspace.OpenPlanInput{
+		publish, err := workspace.PlanOpenPublish(env.planInput(workspace.OpenPlanInput{
 			Workspace:      lc.ws,
 			Project:        lc.proj,
 			Target:         lc.resolvedTarget,
@@ -1113,7 +1117,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			ImageRef:       image.Identity.Ref(),
 			LegacyImageRef: legacyRef,
 			Mise:           &projectMise,
-		})
+		}))
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}

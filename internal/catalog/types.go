@@ -73,11 +73,15 @@ func isKebabCase(s string) bool {
 
 // Identity representa un perfil de identidad válido del catálogo.
 type Identity struct {
-	id ID
+	id  ID
+	git GitIdentity
 }
 
 // ID devuelve el identificador de la identidad.
 func (i Identity) ID() ID { return i.id }
+
+// Git devuelve la identidad de git del perfil ([git]) y si la declara (ADR-0027).
+func (i Identity) Git() (GitIdentity, bool) { return i.git, !i.git.IsZero() }
 
 // Target representa un target válido del catálogo.
 type Target struct {

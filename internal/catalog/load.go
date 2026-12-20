@@ -20,7 +20,8 @@ type rawCatalogMeta struct {
 }
 
 type rawIdentity struct {
-	ID string `toml:"id"`
+	ID  string          `toml:"id"`
+	Git *rawGitIdentity `toml:"git"`
 }
 
 type rawTarget struct {
@@ -117,11 +118,17 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 	problems = append(problems, profileProblems...)
 
 	// 3. Cargar identities/, targets/, projects/ y workspaces/.
+	identityGit := make(map[ID]GitIdentity)
 	identities, idProblems := loadFlatEntities(dir, "identities", func(relFile string, data []byte, expectedID string) (ID, []Problem) {
 		var raw rawIdentity
 		probs := decodeStrictTOML(relFile, data, &raw)
 		id, idProbs := resolveEntityID(relFile, expectedID, raw.ID, "archivo")
 		probs = append(probs, idProbs...)
+		if len(probs) == 0 {
+			git, gitProbs := parseIdentityGit(relFile, raw.Git)
+			probs = append(probs, gitProbs...)
+			identityGit[id] = git
+		}
 		return id, probs
 	})
 	problems = append(problems, idProblems...)
@@ -141,7 +148,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 	// 4. Construir mapas de identidades y targets.
 	identityMap := make(map[ID]Identity, len(identities))
 	for _, id := range identities {
-		identityMap[id] = Identity{id: id}
+		identityMap[id] = Identity{id: id, git: identityGit[id]}
 	}
 	targetMap := make(map[ID]Target, len(parsedTargets))
 	for _, pt := range parsedTargets {

@@ -87,24 +87,40 @@ func stopExperienceOnCut(changes []workspaceExperienceChange, cut *Error) (Exper
 	return result, WrapError(cut.Category, cut.Code, cut.Message, cut).WithDetails(result)
 }
 
+// experienceConflictError junta los choques con el perfil de todo el lote. El
+// código es el del primer tipo presente (herramientas, dotfiles, carpetas sin
+// soporte, carpetas con defaults) y el mensaje los nombra todos.
 func experienceConflictError(changes []workspaceExperienceChange) *Error {
-	var tools, dotfiles []string
+	codes := []string{"profile.experience_tool", "profile.dotfile_conflict", "profile.persist_unsupported", "profile.persist_conflict"}
+	found := make([]bool, len(codes))
+	var messages []string
 	for _, change := range changes {
-		conflicts := change.output.Conflicts
-		if len(conflicts.Tools) != 0 {
-			tools = append(tools, fmt.Sprintf("%s declara %s, que ya fija la experiencia; quítalas del perfil",
-				change.id, strings.Join(conflicts.Tools, ", ")))
+		c := change.output.Conflicts
+		if len(c.Tools) != 0 {
+			found[0] = true
+			messages = append(messages, fmt.Sprintf("%s declara %s, que ya fija la experiencia; quítalas del perfil",
+				change.id, strings.Join(c.Tools, ", ")))
 		}
-		if len(conflicts.Dotfiles) != 0 {
-			dotfiles = append(dotfiles, fmt.Sprintf("%s reemplaza %s, con defaults de la experiencia; conviértelos en ediciones del perfil",
-				change.id, strings.Join(conflicts.Dotfiles, ", ")))
+		if len(c.Dotfiles) != 0 {
+			found[1] = true
+			messages = append(messages, fmt.Sprintf("%s reemplaza %s, con defaults de la experiencia; conviértelos en ediciones del perfil",
+				change.id, strings.Join(c.Dotfiles, ", ")))
+		}
+		if len(c.PersistUnsupported) != 0 {
+			found[2] = true
+			messages = append(messages, fmt.Sprintf("%s declara como persistente %s, y la experiencia de destino no prepara su base",
+				change.id, strings.Join(c.PersistUnsupported, ", ")))
+		}
+		if len(c.PersistConflicts) != 0 {
+			found[3] = true
+			messages = append(messages, fmt.Sprintf("%s declara como persistente %s, donde la experiencia de destino aplica defaults",
+				change.id, joinStrings(c.PersistConflicts)))
 		}
 	}
-	if len(tools) > 0 {
-		return NewError(CategoryGeneral, "profile.experience_tool", strings.Join(append(tools, dotfiles...), ". "))
-	}
-	if len(dotfiles) > 0 {
-		return NewError(CategoryGeneral, "profile.dotfile_conflict", strings.Join(dotfiles, ". "))
+	for i, ok := range found {
+		if ok {
+			return NewError(CategoryGeneral, codes[i], strings.Join(messages, ". "))
+		}
 	}
 	return nil
 }

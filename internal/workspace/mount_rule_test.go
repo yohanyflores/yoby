@@ -273,6 +273,8 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 				SSHConfigDir: "/tmp/yoby-ssh-test",
 				HomeDir:      "/home/ana",
 				CloneNonce:   "n0",
+				// Carpetas persistentes de los dos niveles (ADR-0026).
+				Persist: persistOfBothLevels(t),
 			}
 			variant := fmt.Sprintf("(agente vivo %v, faltan repos %v)", alive, missing)
 			res, err := PlanOpen(in)
@@ -488,4 +490,24 @@ func stepWriteProblems(planName string, s plan.Step, writable []string) []string
 		return nil
 	}
 	return []string{fmt.Sprintf("%s: el tipo de paso %s no está clasificado", planName, s.Kind())}
+}
+
+// persistOfBothLevels son carpetas persistentes de los dos niveles y de las
+// cuatro bases.
+func persistOfBothLevels(t *testing.T) []catalog.PersistDir {
+	t.Helper()
+	var out []catalog.PersistDir
+	for dir, level := range map[string]string{
+		"~/.config/git-ai-commit": "user",
+		"~/.local/share/nvim":     "user",
+		"~/.local/state/nvim":     "workspace",
+		"~/.cache/zoxide":         "workspace",
+	} {
+		d, err := catalog.ParsePersistDir(dir, level)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, d)
+	}
+	return out
 }

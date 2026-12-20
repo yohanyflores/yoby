@@ -99,7 +99,9 @@ func TestIntegrationOpen(t *testing.T) {
 	wsLanes := runPrefix + "-lanes"
 	wsLanePTY := runPrefix + "-lanepty"
 	wsZellij := runPrefix + "-zellij"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij}
+	wsEnv := runPrefix + "-entorno"
+	wsEnv2 := runPrefix + "-entorno2"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -253,6 +255,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_AGENTES="+wsAgentes,
 					"IT_WS_IMPORT="+wsImport,
 					"IT_WS_LANES="+wsLanes,
+					"IT_WS_ENV="+wsEnv,
+					"IT_WS_ENV2="+wsEnv2,
 				)
 				env.Vars = filtered
 				return nil
@@ -675,16 +679,20 @@ func cmdExperienceVariant(ts *testscript.TestScript, neg bool, args []string) {
 }
 
 // cmdCheckMounts comprueba que el contenedor tenga exactamente los montajes
-// del workspace, de las capas de mise y de los agentes, cada uno con su origen y su modo
-// (escribible o de solo lectura). La identidad es `cliente` salvo que se indique.
+// del workspace, de las capas de mise, de los agentes y de la identidad de
+// git, cada uno con su origen y su modo (escribible o de solo lectura). La
+// identidad es `cliente` salvo que se indique. Cada `<nivel>=<ruta>` agrega
+// una carpeta persistente del perfil, relativa al home (ADR-0026).
 func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) < 1 || len(args) > 2 {
-		ts.Fatalf("uso: checkmounts <ws> [identidad]")
+	if neg || len(args) < 1 {
+		ts.Fatalf("uso: checkmounts <ws> [identidad] [user=<ruta>|workspace=<ruta> ...]")
 	}
 	ws := args[0]
 	identity := "cliente"
-	if len(args) == 2 {
-		identity = args[1]
+	rest := args[1:]
+	if len(rest) > 0 && !strings.Contains(rest[0], "=") {
+		identity = rest[0]
+		rest = rest[1:]
 	}
 	root := ts.Getenv("YOBY_TEST_ROOT")
 	wsDir := filepath.Join(root, "workspaces", ws)
@@ -721,6 +729,19 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		// sesión del perfil del workspace, escribible.
 		"/home/yoby/.local/share/yoby/agents": {filepath.Join(root, "user", "agents"), false},
 		"/persistent/identities/" + identity:  {filepath.Join(root, "user", "identities", identity), true},
+		// La identidad de git del workspace, en solo lectura (ADR-0027).
+		"/etc/yoby/git": {filepath.Join(wsDir, "git"), false},
+	}
+	for _, p := range rest {
+		level, rel, _ := strings.Cut(p, "=")
+		switch level {
+		case "user":
+			want["/home/yoby/"+rel] = mount{filepath.Join(root, "user", "home", rel), true}
+		case "workspace":
+			want["/home/yoby/"+rel] = mount{filepath.Join(wsDir, "home", rel), true}
+		default:
+			ts.Fatalf("checkmounts: carpeta persistente %q sin nivel user o workspace", p)
+		}
 	}
 	if len(mounts) != len(want) {
 		ts.Fatalf("esperaba exactamente %d montajes, obtuvo %d: %+v", len(want), len(mounts), mounts)

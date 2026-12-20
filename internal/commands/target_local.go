@@ -164,6 +164,7 @@ func defaultOpenDeps() openDeps {
 		dockerFindContainers:  local.DockerFindContainersByLabels,
 		dockerExec:            local.DockerExec,
 		readGlobalGitIdentity: local.ReadGlobalGitIdentity,
+		readHostGitIdentity:   local.ReadHostGitIdentity,
 		openGitRelay:          local.OpenGitRelaySession,
 		gitListWorktrees:      local.GitListWorktrees,
 		gitResolveCommit:      local.GitResolveCommit,

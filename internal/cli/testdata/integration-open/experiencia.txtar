@@ -47,6 +47,23 @@ dexec $IT_WS_EXP infocmp xterm-ghostty
 dexec $IT_WS_EXP locale
 stdout '^LANG=C\.UTF-8$'
 
+# Escenario: Compilador de C (ADR-0026).
+dexec $IT_WS_EXP bash -c 'printf "#include <stdio.h>\nint main(void){puts(\"hola desde C\");return 0;}\n" > /tmp/hola.c && cc /tmp/hola.c -o /tmp/hola && /tmp/hola'
+stdout '^hola desde C$'
+
+# Escenario: Bases declaradas (ADR-0026 y ADR-0027): la imagen declara las
+# cuatro bases persistibles y que incluye la identidad de git.
+exec docker image inspect --format '{{index .Config.Labels "dev.yoby.experience.persist-bases"}} {{index .Config.Labels "dev.yoby.experience.git-identity"}}' localhost/yoby/experience:dev
+stdout '^~/\.config,~/\.local/share,~/\.local/state,~/\.cache true$'
+
+# Escenario: Sin archivo de identidad. Con git/config vacío, git funciona sin
+# avisos sobre la configuración.
+exec sh -c ': > "$YOBY_TEST_ROOT/workspaces/$IT_WS_EXP/git/config"'
+dexec $IT_WS_EXP git -C /workspace/repositories/api status
+! stderr .
+dexec $IT_WS_EXP cat /etc/gitconfig
+stdout 'path = /etc/yoby/git/config'
+
 # Escenario: Locale en_US.UTF-8 (disponible, aunque no sea el activo).
 dexec $IT_WS_EXP env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 locale
 stdout '^LC_ALL=en_US\.UTF-8$'

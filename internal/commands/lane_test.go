@@ -2543,3 +2543,138 @@ func TestLaneProfileZellijConfig(t *testing.T) {
 		t.Errorf("attach --lane: AttachStep = %+v, esperaba Env %v", att, want)
 	}
 }
+
+// Diseño, decisión 3: el arranque de lane open, con y sin clones faltantes,
+// recibe las mismas carpetas persistentes e identidad de git que la
+// publicación: crea las carpetas, escribe git/config y el hash de PlanOpen es
+// el de la configuración publicada (sin aviso de desactualizado).
+func TestLaneOpenStartupEnvironment(t *testing.T) {
+	requireTestGitRelativeWorktrees(t)
+	ctx := context.Background()
+	keyFile := filepath.Join(t.TempDir(), "fake_key")
+	if err := os.WriteFile(keyFile, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+keyFile+"\"]\n", "", "")
+	fx, _, sharedDir, _, deps, targetApp, _ := setupTwoRepoLaneFixtureFrom(t, base)
+	srcShared := filepath.Join(t.TempDir(), "shared")
+	initTestRepo(t, srcShared, "main")
+	writeCatalog(t, fx, map[string]string{
+		"projects/api/project.toml": "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n\n[[repositories]]\nname = \"shared\"\nurl = \"" + srcShared + "\"\n",
+		"profile/yoby.toml":         envPersistTOML,
+		"identities/cliente.toml":   envIdentityGit,
+	})
+	deps.dockerImageDetails = func(context.Context, string) (local.ImageInfo, error) {
+		return local.ImageInfo{Labels: envLabels()}, nil
+	}
+
+	// Sin agente real: los clones van sin su entorno.
+	inner := targetApp.fn
+	var started atomic.Bool
+	targetApp.fn = func(c context.Context, p plan.Plan) error {
+		filter := func(steps []plan.Step) []plan.Step {
+			var out []plan.Step
+			for _, s := range steps {
+				switch st := s.(type) {
+				case plan.AgentStartStep, plan.AgentAddKeyStep, plan.AgentStopStep:
+				case plan.GitCloneStep:
+					st.Env = nil
+					out = append(out, st)
+				case plan.ComposeUpStep:
+					started.Store(true)
+					out = append(out, st)
+				default:
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+		return inner(c, plan.Plan{Steps: filter(p.Steps), AlwaysSteps: filter(p.AlwaysSteps)})
+	}
+	wsID := mustCatalogID(t, "api-fix")
+	projID := mustCatalogID(t, "api")
+	container := func(running bool, hash string) local.ContainerInfo {
+		labels := workspace.ProjectContainerLabels(wsID, projID, deps.ownerUID)
+		if hash != "" {
+			labels[workspace.LabelConfig] = hash
+		}
+		health := ""
+		if running {
+			health = workspace.HealthHealthy
+		}
+		return local.ContainerInfo{
+			ID: "cid-lane", ImageID: testExperienceID, Running: running, Health: health, Labels: labels,
+			Mounts: []local.ContainerMount{
+				{Type: "bind", Source: filepath.Join(fx.wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+				{Type: "bind", Source: filepath.Join(fx.wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+			},
+		}
+	}
+	// before es el contenedor antes de arrancar (nil si no hay); después del
+	// compose up hay uno listo.
+	useContainers := func(before *local.ContainerInfo) {
+		started.Store(false)
+		deps.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+			if started.Load() {
+				return []local.ContainerInfo{container(true, "")}, nil
+			}
+			if before == nil {
+				return nil, nil
+			}
+			return []local.ContainerInfo{*before}, nil
+		}
+	}
+	clean := func() {
+		for _, p := range []string{
+			filepath.Join(fx.rootDir, "user", "home", ".local"),
+			filepath.Join(fx.wsDir, "home", ".local"),
+			workspace.GitIdentityPath(fx.wsDir),
+		} {
+			if err := os.RemoveAll(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Primer arranque, sin contenedor: deja la configuración publicada.
+	useContainers(nil)
+	if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "uno"}, deps); err != nil {
+		t.Fatalf("lane open sin contenedor: %v", err)
+	}
+	requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
+	hash := publishedConfigHash(t, fx.wsDir)
+
+	t.Run("arranque sin clones faltantes", func(t *testing.T) {
+		clean()
+		stopped := container(false, hash)
+		useContainers(&stopped)
+		res, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "dos"}, deps)
+		if err != nil {
+			t.Fatalf("lane open: %v", err)
+		}
+		if hasStaleWarning(res.Warnings) {
+			t.Errorf("el hash de PlanOpen debía ser el publicado: %v", res.Warnings)
+		}
+		requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
+	})
+
+	t.Run("arranque con clones faltantes", func(t *testing.T) {
+		clean()
+		if err := os.RemoveAll(sharedDir); err != nil {
+			t.Fatal(err)
+		}
+		stopped := container(false, hash)
+		useContainers(&stopped)
+		res, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "tres"}, deps)
+		if err != nil {
+			t.Fatalf("lane open: %v", err)
+		}
+		if !slices.Equal(res.ClonedRepos, []string{"shared"}) {
+			t.Errorf("debía clonar shared: %v", res.ClonedRepos)
+		}
+		if hasStaleWarning(res.Warnings) {
+			t.Errorf("el hash de PlanOpen debía ser el publicado: %v", res.Warnings)
+		}
+		requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
+	})
+}

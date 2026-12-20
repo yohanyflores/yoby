@@ -399,6 +399,7 @@ func applyUserDirs(t *testing.T, p plan.Plan, resolved target.Resolved, identity
 		agentsDir(rootDir),
 		resolved.IdentityDir(identityID),
 		resolved.SSHAgentDir(identityID),
+		UserHomeDir(rootDir),
 	}
 	var mk plan.Plan
 	found := map[string]bool{}

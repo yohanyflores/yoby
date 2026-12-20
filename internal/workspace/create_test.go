@@ -547,3 +547,48 @@ func TestPlanCreatePhases(t *testing.T) {
 		})
 	}
 }
+
+// Spec workspaces, «Primera vez en la máquina»: el workspace tiene sus diez
+// carpetas, incluidas home/ y git/, y existe user/home/.
+func TestPlanCreateEnvironmentDirs(t *testing.T) {
+	catDir, cat := loadTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	tgtID, _ := catalog.ParseID("laptop")
+	identID, _ := catalog.ParseID("cliente")
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	res, err := PlanCreate(CreatePlanInput{
+		CatalogDir:   catDir,
+		WorkspaceID:  wsID,
+		Project:      cat.Projects()[projID],
+		Target:       resolved,
+		IdentityID:   identID,
+		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
+		SSHConfigDir: "/tmp/yoby-ssh-test",
+		HomeDir:      "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(WorkspaceSubdirs) != 10 {
+		t.Errorf("WorkspaceSubdirs = %v, se esperaban diez carpetas", WorkspaceSubdirs)
+	}
+	want := map[string]os.FileMode{
+		WorkspaceHomeDir(res.WorkspaceDir): 0o755,
+		GitIdentityDir(res.WorkspaceDir):   0o755,
+		UserHomeDir(resolved.RootDir):      0o700,
+	}
+	got := map[string]os.FileMode{}
+	for _, s := range res.All().Steps {
+		if mk, ok := s.(plan.MkdirStep); ok {
+			if _, wanted := want[mk.Path]; wanted {
+				got[mk.Path] = mk.Perm
+			}
+		}
+	}
+	for dir, perm := range want {
+		if p, ok := got[dir]; !ok || p != perm {
+			t.Errorf("%s: MkdirStep con %o (presente=%v), se esperaba %o", dir, p, ok, perm)
+		}
+	}
+}

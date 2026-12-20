@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -108,23 +109,26 @@ type openDeps struct {
 	dockerFindContainers  func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	dockerExec            func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
 	readGlobalGitIdentity func(ctx context.Context) (local.GitRelayIdentity, error)
-	openGitRelay          func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
-	gitListWorktrees      func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
-	gitResolveCommit      func(ctx context.Context, repoDir, rev string) (string, error)
-	gitLookupRef          func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
-	gitInspectStatus      func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
-	gitInspectPaths       func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
-	gitWorktreeMissing    func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
-	agentIsAlive          func(ctx context.Context, socketPath string) bool
-	executable            func() (string, error)
-	ownerUID              int
-	ownerGID              int
-	publishedImage        string
-	workspaceLockBase     string
-	readyWaitTimeout      time.Duration
-	readyPollInterval     time.Duration
-	sessionStopTimeout    time.Duration
-	sessionPollInterval   time.Duration
+	// readHostGitIdentity lee la identidad global de git de la máquina que
+	// ejecuta yoby (ADR-0027); nil equivale a un host sin identidad.
+	readHostGitIdentity func(ctx context.Context) (local.HostGitIdentity, error)
+	openGitRelay        func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	gitListWorktrees    func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
+	gitResolveCommit    func(ctx context.Context, repoDir, rev string) (string, error)
+	gitLookupRef        func(ctx context.Context, repoDir, fullRef string) (string, bool, error)
+	gitInspectStatus    func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
+	gitInspectPaths     func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
+	gitWorktreeMissing  func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
+	agentIsAlive        func(ctx context.Context, socketPath string) bool
+	executable          func() (string, error)
+	ownerUID            int
+	ownerGID            int
+	publishedImage      string
+	workspaceLockBase   string
+	readyWaitTimeout    time.Duration
+	readyPollInterval   time.Duration
+	sessionStopTimeout  time.Duration
+	sessionPollInterval time.Duration
 	// target es el puerto del target que conectó el comando en curso; sin
 	// él, los ayudantes usan la versión local (las lanes).
 	target targetPort
@@ -387,11 +391,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// redeclara herramientas de la experiencia, los lockfiles están al día y,
 	// si el perfil y el proyecto comparten herramientas, se avisa.
 	warnings := []string{}
-	layerWarnings, err := checkMiseLayers(cat, proj, imageLabels)
+	layerWarnings, err := checkMiseLayers(cat, proj, imageLabels, wsID, upgradeTarget)
 	if err != nil {
 		return OpenResult{}, err
 	}
 	warnings = append(warnings, layerWarnings...)
+	// Carpetas persistentes e identidad de git, iguales en las dos fases.
+	env, envWarnings := resolveOpenEnvironment(ctx, deps, cat, ws)
+	warnings = append(warnings, envWarnings...)
+	gitWarning := env.gitIdentityWarning(wsID, imageLabels, upgradeTarget)
+	if gitWarning != "" {
+		warnings = append(warnings, gitWarning)
+	}
 	if (stored.Current().ID() != "" || existing != nil) && anotherExperienceAvailable(ctx, deps, localCfg.Experience, image.Identity) {
 		warnings = append(warnings, fmt.Sprintf(
 			"hay otra experiencia disponible para %s; ejecuta `yoby experience upgrade %s%s` para revisarla", wsID, wsID, upgradeTarget))
@@ -476,7 +487,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if existing != nil {
 		legacyRef = existing.ImageRef
 	}
-	planRes, err := workspace.PlanOpen(workspace.OpenPlanInput{
+	planRes, err := workspace.PlanOpen(env.planInput(workspace.OpenPlanInput{
 		Workspace:      ws,
 		Project:        proj,
 		Target:         resolvedTarget,
@@ -493,7 +504,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		Origins:        origins,
 		CloneNonce:     randomSuffix(),
 		CloneEnv:       cloneEnv,
-	})
+	}))
 	if err != nil {
 		switch {
 		case errors.Is(err, workspace.ErrInsecureRoot):
@@ -564,7 +575,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, err
 	}
 	warnings = append(warnings, importWarnings...)
-	publish, err := workspace.PlanOpenPublish(workspace.OpenPlanInput{
+	publish, err := workspace.PlanOpenPublish(env.planInput(workspace.OpenPlanInput{
 		Workspace:      ws,
 		Project:        proj,
 		Target:         resolvedTarget,
@@ -574,7 +585,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		LegacyImageRef: legacyRef,
 		Recreate:       opts.Recreate,
 		Mise:           &projectMise,
-	})
+	}))
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
@@ -625,10 +636,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	// Plan del host: conectarse en la terminal actual (--here) o abrir ventana nueva.
 	if opts.Here {
-		// Los avisos de la importación de mise, antes de la sesión interactiva.
+		// Los avisos de la importación de mise y los de la identidad de git
+		// (lectura del host y experiencia que no la incluye), antes de la
+		// sesión interactiva.
 		if opts.Progress != nil {
 			for _, w := range importWarnings {
 				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
+			}
+			for _, w := range envWarnings {
+				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
+			}
+			if gitWarning != "" {
+				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+gitWarning)
 			}
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
@@ -784,9 +803,12 @@ func (d openDeps) hostAgentDeps() hostAgentDeps {
 
 // checkMiseLayers hace las comprobaciones de las capas de mise de `yoby open`,
 // en orden: profile.experience_tool, con la lista de herramientas de la
-// etiqueta de la imagen, y mise.lock_missing, del proyecto y del perfil.
+// etiqueta de la imagen; profile.dotfile_conflict; las carpetas persistentes
+// (profile.persist_unsupported y profile.persist_conflict), y
+// mise.lock_missing, del proyecto y del perfil. upgradeTarget es el sufijo
+// --target de la sugerencia de `experience upgrade` en un target remoto.
 // Devuelve el aviso de las herramientas que comparten el perfil y el proyecto.
-func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[string]string) ([]string, error) {
+func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[string]string, wsID catalog.ID, upgradeTarget string) ([]string, error) {
 	profile := cat.Profile().Mise()
 	effective, err := effectiveProjectMise(proj, nil)
 	if err != nil {
@@ -811,6 +833,9 @@ func checkMiseLayers(cat catalog.Catalog, proj catalog.Project, imageLabels map[
 		return nil, NewError(CategoryGeneral, "profile.dotfile_conflict", fmt.Sprintf(
 			"%s reemplaza por completo %s, al que la experiencia aplica defaults; para fijar solo tus claves, decláralo como edición: `\"<archivo>/<id>\" = { source = …, merge = true }`",
 			profile.ConfigPath(), strings.Join(conflicts.Dotfiles, ", ")))
+	}
+	if err := persistConflictsError(conflicts, "yoby experience upgrade "+wsID.String()+upgradeTarget); err != nil {
+		return nil, err
 	}
 
 	var missing []string
@@ -905,14 +930,86 @@ func openProjectMise(port targetPort, rootDir string, wsID catalog.ID, proj cata
 type profileExperienceConflicts struct {
 	Tools    []string `json:"tools,omitempty"`
 	Dotfiles []string `json:"dotfiles,omitempty"`
+	// PersistUnsupported son las carpetas persistentes del perfil cuya base
+	// la experiencia no declara que prepara (ADR-0026).
+	PersistUnsupported []string `json:"persist_unsupported,omitempty"`
+	// PersistConflicts son las carpetas persistentes que son o contienen un
+	// archivo con defaults de la experiencia.
+	PersistConflicts []persistConflict `json:"persist_conflicts,omitempty"`
+}
+
+// persistConflict es una carpeta persistente del perfil y los archivos con
+// defaults de la experiencia que coinciden con ella o están dentro.
+type persistConflict struct {
+	Dir      string   `json:"dir"`
+	Defaults []string `json:"defaults"`
+}
+
+func (c persistConflict) String() string {
+	return fmt.Sprintf("%s (con %s)", c.Dir, strings.Join(c.Defaults, ", "))
 }
 
 func detectProfileExperienceConflicts(profile catalog.Profile, labels map[string]string) profileExperienceConflicts {
 	dotfiles, _ := experience.Dotfiles(labels)
+	unsupported, conflicts := profilePersistConflicts(profile.Persist(), experience.PersistBases(labels), dotfiles)
 	return profileExperienceConflicts{
-		Tools:    workspace.ProfileExperienceConflicts(profile.Mise().Config().Tools(), experience.Tools(labels)),
-		Dotfiles: profileDotfileConflicts(profile.Dotfiles(), dotfiles),
+		Tools:              workspace.ProfileExperienceConflicts(profile.Mise().Config().Tools(), experience.Tools(labels)),
+		Dotfiles:           profileDotfileConflicts(profile.Dotfiles(), dotfiles),
+		PersistUnsupported: unsupported,
+		PersistConflicts:   conflicts,
 	}
+}
+
+// profilePersistConflicts devuelve las carpetas persistentes cuya base la
+// experiencia no prepara y las que son o contienen un archivo con defaults de
+// la experiencia, comparando por componentes: ~/.config/lazy no contiene
+// ~/.config/lazygit/config.yml (ADR-0026).
+func profilePersistConflicts(dirs []catalog.PersistDir, bases, experienceDotfiles []string) ([]string, []persistConflict) {
+	var unsupported []string
+	var conflicts []persistConflict
+	for _, d := range dirs {
+		if !slices.Contains(bases, d.Base()) {
+			unsupported = append(unsupported, d.Path())
+		}
+		dir := d.ContainerPath()
+		var defaults []string
+		for _, f := range experienceDotfiles {
+			target := catalog.NormalizeDotfileTarget(f)
+			if target == dir || strings.HasPrefix(target, dir+"/") {
+				defaults = append(defaults, f)
+			}
+		}
+		if len(defaults) > 0 {
+			conflicts = append(conflicts, persistConflict{Dir: d.Path(), Defaults: defaults})
+		}
+	}
+	return unsupported, conflicts
+}
+
+// persistConflictsError convierte los choques de las carpetas persistentes en
+// profile.persist_unsupported o profile.persist_conflict, en ese orden.
+// upgrade es el comando sugerido para actualizar la experiencia.
+func persistConflictsError(conflicts profileExperienceConflicts, upgrade string) *Error {
+	file := catalog.ProfileDir + "/" + catalog.ProfileYobyFile
+	if len(conflicts.PersistUnsupported) > 0 {
+		return NewError(CategoryGeneral, "profile.persist_unsupported", fmt.Sprintf(
+			"%s declara %s como persistente, y la experiencia del workspace no prepara su base; ejecuta `%s`",
+			file, strings.Join(conflicts.PersistUnsupported, ", "), upgrade))
+	}
+	if len(conflicts.PersistConflicts) > 0 {
+		return NewError(CategoryGeneral, "profile.persist_conflict", fmt.Sprintf(
+			"%s declara como persistente %s, donde la experiencia aplica defaults que quedarían pegados; quita esa carpeta del perfil o persiste otra",
+			file, joinStrings(conflicts.PersistConflicts)))
+	}
+	return nil
+}
+
+func joinStrings[T fmt.Stringer](items []T) string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.String()
+	}
+	return strings.Join(out, ", ")
 }
 
 // profileDotfileConflicts devuelve, como los escribió el perfil, los archivos

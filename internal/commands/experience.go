@@ -258,6 +258,9 @@ func describeExperienceChange(ctx context.Context, port targetPort, deps imageDe
 	if err := checkExperienceDestinationCompatibility(port, rootDir, change.id, destination); err != nil {
 		return err
 	}
+	// Los choques se informan también con el workspace al día: open fallaría
+	// igual con esa imagen, y con --yes bloquean el lote.
+	change.output.Conflicts = detectProfileExperienceConflicts(cat.Profile(), destination.Labels)
 	if !rollback && (change.output.Source == nil || change.output.Source.ID() == destination.Identity.ID()) {
 		change.output.Status = experienceUpToDate
 		return nil
@@ -268,7 +271,6 @@ func describeExperienceChange(ctx context.Context, port targetPort, deps imageDe
 	}
 	diff := experience.Compare(origin, metadataForDiff(destination.Labels, destination.Versions))
 	change.output.Diff = &diff
-	change.output.Conflicts = detectProfileExperienceConflicts(cat.Profile(), destination.Labels)
 	change.output.Status = experiencePending
 	return nil
 }

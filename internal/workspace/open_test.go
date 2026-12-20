@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
 )
 
@@ -137,8 +139,8 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 11 {
-				t.Errorf("esperaba los seis montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 12 {
+				t.Errorf("esperaba los siete montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
 			}
 			// Montajes de las capas de mise: instalaciones escribibles, el
 			// proyecto y el perfil en solo lectura. Los de los agentes: las
@@ -156,6 +158,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				"/home/yoby/.local/share/yoby/agents": {composeLiteral(tc.root + "/user/agents"), true},
 				"/persistent/identities/cliente":      {composeLiteral(tc.root + "/user/identities/cliente"), false},
 				"/run/yoby/agent":                     {composeLiteral(tc.root + "/user/ssh-agents/cliente"), true},
+				"/etc/yoby/git":                       {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/git"), true},
 			}
 			for _, v := range svc.Volumes {
 				w, ok := wantMise[v.Target]
@@ -980,5 +983,272 @@ func TestLaneSessionPlansAndParser(t *testing.T) {
 	validStep := validClear.Steps[0].(plan.ExecStep)
 	if len(validStep.Args) < 6 || validStep.Args[5] != sockDir || !strings.Contains(validStep.Args[2], "! -L") || !strings.HasPrefix(validStep.Args[2], "set -e;") {
 		t.Errorf("PlanLaneClearSessionRef válido inesperado: %+v", validStep)
+	}
+}
+
+// Spec workspaces, «Workspace creado antes de las carpetas persistentes»: la
+// estructura de open crea home/, git/ y user/home/ sin tocar el resto.
+func TestPlanOpenCreatesEnvironmentDirsKeepingContent(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	// Una raíz corta: la ruta del socket del agente tiene un tope.
+	short, err := os.MkdirTemp("", "yb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	resolved.RootDir = filepath.Join(short, "yb")
+	wsDir := resolved.WorkspaceDir(ws.ID())
+	for _, sub := range WorkspaceSubdirs {
+		if sub == "home" || sub == "git" {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(wsDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(resolved.RootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(wsDir, "sandbox", "notas.txt")
+	if err := os.WriteFile(keep, []byte("hola\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := PlanOpen(OpenPlanInput{
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{RootExists: true, RootIsDir: true, RootPerm: 0o700, ExistingRepos: map[string]bool{"api": true, "shared": true}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		HomeDir:     "/home/ana",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	structure := plan.Plan{Steps: res.Plan.Steps[:res.StructureSteps]}
+	if err := local.NewExecutor().Apply(context.Background(), structure); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{WorkspaceHomeDir(wsDir), GitIdentityDir(wsDir), UserHomeDir(resolved.RootDir)} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Errorf("open debía crear %s: %v", dir, err)
+		}
+	}
+	if data, err := os.ReadFile(keep); err != nil || string(data) != "hola\n" {
+		t.Errorf("el contenido de sandbox/ cambió: %q, %v", data, err)
+	}
+}
+
+func mustPersist(t *testing.T, dir, level string) catalog.PersistDir {
+	t.Helper()
+	d, err := catalog.ParsePersistDir(dir, level)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// Spec workspaces, «Montajes con carpetas persistentes» y «Declaración
+// cambiada con el contenedor en marcha» (ADR-0026).
+func TestRenderComposeJSONPersistMounts(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	wsID, _ := catalog.ParseID("api-fix")
+	projID, _ := catalog.ParseID("api")
+	cliente, _ := catalog.ParseID("cliente")
+	base := ComposeConfigInput{
+		WorkspaceID:  wsID,
+		Project:      cat.Projects()[projID],
+		RootDir:      "/tmp/yb",
+		WorkspaceDir: "/tmp/yb/workspaces/api-fix",
+		Identity:     cliente,
+		IdentityDir:  "/tmp/yb/user/identities/cliente",
+		AgentDir:     "/tmp/yb/user/ssh-agents/cliente",
+		ImageRef:     experience.LocalImageRef,
+		OwnerUID:     1000,
+		OwnerGID:     1000,
+	}
+	share := mustPersist(t, "~/.local/share/nvim", "user")
+	state := mustPersist(t, "~/.local/state/nvim", "workspace")
+	type volume struct {
+		Source   string `json:"source"`
+		Target   string `json:"target"`
+		ReadOnly bool   `json:"read_only"`
+	}
+	volumes := func(t *testing.T, in ComposeConfigInput) ([]volume, string) {
+		t.Helper()
+		content, hash, err := RenderComposeJSON(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Services map[string]struct {
+				Volumes []volume `json:"volumes"`
+			} `json:"services"`
+		}
+		if err := json.Unmarshal([]byte(content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Services[ComposeService].Volumes, hash
+	}
+
+	without, hashWithout := volumes(t, base)
+	with := base
+	with.Persist = []catalog.PersistDir{state, share}
+	got, hash := volumes(t, with)
+	if len(got) != len(without)+2 {
+		t.Fatalf("montajes = %d, se esperaban %d más dos", len(got), len(without))
+	}
+	extra := got[len(without):]
+	want := []volume{
+		{Source: "/tmp/yb/user/home/.local/share/nvim", Target: "/home/yoby/.local/share/nvim"},
+		{Source: "/tmp/yb/workspaces/api-fix/home/.local/state/nvim", Target: "/home/yoby/.local/state/nvim"},
+	}
+	if !reflect.DeepEqual(extra, want) {
+		t.Errorf("montajes de las carpetas persistentes = %+v, se esperaba %+v", extra, want)
+	}
+
+	reordered := base
+	reordered.Persist = []catalog.PersistDir{share, state}
+	if _, again := volumes(t, reordered); again != hash {
+		t.Errorf("el hash no debe depender del orden de la declaración: %s vs %s", hash, again)
+	}
+	if hash == hashWithout {
+		t.Error("agregar una carpeta persistente debe cambiar el hash")
+	}
+
+	var mounts []BindMount
+	for _, v := range got {
+		mounts = append(mounts, BindMount{Source: v.Source, Target: v.Target, Writable: !v.ReadOnly})
+	}
+	if nested := NestedMounts(mounts); len(nested) != 0 {
+		t.Errorf("montajes anidados: %+v", nested)
+	}
+
+	// Un `$` en el nombre se escapa en los dos lados del montaje: si no,
+	// Compose interpolaría el destino y lo escrito se perdería al recrear.
+	dollar := base
+	dollar.Persist = []catalog.PersistDir{mustPersist(t, "~/.cache/$USER", "workspace")}
+	gotDollar, _ := volumes(t, dollar)
+	wantDollar := volume{Source: "/tmp/yb/workspaces/api-fix/home/.cache/$$USER", Target: "/home/yoby/.cache/$$USER"}
+	if last := gotDollar[len(gotDollar)-1]; last != wantDollar {
+		t.Errorf("montaje con $ = %+v, se esperaba %+v", last, wantDollar)
+	}
+}
+
+// PlanOpen crea la carpeta de cada carpeta persistente en su nivel, antes del
+// punto de control de la estructura, y las dos fases publican la misma
+// configuración.
+func TestPlanOpenPersistDirs(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	in := OpenPlanInput{
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		HomeDir:     "/home/ana",
+		Persist: []catalog.PersistDir{
+			mustPersist(t, "~/.local/state/nvim", "workspace"),
+			mustPersist(t, "~/.local/share/nvim", "user"),
+		},
+	}
+	res, err := PlanOpen(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := resolved.WorkspaceDir(ws.ID())
+	var mkdirs []string
+	for _, s := range res.Plan.Steps[:res.StructureSteps] {
+		if mk, ok := s.(plan.MkdirStep); ok && strings.Contains(mk.Path, "/home/.local/") {
+			mkdirs = append(mkdirs, mk.Path)
+		}
+	}
+	want := []string{
+		resolved.RootDir + "/user/home/.local/share/nvim",
+		wsDir + "/home/.local/state/nvim",
+	}
+	if !reflect.DeepEqual(mkdirs, want) {
+		t.Errorf("carpetas persistentes creadas = %v, se esperaba %v", mkdirs, want)
+	}
+	publish, err := PlanOpenPublish(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planned, published string
+	for _, s := range res.Plan.Steps {
+		if w, ok := s.(plan.WriteFileStep); ok && w.Path == res.ComposePath {
+			planned = w.Content
+		}
+	}
+	for _, s := range publish.Steps {
+		if w, ok := s.(plan.WriteFileStep); ok && w.Path == res.ComposePath {
+			published = w.Content
+		}
+	}
+	if planned == "" || planned != published {
+		t.Error("PlanOpen y PlanOpenPublish deben publicar la misma configuración")
+	}
+	if !strings.Contains(published, res.ConfigHash) || !strings.Contains(published, "/home/yoby/.local/share/nvim") {
+		t.Error("la configuración publicada debe llevar el hash de PlanOpen y los montajes persistentes")
+	}
+}
+
+// ADR-0027: el render de git/config.
+func TestRenderGitIdentity(t *testing.T) {
+	cases := []struct {
+		name string
+		in   GitIdentity
+		want string
+	}{
+		{"sin identidad", GitIdentity{}, ""},
+		{"nombre y correo", GitIdentity{Name: "Ana Pérez", Email: "ana@cliente.com"}, "[user]\n\tname = \"Ana Pérez\"\n\temail = \"ana@cliente.com\"\n"},
+		{"solo el correo", GitIdentity{Email: "ana@cliente.com"}, "[user]\n\temail = \"ana@cliente.com\"\n"},
+		{"comillas y barra", GitIdentity{Name: `Ana "la" \ Pérez`, Email: "a@b"}, "[user]\n\tname = \"Ana \\\"la\\\" \\\\ Pérez\"\n\temail = \"a@b\"\n"},
+		{"caracteres de control", GitIdentity{Name: "Ana\n[core]", Email: "a@b\x00"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RenderGitIdentity(tc.in); got != tc.want {
+				t.Errorf("RenderGitIdentity() = %q, se esperaba %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// La publicación escribe git/config siempre, de forma atómica, antes de
+// levantar Compose; también vacío sin identidad.
+func TestPlanOpenPublishWritesGitIdentity(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	wsDir := resolved.WorkspaceDir(ws.ID())
+	for _, id := range []GitIdentity{{Name: "Ana", Email: "ana@cliente.com"}, {}} {
+		publish, err := PlanOpenPublish(OpenPlanInput{
+			Workspace:   ws,
+			Project:     proj,
+			Target:      resolved,
+			OwnerUID:    1000,
+			OwnerGID:    1000,
+			GitIdentity: id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeAt, upAt := -1, -1
+		for i, s := range publish.Steps {
+			switch st := s.(type) {
+			case plan.WriteFileStep:
+				if st.Path == wsDir+"/git/config" {
+					writeAt = i
+					if !st.Atomic || st.Content != RenderGitIdentity(id) {
+						t.Errorf("escritura de git/config = %+v", st)
+					}
+				}
+			case plan.ComposeUpStep:
+				upAt = i
+			}
+		}
+		if writeAt < 0 || upAt < writeAt {
+			t.Errorf("git/config debía escribirse antes de compose up (%+v): escritura %d, compose %d", id, writeAt, upAt)
+		}
 	}
 }

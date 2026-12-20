@@ -67,7 +67,12 @@ func (l MiseLayer) DeclaresTools() bool { return len(l.config.tools) > 0 }
 type Profile struct {
 	mise     MiseLayer
 	dotfiles []Dotfile
+	persist  []PersistDir
 }
+
+// Persist devuelve las carpetas persistentes de profile/yoby.toml, ordenadas
+// por ruta (ADR-0026).
+func (p Profile) Persist() []PersistDir { return slices.Clone(p.persist) }
 
 // Mise devuelve la capa de mise del perfil (profile/config.toml y profile/mise.lock).
 func (p Profile) Mise() MiseLayer { return p.mise }
@@ -212,7 +217,9 @@ func loadProfile(root string) (Profile, []Problem) {
 	problems = append(problems, probs...)
 	dotfiles, probs := loadProfileDotfiles(layer)
 	problems = append(problems, probs...)
-	return Profile{mise: layer, dotfiles: dotfiles}, problems
+	persist, probs := loadProfileYoby(root)
+	problems = append(problems, probs...)
+	return Profile{mise: layer, dotfiles: dotfiles, persist: persist}, problems
 }
 
 // loadProfileDotfiles interpreta el [dotfiles] de profile/config.toml y
