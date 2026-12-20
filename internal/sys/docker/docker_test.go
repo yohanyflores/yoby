@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -1439,4 +1440,60 @@ exit 125
 			t.Fatalf("ClassifyFailure = %v, esperaba ErrUnavailable", gotErr)
 		}
 	})
+}
+
+// ExecStream entrega la salida estándar como flujo, sin mezclarla con la de
+// errores, también más allá de 64 MiB.
+func TestExecStreamSeparaLasSalidas(t *testing.T) {
+	dir := fakeDocker(t)
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_DOCKER_DIR/args\"\necho ruido-de-errores >&2\n" +
+		"/usr/bin/head -c 70000000 /dev/zero\nexit \"${FAKE_DOCKER_EXIT:-0}\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var n countingWriter
+	err := ExecStream(context.Background(), RunOptions{Container: "c1", User: "yoby", Args: []string{"cat", "--", "/workspace/x"}}, &n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.n != 70000000 || n.nonZero {
+		t.Fatalf("bytes = %d, con otra cosa que ceros: %v", n.n, n.nonZero)
+	}
+	want := []string{"exec", "--user", "yoby", "c1", "cat", "--", "/workspace/x"}
+	if got := fakeArgs(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("args = %q", got)
+	}
+}
+
+func TestExecStreamError(t *testing.T) {
+	fakeDocker(t)
+	t.Setenv("FAKE_DOCKER_STDOUT", "parcial")
+	t.Setenv("FAKE_DOCKER_STDERR", "cat: /workspace/x: Permission denied\n")
+	t.Setenv("FAKE_DOCKER_EXIT", "1")
+	t.Setenv("FAKE_INFO_EXIT", "0")
+	var out bytes.Buffer
+	err := ExecStream(context.Background(), RunOptions{Container: "c1", User: "yoby", Args: []string{"cat"}}, &out)
+	var ce *CommandError
+	if !errors.As(err, &ce) || ce.ExitCode != 1 || !strings.Contains(ce.Output, "Permission denied") || strings.Contains(ce.Output, "parcial") {
+		t.Fatalf("err = %#v", err)
+	}
+	if out.String() != "parcial" {
+		t.Fatalf("stdout = %q", out.String())
+	}
+}
+
+type countingWriter struct {
+	n       int64
+	nonZero bool
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b != 0 {
+			w.nonZero = true
+			break
+		}
+	}
+	w.n += int64(len(p))
+	return len(p), nil
 }

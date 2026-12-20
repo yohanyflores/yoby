@@ -210,3 +210,72 @@ func (b *lockedBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// maxStreamStderr acota lo que se guarda de la salida de errores de
+// ExecStream.
+const maxStreamStderr = 64 * 1024
+
+// ExecStream ejecuta un comando no interactivo en un contenedor en marcha con
+// su salida estándar en stdout, como un flujo que no se acumula en memoria, y
+// la salida de errores aparte, acotada (ADR-0028). Si el comando termina con
+// un código distinto de 0 devuelve *CommandError con la salida de errores;
+// los demás errores son como los de Exec.
+func ExecStream(ctx context.Context, opts RunOptions, stdout io.Writer) error {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
+	}
+	const op = "docker exec"
+	cmd := exec.CommandContext(ctx, "docker", ExecRunArgs(opts)...)
+	stderr := &cappedBuffer{max: maxStreamStderr}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", op, ctx.Err())
+	}
+	if looksLikeDaemonError(stderr.String()) {
+		return fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimSpace(stderr.String()))
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		// Falló la escritura en stdout (quien lee cortó) u otro error de E/S.
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	failure := &CommandError{Op: op, ExitCode: exitErr.ExitCode(), Output: stderr.String(), Err: err}
+	if probeErr := probeDaemon(ctx); probeErr != nil {
+		if errors.Is(probeErr, ErrUnavailable) {
+			return fmt.Errorf("%w\n%w", probeErr, failure)
+		}
+		return fmt.Errorf("%s: %w", op, probeErr)
+	}
+	return failure
+}
+
+// cappedBuffer guarda hasta max bytes y descarta el resto.
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if room := b.max - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

@@ -896,7 +896,8 @@ func TestTargetHiddenSubcommands(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("--help: código %d", code)
 	}
-	for _, hidden := range []string{commands.TargetServeHiddenSubcommand, commands.TargetAttachHiddenSubcommand} {
+	for _, hidden := range []string{commands.TargetServeHiddenSubcommand, commands.TargetAttachHiddenSubcommand,
+		commands.TargetSendHiddenSubcommand, commands.TargetReceiveHiddenSubcommand} {
 		if strings.Contains(help, hidden) {
 			t.Errorf("--help no debe listar %q:\n%s", hidden, help)
 		}
@@ -929,5 +930,14 @@ func TestTargetHiddenSubcommands(t *testing.T) {
 	}
 	if code, _, _ := run("", commands.TargetAttachHiddenSubcommand); code != ExitUsage {
 		t.Errorf("attach sin paso: código %d", code)
+	}
+
+	// Las transferencias escriben la marca y, sin pedido, responden con un
+	// error tipado enmarcado.
+	for _, sub := range []string{commands.TargetSendHiddenSubcommand, commands.TargetReceiveHiddenSubcommand} {
+		code, out, errOut := run("", sub)
+		if code != ExitOK || !strings.HasPrefix(out, remote.Marker) || !strings.Contains(out, "target.transfer_invalid") {
+			t.Errorf("%s sin pedido: código %d, stdout=%q, stderr=%s", sub, code, out, errOut)
+		}
 	}
 }

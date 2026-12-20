@@ -1,0 +1,652 @@
+package commands
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yohanyflores/yoby/internal/sys/clipboard"
+	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/workspace"
+)
+
+// fakeClipboard es un portapapeles del host en memoria.
+type fakeClipboard struct {
+	types    []string
+	data     map[string][]byte
+	canWrite bool
+	written  []string
+}
+
+func (c *fakeClipboard) Types(context.Context) ([]string, error) { return c.types, nil }
+func (c *fakeClipboard) Read(_ context.Context, mime string) ([]byte, error) {
+	return c.data[mime], nil
+}
+func (c *fakeClipboard) CanWrite() bool { return c.canWrite }
+func (c *fakeClipboard) WriteText(_ context.Context, text string) error {
+	c.written = append(c.written, text)
+	return nil
+}
+
+// sendFixture es api-fix con su contenedor listo, inbox/ montada y los
+// bordes del host falsos.
+type sendFixture struct {
+	fx       openFixture
+	deps     sendDeps
+	inbox    string
+	env      map[string]string
+	cb       *fakeClipboard
+	clients  string
+	execs    [][]string
+	notified []string
+	confirms []string
+	mu       sync.Mutex
+}
+
+const oneClient = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n4          terminal_0     N/A\n"
+
+func inboxContainer(wsDir string) local.ContainerInfo {
+	c := projectContainer("cid", true, "healthy")
+	c.Mounts = []local.ContainerMount{
+		{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+		{Type: "bind", Source: filepath.Join(wsDir, "inbox"), Destination: "/workspace/inbox", RW: true},
+	}
+	return c
+}
+
+func newSendFixture(t *testing.T) *sendFixture {
+	t.Helper()
+	fx := readyFixture(t)
+	sf := &sendFixture{fx: fx, inbox: filepath.Join(fx.wsDir, "inbox"), env: map[string]string{},
+		cb: &fakeClipboard{canWrite: true}, clients: oneClient}
+	if err := os.MkdirAll(sf.inbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	applier := &openRecordingApplier{}
+	od := makeTestDeps(fx, applier, applier)
+	od.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{inboxContainer(fx.wsDir)})
+	od.dockerExec = func(_ context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error) {
+		sf.mu.Lock()
+		defer sf.mu.Unlock()
+		sf.execs = append(sf.execs, append([]string{container, user}, args...))
+		if slices.Contains(args, "list-clients") {
+			if sf.clients == "cut" {
+				return "", NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target: se cortó")
+			}
+			if sf.clients == "cutpaste" {
+				return oneClient, nil
+			}
+			if sf.clients == "missing" {
+				return "", &local.CommandError{Op: "docker exec", ExitCode: 1, Output: "Session 'api-fix' not found"}
+			}
+			return sf.clients, nil
+		}
+		if slices.Contains(args, "paste") && sf.clients == "cutpaste" {
+			return "", NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target: se cortó")
+		}
+		return "", nil
+	}
+	sf.deps = sendDeps{
+		open:          od,
+		getenv:        func(k string) string { return sf.env[k] },
+		now:           func() time.Time { return time.Date(2026, 12, 20, 9, 5, 7, 0, time.Local) },
+		openClipboard: func() (sendClipboard, error) { return sf.cb, nil },
+		activeWindow: func(context.Context) (clipboard.Window, error) {
+			return clipboard.Window{}, clipboard.ErrWindowUnavailable
+		},
+		interactive:     func() bool { return false },
+		terminalConfirm: func(string) (bool, error) { return false, errors.New("sin terminal") },
+		notifyConfirm: func(context.Context, string, string) (bool, error) {
+			return false, clipboard.ErrNoConfirmation
+		},
+		notify: func(_ context.Context, summary, body string, critical bool) error {
+			sf.notified = append(sf.notified, summary+"|"+body)
+			return nil
+		},
+		openHostFile:    func(path string) (io.ReadCloser, int64, error) { return local.OpenHostFile(path) },
+		resolveHostPath: local.ResolveHostPath,
+		openResolvedFile: func(path string) (io.ReadCloser, int64, error) {
+			return local.OpenResolvedHostFile(path)
+		},
+		getwd: func() (string, error) { return "/no/usado", nil },
+		createReceiveTemp: func(dir string) (receiveTemp, error) {
+			return local.CreateReceiveTemp(dir)
+		},
+	}
+	return sf
+}
+
+func (sf *sendFixture) send(opts SendOptions) (SendResult, error) {
+	return sendAt(context.Background(), sf.fx.catalogDir, sf.fx.localFile, opts, sf.deps)
+}
+
+func (sf *sendFixture) inboxNames(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(sf.inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func (sf *sendFixture) pasted() []string {
+	var out []string
+	for _, e := range sf.execs {
+		// paste --pane-id <panel con foco> -- <texto>
+		if i := slices.Index(e, "paste"); i >= 0 {
+			if !slices.Equal(e[i+1:i+4], []string{"--pane-id", "terminal_0", "--"}) {
+				panic(fmt.Sprintf("paste sin el panel con foco del cliente: %q", e))
+			}
+			out = append(out, e[i+4])
+		}
+	}
+	return out
+}
+
+func hostFile(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSendWorkspace(t *testing.T) {
+	t.Run("Workspace por la ventana", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.env["YOBY_WORKSPACE"] = "api-fix"
+		res, err := sf.send(SendOptions{Files: []string{hostFile(t, "foto.png", "PNG")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Workspace != "api-fix" || !slices.Equal(sf.inboxNames(t), []string{"foto.png"}) {
+			t.Fatalf("res = %+v, inbox = %v", res, sf.inboxNames(t))
+		}
+	})
+	t.Run("--workspace gana a YOBY_WORKSPACE", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.env["YOBY_WORKSPACE"] = "nada"
+		if _, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "a.txt", "a")}}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("Sin workspace", func(t *testing.T) {
+		sf := newSendFixture(t)
+		_, err := sf.send(SendOptions{Files: []string{hostFile(t, "foto.png", "PNG")}})
+		requireCode(t, err, "workspace.not_specified", CategoryGeneral)
+	})
+}
+
+// Con otro comando en curso sobre el workspace, falla con workspace.busy sin
+// escribir nada.
+func TestSendOcupado(t *testing.T) {
+	sf := newSendFixture(t)
+	release, err := sf.deps.open.localTarget().LockWorkspace(testProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, err = sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+	requireCode(t, err, "workspace.busy", CategoryGeneral)
+	if names := sf.inboxNames(t); len(names) != 0 {
+		t.Fatalf("se escribió: %v", names)
+	}
+}
+
+func TestSendContenedor(t *testing.T) {
+	cases := map[string]struct {
+		containers func(wsDir string) []local.ContainerInfo
+		code       string
+	}{
+		"ausente": {func(string) []local.ContainerInfo { return nil }, "workspace.not_running"},
+		"no listo": {func(wsDir string) []local.ContainerInfo {
+			c := inboxContainer(wsDir)
+			c.Health = "starting"
+			return []local.ContainerInfo{c}
+		}, "workspace.not_running"},
+		"de otra raíz": {func(string) []local.ContainerInfo {
+			return []local.ContainerInfo{inboxContainer("/otra/raiz/workspaces/api-fix")}
+		}, "workspace.foreign_container"},
+		"inbox de otra fuente": {func(wsDir string) []local.ContainerInfo {
+			c := inboxContainer(wsDir)
+			c.Mounts[1].Source = "/tmp/otra-inbox"
+			return []local.ContainerInfo{c}
+		}, "workspace.inbox_mismatch"},
+		"sin inbox": {func(wsDir string) []local.ContainerInfo {
+			c := inboxContainer(wsDir)
+			c.Mounts = c.Mounts[:1]
+			return []local.ContainerInfo{c}
+		}, "workspace.inbox_mismatch"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			sf := newSendFixture(t)
+			sf.deps.open.dockerFindContainers = findSequence(sf.fx.wsDir, c.containers(sf.fx.wsDir))
+			_, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+			requireCode(t, err, c.code, CategoryGeneral)
+			if names := sf.inboxNames(t); len(names) != 0 {
+				t.Fatalf("se escribió: %v", names)
+			}
+		})
+	}
+}
+
+func TestSendArchivoInvalido(t *testing.T) {
+	sf := newSendFixture(t)
+	dir := t.TempDir()
+	_, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG"), dir}})
+	requireCode(t, err, "send.invalid_file", CategoryGeneral)
+	_, err = sf.send(SendOptions{Workspace: "api-fix", Files: []string{filepath.Join(dir, "falta.png")}})
+	requireCode(t, err, "send.invalid_file", CategoryGeneral)
+	if names := sf.inboxNames(t); len(names) != 0 {
+		t.Fatalf("se envió algo: %v", names)
+	}
+	if len(sf.execs) != 0 {
+		t.Fatalf("tocó el contenedor: %v", sf.execs)
+	}
+}
+
+func TestSendNombreLibre(t *testing.T) {
+	sf := newSendFixture(t)
+	writeFixture(t, filepath.Join(sf.inbox, "mi-captura.png"), "previo", 0o644)
+	res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "mi captura.png", "nuevo")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Paths, []string{"/workspace/inbox/mi-captura-1.png"}) {
+		t.Fatalf("paths = %v", res.Paths)
+	}
+	if data, _ := os.ReadFile(filepath.Join(sf.inbox, "mi-captura.png")); string(data) != "previo" {
+		t.Fatalf("se reemplazó: %q", data)
+	}
+}
+
+func TestSendPortapapeles(t *testing.T) {
+	t.Run("Captura de pantalla", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.cb.types = []string{"image/png"}
+		sf.cb.data = map[string][]byte{"image/png": []byte("PNGDATA")}
+		res, err := sf.send(SendOptions{Workspace: "api-fix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(res.Paths, []string{"/workspace/inbox/clipboard-20261220-090507.png"}) {
+			t.Fatalf("paths = %v", res.Paths)
+		}
+		if data, _ := os.ReadFile(filepath.Join(sf.inbox, "clipboard-20261220-090507.png")); string(data) != "PNGDATA" {
+			t.Fatalf("contenido = %q", data)
+		}
+	})
+	t.Run("vacío", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.cb.types = []string{"text/plain"}
+		_, err := sf.send(SendOptions{Workspace: "api-fix"})
+		requireCode(t, err, "clipboard.empty", CategoryGeneral)
+		if !strings.Contains(err.Error(), "solo tiene texto") {
+			t.Fatalf("el mensaje no dice que solo hay texto: %v", err)
+		}
+	})
+	t.Run("sin portapapeles", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.deps.openClipboard = func() (sendClipboard, error) { return nil, clipboard.ErrUnavailable }
+		_, err := sf.send(SendOptions{Workspace: "api-fix"})
+		requireCode(t, err, "clipboard.unavailable", CategoryGeneral)
+	})
+}
+
+// Los archivos de una lista del portapapeles se confirman antes de tomar la
+// exclusión del workspace.
+func TestSendConfirmacion(t *testing.T) {
+	setup := func(t *testing.T) (*sendFixture, string, string) {
+		sf := newSendFixture(t)
+		a := hostFile(t, "a.pdf", "PDF")
+		b := hostFile(t, "b.png", "PNG")
+		sf.cb.types = []string{"image/png", "text/uri-list"}
+		sf.cb.data = map[string][]byte{"text/uri-list": []byte("file://" + a + "\r\nfile://" + b + "\r\n"), "image/png": []byte("IMG")}
+		return sf, a, b
+	}
+	lockFree := func(t *testing.T, sf *sendFixture) {
+		release, err := sf.deps.open.localTarget().LockWorkspace(testProject)
+		if err != nil {
+			t.Errorf("la exclusión estaba tomada durante la confirmación: %v", err)
+			return
+		}
+		release()
+	}
+	t.Run("aceptada en la terminal", func(t *testing.T) {
+		sf, a, b := setup(t)
+		sf.deps.interactive = func() bool { return true }
+		sf.deps.terminalConfirm = func(prompt string) (bool, error) {
+			sf.confirms = append(sf.confirms, prompt)
+			lockFree(t, sf)
+			return true, nil
+		}
+		res, err := sf.send(SendOptions{Workspace: "api-fix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(res.Paths, []string{"/workspace/inbox/a.pdf", "/workspace/inbox/b.png"}) {
+			t.Fatalf("paths = %v", res.Paths)
+		}
+		if len(sf.confirms) != 1 || !strings.Contains(sf.confirms[0], a) || !strings.Contains(sf.confirms[0], b) {
+			t.Fatalf("la confirmación no muestra las rutas reales: %q", sf.confirms)
+		}
+	})
+	t.Run("aceptada con botones", func(t *testing.T) {
+		sf, a, _ := setup(t)
+		sf.deps.notifyConfirm = func(_ context.Context, _, body string) (bool, error) {
+			sf.confirms = append(sf.confirms, body)
+			lockFree(t, sf)
+			return true, nil
+		}
+		if _, err := sf.send(SendOptions{Workspace: "api-fix"}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(sf.confirms[0], a) {
+			t.Fatalf("body = %q", sf.confirms[0])
+		}
+	})
+	t.Run("Lista escrita por el workspace: cancelada", func(t *testing.T) {
+		sf, _, _ := setup(t)
+		sf.deps.notifyConfirm = func(context.Context, string, string) (bool, error) { return false, nil }
+		_, err := sf.send(SendOptions{Workspace: "api-fix"})
+		requireCode(t, err, "send.cancelled", CategoryGeneral)
+		if names := sf.inboxNames(t); len(names) != 0 {
+			t.Fatalf("se envió algo: %v", names)
+		}
+	})
+	t.Run("Sin forma de confirmar", func(t *testing.T) {
+		sf, _, _ := setup(t)
+		_, err := sf.send(SendOptions{Workspace: "api-fix"})
+		requireCode(t, err, "send.confirmation_unavailable", CategoryGeneral)
+		if !strings.Contains(err.Error(), "yoby send <archivo>") {
+			t.Fatalf("sin sugerencia: %v", err)
+		}
+		if names := sf.inboxNames(t); len(names) != 0 {
+			t.Fatalf("se envió algo: %v", names)
+		}
+	})
+}
+
+func TestSendRutas(t *testing.T) {
+	t.Run("Con la ventana conectada", func(t *testing.T) {
+		sf := newSendFixture(t)
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Delivery != DeliverySession || !slices.Equal(sf.pasted(), []string{"/workspace/inbox/foto.png "}) {
+			t.Fatalf("delivery = %s, pegado = %q", res.Delivery, sf.pasted())
+		}
+		want := []string{"cid", workspace.ContainerRemoteUser, "zellij", "--session", "api-fix", "action", "list-clients"}
+		if !slices.Equal(sf.execs[0], want) {
+			t.Fatalf("list-clients = %q", sf.execs[0])
+		}
+		if len(sf.cb.written) != 0 {
+			t.Fatalf("también fue al portapapeles: %q", sf.cb.written)
+		}
+	})
+	for name, set := range map[string]func(sf *sendFixture){
+		"Sin cliente conectado": func(sf *sendFixture) { sf.clients = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n" },
+		"Sesión inexistente":    func(sf *sendFixture) { sf.clients = "missing" },
+		"Dos clientes conectados": func(sf *sendFixture) {
+			sf.clients = oneClient + "5          terminal_1     N/A\n"
+		},
+		"YOBY_LANE": func(sf *sendFixture) { sf.env["YOBY_LANE"] = "ui" },
+		"Plugin con foco": func(sf *sendFixture) {
+			sf.clients = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n4          plugin_2       session-manager\n"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sf := newSendFixture(t)
+			set(sf)
+			res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Delivery != DeliveryClipboard || len(sf.pasted()) != 0 || !slices.Equal(sf.cb.written, []string{"/workspace/inbox/foto.png"}) {
+				t.Fatalf("delivery = %s, pegado = %q, portapapeles = %q", res.Delivery, sf.pasted(), sf.cb.written)
+			}
+		})
+	}
+	t.Run("Sin cliente ni portapapeles", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.clients = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n"
+		sf.cb.canWrite = false
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Delivery != DeliveryNone || !strings.Contains(res.Text(), "/workspace/inbox/foto.png") {
+			t.Fatalf("res = %+v\n%s", res, res.Text())
+		}
+		data, _ := json.Marshal(res)
+		if !strings.Contains(string(data), `"paths":["/workspace/inbox/foto.png"]`) || !strings.Contains(string(data), `"delivery":"none"`) {
+			t.Fatalf("json = %s", data)
+		}
+	})
+}
+
+func TestSendNotify(t *testing.T) {
+	sf := newSendFixture(t)
+	if _, err := sf.send(SendOptions{Workspace: "api-fix", Notify: true, Files: []string{hostFile(t, "foto.png", "PNG")}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sf.notified) != 1 || !strings.Contains(sf.notified[0], "/workspace/inbox/foto.png") {
+		t.Fatalf("notificaciones: %q", sf.notified)
+	}
+	t.Run("Error con el atajo", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.cb.types = nil
+		_, err := sf.send(SendOptions{Workspace: "api-fix", Notify: true})
+		requireCode(t, err, "clipboard.empty", CategoryGeneral)
+		if len(sf.notified) != 1 || !strings.Contains(sf.notified[0], "clipboard.empty") {
+			t.Fatalf("notificaciones: %q", sf.notified)
+		}
+	})
+}
+
+func TestSendVentanaActiva(t *testing.T) {
+	window := func(sf *sendFixture, class, title string) {
+		sf.deps.activeWindow = func(context.Context) (clipboard.Window, error) {
+			return clipboard.Window{Class: class, Title: title}, nil
+		}
+		sf.cb.types = []string{"image/png"}
+		sf.cb.data = map[string][]byte{"image/png": []byte("IMG")}
+	}
+	t.Run("Ventana de ghostty de un workspace", func(t *testing.T) {
+		sf := newSendFixture(t)
+		window(sf, "dev.yoby.ws-api-fix", "yoby · api-fix")
+		res, err := sf.send(SendOptions{ActiveWindow: true})
+		if err != nil || res.Workspace != "api-fix" || res.Delivery != DeliverySession {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+	t.Run("Ventana de una lane", func(t *testing.T) {
+		sf := newSendFixture(t)
+		window(sf, "dev.yoby.ws-api-fix", "yoby · api-fix · ui")
+		res, err := sf.send(SendOptions{ActiveWindow: true})
+		if err != nil || res.Delivery != DeliveryClipboard || len(sf.pasted()) != 0 {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+	t.Run("Ventana ajena", func(t *testing.T) {
+		sf := newSendFixture(t)
+		window(sf, "google-chrome", "New Tab")
+		res, err := sf.send(SendOptions{ActiveWindow: true, Notify: true})
+		if err != nil || !res.Skipped || len(sf.notified) != 0 {
+			t.Fatalf("res = %+v, err = %v, notificaciones = %q", res, err, sf.notified)
+		}
+		if names := sf.inboxNames(t); len(names) != 0 {
+			t.Fatalf("se envió algo: %v", names)
+		}
+	})
+	t.Run("sin Hyprland", func(t *testing.T) {
+		sf := newSendFixture(t)
+		_, err := sf.send(SendOptions{ActiveWindow: true})
+		requireCode(t, err, "window.unavailable", CategoryGeneral)
+	})
+}
+
+func TestSendTexto(t *testing.T) {
+	r := SendResult{Workspace: "api-fix", Files: []SentFile{{Source: "/h/foto.png", Path: "/workspace/inbox/foto.png", Size: 2048}},
+		Paths: []string{"/workspace/inbox/foto.png"}, Delivery: DeliverySession}
+	text := r.Text()
+	if !strings.Contains(text, "Enviado a api-fix") || !strings.Contains(text, "/workspace/inbox/foto.png (2.0 KiB)") || !strings.Contains(text, "en la sesión") {
+		t.Fatalf("texto:\n%s", text)
+	}
+}
+
+// remoteSendFixture conecta api-remoto por el servidor del target en el
+// mismo proceso y las transferencias por el ssh en memoria.
+func remoteSendFixture(t *testing.T, sf *sendFixture) (inbox string) {
+	t.Helper()
+	writeCatalog(t, sf.fx, map[string]string{"targets/remoto.toml": "id = \"remoto\"\nssh = \"srv-remoto\"\nroot = \"~/yoby\"\n"})
+	home := t.TempDir()
+	srvWs := filepath.Join(home, "yoby", "workspaces", "api-remoto")
+	inbox = filepath.Join(srvWs, "inbox")
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := inboxContainer(srvWs)
+	c.Labels[workspace.LabelComposeProject] = "yoby-1000-api-remoto"
+	c.Labels[workspace.LabelWorkspace] = "api-remoto"
+	sf.deps.open.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+		return []local.ContainerInfo{c}, nil
+	}
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		lt := sf.deps.open.localTarget()
+		lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: 1000, GID: 1000, Home: home}
+		conn := connectRemote(t, lt)
+		conn.port.runner = &transferRunner{noise: loginNoise, handler: sendHandler}
+		conn.port.copyPath = "/home/u/.cache/yoby/bin/yoby-abc"
+		var once sync.Once
+		conn.port.closeConn = func() error {
+			once.Do(func() { _ = conn.toSrv.Close(); <-conn.done })
+			return nil
+		}
+		return conn.port, nil
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	return inbox
+}
+
+func TestSendRemoto(t *testing.T) {
+	sf := newSendFixture(t)
+	inbox := remoteSendFixture(t, sf)
+	res, err := sf.send(SendOptions{Workspace: "api-remoto", Files: []string{hostFile(t, "foto.png", "PNGDATA")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(inbox, "foto.png")); string(data) != "PNGDATA" {
+		t.Fatalf("contenido = %q", data)
+	}
+	if res.Delivery != DeliverySession || !slices.Equal(sf.pasted(), []string{"/workspace/inbox/foto.png "}) {
+		t.Fatalf("delivery = %s, pegado = %q", res.Delivery, sf.pasted())
+	}
+}
+
+func TestSendRemotoOcupado(t *testing.T) {
+	sf := newSendFixture(t)
+	inbox := remoteSendFixture(t, sf)
+	release, err := sf.deps.open.localTarget().LockWorkspace("yoby-1000-api-remoto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, err = sf.send(SendOptions{Workspace: "api-remoto", Files: []string{hostFile(t, "foto.png", "PNG")}})
+	requireCode(t, err, "workspace.busy", CategoryGeneral)
+	if entries, _ := os.ReadDir(inbox); len(entries) != 0 {
+		t.Fatalf("se escribió: %v", entries)
+	}
+}
+
+// La lista del portapapeles puede nombrar un enlace plantado por el
+// workspace: se confirma la ruta efectiva y se envía ese archivo, nunca otro.
+func TestSendListaConEnlace(t *testing.T) {
+	sf := newSendFixture(t)
+	secret := hostFile(t, "privado.txt", "SECRETO")
+	link := filepath.Join(sf.inbox, "imagen.png")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	sf.cb.types = []string{"text/uri-list"}
+	sf.cb.data = map[string][]byte{"text/uri-list": []byte("file://" + link + "\r\n")}
+	sf.deps.notifyConfirm = func(_ context.Context, _, body string) (bool, error) {
+		sf.confirms = append(sf.confirms, body)
+		return false, nil
+	}
+	_, err := sf.send(SendOptions{Workspace: "api-fix"})
+	requireCode(t, err, "send.cancelled", CategoryGeneral)
+	if len(sf.confirms) != 1 || !strings.Contains(sf.confirms[0], link+" → "+secret) {
+		t.Fatalf("la confirmación no muestra la ruta efectiva: %q", sf.confirms)
+	}
+
+	// Aceptado, se envía el archivo confirmado, aunque el enlace cambie
+	// después de confirmar.
+	other := hostFile(t, "otro.txt", "OTRO")
+	sf.deps.notifyConfirm = func(context.Context, string, string) (bool, error) {
+		_ = os.Remove(link)
+		_ = os.Symlink(other, link)
+		return true, nil
+	}
+	res, err := sf.send(SendOptions{Workspace: "api-fix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(sf.inbox, filepath.Base(res.Paths[0])))
+	if string(data) != "SECRETO" {
+		t.Fatalf("se envió %q, se confirmó privado.txt", data)
+	}
+}
+
+// Un corte de SSH al pegar las rutas es un corte, aunque los archivos ya
+// estén en inbox/.
+func TestSendCorteAlPegar(t *testing.T) {
+	// El corte en list-clients y en paste.
+	for _, mode := range []string{"cut", "cutpaste"} {
+		t.Run(mode, func(t *testing.T) {
+			sf := newSendFixture(t)
+			sf.clients = mode
+			_, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+			requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+			if !strings.Contains(err.Error(), "/workspace/inbox/foto.png") {
+				t.Fatalf("el error no dice que la copia terminó: %v", err)
+			}
+			if len(sf.cb.written) != 0 {
+				t.Fatalf("no debía ir al portapapeles: %q", sf.cb.written)
+			}
+		})
+	}
+}
+
+// --active-window con el título principal no anula YOBY_LANE.
+func TestSendVentanaPrincipalConLane(t *testing.T) {
+	sf := newSendFixture(t)
+	sf.env["YOBY_LANE"] = "ui"
+	sf.deps.activeWindow = func(context.Context) (clipboard.Window, error) {
+		return clipboard.Window{Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix"}, nil
+	}
+	sf.cb.types = []string{"image/png"}
+	sf.cb.data = map[string][]byte{"image/png": []byte("IMG")}
+	res, err := sf.send(SendOptions{ActiveWindow: true})
+	if err != nil || res.Delivery != DeliveryClipboard || len(sf.pasted()) != 0 {
+		t.Fatalf("res = %+v, err = %v, pegado = %q", res, err, sf.pasted())
+	}
+}

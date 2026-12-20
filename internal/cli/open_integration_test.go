@@ -101,7 +101,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsZellij := runPrefix + "-zellij"
 	wsEnv := runPrefix + "-entorno"
 	wsEnv2 := runPrefix + "-entorno2"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2}
+	wsSend := runPrefix + "-send"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -257,6 +258,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_LANES="+wsLanes,
 					"IT_WS_ENV="+wsEnv,
 					"IT_WS_ENV2="+wsEnv2,
+					"IT_WS_SEND="+wsSend,
 				)
 				env.Vars = filtered
 				return nil
@@ -1176,8 +1178,51 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, wsName, projName 
 	assertZellijSession(t, newCID, wsName, "tras --here --recreate")
 	assertZellijCwd(t, newCID, "/workspace/repositories")
 
+	// 4. Escenario «Con la ventana conectada» (ADR-0028): con un único
+	// cliente conectado, `yoby send` pega la ruta en el panel con foco, sin
+	// ejecutarla; la shell no la corre ni muestra un error.
+	photo := filepath.Join(workDir, "foto con espacio.png")
+	if err := os.WriteFile(photo, []byte("PNG"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runPTYWhileAttached(t, binPath, []string{"attach", wsName}, baseEnv, "/workspace/repositories", func(*os.File) {
+		cmd := exec.Command(binPath, "send", "--workspace", wsName, "--json", photo)
+		cmd.Env = baseEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), `"delivery":"session"`) {
+			t.Fatalf("yoby send con la ventana conectada: err=%v\n%s", err, out)
+		}
+		// dump-screen recorta el espacio final del pegado.
+		screen := zellijScreen(t, newCID, wsName, "❯ /workspace/inbox/foto-con-espacio.png")
+		for _, bad := range []string{"Permission denied", "No such file", "command not found", "Unknown command"} {
+			if strings.Contains(screen, bad) {
+				t.Fatalf("la shell ejecutó la ruta (%q):\n%s", bad, screen)
+			}
+		}
+	})
+
 	// Limpieza explícita de la sesión con kill-session.
 	_ = exec.Command("docker", "exec", "-u", "yoby", newCID, "zellij", "kill-session", wsName).Run()
+}
+
+// zellijScreen espera a que el panel con foco de la sesión muestre want y
+// devuelve su contenido (`zellij action dump-screen`).
+func zellijScreen(t *testing.T, cid, ws, want string) string {
+	t.Helper()
+	var screen string
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
+		out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c",
+			`zellij --session "$1" action dump-screen --path /tmp/yoby-screen.txt && cat /tmp/yoby-screen.txt`, "sh", ws).CombinedOutput()
+		if err != nil {
+			t.Fatalf("dump-screen en %s: %v\n%s", cid, err, out)
+		}
+		screen = string(out)
+		if strings.Contains(screen, want) {
+			return screen
+		}
+	}
+	t.Fatalf("el panel no muestra %q:\n%s", want, screen)
+	return ""
 }
 
 // runIntegrationProfileZellijPTY prueba la «Configuración de zellij del perfil»
@@ -1905,6 +1950,22 @@ func runPTYDetachExpecting(t *testing.T, bin string, args []string, env []string
 // tecleara el usuario.
 func runPTYTypeAndDetach(t *testing.T, bin string, args []string, env []string, readyMarker, input string) {
 	t.Helper()
+	runPTYWhileAttached(t, bin, args, env, readyMarker, func(master *os.File) {
+		if input == "" {
+			return
+		}
+		if _, err := master.Write([]byte(input)); err != nil {
+			t.Fatalf("escribir en el panel: %v", err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+	})
+}
+
+// runPTYWhileAttached conecta args bajo un PTY, espera a que la sesión esté
+// lista, corre during con la terminal todavía conectada y después se
+// desconecta con Ctrl+o d.
+func runPTYWhileAttached(t *testing.T, bin string, args []string, env []string, readyMarker string, during func(master *os.File)) {
+	t.Helper()
 	master, slave := openLinuxPTY(t)
 	defer func() { _ = master.Close() }()
 
@@ -1982,12 +2043,7 @@ func runPTYTypeAndDetach(t *testing.T, bin string, args []string, env []string, 
 
 	// Dar un margen breve a que zellij quede leyendo teclas, luego enviar Ctrl+o y 'd'.
 	time.Sleep(800 * time.Millisecond)
-	if input != "" {
-		if _, err := master.Write([]byte(input)); err != nil {
-			t.Fatalf("escribir en el panel: %v", err)
-		}
-		time.Sleep(1500 * time.Millisecond)
-	}
+	during(master)
 	if _, err := master.Write([]byte{0x0f}); err != nil {
 		t.Fatalf("escribir Ctrl+o al PTY: %v", err)
 	}

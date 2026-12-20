@@ -91,6 +91,11 @@ var targetPortRule = accessRule{
 		"internal/commands/mise_import.go",
 		"internal/commands/image.go",
 		"internal/commands/origin.go",
+		// send y receive (ADR-0028): los archivos del host van por los
+		// ayudantes de sys/local; el target, por el puerto.
+		"internal/commands/send.go",
+		"internal/commands/receive.go",
+		"internal/commands/transfer_session.go",
 	},
 	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
 	// Sin TempDir ni Getwd: son carpetas del target.

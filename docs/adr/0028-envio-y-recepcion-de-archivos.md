@@ -1,6 +1,6 @@
 # ADR-0028: Envío y recepción de archivos
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-20
 
 ## Contexto
@@ -46,7 +46,7 @@ Elegimos la **opción 3**.
   - Las ventanas que abre yoby permiten que la sesión escriba en el portapapeles (OSC 52) y le niegan la lectura: en kitty con `clipboard_control`, en ghostty con `clipboard-write` y `clipboard-read`.
   - **Una lista de archivos del portapapeles no es confiable,** porque la sesión puede escribir en el portapapeles (kitty acepta tipos MIME arbitrarios con `write-clipboard`). Sus archivos solo se envían después de que el usuario confirme en el host la lista con las rutas reales: en la terminal si la hay, y si no, en una notificación con botones. Sin una forma de confirmar, no se envían. Una imagen del portapapeles se envía sin confirmar, porque solo vuelve al contenedor algo que ya pudo ver.
 - **Rutas en la sesión.**
-  - Se escriben con `zellij action write-chars` dentro del contenedor, solo si la sesión existe, tiene un único cliente conectado y el destino no es ambiguo (una ventana de lane lo es).
+  - Se pegan con `zellij action paste --pane-id <panel>` dentro del contenedor, en el panel con foco del único cliente que informa `list-clients` (un pegado, no teclas: un programa que reconoce rutas pegadas, como un agente de código, las trata igual que si las pegara el usuario), solo si la sesión existe, tiene un único cliente conectado y el destino no es ambiguo (una ventana de lane lo es).
   - Si no, quedan en el portapapeles del host, y sin portapapeles solo se informan.
 - **Atajos.**
   - **kitty:** la ventana de cada workspace es su propio proceso de kitty, y yoby le agrega el atajo con `-o map`.

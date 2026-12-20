@@ -1,6 +1,6 @@
 # ADR-0023: yoby en el target remoto
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0028](./0028-envio-y-recepcion-de-archivos.md)
 - **Fecha:** 2026-12-17
 
 ## Contexto

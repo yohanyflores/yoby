@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/yohanyflores/yoby/internal/plan"
@@ -82,6 +83,19 @@ func DockerExec(ctx context.Context, container, user, workDir string, env map[st
 		Env:       env,
 		Args:      args,
 	})
+}
+
+// DockerExecStream ejecuta un comando no interactivo en un contenedor en
+// marcha con su salida estándar en stdout, como flujo, y la salida de errores
+// aparte (ADR-0028).
+func DockerExecStream(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error {
+	return docker.ExecStream(ctx, docker.RunOptions{
+		Container: container,
+		User:      user,
+		WorkDir:   workDir,
+		Env:       env,
+		Args:      args,
+	}, stdout)
 }
 
 func runComposeUpStep(ctx context.Context, s plan.ComposeUpStep) error {

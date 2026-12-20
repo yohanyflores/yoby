@@ -18,16 +18,18 @@ const modulePath = "github.com/yohanyflores/yoby"
 // allowedInternalImports refleja la tabla de paquetes de design.md y el ADR-0009.
 // Si aparece un paquete nuevo en el módulo, debe agregarse explícitamente aquí.
 var allowedInternalImports = map[string][]string{
-	"cmd/yoby":              {"internal/cli"},
-	"internal/cli":          {"internal/commands"},
-	"internal/tui":          {"internal/commands"},
-	"internal/commands":     {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/plan", "internal/sys/local", "internal/sys/remote", "internal/target", "internal/terminal", "internal/workspace"},
-	"internal/agent":        {"internal/catalog", "internal/config", "internal/plan", "internal/target"},
-	"internal/catalog":      {"internal/config", "internal/misetools", "internal/plan"},
-	"internal/config":       {},
-	"internal/experience":   {"internal/misetools"},
-	"internal/misetools":    {},
-	"internal/identity":     {"internal/catalog", "internal/config", "internal/plan"},
+	"cmd/yoby":            {"internal/cli"},
+	"internal/cli":        {"internal/commands"},
+	"internal/tui":        {"internal/commands"},
+	"internal/commands":   {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/interaction", "internal/plan", "internal/sys/clipboard", "internal/sys/local", "internal/sys/remote", "internal/target", "internal/terminal", "internal/workspace"},
+	"internal/agent":      {"internal/catalog", "internal/config", "internal/plan", "internal/target"},
+	"internal/catalog":    {"internal/config", "internal/misetools", "internal/plan"},
+	"internal/config":     {},
+	"internal/experience": {"internal/misetools"},
+	"internal/misetools":  {},
+	"internal/identity":   {"internal/catalog", "internal/config", "internal/plan"},
+	// Núcleo puro de send y receive (ADR-0028): no importa nada del módulo.
+	"internal/interaction":  {},
 	"internal/plan":         {},
 	"internal/target":       {"internal/catalog", "internal/config", "internal/plan"},
 	"internal/terminal":     {"internal/catalog", "internal/config", "internal/plan"},
@@ -37,6 +39,8 @@ var allowedInternalImports = map[string][]string{
 	"internal/sys/git":      {},
 	"internal/sys/gitrelay": {"internal/sys/git"},
 	"internal/sys/sshagent": {},
+	// Portapapeles, notificaciones y ventana activa del host (ADR-0028).
+	"internal/sys/clipboard": {},
 	// Transporte hacia el target remoto (ADR-0023): mensajes con nombre y
 	// JSON, sin tipos de dominio ni ejecución de planes.
 	"internal/sys/remote":   {},

@@ -105,14 +105,18 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 		if !ok {
 			t.Fatalf("esperaba TerminalLaunchStep, obtuvo %T", pKitty.Steps[0])
 		}
-		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/abs/yoby", "attach", "api-fix"}
+		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix",
+			"-o", "clipboard_control=write-clipboard write-primary",
+			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify",
+			"/abs/yoby", "attach", "api-fix"}
 		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso kitty inesperado: %+v", stepK)
 		}
 
 		pGhostty := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby")
 		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
-		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix", "-e", "/abs/yoby", "attach", "api-fix"}
+		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix",
+			"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix"}
 		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso ghostty inesperado: %+v", stepG)
 		}
@@ -144,16 +148,53 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 
 		pKitty := PlanLaneLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, laneID, "/abs/yoby")
 		stepK := pKitty.Steps[0].(plan.TerminalLaunchStep)
-		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix · fix-login", "/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
+		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix · fix-login",
+			"-o", "clipboard_control=write-clipboard write-primary",
+			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify",
+			"/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
 		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Env["YOBY_WORKSPACE"] != "api-fix" || stepK.Env["YOBY_LANE"] != "fix-login" {
 			t.Fatalf("paso kitty lane inesperado: %+v", stepK)
 		}
 
 		pGhostty := PlanLaneLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, laneID, "/abs/yoby")
 		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
-		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix · fix-login", "-e", "/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
+		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix · fix-login",
+			"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
 		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Env["YOBY_WORKSPACE"] != "api-fix" || stepG.Env["YOBY_LANE"] != "fix-login" {
 			t.Fatalf("paso ghostty lane inesperado: %+v", stepG)
 		}
 	})
+}
+
+func TestKittyShortcutQuotesThePath(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby")
+	step := p.Steps[0].(plan.TerminalLaunchStep)
+	want := `map ctrl+alt+v launch --type=background '/home/a b/it'"'"'s/yoby' send --notify`
+	if !slices.Contains(step.Args, want) {
+		t.Fatalf("args = %q, esperaba %q", step.Args, want)
+	}
+}
+
+func TestParseWindow(t *testing.T) {
+	cases := []struct {
+		class, title string
+		ws           string
+		lane, ok     bool
+	}{
+		{"dev.yoby.ws-api-fix", "yoby · api-fix", "api-fix", false, true},
+		{"dev.yoby.ws-api-fix", "yoby · api-fix · ui", "api-fix", true, true},
+		// Un programa del workspace puede cambiar el título: sin el título
+		// principal se trata como lane (las rutas van al portapapeles).
+		{"dev.yoby.ws-api-fix", "vim", "api-fix", true, true},
+		{"kitty", "yoby · api-fix", "", false, false},
+		{"dev.yoby.ws-", "x", "", false, false},
+		{"dev.yoby.ws-API", "x", "", false, false},
+	}
+	for _, c := range cases {
+		ws, lane, ok := ParseWindow(c.class, c.title)
+		if ok != c.ok || (ok && (ws.String() != c.ws || lane != c.lane)) {
+			t.Errorf("ParseWindow(%q, %q) = %v, %v, %v", c.class, c.title, ws, lane, ok)
+		}
+	}
 }

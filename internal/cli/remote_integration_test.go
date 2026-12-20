@@ -237,6 +237,30 @@ git clone -q --bare src api.git`, originDir))
 			t.Fatal("attach no debía recrear el contenedor")
 		}
 	})
+	t.Run("enviar y traer un archivo", func(t *testing.T) {
+		// ADR-0028: por una conexión propia de ssh con la copia de yoby del
+		// servidor; sin cliente conectado ni portapapeles, las rutas solo se
+		// muestran.
+		photo := filepath.Join(t.TempDir(), "foto.png")
+		if err := os.WriteFile(photo, []byte("PNGDATA"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := yoby("send", "--workspace", ws, "--json", photo)
+		if !strings.Contains(out, `"paths":["/workspace/inbox/foto.png"]`) || !strings.Contains(out, `"delivery":"none"`) {
+			t.Fatalf("send: %s", out)
+		}
+		if got := sshMust(fmt.Sprintf("cat %q/workspaces/%s/inbox/foto.png", rootAbs, ws)); got != "PNGDATA" {
+			t.Fatalf("el archivo en el servidor: %q", got)
+		}
+		dest := t.TempDir()
+		out = yoby("receive", "--workspace", ws, "--json", "repositories/api/README.md", dest)
+		if !strings.Contains(out, `"source":"/workspace/repositories/api/README.md"`) {
+			t.Fatalf("receive: %s", out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "README.md")); err != nil || string(data) != "hola\n" {
+			t.Fatalf("el archivo traído: %q, %v", data, err)
+		}
+	})
 	t.Run("instalar un agente en el servidor", func(t *testing.T) {
 		out := yoby("agent", "install", "codex", "--target", "srv", "--json")
 		if !strings.Contains(out, `"id":"codex"`) || !strings.Contains(out, `"status":"installed"`) {

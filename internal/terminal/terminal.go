@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -92,6 +93,22 @@ func LaneWindowTitle(wsID, laneID catalog.ID) string {
 	return "yoby · " + wsID.String() + " · " + laneID.String()
 }
 
+// ParseWindow reconoce una ventana de yoby por su clase (`dev.yoby.ws-<ws>`)
+// y devuelve su workspace. Una ventana cuyo título no es el de la ventana
+// principal (`yoby · <ws>`) cuenta como una ventana de lane. ok es false si la
+// ventana no es de yoby.
+func ParseWindow(class, title string) (wsID catalog.ID, lane bool, ok bool) {
+	name, found := strings.CutPrefix(class, "dev.yoby.ws-")
+	if !found {
+		return catalog.ID{}, false, false
+	}
+	id, err := catalog.ParseID(name)
+	if err != nil {
+		return catalog.ID{}, false, false
+	}
+	return id, title != WindowTitle(id), true
+}
+
 // PlanLaunch arma el plan del host para abrir una ventana independiente conectada
 // a la sesión de wsID mediante `<yobyExecutable> attach <ws>`.
 func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string) plan.Plan {
@@ -115,16 +132,25 @@ func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []
 	var args []string
 	switch choice.Name {
 	case config.TerminalGhostty:
+		// El workspace puede escribir el portapapeles del host (OSC 52) pero
+		// no leerlo (ADR-0028). ghostty no tiene un atajo que ejecute
+		// comandos: el del escritorio usa `yoby send --active-window`.
 		args = append([]string{
 			"--class=" + class,
 			"--title=" + title,
+			"--clipboard-write=allow",
+			"--clipboard-read=deny",
 			"-e",
 		}, cmdArgs...)
 	default:
-		// kitty
+		// kitty: escritura sin lectura, y ctrl+alt+v envía el portapapeles
+		// del host con `yoby send`, que hereda YOBY_WORKSPACE (y YOBY_LANE)
+		// del entorno de la ventana.
 		args = append([]string{
 			"--class", class,
 			"--title", title,
+			"-o", "clipboard_control=write-clipboard write-primary",
+			"-o", "map ctrl+alt+v launch --type=background " + kittyQuote(cmdArgs[0]) + " send --notify",
 		}, cmdArgs...)
 	}
 
@@ -135,4 +161,11 @@ func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []
 		Env:    env,
 	})
 	return p
+}
+
+// kittyQuote cita una palabra para la línea de un `map … launch` de kitty,
+// que la separa como una shell: entre comillas simples, y cada comilla simple
+// como '"'"'.
+func kittyQuote(word string) string {
+	return "'" + strings.ReplaceAll(word, "'", `'"'"'`) + "'"
 }

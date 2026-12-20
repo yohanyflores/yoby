@@ -1,0 +1,82 @@
+# yoby send y yoby receive con Docker real (ADR-0028): imagen del portapapeles
+# falso, dos archivos con un nombre ocupado y un enlace plantado desde el
+# contenedor, rutas al portapapeles sin cliente, y receive.
+trackws $IT_WS_SEND
+
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_SEND --project $IT_PROJ
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_SEND --json
+stdout '"state":"created"'
+
+# Portapapeles de Wayland falso.
+cp fake-wl-paste $YOBY_ISOLATED_BIN/wl-paste
+cp fake-wl-copy $YOBY_ISOLATED_BIN/wl-copy
+chmod 0755 $YOBY_ISOLATED_BIN/wl-paste
+chmod 0755 $YOBY_ISOLATED_BIN/wl-copy
+env WAYLAND_DISPLAY=wayland-test
+env DISPLAY=
+env FAKE_DIR=$WORK
+env YOBY_WORKSPACE=$IT_WS_SEND
+
+# Escenario: Captura de pantalla. Sin cliente conectado, la ruta va al
+# portapapeles del host.
+exec yoby send --json
+stdout '"delivery":"clipboard"'
+stdout '"/workspace/inbox/clipboard-[0-9]{8}-[0-9]{6}\.png"'
+grep '^/workspace/inbox/clipboard-[0-9]{8}-[0-9]{6}\.png$' copied.txt
+dexec $IT_WS_SEND sh -c 'cat /workspace/inbox/clipboard-*.png'
+stdout '^PNGDATA$'
+
+# Escenario: dos archivos, uno con el nombre ocupado y otro con un enlace
+# plantado por el contenedor: se usa el siguiente nombre libre y lo plantado
+# queda igual.
+dexec $IT_WS_SEND sh -c 'echo previo > /workspace/inbox/notas.txt && ln -s /etc/hostname /workspace/inbox/informe.pdf'
+exec yoby send --json notas.txt informe.pdf
+stdout '"/workspace/inbox/notas-1.txt"'
+stdout '"/workspace/inbox/informe-1.pdf"'
+dexec $IT_WS_SEND cat /workspace/inbox/notas.txt /workspace/inbox/notas-1.txt /workspace/inbox/informe-1.pdf
+stdout '^previo$'
+stdout '^nuevo$'
+stdout '^PDF$'
+dexec $IT_WS_SEND readlink /workspace/inbox/informe.pdf
+stdout '^/etc/hostname$'
+grep '^/workspace/inbox/notas-1.txt /workspace/inbox/informe-1.pdf$' copied.txt
+
+# Lo enviado es del usuario del contenedor y legible por él.
+dexec $IT_WS_SEND sh -c 'stat -c %a /workspace/inbox/notas-1.txt'
+stdout '^644$'
+
+# Escenario: Traer un archivo, a la carpeta actual.
+dexec $IT_WS_SEND sh -c 'echo salida > /workspace/repositories/salida.txt'
+exec yoby receive repositories/salida.txt
+stdout 'salida.txt'
+grep '^salida$' salida.txt
+
+# Escenario: Destino ocupado.
+exitcode 1 yoby receive /workspace/repositories/salida.txt --json
+stdout '"code":"receive.exists"'
+
+# Escenario: una carpeta no es un archivo regular.
+exitcode 1 yoby receive repositories --json
+stdout '"code":"receive.invalid_file"'
+! exists repositories
+
+-- notas.txt --
+nuevo
+-- informe.pdf --
+PDF
+-- fake-wl-paste --
+#!/bin/sh
+case "$1" in
+--list-types) printf 'image/png\n' ;;
+*) printf 'PNGDATA\n' ;;
+esac
+-- fake-wl-copy --
+#!/bin/sh
+cat > "$FAKE_DIR/copied.txt"

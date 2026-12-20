@@ -1,0 +1,109 @@
+# yoby send y yoby receive sin Docker: errores y códigos de salida, con el
+# portapapeles y las notificaciones falsos en el PATH aislado (ADR-0028).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp fake-wl-paste $YOBY_ISOLATED_BIN/wl-paste
+cp fake-wl-copy $YOBY_ISOLATED_BIN/wl-copy
+cp fake-xclip $YOBY_ISOLATED_BIN/xclip
+cp fake-notify-send $YOBY_ISOLATED_BIN/notify-send
+chmod 0755 $YOBY_ISOLATED_BIN/wl-paste
+chmod 0755 $YOBY_ISOLATED_BIN/wl-copy
+chmod 0755 $YOBY_ISOLATED_BIN/xclip
+chmod 0755 $YOBY_ISOLATED_BIN/notify-send
+env FAKE_LOG=$WORK/fake.log
+
+# La ayuda de los dos comandos.
+exec yoby send --help
+stdout 'yoby send \[<archivo>…\]'
+stdout '--workspace'
+stdout '--notify'
+stdout '--active-window'
+exec yoby receive --help
+stdout 'yoby receive <ruta> \[<destino>\]'
+stdout '--workspace'
+
+# Escenario: Sin workspace.
+exitcode 1 yoby send foto.png --json
+stdout '"code":"workspace.not_specified"'
+exitcode 1 yoby receive out.png --json
+stdout '"code":"workspace.not_specified"'
+exitcode 1 yoby send foto.png
+stderr 'YOBY_WORKSPACE'
+
+# Escenario: Carpeta o archivo que falta, antes de enviar nada.
+env YOBY_WORKSPACE=api-fix
+mkdir docs
+exitcode 1 yoby send foto.png docs --json
+stdout '"code":"send.invalid_file"'
+exitcode 1 yoby send falta.png --json
+stdout '"code":"send.invalid_file"'
+! exists $WORK/fake.log
+
+# Escenario: sin portapapeles accesible (ni Wayland ni X11).
+env WAYLAND_DISPLAY=
+env DISPLAY=
+exitcode 1 yoby send --json
+stdout '"code":"clipboard.unavailable"'
+
+# Escenario: portapapeles de Wayland solo con texto.
+env WAYLAND_DISPLAY=wayland-test
+env FAKE_TYPES=text/plain
+exitcode 1 yoby send --json
+stdout '"code":"clipboard.empty"'
+grep 'wl-paste --list-types' fake.log
+
+# Escenario: X11 lee la selección CLIPBOARD con xclip.
+env WAYLAND_DISPLAY=
+env DISPLAY=:0
+rm fake.log
+exitcode 1 yoby send --json
+stdout '"code":"clipboard.empty"'
+grep 'xclip -selection clipboard -t TARGETS -o' fake.log
+
+# Escenario: Error con el atajo: --notify muestra el error.
+exitcode 1 yoby send --notify
+grep 'notify-send --app-name=yoby --urgency=critical -- yoby send: clipboard.empty' fake.log
+
+# Escenario: --active-window sin Hyprland.
+exitcode 1 yoby send --active-window --json
+stdout '"code":"window.unavailable"'
+
+# Escenario: Destino ocupado, sin tocar el archivo.
+cp previo.png informe.png
+exitcode 1 yoby receive out.png informe.png --json
+stdout '"code":"receive.exists"'
+cmp informe.png previo.png
+
+# Argumentos de receive.
+exitcode 2 yoby receive
+exitcode 2 yoby receive a b c
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- foto.png --
+PNG
+-- previo.png --
+previo
+-- fake-wl-paste --
+#!/bin/sh
+echo "wl-paste $*" >> "$FAKE_LOG"
+case "$1" in
+--list-types) printf '%s\n' "$FAKE_TYPES" ;;
+esac
+-- fake-wl-copy --
+#!/bin/sh
+echo "wl-copy $*" >> "$FAKE_LOG"
+cat > /dev/null
+-- fake-xclip --
+#!/bin/sh
+echo "xclip $*" >> "$FAKE_LOG"
+exit 1
+-- fake-notify-send --
+#!/bin/sh
+echo "notify-send $*" >> "$FAKE_LOG"

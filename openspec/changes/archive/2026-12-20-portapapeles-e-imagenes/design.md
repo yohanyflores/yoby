@@ -61,12 +61,12 @@ Estado actual, observado en el código:
    - Los argumentos de `ssh` los arma `internal/sys/remote`, igual que `AttachArgs`, pero con `-T`.
    - Los errores cruzan con el mismo esquema que el protocolo (`target_wire.go`).
 5. **Rutas en la sesión.**
-   - Por el puerto, con `DockerExec` como `ContainerRemoteUser`: primero `list-clients`, y solo si la sesión existe y tiene exactamente un cliente, `write-chars "<rutas> "`.
+   - Por el puerto, con `DockerExec` como `ContainerRemoteUser`: primero `list-clients`, y solo si la sesión existe y tiene exactamente un cliente con foco en un panel de terminal, `paste --pane-id <panel> -- "<rutas> "` (un pegado: un agente de código trata la ruta como pegada por el usuario; con `write-chars` llegaba como teclas y Claude Code no la convertía en imagen).
    - Con `YOBY_LANE` en el entorno, o con `--active-window` en una ventana cuyo título no es `yoby · <ws>`, no se escribe en la sesión: las rutas van al portapapeles del host.
    - Sin `wl-copy` ni `xclip`, las rutas solo se informan, en texto, en `--json` y con `--notify`, y el comando termina bien.
 6. **Atajo de kitty y lectura del portapapeles.**
    - `terminal.PlanLaunch` agrega, solo en kitty:
-     - `-o clipboard_control=write-clipboard write-primary no-append`;
+     - `-o clipboard_control=write-clipboard write-primary` (kitty 0.51.1 ya no admite `no-append`);
      - `-o map ctrl+alt+v launch --type=background <yoby> send --notify`.
    - En ghostty agrega `--clipboard-write=allow` y `--clipboard-read=deny`.
    - Lo mismo vale para las ventanas de las lanes, que comparten `planLaunchWithArgs`.

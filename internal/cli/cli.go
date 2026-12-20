@@ -64,12 +64,16 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newWorkspaceCmd(),
 		app.newOpenCmd(),
 		app.newAttachCmd(),
+		app.newSendCmd(),
+		app.newReceiveCmd(),
 		app.newLaneCmd(defaultLaneHandlers()),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
 		app.newGitRelayCmd(),
 		app.newTargetServeCmd(),
 		app.newTargetAttachCmd(),
+		app.newTargetTransferCmd(commands.TargetSendHiddenSubcommand, commands.TargetSend),
+		app.newTargetTransferCmd(commands.TargetReceiveHiddenSubcommand, commands.TargetReceive),
 	)
 	return app
 }
@@ -110,6 +114,21 @@ func (a *App) newTargetAttachCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a.ranCommand = true
 			return commands.TargetAttach(cmd.Context(), args[0])
+		},
+	}
+}
+
+// newTargetTransferCmd atiende en el target un envío o una recepción de
+// archivos con el pedido y los bytes por la entrada y la salida estándar
+// (ADR-0028). Oculto: no es para personas.
+func (a *App) newTargetTransferCmd(use string, serve func(ctx context.Context, in io.Reader, out io.Writer) error) *cobra.Command {
+	return &cobra.Command{
+		Use:    use,
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a.ranCommand = true
+			return serve(cmd.Context(), cmd.InOrStdin(), a.stdout)
 		},
 	}
 }

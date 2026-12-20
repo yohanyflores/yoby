@@ -533,6 +533,34 @@ func PlanAttach(container string, wsID catalog.ID, project catalog.Project, ownZ
 	return p
 }
 
+// SessionAction devuelve el usuario, el entorno y los argumentos de un
+// `zellij --session <ws> action …` no interactivo sobre la sesión del
+// workspace, con la misma configuración que PlanAttach (ADR-0028).
+func SessionAction(wsID catalog.ID, ownZellijConfig bool, action ...string) (user string, env map[string]string, args []string) {
+	args = append([]string{"zellij", "--session", wsID.String(), "action"}, action...)
+	return ContainerRemoteUser, zellijEnv(ownZellijConfig, nil), args
+}
+
+// SessionFocusedPanes devuelve, en la salida de `zellij action
+// list-clients`, el panel con foco de cada cliente conectado: una fila por
+// cliente debajo del encabezado `CLIENT_ID ZELLIJ_PANE_ID …`. Una fila sin
+// panel cuenta igual, con el panel vacío.
+func SessionFocusedPanes(out string) []string {
+	var panes []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] == "CLIENT_ID" {
+			continue
+		}
+		pane := ""
+		if len(fields) > 1 {
+			pane = fields[1]
+		}
+		panes = append(panes, pane)
+	}
+	return panes
+}
+
 // zellijEnv devuelve el entorno de un comando de zellij que crea o conecta una
 // sesión: env más ZELLIJ_CONFIG_FILE con la configuración del perfil cuando
 // este la despliega. Sin configuración propia queda el ENV de la imagen

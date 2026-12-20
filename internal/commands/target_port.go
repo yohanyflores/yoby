@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/yohanyflores/yoby/internal/target"
+	"io"
 	"io/fs"
 
 	"github.com/yohanyflores/yoby/internal/agent"
@@ -97,6 +98,14 @@ type targetPort interface {
 	WaitForwardSocket(ctx context.Context, socket string) error
 	// RemoveForward borra una carpeta de PrepareForward.
 	RemoveForward(dir string) error
+
+	// SendFiles escribe en inbox/ del workspace los archivos de req, con los
+	// bytes de sources (uno por archivo), sin reemplazar ni seguir enlaces
+	// (ADR-0028). En remoto, por un `ssh` propio.
+	SendFiles(ctx context.Context, req sendRequest, sources []io.Reader) (sendResult, error)
+	// ReceiveFile lee un archivo regular del contenedor como su usuario: pasa
+	// el tamaño a begin y escribe los bytes en el escritor que devuelve.
+	ReceiveFile(ctx context.Context, req receiveRequest, begin func(size int64) (io.Writer, error)) error
 
 	// Close termina la conexión con el target (nada en la máquina actual).
 	Close() error

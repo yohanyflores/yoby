@@ -108,6 +108,7 @@ type openDeps struct {
 	dockerReadImageFile   func(ctx context.Context, imageRef, file string) ([]byte, error)
 	dockerFindContainers  func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	dockerExec            func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
+	dockerExecStream      func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
 	readGlobalGitIdentity func(ctx context.Context) (local.GitRelayIdentity, error)
 	// readHostGitIdentity lee la identidad global de git de la máquina que
 	// ejecuta yoby (ADR-0027); nil equivale a un host sin identidad.

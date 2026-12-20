@@ -1155,3 +1155,443 @@ func TestTargetServerLogsUndeliveredUndo(t *testing.T) {
 		}
 	})
 }
+
+// --- Transferencias (ADR-0028) ---
+
+// transferRunner es un `ssh` en memoria para las transferencias: ejecuta
+// handler con la entrada y la salida del subcomando, después de escribir
+// noise (la shell de login). Con cutAfter > 0, corta la conexión en los dos
+// sentidos cuando la salida pasa esos bytes, y termina con 255.
+type transferRunner struct {
+	mu       sync.Mutex
+	args     [][]string
+	noise    string
+	cutAfter int64
+	// cutInputAfter corta la conexión cuando la entrada pasa esos bytes.
+	cutInputAfter int64
+	handler       func(in io.Reader, out io.Writer) error
+}
+
+func (r *transferRunner) Run(context.Context, []string, io.Reader) (remote.Result, error) {
+	return remote.Result{}, errors.New("no se usa")
+}
+
+func (r *transferRunner) Start(_ context.Context, args []string) (remote.Proc, error) {
+	r.mu.Lock()
+	r.args = append(r.args, args)
+	r.mu.Unlock()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	p := &transferProc{inW: inW, outR: outR, done: make(chan struct{})}
+	var in io.Reader = inR
+	if r.cutInputAfter > 0 {
+		in = &cutReader{r: inR, left: r.cutInputAfter, cut: func() { p.cut(inR, outW) }}
+	}
+	var out io.Writer = outW
+	if r.cutAfter > 0 {
+		out = &cutWriter{w: outW, left: r.cutAfter, cut: func() { p.cut(inR, outW) }}
+	}
+	go func() {
+		defer close(p.done)
+		_, _ = io.WriteString(outW, r.noise)
+		_ = r.handler(in, out)
+		_ = outW.Close()
+		_ = inR.Close()
+	}()
+	return p, nil
+}
+
+type transferProc struct {
+	inW  *io.PipeWriter
+	outR *io.PipeReader
+	done chan struct{}
+	mu   sync.Mutex
+	dead bool
+}
+
+func (p *transferProc) cut(inR *io.PipeReader, outW *io.PipeWriter) {
+	p.mu.Lock()
+	p.dead = true
+	p.mu.Unlock()
+	_ = inR.CloseWithError(errors.New("conexión cortada"))
+	_ = outW.CloseWithError(errors.New("conexión cortada"))
+}
+
+func (p *transferProc) Stdin() io.WriteCloser { return p.inW }
+func (p *transferProc) Stdout() io.Reader     { return p.outR }
+func (p *transferProc) Stderr() string        { return "Connection reset by peer" }
+func (p *transferProc) Kill()                 { _ = p.outR.Close(); _ = p.inW.Close() }
+func (p *transferProc) Wait() (int, error) {
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dead {
+		return 255, nil
+	}
+	return 0, nil
+}
+
+type cutWriter struct {
+	w    io.Writer
+	left int64
+	cut  func()
+}
+
+func (c *cutWriter) Write(b []byte) (int, error) {
+	if int64(len(b)) >= c.left {
+		n, _ := c.w.Write(b[:c.left])
+		c.left = 0
+		c.cut()
+		return n, errors.New("conexión cortada")
+	}
+	c.left -= int64(len(b))
+	return c.w.Write(b)
+}
+
+type cutReader struct {
+	r    io.Reader
+	left int64
+	cut  func()
+}
+
+func (c *cutReader) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		c.cut()
+		return 0, errors.New("conexión cortada")
+	}
+	if int64(len(b)) > c.left {
+		b = b[:c.left]
+	}
+	n, err := c.r.Read(b)
+	c.left -= int64(n)
+	return n, err
+}
+
+const loginNoise = "Bienvenido a srv\nÚltimo acceso: hoy\n"
+
+func transferTarget(r *transferRunner) *remoteTarget {
+	return &remoteTarget{alias: "srv", copyPath: "/home/u/.cache/yoby/bin/yoby-abc", runner: r}
+}
+
+// inboxFixture crea la raíz con workspaces/ws/inbox.
+func inboxFixture(t *testing.T) (root, inbox string) {
+	t.Helper()
+	root = t.TempDir()
+	inbox = filepath.Join(root, "workspaces", "ws", "inbox")
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root, inbox
+}
+
+func requireErrCode(t *testing.T, err error, code string) {
+	t.Helper()
+	e, ok := AsError(err)
+	if !ok || e.Code != code {
+		t.Fatalf("se esperaba %s y llegó %v", code, err)
+	}
+}
+
+func TestTransferSendRemoto(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	writeFixture(t, filepath.Join(inbox, "foto.png"), "previo", 0o644)
+	r := &transferRunner{noise: loginNoise, handler: sendHandler}
+	port := transferTarget(r)
+
+	// Un lote largo, con un nombre ocupado y uno con espacios.
+	req := sendRequest{Root: root, Workspace: "ws"}
+	var sources []io.Reader
+	add := func(name, content string) {
+		req.Files = append(req.Files, sendFile{Name: name, Size: int64(len(content))})
+		sources = append(sources, strings.NewReader(content))
+	}
+	add("foto.png", "nueva")
+	add("mi captura.png", "captura")
+	for i := range 300 {
+		add(fmt.Sprintf("lote-%03d.txt", i), strings.Repeat("x", i))
+	}
+	res, err := port.SendFiles(context.Background(), req, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Names) != len(req.Files) || res.Names[0] != "foto-1.png" || res.Names[1] != "mi-captura.png" || res.Names[301] != "lote-299.txt" {
+		t.Fatalf("nombres: %q…", res.Names[:3])
+	}
+	if data, _ := os.ReadFile(filepath.Join(inbox, "foto.png")); string(data) != "previo" {
+		t.Fatalf("se reemplazó un archivo: %q", data)
+	}
+	if data, _ := os.ReadFile(filepath.Join(inbox, "lote-299.txt")); len(data) != 299 {
+		t.Fatalf("lote-299.txt tiene %d bytes", len(data))
+	}
+	// La línea de comandos remota no lleva nombres ni rutas del usuario.
+	args := strings.Join(r.args[0], " ")
+	for _, leak := range []string{"foto", "captura", "lote", root, "'ws'"} {
+		if strings.Contains(args, leak) {
+			t.Fatalf("la línea remota lleva %q: %s", leak, args)
+		}
+	}
+	if !strings.HasSuffix(args, "'"+TargetSendHiddenSubcommand+"'") || !slices.Contains(r.args[0], "ControlPath=none") {
+		t.Fatalf("args: %s", args)
+	}
+}
+
+// Un archivo de más de 64 MiB (el tope de un mensaje) pasa entero.
+func TestTransferSendMasDe64MiB(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	port := transferTarget(&transferRunner{noise: loginNoise, handler: sendHandler})
+	const size = 70 << 20
+	res, err := port.SendFiles(context.Background(),
+		sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: "grande.bin", Size: size}}},
+		[]io.Reader{io.LimitReader(zeroReader{}, size)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(filepath.Join(inbox, res.Names[0]))
+	if err != nil || st.Size() != size {
+		t.Fatalf("st = %v, err = %v", st, err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// Un error tipado de la copia del target cruza con su código.
+func TestTransferSendErrorTipado(t *testing.T) {
+	root := t.TempDir() // sin workspaces/ws/inbox
+	port := transferTarget(&transferRunner{noise: loginNoise, handler: sendHandler})
+	_, err := port.SendFiles(context.Background(),
+		sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: "a.txt", Size: 3}}},
+		[]io.Reader{strings.NewReader("abc")})
+	requireErrCode(t, err, "send.failed")
+}
+
+// Un corte a la mitad del envío falla con target.ssh_failed y no deja el
+// archivo en inbox/.
+func TestTransferSendCorte(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	port := transferTarget(&transferRunner{noise: loginNoise, cutInputAfter: 3 << 20, handler: sendHandler})
+	const size = 8 << 20
+	_, err := port.SendFiles(context.Background(),
+		sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: "a.bin", Size: 10}, {Name: "b.bin", Size: size}}},
+		[]io.Reader{strings.NewReader("0123456789"), io.LimitReader(zeroReader{}, size)})
+	requireErrCode(t, err, "target.ssh_failed")
+	entries, _ := os.ReadDir(inbox)
+	if len(entries) != 0 {
+		t.Fatalf("quedaron archivos en inbox/: %v", entries)
+	}
+}
+
+// Un archivo del host que se acorta mientras se envía es un error local, y
+// la copia del target borra lo que había creado.
+func TestTransferSendArchivoCambia(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	port := transferTarget(&transferRunner{noise: loginNoise, handler: sendHandler})
+	_, err := port.SendFiles(context.Background(),
+		sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: "a.txt", Size: 100}}},
+		[]io.Reader{strings.NewReader("corto")})
+	requireErrCode(t, err, "send.failed")
+	if !strings.Contains(err.Error(), "cambió") {
+		t.Fatalf("err = %v", err)
+	}
+	entries, _ := os.ReadDir(inbox)
+	if len(entries) != 0 {
+		t.Fatalf("quedaron archivos en inbox/: %v", entries)
+	}
+}
+
+// fakeContainer es un contenedor con archivos en memoria para las lecturas
+// de una recepción.
+func fakeContainer(files map[string]string, sizes map[string]int64) containerReader {
+	return containerReader{
+		exec: func(_ context.Context, container, user, workDir string, _ map[string]string, args ...string) (string, error) {
+			if container != "c1" || user != "yoby" || workDir != "/workspace" || args[0] != "sh" {
+				return "", fmt.Errorf("exec inesperado: %s %s %s %q", container, user, workDir, args)
+			}
+			p := args[len(args)-1]
+			if size, ok := sizes[p]; ok {
+				return fmt.Sprintf("%d\n", size), nil
+			}
+			content, ok := files[p]
+			if !ok {
+				return "", &local.CommandError{Op: "docker exec", ExitCode: receiveExitNotRegular}
+			}
+			return fmt.Sprintf("%d\n", len(content)), nil
+		},
+		stream: func(_ context.Context, _, _, _ string, _ map[string]string, stdout io.Writer, args ...string) error {
+			p := args[len(args)-1]
+			if size, ok := sizes[p]; ok {
+				_, err := io.Copy(stdout, io.LimitReader(zeroReader{}, size))
+				return err
+			}
+			_, err := io.WriteString(stdout, files[p])
+			return err
+		},
+	}
+}
+
+func receiveHandler(c containerReader) func(io.Reader, io.Writer) error {
+	return func(in io.Reader, out io.Writer) error {
+		return serveTargetReceive(context.Background(), c, in, out)
+	}
+}
+
+func TestTransferReceiveRemoto(t *testing.T) {
+	const big = 70 << 20
+	c := fakeContainer(map[string]string{"/workspace/out.png": "PNGDATA"}, map[string]int64{"/workspace/grande.bin": big})
+	r := &transferRunner{noise: loginNoise, handler: receiveHandler(c)}
+	port := transferTarget(r)
+
+	var got strings.Builder
+	var size int64
+	err := port.ReceiveFile(context.Background(), receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/out.png"},
+		func(n int64) (io.Writer, error) { size = n; return &got, nil })
+	if err != nil || got.String() != "PNGDATA" || size != 7 {
+		t.Fatalf("got %q (%d), err %v", got.String(), size, err)
+	}
+	if args := strings.Join(r.args[0], " "); strings.Contains(args, "out.png") || !strings.HasSuffix(args, "'"+TargetReceiveHiddenSubcommand+"'") {
+		t.Fatalf("la línea remota lleva la ruta: %s", args)
+	}
+
+	var n countWriter
+	n.w = io.Discard
+	if err := port.ReceiveFile(context.Background(), receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/grande.bin"},
+		func(int64) (io.Writer, error) { return &n, nil }); err != nil || n.n != big {
+		t.Fatalf("grande: %d bytes, err %v", n.n, err)
+	}
+
+	err = port.ReceiveFile(context.Background(), receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/falta"},
+		func(int64) (io.Writer, error) { t.Fatal("begin con un archivo que falta"); return nil, nil })
+	requireErrCode(t, err, "receive.invalid_file")
+}
+
+func TestTransferReceiveCorte(t *testing.T) {
+	c := fakeContainer(nil, map[string]int64{"/workspace/video.mp4": 8 << 20})
+	port := transferTarget(&transferRunner{noise: loginNoise, cutAfter: 2 << 20, handler: receiveHandler(c)})
+	var n countWriter
+	n.w = io.Discard
+	err := port.ReceiveFile(context.Background(), receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/video.mp4"},
+		func(int64) (io.Writer, error) { return &n, nil })
+	requireErrCode(t, err, "target.ssh_failed")
+	if !strings.Contains(err.Error(), "Connection reset") {
+		t.Fatalf("sin diagnóstico de ssh: %v", err)
+	}
+}
+
+// Un tamaño que no coincide con lo que llega es receive.size_mismatch.
+func TestTransferReceiveTamanoDistinto(t *testing.T) {
+	c := fakeContainer(map[string]string{"/workspace/a": "abc"}, nil)
+	exec := c.exec
+	c.exec = func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error) {
+		_, _ = exec(ctx, container, user, workDir, env, args...)
+		return "10\n", nil
+	}
+	for name, port := range map[string]targetPort{
+		"remoto": transferTarget(&transferRunner{handler: receiveHandler(c)}),
+		"local":  localTarget{dockerExec: c.exec, dockerExecStream: c.stream},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := port.ReceiveFile(context.Background(), receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/a"},
+				func(int64) (io.Writer, error) { return io.Discard, nil })
+			requireErrCode(t, err, "receive.size_mismatch")
+		})
+	}
+}
+
+// En local, el mismo núcleo corre en el proceso.
+func TestTransferLocal(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	port := localTarget{}
+	res, err := port.SendFiles(context.Background(),
+		sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: ".env", Size: 2}}},
+		[]io.Reader{strings.NewReader("ok")})
+	if err != nil || res.Names[0] != "file.env" {
+		t.Fatalf("res = %v, err = %v", res, err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(inbox, "file.env")); string(data) != "ok" {
+		t.Fatalf("contenido %q", data)
+	}
+}
+
+// sendHandler es __target-send como manejador del ssh falso.
+func sendHandler(in io.Reader, out io.Writer) error {
+	return serveTargetSend(context.Background(), in, out)
+}
+
+// Ruido sin la marca por encima del límite, con la copia del target sin leer
+// el pedido: el host corta y no se queda esperando al escritor.
+func TestTransferSendRuidoSinMarca(t *testing.T) {
+	// 4 MiB: más que lo que absorbe el lector de la marca, para que sin el
+	// Kill el escritor quede bloqueado de verdad.
+	r := &transferRunner{noise: strings.Repeat("x", 4<<20), handler: func(io.Reader, io.Writer) error { return nil }}
+	port := transferTarget(r)
+	root, _ := inboxFixture(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := port.SendFiles(context.Background(), sendRequest{Root: root, Workspace: "ws", Files: []sendFile{{Name: "big.bin", Size: 4 << 20}}},
+			[]io.Reader{io.LimitReader(zeroReader{}, 4<<20)})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		requireErrCode(t, err, "target.ssh_failed")
+	case <-time.After(20 * time.Second):
+		t.Fatal("SendFiles se quedó esperando al escritor")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// Un fallo al escribir el destino del host (disco lleno) es
+// receive.invalid_destination en los dos puertos, no un corte.
+func TestTransferReceiveDestinoFalla(t *testing.T) {
+	c := fakeContainer(nil, map[string]int64{"/workspace/out.bin": 3 << 20})
+	begin := func(int64) (io.Writer, error) { return destWriter{w: failingWriter{}, dir: "/destino"}, nil }
+	req := receiveRequest{Container: "c1", User: "yoby", Path: "/workspace/out.bin"}
+
+	remotePort := transferTarget(&transferRunner{noise: loginNoise, handler: receiveHandler(c)})
+	err := remotePort.ReceiveFile(context.Background(), req, begin)
+	requireErrCode(t, err, "receive.invalid_destination")
+
+	localPort := localTarget{dockerExec: c.exec, dockerExecStream: c.stream}
+	err = localPort.ReceiveFile(context.Background(), req, begin)
+	requireErrCode(t, err, "receive.invalid_destination")
+}
+
+// Cancelar durante el primer archivo no deja nada en inbox/.
+func TestTransferSendLocalCancelado(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := &cancelReader{r: io.LimitReader(zeroReader{}, 1<<20), cancel: cancel}
+	_, err := localTarget{}.SendFiles(ctx, sendRequest{Root: root, Workspace: "ws",
+		Files: []sendFile{{Name: "a.bin", Size: 1 << 20}, {Name: "b.bin", Size: 10}}},
+		[]io.Reader{first, strings.NewReader("0123456789")})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, esperaba la cancelación", err)
+	}
+	if first.reads != 1 {
+		t.Fatalf("se siguió leyendo después de cancelar: %d lecturas", first.reads)
+	}
+	if entries, _ := os.ReadDir(inbox); len(entries) != 0 {
+		t.Fatalf("quedó algo en inbox/: %v", entries)
+	}
+}
+
+// cancelReader cancela el contexto después de la primera lectura.
+type cancelReader struct {
+	r      io.Reader
+	cancel func()
+	reads  int
+}
+
+func (c *cancelReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.reads++
+	if c.reads == 1 {
+		c.cancel()
+	}
+	return n, err
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1288,6 +1289,21 @@ func TestPlanOpenPublishWritesGitIdentity(t *testing.T) {
 		}
 		if writeAt < 0 || upAt < writeAt {
 			t.Errorf("git/config debía escribirse antes de compose up (%+v): escritura %d, compose %d", id, writeAt, upAt)
+		}
+	}
+}
+
+func TestSessionFocusedPanes(t *testing.T) {
+	cases := map[string][]string{
+		"CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n":                                            nil,
+		"CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_0     N/A            \n": {"terminal_0"},
+		"CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n1 terminal_0 N/A\n2 plugin_3 strider\n":       {"terminal_0", "plugin_3"},
+		"CLIENT_ID ZELLIJ_PANE_ID\n7\n":                                                          {""},
+		"":                                                                                       nil,
+	}
+	for out, want := range cases {
+		if got := SessionFocusedPanes(out); !slices.Equal(got, want) {
+			t.Errorf("SessionFocusedPanes(%q) = %q, esperaba %q", out, got, want)
 		}
 	}
 }
