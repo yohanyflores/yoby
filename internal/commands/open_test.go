@@ -4059,13 +4059,24 @@ func TestOpenRemote(t *testing.T) {
 			}
 			releaseWorkspaceLock(f)
 		}
+		// Spec workspaces, «Entorno de la terminal en la sesión», escenario
+		// «Target remoto»: los valores se leen en el host y viajan en el paso.
+		terminal := workspace.ParseTerminalEnv("xterm-ghostty", "truecolor")
+		e.deps.terminalEnv = func() workspace.TerminalEnv { return terminal }
 		if _, err := e.open(t, OpenOptions{Here: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(e.attachArgs) != 1 {
 			t.Fatalf("un ssh -t: %v", e.attachArgs)
 		}
-		enc, err := encodeAttachStep(workspace.PlanAttach("cid-new", catalogID(t, "api-fix"), apiProject(t, e), false).Steps[0].(plan.AttachStep))
+		step := workspace.PlanAttach("cid-new", catalogID(t, "api-fix"), apiProject(t, e), false, terminal).Steps[0].(plan.AttachStep)
+		if step.Env["TERM"] != "xterm-ghostty" || step.Env["COLORTERM"] != "truecolor" {
+			t.Fatalf("Env del paso = %v", step.Env)
+		}
+		if got := decodeRemoteAttach(t, e.attachArgs[0]); got.Env["TERM"] != "xterm-ghostty" || got.Env["COLORTERM"] != "truecolor" {
+			t.Errorf("Env recibido en el target = %v", got.Env)
+		}
+		enc, err := encodeAttachStep(step)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4931,5 +4942,100 @@ func TestOpenRemoteGitIdentityWarningSuggestsTarget(t *testing.T) {
 	data, err := os.ReadFile(workspace.GitIdentityPath(e.wsDir))
 	if err != nil || string(data) != envGitConfig {
 		t.Errorf("git/config en el target = %q, %v", data, err)
+	}
+}
+
+// Spec workspaces, «Entorno de la terminal en la sesión», escenario «Terminal
+// con color real»: attach y open --here pasan TERM y COLORTERM a la conexión.
+func TestAttachTerminalEnv(t *testing.T) {
+	attachEnv := func(t *testing.T, plans []plan.Plan) map[string]string {
+		t.Helper()
+		for _, p := range plans {
+			for _, s := range p.Steps {
+				if a, ok := s.(plan.AttachStep); ok {
+					return a.Env
+				}
+			}
+		}
+		t.Fatalf("no hubo paso de conexión: %+v", plans)
+		return nil
+	}
+	terminal := func() workspace.TerminalEnv { return workspace.ParseTerminalEnv("xterm-kitty", "truecolor") }
+	want := map[string]string{"TERM": "xterm-kitty", "COLORTERM": "truecolor"}
+
+	t.Run("attach", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{projectContainer("cid-ok", true, "healthy")})
+		deps.terminalEnv = terminal
+		if _, err := attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatal(err)
+		}
+		if got := attachEnv(t, hostApp.plans); !reflect.DeepEqual(got, want) {
+			t.Errorf("Env = %v, se esperaba %v", got, want)
+		}
+	})
+
+	t.Run("open --here", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.dockerFindContainers = findSequence(fx.wsDir,
+			[]local.ContainerInfo{projectContainer("cid-here", false, "")},
+			[]local.ContainerInfo{projectContainer("cid-here", true, "healthy")},
+		)
+		deps.terminalEnv = terminal
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+			t.Fatal(err)
+		}
+		if got := attachEnv(t, hostApp.plans); !reflect.DeepEqual(got, want) {
+			t.Errorf("Env = %v, se esperaba %v", got, want)
+		}
+	})
+}
+
+// decodeRemoteAttach decodifica el paso que recibiría el yoby del target a
+// partir de los argumentos reales de `ssh -t`, como lo hace targetAttach.
+func decodeRemoteAttach(t *testing.T, sshArgs []string) plan.AttachStep {
+	t.Helper()
+	fields := strings.Fields(sshArgs[len(sshArgs)-1])
+	encoded := strings.Trim(fields[len(fields)-1], "'")
+	rec := &openRecordingApplier{}
+	if err := targetAttach(context.Background(), encoded, rec); err != nil {
+		t.Fatalf("decodificar el paso: %v", err)
+	}
+	if len(rec.plans) != 1 || len(rec.plans[0].Steps) != 1 {
+		t.Fatalf("planes = %+v", rec.plans)
+	}
+	return rec.plans[0].Steps[0].(plan.AttachStep)
+}
+
+// Spec workspaces, «Entorno de la terminal en la sesión», escenario «Target
+// remoto»: `yoby attach` de un workspace del servidor envía TERM y COLORTERM
+// leídos en el host, y el yoby del target los recibe en el paso.
+func TestRemoteAttachTerminalEnv(t *testing.T) {
+	e := newRemoteOpenEnv(t, "", "")
+	if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.setDocker(func(d *openDeps) {
+		d.dockerFindContainers = findSequence(e.wsDir, []local.ContainerInfo{projectContainer("cid-ok", true, "healthy")})
+	})
+	e.deps.terminalEnv = func() workspace.TerminalEnv { return workspace.ParseTerminalEnv("xterm-ghostty", "truecolor") }
+	_, err := attachAt(context.Background(), e.fx.catalogDir, e.fx.localFile, AttachOptions{Workspace: "api-fix"}, e.deps)
+	e.waitServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.attachArgs) != 1 {
+		t.Fatalf("un ssh -t: %v", e.attachArgs)
+	}
+	got := decodeRemoteAttach(t, e.attachArgs[0])
+	if got.Env["TERM"] != "xterm-ghostty" || got.Env["COLORTERM"] != "truecolor" {
+		t.Errorf("Env recibido en el target = %v", got.Env)
 	}
 }

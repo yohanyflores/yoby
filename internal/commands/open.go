@@ -112,6 +112,10 @@ type openDeps struct {
 	// readHostGitIdentity lee la identidad global de git de la máquina que
 	// ejecuta yoby (ADR-0027); nil equivale a un host sin identidad.
 	readHostGitIdentity func(ctx context.Context) (local.HostGitIdentity, error)
+	// terminalEnv lee el TERM y el COLORTERM de la terminal que se conecta a la
+	// sesión (spec workspaces, «Entorno de la terminal en la sesión»); nil no
+	// agrega nada al paso de conexión.
+	terminalEnv         func() workspace.TerminalEnv
 	openGitRelay        func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
 	gitListWorktrees    func(ctx context.Context, repoDir string) ([]local.WorktreeEntry, error)
 	gitResolveCommit    func(ctx context.Context, repoDir, rev string) (string, error)
@@ -652,7 +656,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
-		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig())); err != nil {
+		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
 			return OpenResult{}, err
 		}
 		return OpenResult{
@@ -765,7 +769,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, err
 	}
 
-	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig())); err != nil {
+	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
 		return AttachResult{}, err
 	}
 	return AttachResult{}, nil
@@ -783,6 +787,15 @@ func attachWorkspace(ctx context.Context, deps openDeps, port targetPort, hostPl
 		return WrapError(CategoryGeneral, "workspace.attach_failed", formatWorkspaceApplyError(err), err)
 	}
 	return nil
+}
+
+// hostTerminalEnv es el entorno de la terminal que se conecta, leído en la
+// máquina que ejecuta yoby: en remoto viaja dentro del paso de conexión.
+func (d openDeps) hostTerminalEnv() workspace.TerminalEnv {
+	if d.terminalEnv == nil {
+		return workspace.TerminalEnv{}
+	}
+	return d.terminalEnv()
 }
 
 // hostAgentDeps son las dependencias del agente del host de un clonado

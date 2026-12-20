@@ -489,7 +489,7 @@ func TestPlanAttach(t *testing.T) {
 	} {
 		wsID, _ := catalog.ParseID(tc.ws)
 		projID, _ := catalog.ParseID(tc.proj)
-		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], false)
+		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], false, TerminalEnv{})
 		want := []plan.Step{plan.AttachStep{Container: "c0ffee", User: "yoby", WorkDir: tc.workDir, SessionName: tc.ws}}
 		if !reflect.DeepEqual(p.Steps, want) || len(p.AlwaysSteps) != 0 {
 			t.Errorf("%s: plan = %#v, esperaba %#v", tc.ws, p.Steps, want)
@@ -500,7 +500,7 @@ func TestPlanAttach(t *testing.T) {
 	t.Run("con configuración de zellij del perfil", func(t *testing.T) {
 		wsID, _ := catalog.ParseID("api-fix")
 		projID, _ := catalog.ParseID("api")
-		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], true)
+		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], true, TerminalEnv{})
 		want := []plan.Step{plan.AttachStep{
 			Container: "c0ffee", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix",
 			Env: map[string]string{"ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl"},
@@ -509,6 +509,45 @@ func TestPlanAttach(t *testing.T) {
 			t.Errorf("plan = %#v, esperaba %#v", p.Steps, want)
 		}
 	})
+
+	// Spec workspaces, «Entorno de la terminal en la sesión».
+	t.Run("con el entorno de la terminal", func(t *testing.T) {
+		wsID, _ := catalog.ParseID("api-fix")
+		projID, _ := catalog.ParseID("api")
+		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], true, ParseTerminalEnv("xterm-kitty", "truecolor"))
+		want := map[string]string{
+			"ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl",
+			"TERM":               "xterm-kitty",
+			"COLORTERM":          "truecolor",
+		}
+		if got := p.Steps[0].(plan.AttachStep).Env; !reflect.DeepEqual(got, want) {
+			t.Errorf("Env = %v, esperaba %v", got, want)
+		}
+	})
+}
+
+// Spec workspaces, «Entorno de la terminal en la sesión»: TERM ausente o
+// inválido y COLORTERM que no indica color real.
+func TestParseTerminalEnv(t *testing.T) {
+	cases := []struct {
+		term, colorTerm string
+		want            map[string]string
+	}{
+		{"xterm-kitty", "truecolor", map[string]string{"TERM": "xterm-kitty", "COLORTERM": "truecolor"}},
+		{"xterm-ghostty", "24bit", map[string]string{"TERM": "xterm-ghostty", "COLORTERM": "24bit"}},
+		{"screen.xterm-256color", "", map[string]string{"TERM": "screen.xterm-256color"}},
+		{"rxvt-unicode+x", "yes", map[string]string{"TERM": "rxvt-unicode+x"}},
+		{"", "truecolor", map[string]string{"TERM": DefaultTerm, "COLORTERM": "truecolor"}},
+		{"dumb", "", map[string]string{"TERM": "xterm-256color"}},
+		{"xterm kitty", "", map[string]string{"TERM": DefaultTerm}},
+		{"xterm\nx", "", map[string]string{"TERM": DefaultTerm}},
+		{"xterm/../x", "TRUECOLOR", map[string]string{"TERM": DefaultTerm}},
+	}
+	for _, c := range cases {
+		if got := ParseTerminalEnv(c.term, c.colorTerm).vars(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("ParseTerminalEnv(%q, %q) = %v, se esperaba %v", c.term, c.colorTerm, got, c.want)
+		}
+	}
 }
 
 func TestProjectContainerLabels(t *testing.T) {

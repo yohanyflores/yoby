@@ -472,18 +472,63 @@ func PlanOpenPublish(in OpenPlanInput) (plan.Plan, error) {
 	return p, nil
 }
 
+// DefaultTerm es el TERM de la sesión cuando el de la terminal no sirve.
+const DefaultTerm = "xterm-256color"
+
+// TerminalEnv es el entorno de la terminal desde la que se conecta a la sesión
+// (spec workspaces, «Entorno de la terminal en la sesión»). Se construye solo
+// con ParseTerminalEnv.
+type TerminalEnv struct {
+	term      string
+	colorTerm string
+}
+
+// ParseTerminalEnv convierte el TERM y el COLORTERM de la terminal: un TERM
+// vacío, `dumb` o con caracteres fuera de [A-Za-z0-9._+-] pasa a ser
+// DefaultTerm, y COLORTERM solo se conserva si vale `truecolor` o `24bit`.
+func ParseTerminalEnv(term, colorTerm string) TerminalEnv {
+	env := TerminalEnv{term: DefaultTerm}
+	if term != "" && term != "dumb" && !strings.ContainsFunc(term, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._+-", r))
+	}) {
+		env.term = term
+	}
+	if colorTerm == "truecolor" || colorTerm == "24bit" {
+		env.colorTerm = colorTerm
+	}
+	return env
+}
+
+// vars devuelve las variables de la conexión; un TerminalEnv vacío (sin
+// pasar por ParseTerminalEnv) no agrega nada.
+func (t TerminalEnv) vars() map[string]string {
+	if t.term == "" && t.colorTerm == "" {
+		return nil
+	}
+	out := map[string]string{}
+	if t.term != "" {
+		out["TERM"] = t.term
+	}
+	if t.colorTerm != "" {
+		out["COLORTERM"] = t.colorTerm
+	}
+	return out
+}
+
 // PlanAttach construye el plan de un solo paso para conectar la terminal
 // actual a la sesión de zellij del workspace en el contenedor indicado.
 // ownZellijConfig indica que el perfil despliega su propia configuración de
-// zellij (catalog.Profile.DeploysZellijConfig, ADR-0025).
-func PlanAttach(container string, wsID catalog.ID, project catalog.Project, ownZellijConfig bool) plan.Plan {
+// zellij (catalog.Profile.DeploysZellijConfig, ADR-0025). terminal es el
+// entorno de la terminal que se conecta; si la sesión no existe, zellij la
+// crea con él y sus paneles lo heredan.
+func PlanAttach(container string, wsID catalog.ID, project catalog.Project, ownZellijConfig bool, terminal TerminalEnv) plan.Plan {
 	var p plan.Plan
 	p.Add(plan.AttachStep{
 		Container:   container,
 		User:        ContainerRemoteUser,
 		WorkDir:     ContainerWorkDir(project),
 		SessionName: wsID.String(),
-		Env:         zellijEnv(ownZellijConfig, nil),
+		Env:         zellijEnv(ownZellijConfig, terminal.vars()),
 	})
 	return p
 }
