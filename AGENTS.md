@@ -85,7 +85,7 @@ Solo trampas **transversales** de entorno y herramientas, con un tope de unas 20
 - **`openspec` no está en el PATH** de las shells no interactivas: está instalado con mise. Usar `mise exec -- openspec …`.
 - **`pkill -f <patrón>` puede matar la propia shell** si el patrón aparece en su línea de comandos. Usar el truco del corchete: `pkill -f '[a]gent-1.sock'`.
 - **zsh no separa en palabras una variable** (`$SSH` con espacios no se expande como varios argumentos), y en `"$X:ro"` aplica el modificador `:r` a `$X`. Usar arrays o un script de bash, y `${X}`.
-- **`docker exec` sin `-i` no pasa la entrada estándar** al contenedor.
+- **`docker exec` sin `-i` no pasa la entrada estándar** al contenedor, y **cortar el cliente** (una señal, la terminal cerrada, SSH caído) **no termina el proceso de adentro**: queda vivo con su pty.
 - **SSH con una conexión maestra viva** (`ControlMaster`): un `-R` o `-L` pasa por la maestra **aunque se use `ControlMaster=no`**, y muere con ella. Para reenvíos de larga vida, `ControlPath=none`.
 - **Las rutas de sockets Unix tienen como máximo 108 bytes** (`ControlPath`, sockets del agente). Una ruta larga falla con "path too long".
 - **sshd no borra los sockets viejos** de `ssh -R`; hay que limpiarlos.

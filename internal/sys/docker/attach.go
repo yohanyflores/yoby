@@ -1,6 +1,9 @@
 package docker
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +13,7 @@ import (
 	"os/signal"
 	"slices"
 	"syscall"
+	"time"
 )
 
 // ExecOptions agrupa los parámetros de una sesión interactiva con `docker exec`.
@@ -51,13 +55,69 @@ func ExecArgs(opts ExecOptions) []string {
 	return append(args, opts.Command...)
 }
 
+// AttachIDEnv es la variable que marca el proceso que abre cada Attach dentro
+// del contenedor, para encontrarlo si el cliente de docker se corta.
+const AttachIDEnv = "YOBY_ATTACH_ID"
+
 // Attach ejecuta una sesión interactiva con `docker exec`, heredando stdin,
 // stdout y stderr de yoby. No ata el proceso hijo al ctx del comando: suscribe
 // SIGTERM, SIGHUP y os.Interrupt, reenvía solo SIGTERM y SIGHUP al hijo, ignora
 // SIGINT en el padre (le llega al hijo por la terminal) y traduce cualquier
 // salida distinta de 0 a *AttachError.
+//
+// Cortar el cliente de docker (cerrar la ventana, una conexión SSH que se
+// cae) no termina el proceso de adentro: queda vivo y conectado a la sesión.
+// Por eso, si la sesión no termina con 0, Attach le manda SIGHUP al proceso
+// que abrió, marcado con AttachIDEnv.
 func Attach(opts ExecOptions) error {
-	return runInteractive("docker", ExecArgs(opts), os.Stdin, os.Stdout, os.Stderr)
+	id, err := newAttachID()
+	if err != nil {
+		return &AttachError{Err: err}
+	}
+	// Mientras dura la limpieza, una segunda señal no corta a yoby.
+	hold := make(chan os.Signal, 1)
+	signal.Notify(hold, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(hold)
+
+	marked := opts
+	marked.Env = maps.Clone(opts.Env)
+	if marked.Env == nil {
+		marked.Env = map[string]string{}
+	}
+	marked.Env[AttachIDEnv] = id
+	err = runInteractive("docker", ExecArgs(marked), os.Stdin, os.Stdout, os.Stderr)
+	if err != nil {
+		reapAttach(opts.Container, opts.User, id)
+	}
+	return err
+}
+
+func newAttachID() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// reapAttachScript manda SIGHUP, dentro del contenedor, al proceso que abrió
+// un `docker exec` con la marca $1: el que la tiene en su entorno y no tiene
+// padre en el contenedor (PPid 0). Los procesos que lo heredan (el servidor
+// de zellij que creó la sesión y sus paneles) tienen otro padre.
+const reapAttachScript = `t="` + AttachIDEnv + `=$1"
+for d in /proc/[0-9]*; do
+  grep -qx 'PPid:[[:space:]]*0' "$d/status" 2>/dev/null || continue
+  tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF "$t" || continue
+  kill -HUP "${d#/proc/}" 2>/dev/null
+done
+exit 0`
+
+// reapAttach corre reapAttachScript con un plazo propio; un fallo no se
+// informa: la sesión ya terminó con su propio error.
+func reapAttach(container, user, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = Exec(ctx, RunOptions{Container: container, User: user, Args: []string{"sh", "-c", reapAttachScript, "sh", id}})
 }
 
 func runInteractive(binary string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {

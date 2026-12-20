@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -647,7 +648,11 @@ func TestExecutorAttachStep(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 	want := []string{"exec -it --user yoby -w /workspace/repositories/api abc123 zellij attach --create api-fix"}
-	if got := dockerCalls(t, dir); !reflect.DeepEqual(got, want) {
+	got := dockerCalls(t, dir)
+	for i := range got {
+		got[i] = attachMark.ReplaceAllString(got[i], "")
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)
 	}
 
@@ -2391,7 +2396,7 @@ func TestExecutorAttachLiveOnlyUsesIndexZeroAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	got := strings.Split(strings.TrimSpace(attachMark.ReplaceAllString(string(raw), "")), "\n")
 	want := []string{
 		"exec", "-it", "--user", "yoby",
 		"-w", "/workspace/lanes/fix-login/api",
@@ -4887,3 +4892,7 @@ func TestRetainedRevertStopsAgent(t *testing.T) {
 		t.Fatalf("la carpeta del agente debía retirarse: %v", err)
 	}
 }
+
+// attachMark quita la marca aleatoria de cada attach (docker.AttachIDEnv) de
+// los argumentos anotados, como una línea por argumento o en una sola línea.
+var attachMark = regexp.MustCompile(`-e[ \n]YOBY_ATTACH_ID=[0-9a-f]{24}[ \n]`)

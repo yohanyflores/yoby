@@ -75,7 +75,6 @@ Decisión del usuario del 2026-12-17: las lanes no son necesarias por ahora y su
 
 ### Pendiente sin hito asignado
 
-- **Fast-track pendiente: el cliente de zellij queda colgado al cerrar la ventana de un workspace remoto.** Cortar la conexión de `attach` no mata el `zellij attach` dentro del contenedor (en local sí se limpia); la sesión queda con un cliente de más y `send` deja las rutas en el portapapeles en vez de pegarlas. Visto en la validación de `portapapeles-e-imagenes` (`__target-attach`, `internal/sys/remote`).
 - **Fast-track pendiente: cancelar `agent install` sale como corte de SSH.** Si el usuario cancela durante la instalación de un agente o de Node en un servidor, el descarte falla con el cliente ya cancelado y el comando informa `target.ssh_failed` en vez de la cancelación (`internal/commands/agent.go`, `installOne` y `ensureNode`).
 - **Fast-track pendiente: el JSON de `experience upgrade` pierde el resultado al cortarse la revisión.** Si SSH se corta mientras se leen los detalles de la imagen de origen, el código es `target.ssh_failed` pero `error.details` queda vacío, porque `preferTransport` devuelve el corte interno sin el resultado (`internal/commands/experience.go`).
 

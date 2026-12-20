@@ -1201,8 +1201,91 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, wsName, projName 
 		}
 	})
 
+	// 5. Cerrar la ventana en vez de desconectarse: el cliente de zellij que
+	// abrió `docker exec` no queda colgado en el contenedor (cortar el
+	// cliente de docker no mata el proceso de adentro).
+	runPTYHangup(t, binPath, []string{"attach", wsName}, baseEnv, "/workspace/repositories")
+	waitZellijClients(t, newCID, wsName, 0)
+	assertZellijSession(t, newCID, wsName, "tras cerrar la terminal de attach")
+
 	// Limpieza explícita de la sesión con kill-session.
 	_ = exec.Command("docker", "exec", "-u", "yoby", newCID, "zellij", "kill-session", wsName).Run()
+}
+
+// waitZellijClients espera a que la sesión tenga want clientes conectados
+// (`zellij action list-clients`, sin la fila de encabezado).
+func waitZellijClients(t *testing.T, cid, ws string, want int) {
+	t.Helper()
+	var out []byte
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
+		var err error
+		out, err = exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "--session", ws, "action", "list-clients").CombinedOutput()
+		if err != nil {
+			t.Fatalf("list-clients en %s: %v\n%s", cid, err, out)
+		}
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines)-1 == want {
+			return
+		}
+	}
+	t.Fatalf("la sesión %s no quedó con %d clientes:\n%s", ws, want, out)
+}
+
+// runPTYHangup conecta args bajo un PTY, espera a que la sesión esté lista y
+// cierra el maestro, como al cerrar la ventana de la terminal: el kernel le
+// manda SIGHUP a yoby, que es el líder de la sesión.
+func runPTYHangup(t *testing.T, bin string, args []string, env []string, readyMarker string) {
+	t.Helper()
+	master, slave := openLinuxPTY(t)
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := cmd.Start(); err != nil {
+		_ = slave.Close()
+		_ = master.Close()
+		t.Fatalf("iniciar %v bajo PTY: %v", args, err)
+	}
+	_ = slave.Close()
+
+	var mu sync.Mutex
+	var captured bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			mu.Lock()
+			captured.Write(buf[:n])
+			mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	snapshot := func() string { mu.Lock(); defer mu.Unlock(); return captured.String() }
+	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(150 * time.Millisecond) {
+		if s := snapshot(); strings.Contains(s, "Zellij (") && strings.Contains(s, readyMarker) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = master.Close()
+			t.Fatalf("timeout esperando el arranque de zellij en %v\nsalida:\n%s", args, snapshot())
+		}
+	}
+	time.Sleep(800 * time.Millisecond)
+	_ = master.Close()
+
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	select {
+	case <-waitCh:
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("yoby %v no terminó al cerrar la terminal", args)
+	}
 }
 
 // zellijScreen espera a que el panel con foco de la sesión muestre want y

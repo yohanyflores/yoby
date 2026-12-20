@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -547,9 +548,107 @@ func TestAttachUsesDockerExec(t *testing.T) {
 	if err := Attach(opts); err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
+	got := fakeArgs(t, dir)
+	// La marca es aleatoria: se comprueba su forma y se compara el resto.
+	if len(got) < 8 || got[6] != "-e" || !regexp.MustCompile(`^YOBY_ATTACH_ID=[0-9a-f]{24}$`).MatchString(got[7]) {
+		t.Fatalf("falta la marca del attach: %q", got)
+	}
+	got = slices.Delete(slices.Clone(got), 6, 8)
 	want := []string{"exec", "-it", "--user", "yoby", "-w", "/workspace/repositories/api", "abc123", "zellij", "attach", "--create", "api-fix"}
-	if got := fakeArgs(t, dir); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Errorf("argumentos:\n got  %q\n want %q", got, want)
+	}
+}
+
+// fakeDockerLog instala un `docker` falso que anota cada llamada (una línea
+// por argumento, tras `---`) y sale con FAKE_DOCKER_EXIT solo en `exec -it`.
+func fakeDockerLog(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	script := `#!/bin/sh
+echo --- >> "$FAKE_LOG"
+for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_LOG"; done
+[ "$2" = -it ] && exit "${FAKE_DOCKER_EXIT:-0}"
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_LOG", log)
+	return log
+}
+
+// Si la sesión no termina con 0 (el cliente de docker se cortó), Attach le
+// manda SIGHUP al proceso que abrió, con la misma marca; un detach normal no
+// limpia nada.
+func TestAttachLimpiaAlCortarse(t *testing.T) {
+	calls := func(t *testing.T, log string) [][]string {
+		data, _ := os.ReadFile(log)
+		var out [][]string
+		for _, block := range strings.Split(string(data), "---\n")[1:] {
+			out = append(out, strings.Split(strings.TrimSuffix(block, "\n"), "\n"))
+		}
+		return out
+	}
+	opts := ExecOptions{Container: "abc", User: "yoby", Env: map[string]string{"TERM": "xterm"}, Command: []string{"zellij", "attach"}}
+
+	log := fakeDockerLog(t)
+	if err := Attach(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t, log); len(got) != 1 {
+		t.Fatalf("un detach normal no limpia: %q", got)
+	}
+	if len(opts.Env) != 1 {
+		t.Fatalf("Attach modificó el entorno del llamador: %v", opts.Env)
+	}
+
+	log = fakeDockerLog(t)
+	t.Setenv("FAKE_DOCKER_EXIT", "129")
+	if err := Attach(opts); err == nil {
+		t.Fatal("esperaba el error de la sesión")
+	}
+	got := calls(t, log)
+	if len(got) != 2 {
+		t.Fatalf("llamadas = %q", got)
+	}
+	var mark string
+	for i, a := range got[0] {
+		if strings.HasPrefix(a, "YOBY_ATTACH_ID=") && got[0][i-1] == "-e" {
+			mark = strings.TrimPrefix(a, "YOBY_ATTACH_ID=")
+		}
+	}
+	reap := got[1]
+	if mark == "" || reap[0] != "exec" || slices.Contains(reap, "-it") || !slices.Contains(reap, "abc") ||
+		reap[len(reap)-1] != mark || !slices.Contains(reap, "yoby") {
+		t.Fatalf("limpieza: %q (marca %q)", reap, mark)
+	}
+}
+
+// El script de limpieza solo alcanza al proceso con la marca y sin padre en
+// el contenedor: se corre sobre un /proc falso.
+func TestReapAttachScript(t *testing.T) {
+	proc := t.TempDir()
+	write := func(pid, ppid, env string) {
+		d := filepath.Join(proc, pid)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\tx\nPPid:\t"+ppid+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "environ"), []byte(env), 0o644)
+	}
+	write("7", "0", "TERM=x\x00YOBY_ATTACH_ID=abc\x00") // el cliente de este attach
+	write("8", "1", "YOBY_ATTACH_ID=abc\x00")           // el servidor de zellij
+	write("9", "8", "YOBY_ATTACH_ID=abc\x00")           // un panel
+	write("10", "0", "YOBY_ATTACH_ID=abcd\x00")         // otro attach
+	write("11", "0", "X=YOBY_ATTACH_ID=abc\x00")        // otra variable
+	script := strings.ReplaceAll(reapAttachScript, "/proc/", proc+"/")
+	script = strings.ReplaceAll(script, `kill -HUP "${d#`+proc+`/}"`, `echo "${d#`+proc+`/}"`)
+	out, err := exec.Command("sh", "-c", script, "sh", "abc").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "7" {
+		t.Fatalf("procesos alcanzados: %q, err %v", out, err)
 	}
 }
 

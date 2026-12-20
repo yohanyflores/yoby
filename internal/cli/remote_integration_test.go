@@ -237,6 +237,22 @@ git clone -q --bare src api.git`, originDir))
 			t.Fatal("attach no debía recrear el contenedor")
 		}
 	})
+	t.Run("cerrar la ventana de attach", func(t *testing.T) {
+		// Cortar la conexión no deja el cliente de zellij colgado en el
+		// contenedor del servidor, y la sesión sigue viva.
+		runPTYHangup(t, binPath, []string{"attach", ws}, env, readyMarker)
+		var out string
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			out = sshMust("docker exec -u yoby " + cid(t) + " zellij --session " + ws + " action list-clients")
+			if len(strings.Split(strings.TrimSpace(out), "\n")) == 1 {
+				break
+			}
+		}
+		if n := len(strings.Split(strings.TrimSpace(out), "\n")) - 1; n != 0 {
+			t.Fatalf("quedaron %d clientes conectados:\n%s", n, out)
+		}
+		session(t, "tras cerrar la ventana de attach")
+	})
 	t.Run("enviar y traer un archivo", func(t *testing.T) {
 		// ADR-0028: por una conexión propia de ssh con la copia de yoby del
 		// servidor; sin cliente conectado ni portapapeles, las rutas solo se
