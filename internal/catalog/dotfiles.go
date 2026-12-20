@@ -31,6 +31,9 @@ type Dotfile struct {
 	key    string
 	target string
 	kind   DotfileKind
+	// removes indica una entrada con mode = "absent": un reemplazo que borra
+	// el archivo en vez de desplegarlo.
+	removes bool
 }
 
 // Key devuelve la clave tal como está escrita en profile/config.toml.
@@ -52,6 +55,10 @@ func (d Dotfile) DisplayTarget() string {
 
 // Kind dice si la entrada edita o reemplaza el archivo.
 func (d Dotfile) Kind() DotfileKind { return d.kind }
+
+// Deploys dice si la entrada escribe el archivo entero: un reemplazo que no
+// es mode = "absent".
+func (d Dotfile) Deploys() bool { return d.kind == DotfileReplace && !d.removes }
 
 // NormalizeDotfileTarget expande ~ al home del workspace y limpia la ruta, para
 // comparar destinos escritos de distintas formas.
@@ -76,7 +83,7 @@ func parseDotfiles(rel string, raw any) ([]Dotfile, []Problem) {
 	var out []Dotfile
 	var problems []Problem
 	for _, key := range slices.Sorted(maps.Keys(table)) {
-		kind, ok := dotfileKind(table[key])
+		kind, removes, ok := dotfileKind(table[key])
 		if !ok {
 			continue
 		}
@@ -94,7 +101,7 @@ func parseDotfiles(rel string, raw any) ([]Dotfile, []Problem) {
 				continue
 			}
 		}
-		out = append(out, Dotfile{key: key, target: NormalizeDotfileTarget(target), kind: kind})
+		out = append(out, Dotfile{key: key, target: NormalizeDotfileTarget(target), kind: kind, removes: removes})
 	}
 	if len(problems) > 0 {
 		return nil, problems
@@ -108,31 +115,35 @@ func isDotfileDir(target string) bool {
 	return target == DotfilesHome || target == "/" || target == "."
 }
 
-// dotfileKind clasifica el valor de una entrada. El segundo valor es false si
-// la entrada no edita ni reemplaza el archivo.
-func dotfileKind(v any) (DotfileKind, bool) {
+// dotfileKind clasifica el valor de una entrada. El segundo valor indica un
+// reemplazo que borra el archivo (mode = "absent"); el tercero es false si la
+// entrada no edita ni reemplaza el archivo.
+func dotfileKind(v any) (DotfileKind, bool, bool) {
 	entry, ok := v.(map[string]any)
 	if !ok {
 		// La forma abreviada: solo el origen.
 		_, isString := v.(string)
-		return DotfileReplace, isString
+		return DotfileReplace, false, isString
 	}
 	mode, _ := entry["mode"].(string)
 	if mode == "track" {
-		return "", false
+		return "", false, false
 	}
 	_, block := entry["block"]
 	_, line := entry["line"]
 	merge, hasMerge := entry["merge"]
 	if block || line || (hasMerge && merge != false) {
-		return DotfileEdit, true
+		return DotfileEdit, false, true
 	}
 	_, source := entry["source"]
 	_, content := entry["content"]
-	if mode == "absent" || source || content {
-		return DotfileReplace, true
+	if mode == "absent" {
+		return DotfileReplace, true, true
 	}
-	return "", false
+	if source || content {
+		return DotfileReplace, false, true
+	}
+	return "", false, false
 }
 
 // dotfileConflicts devuelve un problema por cada archivo que el perfil edita y

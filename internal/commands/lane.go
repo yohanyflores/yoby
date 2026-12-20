@@ -1226,7 +1226,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	}
 	if socketDir == "" {
 		socketDir = workspace.LaneSocketDir(randomSuffix()[:8])
-		if err := deps.targetApplier.Apply(ctx, workspace.PlanLanePrepareSession(ready.ID, lc.proj, laneID, socketDir)); err != nil {
+		if err := deps.targetApplier.Apply(ctx, workspace.PlanLanePrepareSession(ready.ID, lc.proj, laneID, socketDir, lc.cat.Profile().DeploysZellijConfig())); err != nil {
 			return LaneOpenResult{}, mapLaneSessionError(err, lc.wsID, laneID,
 				fmt.Sprintf("no se pudo iniciar la sesión de zellij %s", workspace.LaneSessionName(laneID)))
 		}
@@ -1263,7 +1263,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		// Soltar el candado antes de bloquear en la sesión interactiva,
 		// conservando el socketDir verificado de esta instancia.
 		releaseLock()
-		hostPlan := workspace.PlanLaneAttach(ready.ID, lc.proj, laneID, socketDir)
+		hostPlan := workspace.PlanLaneAttach(ready.ID, lc.proj, laneID, socketDir, lc.cat.Profile().DeploysZellijConfig())
 		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
 				"no se pudo conectar a la sesión viva de la lane %s; ejecuta `yoby lane open %s %s`: %s",
@@ -1401,7 +1401,7 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 			laneID, lc.wsID, laneID))
 	}
 
-	hostPlan := workspace.PlanLaneAttach(readyInfo.ID, lc.proj, laneID, socketDir)
+	hostPlan := workspace.PlanLaneAttach(readyInfo.ID, lc.proj, laneID, socketDir, lc.cat.Profile().DeploysZellijConfig())
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
 			"no se pudo conectar a la sesión viva de la lane %s; ejecuta `yoby lane open %s %s`: %s",

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -2472,11 +2473,73 @@ func TestLaneCommandsRejectRemoteTarget(t *testing.T) {
 			requireCode(t, run(), "target.remote_unsupported", CategoryGeneral)
 		})
 	}
+	// Spec experiencia, «Configuración de zellij del perfil»: las lanes son solo
+	// locales, y un perfil con su configuración de zellij no cambia el rechazo.
+	writeCatalog(t, fx, profileZellijFiles)
+	t.Run("con la configuración de zellij del perfil", func(t *testing.T) {
+		_, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: ws, Lane: "fix-login", Here: true}, deps)
+		requireCode(t, err, "target.remote_unsupported", CategoryGeneral)
+		_, err = attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: ws, Lane: "fix-login"}, deps)
+		requireCode(t, err, "target.remote_unsupported", CategoryGeneral)
+	})
 	if dials != 0 || len(applier.plans) != 0 {
 		t.Errorf("sin conexión ni planes: %d conexiones, %d planes", dials, len(applier.plans))
 	}
 	if _, err := os.Stat(sshLog); !errors.Is(err, os.ErrNotExist) {
 		data, _ := os.ReadFile(sshLog)
 		t.Errorf("ssh no debía ejecutarse: %s", data)
+	}
+}
+
+// Spec experiencia, «Configuración de zellij del perfil»: en local, la sesión
+// de la lane se crea y se conecta con ZELLIJ_CONFIG_FILE del perfil, sin
+// perder su ZELLIJ_SOCKET_DIR.
+func TestLaneProfileZellijConfig(t *testing.T) {
+	ctx := context.Background()
+	fx, _, _, sessions, deps, targetApp, hostApp := setupTwoRepoLaneFixture(t)
+	writeCatalog(t, fx, profileZellijFiles)
+
+	if _, err := laneOpenAt(ctx, fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-login", Here: true}, deps); err != nil {
+		t.Fatalf("lane open --here: %v", err)
+	}
+	sock := sessions.sockByLane["fix-login"]
+	if sock == "" {
+		t.Fatal("la lane debía tener un ZELLIJ_SOCKET_DIR")
+	}
+	want := map[string]string{"ZELLIJ_SOCKET_DIR": sock, "ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl"}
+
+	var created []plan.ExecStep
+	for _, p := range targetApp.plans {
+		for _, step := range p.Steps {
+			if st, ok := step.(plan.ExecStep); ok && slices.Contains(st.Args, "--create-background") {
+				created = append(created, st)
+			}
+		}
+	}
+	if len(created) != 1 || !reflect.DeepEqual(created[0].Env, want) {
+		t.Fatalf("ExecStep de create-background = %+v, esperaba Env %v", created, want)
+	}
+
+	lastAttach := func() plan.AttachStep {
+		t.Helper()
+		if len(hostApp.plans) == 0 {
+			t.Fatal("no hubo plan del host")
+		}
+		att, ok := hostApp.plans[len(hostApp.plans)-1].Steps[0].(plan.AttachStep)
+		if !ok {
+			t.Fatalf("plan del host inesperado: %+v", hostApp.plans)
+		}
+		return att
+	}
+	if att := lastAttach(); !att.LiveOnly || !reflect.DeepEqual(att.Env, want) {
+		t.Errorf("lane open --here: AttachStep = %+v, esperaba Env %v", att, want)
+	}
+
+	hostApp.plans = nil
+	if _, err := attachAt(ctx, fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix", Lane: "fix-login"}, deps); err != nil {
+		t.Fatalf("attach --lane: %v", err)
+	}
+	if att := lastAttach(); !att.LiveOnly || !reflect.DeepEqual(att.Env, want) {
+		t.Errorf("attach --lane: AttachStep = %+v, esperaba Env %v", att, want)
 	}
 }

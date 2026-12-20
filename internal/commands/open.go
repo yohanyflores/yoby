@@ -633,7 +633,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
-		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj)); err != nil {
+		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig())); err != nil {
 			return OpenResult{}, err
 		}
 		return OpenResult{
@@ -746,7 +746,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, err
 	}
 
-	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj)); err != nil {
+	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig())); err != nil {
 		return AttachResult{}, err
 	}
 	return AttachResult{}, nil

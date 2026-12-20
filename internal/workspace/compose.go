@@ -452,13 +452,32 @@ func PlanOpenPublish(in OpenPlanInput) (plan.Plan, error) {
 
 // PlanAttach construye el plan de un solo paso para conectar la terminal
 // actual a la sesión de zellij del workspace en el contenedor indicado.
-func PlanAttach(container string, wsID catalog.ID, project catalog.Project) plan.Plan {
+// ownZellijConfig indica que el perfil despliega su propia configuración de
+// zellij (catalog.Profile.DeploysZellijConfig, ADR-0025).
+func PlanAttach(container string, wsID catalog.ID, project catalog.Project, ownZellijConfig bool) plan.Plan {
 	var p plan.Plan
 	p.Add(plan.AttachStep{
 		Container:   container,
 		User:        ContainerRemoteUser,
 		WorkDir:     ContainerWorkDir(project),
 		SessionName: wsID.String(),
+		Env:         zellijEnv(ownZellijConfig, nil),
 	})
 	return p
+}
+
+// zellijEnv devuelve el entorno de un comando de zellij que crea o conecta una
+// sesión: env más ZELLIJ_CONFIG_FILE con la configuración del perfil cuando
+// este la despliega. Sin configuración propia queda el ENV de la imagen
+// (ADR-0025). Devuelve nil si no hay nada que agregar.
+func zellijEnv(ownZellijConfig bool, env map[string]string) map[string]string {
+	if !ownZellijConfig {
+		return env
+	}
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	out["ZELLIJ_CONFIG_FILE"] = catalog.ZellijConfigFile
+	return out
 }

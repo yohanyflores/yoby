@@ -76,6 +76,25 @@ func (p Profile) Mise() MiseLayer { return p.mise }
 // editan o reemplazan un archivo del home, ordenadas por clave (ADR-0016).
 func (p Profile) Dotfiles() []Dotfile { return slices.Clone(p.dotfiles) }
 
+// Rutas de la configuración de zellij en el home del workspace (ADR-0025).
+const (
+	ZellijConfigDir  = DotfilesHome + "/.config/zellij"
+	ZellijConfigFile = ZellijConfigDir + "/config.kdl"
+)
+
+// DeploysZellijConfig dice si el perfil despliega su propia configuración de
+// zellij: una entrada que escribe ~/.config/zellij/config.kdl o la carpeta
+// ~/.config/zellij entera. Un borrado (mode = "absent") o una edición parcial
+// no cuentan (ADR-0025).
+func (p Profile) DeploysZellijConfig() bool {
+	for _, d := range p.dotfiles {
+		if d.Deploys() && (d.target == ZellijConfigFile || d.target == ZellijConfigDir) {
+			return true
+		}
+	}
+	return false
+}
+
 func emptyProjectMise(projectDir string) MiseLayer {
 	return MiseLayer{
 		configPath: projectDir + "/" + ProjectMiseFile,

@@ -3966,7 +3966,7 @@ func TestOpenRemote(t *testing.T) {
 		if len(e.attachArgs) != 1 {
 			t.Fatalf("un ssh -t: %v", e.attachArgs)
 		}
-		enc, err := encodeAttachStep(workspace.PlanAttach("cid-new", catalogID(t, "api-fix"), apiProject(t, e)).Steps[0].(plan.AttachStep))
+		enc, err := encodeAttachStep(workspace.PlanAttach("cid-new", catalogID(t, "api-fix"), apiProject(t, e), false).Steps[0].(plan.AttachStep))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4371,6 +4371,108 @@ func TestOpenUnsupportedEngine(t *testing.T) {
 		noCompose(t, e.srv.plans)
 		if !strings.Contains(err.Error(), "rootless") {
 			t.Errorf("el mensaje debía decir el motor: %v", err)
+		}
+	})
+}
+
+// --- Configuración de zellij del perfil (spec experiencia, ADR-0025).
+
+// profileZellijFiles es un perfil que despliega su propia configuración de
+// zellij como reemplazo completo.
+var profileZellijFiles = map[string]string{
+	"profile/config.toml":       "[dotfiles]\n\"~/.config/zellij/config.kdl\" = { source = \"zellij/config.kdl\" }\n",
+	"profile/zellij/config.kdl": "default_shell \"fish\"\n",
+}
+
+// profileZellijEnv es el Env del AttachStep del workspace con la
+// configuración de zellij del perfil.
+var profileZellijEnv = map[string]string{"ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl"}
+
+func TestProfileZellijConfigAttach(t *testing.T) {
+	wantStep := func(container string, env map[string]string) []plan.Step {
+		return []plan.Step{plan.AttachStep{
+			Container: container, User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix", Env: env,
+		}}
+	}
+
+	t.Run("local: open --here crea la sesión con la configuración del perfil", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, profileZellijFiles)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.dockerFindContainers = findSequence(fx.wsDir,
+			[]local.ContainerInfo{projectContainer("cid-ready", true, "healthy")},
+			[]local.ContainerInfo{projectContainer("cid-ready", true, "healthy")},
+		)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+			t.Fatalf("openAt --here: %v", err)
+		}
+		if len(hostApp.plans) != 1 || !reflect.DeepEqual(hostApp.plans[0].Steps, wantStep("cid-ready", profileZellijEnv)) {
+			t.Fatalf("plan del host = %#v", hostApp.plans)
+		}
+	})
+
+	t.Run("local: attach con la configuración del perfil, y sin ella cuando el perfil deja de declararla", func(t *testing.T) {
+		fx := setupOpenFixture(t, "", "", "")
+		writeCatalog(t, fx, profileZellijFiles)
+		attach := func() []plan.Plan {
+			hostApp := &openRecordingApplier{}
+			deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+			deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{projectContainer("cid-ready", true, "healthy")})
+			if _, err := attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps); err != nil {
+				t.Fatalf("attachAt: %v", err)
+			}
+			return hostApp.plans
+		}
+		if plans := attach(); len(plans) != 1 || !reflect.DeepEqual(plans[0].Steps, wantStep("cid-ready", profileZellijEnv)) {
+			t.Fatalf("con configuración propia, plan = %#v", plans)
+		}
+		// Escenario «Perfil que deja de declararla»: lo decide el perfil del
+		// catálogo, no lo que quedó en el home del contenedor.
+		writeCatalog(t, fx, map[string]string{"profile/config.toml": "[tools]\n"})
+		if plans := attach(); len(plans) != 1 || !reflect.DeepEqual(plans[0].Steps, wantStep("cid-ready", nil)) {
+			t.Fatalf("sin configuración propia, plan = %#v", plans)
+		}
+	})
+
+	t.Run("remoto: open --here y attach llevan ZELLIJ_CONFIG_FILE en el paso del ssh -t", func(t *testing.T) {
+		wantArgs := func(t *testing.T, container string) []string {
+			t.Helper()
+			enc, err := encodeAttachStep(wantStep(container, profileZellijEnv)[0].(plan.AttachStep))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := remote.AttachArgs("srv-remoto", "/home/u/.cache/yoby/bin/yoby-ab", TargetAttachHiddenSubcommand, enc)
+			return want
+		}
+
+		e := newRemoteOpenEnv(t, "", "")
+		writeCatalog(t, e.fx, profileZellijFiles)
+		if err := os.MkdirAll(filepath.Join(e.wsDir, "repositories", "api"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(e.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.open(t, OpenOptions{Here: true}); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.attachArgs) != 1 || !slices.Equal(e.attachArgs[0], wantArgs(t, "cid-new")) {
+			t.Fatalf("open --here: args = %q", e.attachArgs)
+		}
+
+		a := newRemoteOpenEnv(t, "", "")
+		writeCatalog(t, a.fx, profileZellijFiles)
+		a.setDocker(func(d *openDeps) {
+			d.dockerFindContainers = findSequence(a.wsDir, []local.ContainerInfo{projectContainer("cid-ready", true, "healthy")})
+		})
+		_, err := attachAt(context.Background(), a.fx.catalogDir, a.fx.localFile, AttachOptions{Workspace: "api-fix"}, a.deps)
+		a.waitServer(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a.attachArgs) != 1 || !slices.Equal(a.attachArgs[0], wantArgs(t, "cid-ready")) {
+			t.Fatalf("attach: args = %q", a.attachArgs)
 		}
 	})
 }

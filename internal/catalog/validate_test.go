@@ -927,6 +927,48 @@ func TestValidateProfileDotfiles(t *testing.T) {
 		}
 	})
 
+	// Spec experiencia: "Configuración de zellij del perfil" (ADR-0025).
+	t.Run("configuración de zellij del perfil", func(t *testing.T) {
+		cases := map[string]struct {
+			config string
+			want   bool
+		}{
+			"archivo con source":         {"[dotfiles]\n\"~/.config/zellij/config.kdl\" = { source = \"zellij/config.kdl\" }\n", true},
+			"archivo como plantilla":     {"[dotfiles]\n\"~/.config/zellij/config.kdl\" = { source = \"zellij/config.kdl\", mode = \"template\" }\n", true},
+			"forma abreviada":            {"[dotfiles]\n\"~/.config/zellij/config.kdl\" = \"zellij/config.kdl\"\n", true},
+			"ruta absoluta":              {"[dotfiles]\n\"/home/yoby/.config/zellij/config.kdl\" = \"zellij/config.kdl\"\n", true},
+			"carpeta entera":             {"[dotfiles]\n\"~/.config/zellij\" = { source = \"zellij\", mode = \"symlink\" }\n", true},
+			"archivo borrado":            {"[dotfiles]\n\"~/.config/zellij/config.kdl\" = { mode = \"absent\" }\n", false},
+			"carpeta borrada":            {"[dotfiles]\n\"~/.config/zellij\" = { mode = \"absent\" }\n", false},
+			"bloque sobre el archivo":    {"[dotfiles]\n\"~/.config/zellij/config.kdl/perfil\" = { block = \"theme \\\"menace\\\"\" }\n", false},
+			"merge sobre el archivo":     {"[dotfiles]\n\"~/.config/zellij/config.kdl/perfil\" = { source = \"z.kdl\", merge = true }\n", false},
+			"solo seguimiento":           {"[dotfiles]\n\"~/.config/zellij/config.kdl\" = { source = \"z.kdl\", mode = \"track\" }\n", false},
+			"otro archivo de la carpeta": {"[dotfiles]\n\"~/.config/zellij/layouts/dev.kdl\" = \"zellij/dev.kdl\"\n", false},
+			"perfil sin entradas":        {"", false},
+		}
+		for name, c := range cases {
+			t.Run(name, func(t *testing.T) {
+				cat, err := load(t, c.config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := cat.Profile().DeploysZellijConfig(); got != c.want {
+					t.Fatalf("DeploysZellijConfig() = %v, se esperaba %v", got, c.want)
+				}
+			})
+		}
+	})
+
+	t.Run("borrar la configuración de zellij y editarla sigue siendo un choque", func(t *testing.T) {
+		_, err := load(t, "[dotfiles]\n"+
+			"\"~/.config/zellij/config.kdl\" = { mode = \"absent\" }\n"+
+			"\"~/.config/zellij/config.kdl/perfil\" = { block = \"x\" }\n")
+		ve := requireValidationError(t, err)
+		if len(ve.Problems) != 1 || !strings.Contains(ve.Problems[0].Message, "config.kdl") {
+			t.Fatalf("problemas = %+v", ve.Problems)
+		}
+	})
+
 	t.Run("[dotfiles] que no es una tabla", func(t *testing.T) {
 		_, err := load(t, "dotfiles = 1\n")
 		ve := requireValidationError(t, err)

@@ -18,6 +18,7 @@ flowchart LR
     H3d --> H3e["H3e · Carpetas que el contenedor puede escribir"]
     H2c --> H4["H4 · Target remoto"]
     H4 --> H5["H5 · Identidades y agente"]
+    H4 --> PP["Perfil propio"]
     H2c --> H5
     H5 --> H6["H6 · Interacción"]
     H5 --> H7["H7 · Servicios y túneles"]
@@ -46,6 +47,7 @@ flowchart LR
 | **H3d · Importación desde los repositorios** | Copiar versiones y tareas del `mise.toml` de un repositorio al proyecto del catálogo, con aviso cuando se desincronizan, sin copiar `[env]` con `MISE_*` | 0014, [0019](adr/0019-importacion-mise-al-catalogo.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-09-mise-repo-import/)) |
 | **H3e · Carpetas que el contenedor puede escribir** | El agente SSH del perfil sale de la carpeta del perfil a `user/ssh-agents/<perfil>/` y se monta en solo lectura; ningún montaje queda dentro de otro con escritura, ni yoby escribe por ruta dentro de ellos, y `open` y `lane open` rechazan los contenedores con montajes anidados hasta un `open --recreate`. Se preveía anclar también la preparación de `open`, el clonado, `.yoby/` y `experience upgrade`/`rollback`, y la entrega a Compose: quedaron fuera porque escriben donde el contenedor no llega, así que anclarlas no le quita ningún poder | [0022](adr/0022-carpetas-que-el-contenedor-puede-escribir.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-17-agente-ssh-fuera-del-perfil/)) |
 | **H4 · Target remoto** | yoby en el target remoto: copia del binario del host como servidor por SSH, para `workspace create`, `open`, `attach`, `agent`, `experience` e `import-mise` (lanes, solo locales). Un target remoto solo necesita SSH, Docker con compose y git, con el mismo sistema y arquitectura que el host | 0003, 0004, 0010, 0013, [0023](adr/0023-yoby-en-el-target-remoto.md), [0024](adr/0024-modelo-de-uso-y-concurrencia.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-19-target-remoto/)) |
+| **Perfil propio** | Segundo paso del MVP: la configuración de zellij del perfil (archivo plano o plantilla de mise) crea y conecta las sesiones del workspace, en local y en remoto, y las de las lanes; su `default_shell` elige la shell (fish queda en el `PATH` del sistema). La imagen agrega `en_US.UTF-8` y las previsualizaciones de yazi (`chafa`, `ffmpeg`, `7z`, `pdftoppm`), y se publica `experience-v2` | 0005, [0025](adr/0025-configuracion-de-zellij-del-perfil.md) | ✅ Archivado ([cambio](../openspec/changes/archive/2026-12-19-perfil-propio/)) |
 | **H5 · Identidades y agente** | Varios perfiles, `ssh-agent` por perfil, publicación por (target, perfil) y modo `memory` | 0006, 0008 | Pendiente |
 | **H6 · Interacción** | `send`/`receive`, `forward` y atajos de kitty y Hyprland validados en vivo | 0006 | Pendiente |
 | **H7 · Servicios y túneles** | Servicios del proyecto declarados en el compose del workspace (iniciarlos y detenerlos desde el control) y túneles con presets, supervisor y protección de producción | 0001, 0006 | Pendiente |
@@ -77,7 +79,7 @@ Decisión del usuario del 2026-12-17: las lanes no son necesarias por ahora y su
 
 - **Próxima versión de la experiencia (`experience-v2`):**
   - CLI de Rundeck (`rd`), pedido por el usuario: no está en el registro de mise y necesita Java 17 o superior (sus clases son de la versión 61), que la imagen no trae. Hay que elegir cómo fijar un JRE y el `.jar` con checksum.
-  - Harlequin avisa `System Locale Not Set` porque la imagen usa `LANG=C.UTF-8`; se puede apagar con un default de la experiencia (opción `locale` de su configuración).
+  - Harlequin avisa `System Locale Not Set` con el `LANG=C.UTF-8` por defecto de la imagen; se puede apagar con un default de la experiencia (opción `locale` de su configuración). Desde `perfil-propio` la imagen trae `en_US.UTF-8`, disponible aunque no sea el activo por defecto.
   - Un bot (Renovate o Dependabot) que avise cuando sale una base nueva; la base ya va fijada por digest desde H3b.
 
 - **Audio para los agentes (idea, sin evaluar):** algunos agentes de código (Claude Code, Agy, Codex y quizás otros) aceptan entrada de voz, pero dentro del contenedor no hay dispositivo de audio, y en un target remoto el micrófono está en otra máquina, del otro lado de SSH. Falta investigar:

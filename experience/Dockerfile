@@ -28,24 +28,34 @@ ARG MISE_SHA256_ARM64=b38b571090efbb9058e5048c77e41c092e79daf777afa43c2041e052ee
 # xterm-ghostty no está en Debian: se
 # compila desde la entrada ghostty de ncurses-term (la primera línea de
 # infocmp es un comentario).
+# chafa, ffmpeg, 7zip (comando 7z) y poppler-utils son las previsualizaciones
+# de yazi (ADR-0025). en_US.UTF-8 queda generado, pero LANG sigue en C.UTF-8.
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        7zip \
         bash \
         ca-certificates \
+        chafa \
         curl \
+        ffmpeg \
         file \
         kitty-terminfo \
         less \
         libatomic1 \
+        locales \
         ncurses-term \
         openssh-client \
+        poppler-utils \
         procps \
         python3 \
         sqlite3 \
         unzip \
         xz-utils \
         zstd; \
+    sed -i 's/^# *\(en_US\.UTF-8 UTF-8\)$/\1/' /etc/locale.gen; \
+    grep -qx 'en_US.UTF-8 UTF-8' /etc/locale.gen; \
+    locale-gen; \
     printf '%s\n' \
         'Types: deb' \
         "URIs: https://snapshot.debian.org/archive/debian/${GIT_BACKPORTS_SNAPSHOT}/" \
@@ -126,11 +136,16 @@ RUN set -eux; \
 # para las dos arquitecturas en mise.lock (experience/lock.sh). Se instalan en
 # /usr/local/share/mise/installs, fuera del ~/.local/share/mise que tapa el
 # montaje de user/mise/.
+# fish queda además en el PATH del sistema, sin activar mise, para que zellij
+# pueda abrirlo como default_shell (ADR-0025). El enlace apunta a la versión
+# fijada y se rehace en cada construcción.
 COPY --chmod=0644 mise/mise.lock /etc/mise/mise.lock
 COPY --chmod=0644 mise/config.toml /etc/mise/config.toml
 RUN set -eux; \
     cd /; \
     mise install --system --locked; \
+    ln -s "$(mise which fish)" /usr/local/bin/fish; \
+    /usr/local/bin/fish --version; \
     rm -rf /root/.cache /root/.local/state /tmp/*
 
 # Aplicaciones de Python (ADR-0016): un entorno propio por aplicación sobre el

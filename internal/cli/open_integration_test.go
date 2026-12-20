@@ -98,7 +98,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsImport := runPrefix + "-import"
 	wsLanes := runPrefix + "-lanes"
 	wsLanePTY := runPrefix + "-lanepty"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY}
+	wsZellij := runPrefix + "-zellij"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -300,6 +301,12 @@ func TestIntegrationOpen(t *testing.T) {
 		serialMu.Lock()
 		defer serialMu.Unlock()
 		runIntegrationLanePTY(t, binPath, wsLanePTY, projName)
+	})
+
+	t.Run("pty_profile_zellij_config", func(t *testing.T) {
+		serialMu.Lock()
+		defer serialMu.Unlock()
+		runIntegrationProfileZellijPTY(t, binPath, modRoot, wsZellij, projName)
 	})
 
 	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar
@@ -1152,6 +1159,189 @@ func runIntegrationOpenHereAndAttachPTY(t *testing.T, binPath, wsName, projName 
 	_ = exec.Command("docker", "exec", "-u", "yoby", newCID, "zellij", "kill-session", wsName).Run()
 }
 
+// runIntegrationProfileZellijPTY prueba la «Configuración de zellij del perfil»
+// (spec experiencia, ADR-0025) bajo un PTY real: el perfil despliega su
+// config.kdl como plantilla de mise, con default_shell "fish" y el tema tomado
+// de sus [vars]. La configuración parte de la de la imagen, así que conserva
+// el atajo de desconexión (Ctrl+o d) y no abre el asistente. Después, el mismo
+// perfil sin la entrada vuelve a bash en una sesión nueva, aunque el archivo
+// siga en el home del contenedor.
+func runIntegrationProfileZellijPTY(t *testing.T, binPath, modRoot, wsName, projName string) {
+	t.Helper()
+
+	workDir := t.TempDir()
+	xdgDir := filepath.Join(workDir, "xdg")
+	homeDir := filepath.Join(workDir, "home")
+	runDir := filepath.Join(workDir, "run")
+	cacheDir := filepath.Join(workDir, "cache")
+	for _, d := range []string{xdgDir, homeDir, runDir, cacheDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// La imagen local trae fish en el PATH del sistema; la publicada todavía no.
+	if err := writeLocalExperienceChannel(xdgDir); err != nil {
+		t.Fatal(err)
+	}
+	shortBase, err := os.MkdirTemp("", "yb-zj-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+	shortRoot := filepath.Join(shortBase, "r")
+	gitCfgPath := filepath.Join(workDir, "gitconfig")
+	if err := os.WriteFile(gitCfgPath, []byte("[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	isolatedBinDir := filepath.Join(workDir, "bin")
+	pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{
+		yobyBin:       binPath,
+		extraBinaries: []string{"docker"},
+	})
+	if err != nil {
+		t.Fatalf("buildIsolatedPath: %v", err)
+	}
+	baseEnv := []string{
+		"PATH=" + pathVal,
+		"HOME=" + homeDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runDir,
+		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"TERM=xterm-256color",
+	}
+	runYoby := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = baseEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("yoby %v falló: %v\n%s", args, err, out)
+		}
+	}
+	t.Cleanup(func() { cleanupWorkspace(wsName) })
+
+	runYoby("init")
+	runYoby("identity", "add", "cliente")
+	runYoby("project", "create", projName, "--identity", "cliente")
+	runYoby("target", "add", "laptop", "--this-machine", "--root", shortRoot)
+	catDir := filepath.Join(xdgDir, "yoby", "catalog")
+	writeFile := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(catDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("workspaces/"+wsName+".toml",
+		fmt.Sprintf("id = %q\nproject = %q\ntarget = \"laptop\"\nidentity = \"cliente\"\n", wsName, projName))
+
+	imageCfg, err := os.ReadFile(filepath.Join(modRoot, "experience", "zellij", "config.kdl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(imageCfg, []byte("\ndefault_shell \"bash\"\n")) {
+		t.Fatal("la configuración de zellij de la imagen ya no fija default_shell \"bash\"")
+	}
+	profileCfg := bytes.Replace(imageCfg, []byte("\ndefault_shell \"bash\"\n"), []byte("\ndefault_shell \"fish\"\n"), 1)
+	profileCfg = append(profileCfg, []byte("\ntheme \"{{ vars.zellij_theme }}\"\n")...)
+	writeFile("profile/zellij/config.kdl", string(profileCfg))
+	writeFile("profile/config.toml", "[vars]\nzellij_theme = \"dracula\"\n\n"+
+		"[dotfiles.\"~/.config/zellij/config.kdl\"]\nsource = \"zellij/config.kdl\"\nmode = \"template\"\n")
+	runYoby("catalog", "validate")
+
+	// La herramienta de mise que se busca en el PATH del panel, y el archivo
+	// donde el panel la anota (en /workspace/sandbox, que el usuario escribe).
+	const panelOut = "/workspace/sandbox/panel-rg.txt"
+	typeCheck := "command -v rg > " + panelOut + "\r"
+
+	// 1. Con la configuración del perfil: open --here crea la sesión con fish.
+	runPTYTypeAndDetach(t, binPath, []string{"open", wsName, "--here"}, baseEnv, "/workspace/repositories", typeCheck)
+	cid := wsContainerID(t, wsName)
+	assertZellijSession(t, cid, wsName, "con la configuración del perfil")
+
+	out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "cat", "/home/yoby/.config/zellij/config.kdl").CombinedOutput()
+	if err != nil {
+		t.Fatalf("leer el config.kdl generado: %v\n%s", err, out)
+	}
+	if !bytes.Contains(out, []byte("\ntheme \"dracula\"\n")) || bytes.Contains(out, []byte("{{")) {
+		t.Fatalf("el config.kdl generado debía tener el tema de [vars] ya reemplazado:\n%s", out)
+	}
+	if shells := zellijPaneShells(t, cid); !slices.Contains(shells, "fish") || slices.Contains(shells, "bash") {
+		t.Fatalf("los paneles debían correr fish; corren %v", shells)
+	}
+	out, err = exec.Command("docker", "exec", "-u", "yoby", cid, "cat", panelOut).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "/mise/installs/ripgrep/") {
+		t.Fatalf("rg (capa de mise) debía estar en el PATH del panel de fish: %v\n%s", err, out)
+	}
+
+	// 2. El mismo perfil sin la entrada: el home conserva el archivo, pero una
+	// sesión nueva vuelve a la configuración de la imagen, con bash.
+	removeZellijSession(t, cid, wsName)
+	writeFile("profile/config.toml", "[vars]\nzellij_theme = \"dracula\"\n")
+	runPTYDetach(t, binPath, []string{"attach", wsName}, baseEnv)
+	if err := exec.Command("docker", "exec", "-u", "yoby", cid, "test", "-f", "/home/yoby/.config/zellij/config.kdl").Run(); err != nil {
+		t.Fatalf("el config.kdl del open anterior debía seguir en el home: %v", err)
+	}
+	if shells := zellijPaneShells(t, cid); !slices.Contains(shells, "bash") || slices.Contains(shells, "fish") {
+		t.Fatalf("sin la entrada, los paneles debían correr bash; corren %v", shells)
+	}
+	_ = exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "kill-session", wsName).Run()
+}
+
+// removeZellijSession termina la sesión ws y borra su caché, y espera a que
+// zellij list-sessions ya no la muestre, ni viva ni para resucitar: el attach
+// siguiente crea una sesión nueva, no reconecta ni resucita la anterior.
+func removeZellijSession(t *testing.T, cid, ws string) {
+	t.Helper()
+	zellij := func(args ...string) (string, error) {
+		out, err := exec.Command("docker", append([]string{"exec", "-u", "yoby", cid, "zellij"}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+	// kill-session falla si la sesión ya no está viva, y delete-session si no
+	// queda caché: lo que importa es el estado final, que se comprueba abajo.
+	_, _ = zellij("kill-session", ws)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, _ = zellij("delete-session", "--force", ws)
+		out, err := zellij("list-sessions", "--no-formatting")
+		// Sin sesiones, list-sessions termina con error y lo dice; cualquier
+		// otro error no confirma la ausencia.
+		if err != nil && !strings.Contains(out, "No active zellij sessions found") {
+			t.Fatalf("zellij list-sessions en %s: %v\n%s", cid, err, out)
+		}
+		present := false
+		for _, line := range strings.Split(out, "\n") {
+			if f := strings.Fields(line); len(f) > 0 && f[0] == ws {
+				present = true
+			}
+		}
+		if !present {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("la sesión %s seguía en zellij list-sessions tras borrarla:\n%s", ws, out)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// zellijPaneShells devuelve el nombre de los procesos hijos directos de los
+// servidores de zellij del contenedor: las shells de los paneles.
+func zellijPaneShells(t *testing.T, cid string) []string {
+	t.Helper()
+	out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c",
+		`for p in $(pgrep -x zellij); do ps -o comm= --ppid "$p"; done`).CombinedOutput()
+	if err != nil {
+		t.Fatalf("listar los procesos de los paneles: %v\n%s", err, out)
+	}
+	return strings.Fields(string(out))
+}
+
 // runIntegrationLanePTY verifica sesiones reales de zellij 0.46.1 para lanes
 // bajo PTY (sin abrir terminales del escritorio): `lane open --here`,
 // `attach --lane`, fallo sin resucitar tras muerte de sesión con caché y
@@ -1686,6 +1876,14 @@ func runPTYDetach(t *testing.T, bin string, args []string, env []string) {
 
 func runPTYDetachExpecting(t *testing.T, bin string, args []string, env []string, readyMarker string) {
 	t.Helper()
+	runPTYTypeAndDetach(t, bin, args, env, readyMarker, "")
+}
+
+// runPTYTypeAndDetach es como runPTYDetachExpecting, pero antes de desconectar
+// escribe input en el panel de la sesión (si no está vacío), como si lo
+// tecleara el usuario.
+func runPTYTypeAndDetach(t *testing.T, bin string, args []string, env []string, readyMarker, input string) {
+	t.Helper()
 	master, slave := openLinuxPTY(t)
 	defer func() { _ = master.Close() }()
 
@@ -1763,6 +1961,12 @@ func runPTYDetachExpecting(t *testing.T, bin string, args []string, env []string
 
 	// Dar un margen breve a que zellij quede leyendo teclas, luego enviar Ctrl+o y 'd'.
 	time.Sleep(800 * time.Millisecond)
+	if input != "" {
+		if _, err := master.Write([]byte(input)); err != nil {
+			t.Fatalf("escribir en el panel: %v", err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
 	if _, err := master.Write([]byte{0x0f}); err != nil {
 		t.Fatalf("escribir Ctrl+o al PTY: %v", err)
 	}

@@ -486,12 +486,26 @@ func TestPlanAttach(t *testing.T) {
 	} {
 		wsID, _ := catalog.ParseID(tc.ws)
 		projID, _ := catalog.ParseID(tc.proj)
-		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID])
+		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], false)
 		want := []plan.Step{plan.AttachStep{Container: "c0ffee", User: "yoby", WorkDir: tc.workDir, SessionName: tc.ws}}
 		if !reflect.DeepEqual(p.Steps, want) || len(p.AlwaysSteps) != 0 {
 			t.Errorf("%s: plan = %#v, esperaba %#v", tc.ws, p.Steps, want)
 		}
 	}
+
+	// Spec experiencia: "Configuración de zellij del perfil" (ADR-0025).
+	t.Run("con configuración de zellij del perfil", func(t *testing.T) {
+		wsID, _ := catalog.ParseID("api-fix")
+		projID, _ := catalog.ParseID("api")
+		p := PlanAttach("c0ffee", wsID, cat.Projects()[projID], true)
+		want := []plan.Step{plan.AttachStep{
+			Container: "c0ffee", User: "yoby", WorkDir: "/workspace/repositories/api", SessionName: "api-fix",
+			Env: map[string]string{"ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl"},
+		}}
+		if !reflect.DeepEqual(p.Steps, want) {
+			t.Errorf("plan = %#v, esperaba %#v", p.Steps, want)
+		}
+	})
 }
 
 func TestProjectContainerLabels(t *testing.T) {
@@ -886,7 +900,7 @@ func TestLaneSessionPlansAndParser(t *testing.T) {
 		t.Errorf("ContainerLaneWorkDir = %q", got)
 	}
 
-	attachPlan := PlanLaneAttach("cid-1", proj, laneID, sockDir)
+	attachPlan := PlanLaneAttach("cid-1", proj, laneID, sockDir, false)
 	if len(attachPlan.Steps) != 1 {
 		t.Fatalf("esperaba 1 paso, obtuvo %d", len(attachPlan.Steps))
 	}
@@ -895,7 +909,7 @@ func TestLaneSessionPlansAndParser(t *testing.T) {
 		t.Errorf("AttachStep de lane inesperado: %+v", att)
 	}
 
-	prep := PlanLanePrepareSession("cid-1", proj, laneID, sockDir)
+	prep := PlanLanePrepareSession("cid-1", proj, laneID, sockDir, false)
 	if len(prep.Steps) != 2 {
 		t.Fatalf("esperaba 2 pasos en PlanLanePrepareSession, obtuvo %d", len(prep.Steps))
 	}
@@ -903,6 +917,24 @@ func TestLaneSessionPlansAndParser(t *testing.T) {
 	if createStep.WorkDir != "/workspace/lanes/fix-login/api" || createStep.Env["ZELLIJ_SOCKET_DIR"] != sockDir ||
 		!reflect.DeepEqual(createStep.Args, []string{"zellij", "attach", "--create-background", "lane--fix-login"}) {
 		t.Errorf("paso create-background inesperado: %+v", createStep)
+	}
+	if _, ok := att.Env["ZELLIJ_CONFIG_FILE"]; ok || len(att.Env) != 1 || len(createStep.Env) != 1 {
+		t.Errorf("sin configuración propia, Env de lane = %v y %v; esperaba solo ZELLIJ_SOCKET_DIR", att.Env, createStep.Env)
+	}
+
+	// Spec experiencia: "Configuración de zellij del perfil" (ADR-0025): las
+	// lanes agregan ZELLIJ_CONFIG_FILE sin perder su ZELLIJ_SOCKET_DIR.
+	wantOwnEnv := map[string]string{"ZELLIJ_SOCKET_DIR": sockDir, "ZELLIJ_CONFIG_FILE": "/home/yoby/.config/zellij/config.kdl"}
+	ownAttach := PlanLaneAttach("cid-1", proj, laneID, sockDir, true).Steps[0].(plan.AttachStep)
+	if !reflect.DeepEqual(ownAttach.Env, wantOwnEnv) || !ownAttach.LiveOnly {
+		t.Errorf("AttachStep de lane con configuración propia: %+v", ownAttach)
+	}
+	ownPrep := PlanLanePrepareSession("cid-1", proj, laneID, sockDir, true)
+	if env := ownPrep.Steps[1].(plan.ExecStep).Env; !reflect.DeepEqual(env, wantOwnEnv) {
+		t.Errorf("create-background con configuración propia: Env = %v, esperaba %v", env, wantOwnEnv)
+	}
+	if env := ownPrep.Steps[0].(plan.ExecStep).Env; len(env) != 0 {
+		t.Errorf("el paso que reserva el socket no lanza zellij y no lleva Env: %v", env)
 	}
 
 	// ParseZellijSessions distingue viva, cacheada (EXITED), prefijo parecido y ausente.

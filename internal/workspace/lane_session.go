@@ -102,14 +102,15 @@ func ParseZellijSessions(output, sessionName string) (state ZellijSessionState, 
 
 // PlanLaneAttach arma el plan de conexión interactiva únicamente a la sesión
 // viva de lane dentro de su socketDir verificado (`zellij attach --index 0`).
-func PlanLaneAttach(container string, project catalog.Project, lane catalog.ID, socketDir string) plan.Plan {
+// ownZellijConfig agrega la configuración de zellij del perfil (ADR-0025).
+func PlanLaneAttach(container string, project catalog.Project, lane catalog.ID, socketDir string, ownZellijConfig bool) plan.Plan {
 	var p plan.Plan
 	p.Add(plan.AttachStep{
 		Container:   container,
 		User:        ContainerRemoteUser,
 		WorkDir:     ContainerLaneWorkDir(project, lane),
 		SessionName: LaneSessionName(lane),
-		Env:         map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
+		Env:         zellijEnv(ownZellijConfig, map[string]string{"ZELLIJ_SOCKET_DIR": socketDir}),
 		LiveOnly:    true,
 	})
 	return p
@@ -118,7 +119,8 @@ func PlanLaneAttach(container string, project catalog.Project, lane catalog.ID, 
 // PlanLanePrepareSession reserva el ZELLIJ_SOCKET_DIR privado, guarda su
 // referencia en el contenedor y crea la sesión en segundo plano en el repo
 // principal de la lane con el layout normal de zellij (ADR-0017).
-func PlanLanePrepareSession(container string, project catalog.Project, lane catalog.ID, socketDir string) plan.Plan {
+// ownZellijConfig agrega la configuración de zellij del perfil (ADR-0025).
+func PlanLanePrepareSession(container string, project catalog.Project, lane catalog.ID, socketDir string, ownZellijConfig bool) plan.Plan {
 	stateFile := LaneSessionStateFile(lane)
 	var p plan.Plan
 	p.Add(
@@ -135,7 +137,7 @@ func PlanLanePrepareSession(container string, project catalog.Project, lane cata
 			Container: container,
 			User:      ContainerRemoteUser,
 			WorkDir:   ContainerLaneWorkDir(project, lane),
-			Env:       map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
+			Env:       zellijEnv(ownZellijConfig, map[string]string{"ZELLIJ_SOCKET_DIR": socketDir}),
 			Args:      []string{"zellij", "attach", "--create-background", LaneSessionName(lane)},
 		},
 	)

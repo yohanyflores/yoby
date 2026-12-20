@@ -1,6 +1,6 @@
 # Integración de la imagen completa de la experiencia con Docker real (spec
-# experiencia, ADR-0016): herramientas, básicos, shell, defaults y el historial
-# de atuin. No necesita red: las herramientas vienen en la imagen.
+# experiencia, ADR-0016 y ADR-0025): herramientas, básicos, previsualizaciones
+# de yazi, shell, defaults y el historial de atuin. No necesita red: las herramientas vienen en la imagen.
 trackws $IT_WS_EXP
 
 exec mkdir -p $WORK/repos/api
@@ -47,6 +47,17 @@ dexec $IT_WS_EXP infocmp xterm-ghostty
 dexec $IT_WS_EXP locale
 stdout '^LANG=C\.UTF-8$'
 
+# Escenario: Locale en_US.UTF-8 (disponible, aunque no sea el activo).
+dexec $IT_WS_EXP env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 locale
+stdout '^LC_ALL=en_US\.UTF-8$'
+! stderr .
+
+# Escenario: Programas de previsualización disponibles (yazi).
+dexec $IT_WS_EXP chafa --version
+dexec $IT_WS_EXP ffmpeg -version
+dexec $IT_WS_EXP 7z i
+dexec $IT_WS_EXP pdftoppm -v
+
 # Escenario: Perfil que reemplaza ~/.bashrc. La shell de la experiencia sigue
 # activa porque vive en /etc/bash.bashrc.
 dexec $IT_WS_EXP grep -q 'bashrc del perfil' /home/yoby/.bashrc
@@ -56,6 +67,11 @@ stdout 'rg$'
 # Escenario: fish.
 dexec $IT_WS_EXP bash -ic 'fish -i -c "functions -q z; and command -v rg"'
 stdout 'rg$'
+
+# fish está en el PATH del sistema sin activar mise, para que zellij pueda
+# abrirlo como default_shell (ADR-0025).
+dexec $IT_WS_EXP sh -c 'env -i PATH="$PATH" sh -c "command -v fish && fish -c true"'
+stdout '^/usr/local/bin/fish$'
 
 # Escenario: Clave fijada por el perfil. lazygit conserva el visor del perfil,
 # y atuin y starship reciben los defaults de la experiencia.

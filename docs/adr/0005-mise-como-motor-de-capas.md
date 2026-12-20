@@ -1,6 +1,6 @@
 # ADR-0005: mise como motor de capas
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0014](./0014-aplicacion-de-las-capas-de-mise.md), [ADR-0016](./0016-publicacion-y-dotfiles-de-la-experiencia.md) y [ADR-0018](./0018-experiencia-de-cada-workspace.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0014](./0014-aplicacion-de-las-capas-de-mise.md), [ADR-0016](./0016-publicacion-y-dotfiles-de-la-experiencia.md), [ADR-0018](./0018-experiencia-de-cada-workspace.md) y [ADR-0025](./0025-configuracion-de-zellij-del-perfil.md)
 - **Fecha:** 2026-11-27
 
 ## Contexto
