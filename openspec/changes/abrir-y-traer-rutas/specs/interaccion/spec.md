@@ -59,7 +59,6 @@
 - La sesión no existe o no tiene exactamente un cliente conectado: `view.no_client`.
 - Hay `YOBY_LANE`, o es una ventana de lane: `view.lane_unsupported`.
 - El archivo es binario, con un byte nulo al principio: `view.binary`, y el mensaje sugiere descargarlo.
-- zellij no informa el panel o la pestaña nuevos: `view.failed`. MUST NOT informar éxito sin un panel abierto.
 
 #### Scenario: Sin cliente conectado
 - **WHEN** nadie está conectado a la sesión de `api-fix` y el usuario ejecuta `yoby view --workspace api-fix README.md`
@@ -68,6 +67,13 @@
 #### Scenario: Un archivo binario
 - **WHEN** el usuario ejecuta `yoby view out/diagrama.png`
 - **THEN** el comando falla con `view.binary` y la sesión no cambia
+
+### Requirement: Editor que no abre
+`yoby view` MUST fallar con `view.failed` si el editor elegido no está en el entorno de mise del workspace, si zellij no informa el panel o la pestaña nuevos, o si el panel ya no existe poco después de crearlo. MUST NOT informar éxito sin el editor abierto.
+
+#### Scenario: Editor que no existe
+- **WHEN** el entorno de mise del workspace define `EDITOR=editor-no-instalado` y el usuario ejecuta `yoby view README.md`
+- **THEN** el comando falla con `view.failed` y no queda ningún panel nuevo en la sesión
 
 ### Requirement: Rutas señaladas
 En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una ruta señalada SHALL resolverse en el contenedor. Una ruta absoluta se usa tal cual. Una relativa se busca en la carpeta del panel con foco del único cliente de la sesión, si lo hay y no es una lane: si ahí es un archivo regular, se usa ese. Si no, se busca dentro de cada repositorio del workspace.
@@ -157,7 +163,7 @@ Con `--open`, un archivo que no es texto ni está en la lista de tipos con visor
 - **THEN** no se abre con `xdg-open`, y una notificación ofrece abrirlo como texto o mostrar la carpeta
 
 ### Requirement: Atajos de rutas en kitty
-La ventana de kitty que abre yoby SHALL traer los atajos de rutas, que corren en segundo plano, con `--notify`, el binario que abrió la ventana, sin modificar la configuración de kitty del usuario. Con hints, el usuario elige una ruta visible en esa ventana, que se usa como ruta señalada. Por defecto:
+Salvo con un binario de ruta insegura, la ventana de kitty de yoby SHALL traer los atajos de rutas, que corren en segundo plano el binario que abrió la ventana, con `--notify` y sin tocar la configuración de kitty del usuario. Con hints, el usuario elige una ruta visible, que es la ruta señalada. Por defecto:
 - `ctrl+alt+o`: `yoby view`, en el lugar configurado.
 - `ctrl+alt+d`: `yoby receive --from-pane --downloads --open`.
 - `ctrl+alt+c`: `yoby receive --from-pane --downloads --clipboard`.
@@ -167,18 +173,25 @@ La ventana de kitty que abre yoby SHALL traer los atajos de rutas, que corren en
 - **THEN** el archivo se abre en un panel flotante, en la línea 12
 
 ### Requirement: Atajos de lugar en kitty
-La ventana de kitty que abre yoby SHALL traer, con hints, los atajos para abrir en un lugar sin cambiar la configuración: `ctrl+alt+f` (`floating`), `ctrl+alt+right` (`right`), `ctrl+alt+down` (`down`) y `ctrl+alt+t` (`tab`), que ejecutan `yoby view --in <lugar>`.
+Salvo con un binario de ruta insegura, la ventana de kitty que abre yoby SHALL traer, con hints, los atajos para abrir en un lugar sin cambiar la configuración: `ctrl+alt+f` (`floating`), `ctrl+alt+right` (`right`), `ctrl+alt+down` (`down`) y `ctrl+alt+t` (`tab`), que ejecutan `yoby view --in <lugar>`.
 
 #### Scenario: Abrir en una pestaña
 - **WHEN** el usuario pulsa `ctrl+alt+t` en la ventana de `api-fix` y elige `README.md`
 - **THEN** `README.md` se abre en una pestaña nueva de la sesión
 
 ### Requirement: Atajos desde el portapapeles en kitty
-La ventana de kitty que abre yoby SHALL traer `ctrl+alt+shift+o`, `ctrl+alt+shift+d` y `ctrl+alt+shift+c`, que hacen lo mismo que sin `shift` pero toman la ruta con `--from-clipboard`, sin hints.
+Salvo con un binario de ruta insegura, la ventana de kitty que abre yoby SHALL traer `ctrl+alt+shift+o`, `ctrl+alt+shift+d` y `ctrl+alt+shift+c`, que hacen lo mismo que sin `shift` pero toman la ruta con `--from-clipboard`, sin hints.
 
 #### Scenario: Descargar la ruta copiada
 - **WHEN** el portapapeles tiene `/workspace/out/informe.pdf` y el usuario pulsa `ctrl+alt+shift+d` en la ventana de `api-fix`
 - **THEN** el PDF queda en la carpeta de descargas de `api-fix` y se abre con su visor
+
+### Requirement: Atajos sin un binario seguro
+Si la ruta del binario de yoby tiene caracteres fuera de letras, dígitos, `/`, `.`, `_`, `+` y `-`, la ventana de kitty MUST abrirse sin ningún atajo de rutas, y el resto de la ventana no cambia.
+
+#### Scenario: Binario con un espacio
+- **WHEN** el binario de yoby está en `/home/ana/mis bin/yoby` y el usuario abre la ventana de `api-fix`
+- **THEN** la ventana se abre sin atajos de rutas
 
 ### Requirement: Atajos de rutas configurables
 Cada atajo de rutas SHALL poder cambiarse o desactivarse en `[interaction.keys]` de `local.toml`.

@@ -1,7 +1,7 @@
 # Handoff: abrir-y-traer-rutas
 
 ## Estado
-- **Tarea:** 0.1, correcciones de la revisión del plan (ronda 1) aplicadas a la spec, el diseño, las tareas y el ADR-0031.
+- **Tarea:** 0.1, correcciones de la revisión del plan (ronda 2) aplicadas a la spec, el diseño, las tareas y el ADR-0031.
 - **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-20.
 
 ## Roles
@@ -10,7 +10,33 @@
 - **Revisor:** opencode/GPT-6.3 Astra
 
 ## Próximo paso
-- **Revisor:** ronda 2, limitada a las correcciones de la ronda 1 («Respuesta a la revisión del plan (ronda 1)»).
+- **Revisor:** ronda 3, limitada al medio de la ronda 2 y a los bajos («Respuesta a la revisión del plan (ronda 2)»).
+
+## Respuesta a la revisión del plan (ronda 2)
+Todos aceptados (planificador, 2026-12-20):
+- **Medio, `view.failed` con un id:** requisito nuevo «Editor que no abre», con el escenario «Editor que no existe». Antes de crear el panel se comprueba el editor con `command -v` en el entorno de mise; después, tras una espera corta, que el panel de ese id o un panel de ese `tab_id` sigue en `list-panes -a -j` (ADR, «Abrir en el workspace»; diseño, 3). La 4.2 prueba los tres casos con el doble, y `EDITOR=editor-no-instalado` con zellij real, en panel y en pestaña.
+- **Bajo, 7.3:** el script se abre directo como texto, y los botones se prueban con un ELF.
+- **Bajo, `FreeName` y `sys/local`:** `PublishFree(candidatos, tope)` recibe de `commands` una función de candidatos y devuelve el nombre elegido; `receiveTemp` y `fullTemp` suman el método (diseño, 1 y 4; 3.3).
+- **Bajo, `pane_cwd` en la integración:** el caso salió de 6.1 y pasó a la prueba de PTY de 4.2, con la carpeta fuera de los repositorios.
+- **Bajo, atajos con un binario inseguro:** requisito nuevo «Atajos sin un binario seguro», y los tres requisitos de atajos dicen «salvo con un binario de ruta insegura».
+- **Bajo, marcado de las notificaciones:** `EscapeMarkup` en el cuerpo (diseño, 5), con `&` y `<` probados en la 4.3.
+
+## Revisión del plan (ronda 2)
+
+**Requiere correcciones · 2026-12-20.** Revisé `git diff e60e684 3792356` (`proposal.md` no cambió). Pasaron `mise exec -- openspec validate abrir-y-traer-rutas --strict` y `GOCACHE=${TMPDIR:-/tmp/opencode}/gocache go test ./...`. Las pruebas de zellij usaron sesiones y sockets propios con plazos; eliminé las sesiones y los contenedores. Solo bloquea el medio de 1.
+
+- **1. Editor — alto original resuelto.** Imagen v3 fijada, sin perfil, `VISUAL` ni `EDITOR`, zellij 0.46.1 y un cliente PTY. Desde `docker exec --user yoby`, el comando de la decisión 3 devolvió `terminal_2` en flotante y `1` en pestaña con el nombre correcto. Verifiqué `nvim`, `+12` y `/workspace/repositories/prueba $(id).txt` como argumentos separados y `12,1` en pantalla.
+  - **Medio nuevo — `design.md:41-43`, `docs/adr/0031-abrir-y-traer-rutas-del-workspace.md:33`, `specs/interaccion/spec.md:62` (`view.failed`, 4.2).** Con `EDITOR=editor-no-instalado` en mise, zellij devolvió `terminal_1` y `1` con éxito, pero `--close-on-exit` dejó solo el panel original en ambos casos. El id acredita creación, no que el editor arrancó. Verificar que el ejecutable elegido está disponible en el mismo entorno de mise y comprobar en `list-panes -a -j` que el panel de ese id (o el del `tab_id` devuelto) sigue vivo; si falla, `view.failed`. Cubrir ambos falsos éxitos con PTY.
+- **2. Nombre ocupado — alto resuelto.** La decisión 4 y 3.3 reintentan el renombrado sobre el mismo temporal, sin repetir `Publish`, que lo descarta. Se conserva el control previo sin `--downloads`; con él se resuelve la fuente antes de crear la carpeta y 4.3 usa el nombre publicado.
+- **3. Lugar — resuelto.** Con dos paneles en columnas o filas y foco en uno u otro según `list-clients`, `new-pane --direction right|down` dividió el enfocado en el eje pedido; el vecino conservó su geometría y ambos sobrevivieron. Sin reenfocar. La 4.2 exige `runPTYWhileAttached` y comprueba los cuatro lugares.
+- **4. Apertura — medio resuelto.** `TextChecker` cubre el archivo entero y los cortes entre bloques. La extensión es la del nombre publicado; 1.1 y 4.3 distinguen texto, visor y ELF. **Bajo residual — `tasks.md:131` (7.3):** la prueba manual aún espera botones para un script. Comprobar apertura directa con `text/plain` y usar un ELF para los botones.
+- **5. Exclusión — medio resuelto.** El MODIFIED conserva los tres escenarios vigentes y añade la espera con botones. ADR-0031:40, decisión 4 y 4.3 mantienen publicación y `copyReceived` bajo el candado y dejan el escritorio tras `Close`, también si falla.
+- **6. Fronteras — medio resuelto.** 3.1 registra `sys/desktop` y su uso por `commands`; 5.2 deja `HintsRegex` en `terminal`; 4.1 y 4.2 exigen una mutación por archivo en `targetPortRule`.
+  - **Bajo nuevo — `design.md:31,50`, `internal/archtest/archtest_test.go:37` (1.1, 3.3, 4.3).** `sys/local` no puede importar `interaction` para usar `FreeName`. Pasar desde `commands` un generador de candidatos a `PublishFree` y devolver el nombre elegido; extender `receiveTemp` y su doble `fullTemp`.
+- **7. Precedencia — medio resuelto.** El panel gana; solo se comparan repositorios si falla ese candidato. La spec y 4.1 cubren ambigüedad, ausencia, nombre literal antes del sufijo y cruce de `terminal_N` con `id=N` no plugin.
+  - **Bajo residual — `tasks.md:119-121` (6.1), `internal/cli/testdata/integration-open/send-receive.txtar:15-29`.** El script usa una terminal falsa, sin cliente para observar `pane_cwd`. Ejecutar ese caso dentro de `runPTYWhileAttached` de 4.2, en una carpeta fuera de los repositorios con el archivo solo allí.
+- **8. Atajos — bajo resuelto en el diseño.** Hints conserva `launch ` y añade la ruta tras `--`; 2.1 rechaza `-` inicial y 5.2 cubre el alfabeto del binario. **Bajo nuevo — `specs/interaccion/spec.md:160,170,177` (5.2):** los tres requisitos prometen los atajos incluso cuando el binario no cumple el alfabeto. Explicitar la excepción del ADR-0031:51.
+- **9. Portapapeles — bajo resuelto.** 1.1 cubre 4096/4097 bytes; 4.4, un salto final, rechazo sin eco antes del catálogo, vacío e inaccesible; 4.3, `path.not_found` notificado; 5.1, la advertencia. **Bajo residual — `design.md:58` (4.3–4.4):** `DisplayPath` escapa controles, pero no el marcado de las notificaciones. Aplicar además `interaction.EscapeMarkup` al cuerpo (`internal/interaction/interaction.go:256-272`) y probar `&` y `<` con `notify-send` falso.
 
 ## Respuesta a la revisión del plan (ronda 1)
 Todos aceptados (planificador, 2026-12-20):

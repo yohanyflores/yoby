@@ -45,7 +45,7 @@
 - [ ] Tests: internal/archtest/archtest_test.go
 - [ ] 3.2 En `internal/sys/clipboard`, agregar `NotifyChoose` y hacer que `NotifyConfirm` la use. Probar con un `notify-send` falso: la acción elegida, la notificación cerrada y un demonio sin botones.
 - [ ] Tests: internal/sys/clipboard/clipboard_test.go
-- [ ] 3.3 En `internal/sys/local` (diseño, decisión 4), agregar `ReceiveFile.PublishFree(base, tope)` y la creación de la carpeta de descargas. Probar:
+- [ ] 3.3 En `internal/sys/local` (diseño, decisión 4), agregar `ReceiveFile.PublishFree(candidatos, tope)`, que devuelve el nombre elegido, y la creación de la carpeta de descargas. Extender `receiveTemp` y su doble `fullTemp`. Probar:
   - `out.png` ocupado, que da `out-1.png`, y `out.png` y `out-1.png` ocupados, que da `out-2.png`;
   - el tope agotado, que borra el temporal;
   - que un nombre ocupado por un enlace no se sigue ni se reemplaza;
@@ -67,13 +67,15 @@
 - [ ] Tests: internal/archtest/target_access_test.go
 - [ ] 4.2 Crear `yoby view` (diseño, decisión 3) y agregar `view.go` a `targetPortRule`, con su mutación.
   - Probar en local y en remoto, con el doble, los argumentos de `zellij` en cada lugar (sin `focus-pane-id`), el comando fijo con la línea y la ruta como argumentos, y el lugar configurado del workspace y el general.
-  - Errores: `view.no_client` con cero y con dos clientes, `view.lane_unsupported`, `view.binary`, `workspace.busy`, y `view.failed` cuando zellij no devuelve un id.
+  - Errores: `view.no_client` con cero y con dos clientes, `view.lane_unsupported`, `view.binary` y `workspace.busy`. `view.failed` en tres casos: el editor no existe (sin crear panel), zellij no devuelve un id, y el panel o la pestaña ya no tienen el panel tras la espera.
   - Con `--from-clipboard`: `path.invalid` sin conectarse al target y `clipboard.empty`.
   - **Con zellij real**, en la imagen por defecto y sin perfil, con `runPTYWhileAttached` y un cliente conectado, en una sesión con dos paneles:
     - `floating`, `right`, `down` y `tab` abren `nvim` en el archivo y la línea reales;
     - la geometría en los dos ejes demuestra que se partió el panel con foco;
     - la pestaña tiene el nombre del archivo y un id;
-    - el panel original sigue vivo.
+    - el panel original sigue vivo;
+    - con `EDITOR=editor-no-instalado` en mise, falla con `view.failed` en panel y en pestaña, sin dejar paneles nuevos;
+    - al terminar la 4.3, `receive --from-pane` con el panel con foco en una carpeta fuera de los repositorios, con el archivo solo ahí, demuestra que se usó `pane_cwd`.
 - [ ] Tests: internal/commands/view_test.go
 - [ ] Tests: internal/cli/open_integration_test.go
 - [ ] 4.3 Extender `receive` (diseño, decisión 4) con `--from-pane`, `--from-clipboard`, `--downloads`, `--open` y `--notify`. Probar:
@@ -81,6 +83,7 @@
   - `<destino>` junto con `--downloads`, que es un error de uso;
   - `--open` para cada tipo: `viewer` (PNG), `text` (un `.sh` y un HTML, nunca con `xdg-open`) y `none` (un ELF, con la notificación y sus dos botones), en el texto y en `--json`;
   - `open.failed` con la ruta escapada;
+  - con un `notify-send` falso, que una ruta con `&` y `<` llega escapada al cuerpo;
   - la exclusión: suelta al abrir y al notificar, también cuando abrir falla, y tomada durante la publicación y `copyReceived`;
   - `path.not_found` como notificación con `--notify`;
   - que el comportamiento sin flags no cambia, incluido `receive.exists` antes de conectarse.
@@ -116,7 +119,6 @@
 
 - [ ] 6.1 Con Docker (`YOBY_INTEGRATION=1`), en `internal/cli/testdata/integration-open/`:
   - `receive --downloads` con un nombre ocupado;
-  - `receive --from-pane` relativo a la carpeta del panel;
   - `receive --open` con un `xdg-open` falso.
 - [ ] Tests: internal/cli/testdata/integration-open/send-receive.txtar
 - [ ] 6.2 En remoto (`YOBY_SSH_TARGET`, fuera del sandbox), sumar un caso de `view` con un cliente conectado y uno de `receive --from-pane --downloads`.
@@ -128,7 +130,7 @@
 - [ ] 7.2 Pasar el ADR-0031 a «Aceptado» y actualizar `docs/ROADMAP.md` (H6).
 - [ ] 7.3 Validación en vivo con el usuario, en kitty:
   - `ctrl+alt+o` sobre una ruta que imprimió un agente, y los atajos de lugar;
-  - `ctrl+alt+d` con una imagen, un PDF y un script (la notificación con «Abrir como texto»);
+  - `ctrl+alt+d` con una imagen y un PDF (su visor), un script (directo en el editor de texto) y un ejecutable ELF (la notificación con «Abrir como texto» y «Mostrar carpeta»);
   - `ctrl+alt+c`;
   - `c c` en yazi seguido de `ctrl+alt+shift+d`;
   - `yoby workspace settings`.

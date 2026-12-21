@@ -30,7 +30,8 @@ Elegimos la **opción 3**.
 - **Abrir en el workspace.**
   - Con `zellij action new-pane` (flotante o con `--direction`) o `zellij action new-tab`, dentro del contenedor, con un comando inicial fijo. No se usa `zellij action edit`, porque depende del `EDITOR` del servidor de zellij, que la imagen no define. Una prueba con la imagen v3 devolvió 0 sin abrir nada.
   - El comando fijo es `mise exec -- sh -c '…'`. Elige `$VISUAL`, después `$EDITOR` del entorno de mise del workspace, y si no hay ninguno, `nvim`, que trae la imagen. La línea y la ruta le llegan como argumentos, nunca dentro del script.
-  - El éxito se acredita solo con el id del panel o de la pestaña que devuelve zellij. Ningún lugar cierra ni reemplaza un panel que ya estaba.
+  - **Éxito.** El id que devuelve zellij solo acredita que el panel se creó. Antes de crearlo, yoby comprueba que el editor elegido existe en el entorno de mise del workspace. Después, que el panel de ese id, o un panel de esa pestaña, sigue vivo. Si no, falla, porque con `--close-on-exit` un editor que no arranca deja la sesión como estaba (lo comprobó la revisión del plan).
+  - Ningún lugar cierra ni reemplaza un panel que ya estaba.
   - Solo con exactamente un cliente conectado, que es el que dio la orden.
   - Un archivo binario no se abre en el editor.
 - **Traer al host.**

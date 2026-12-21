@@ -28,7 +28,7 @@ Lo que hay hoy:
    - `PointedCandidates(path, paneCwd, repos)`: devuelve el candidato del panel aparte de los de los repositorios.
    - `HostOpenKind(header, name)`: decide `viewer` o «quizás texto» por firma y extensión; reusa `ClipboardImageType` para las imágenes.
    - `TextChecker`: valida en flujo que todo el archivo sea UTF-8 válido sin bytes nulos, incluidos los caracteres que caen entre dos bloques.
-   - `FreeName(base, n)`: arma el nombre con `-n` antes de la extensión.
+   - `FreeName(base, n)`: arma el nombre con `-n` antes de la extensión. `sys/local` no puede importar `interaction`, así que `commands` le pasa a `PublishFree` una función de candidatos hecha con `FreeName`.
 2. **Resolución, en `internal/commands/pointed.go`:**
    - `list-clients` da `terminal_N`, y el `pane_cwd` sale de la entrada de `list-panes -a -j` con `id` N e `is_plugin` falso.
    - Los candidatos se comprueban en una sola llamada de `docker exec` como el usuario del contenedor, con un `sh -c` fijo que recibe las rutas como argumentos, nunca dentro del script. El mismo patrón ya usa `transfer.go`, en local y en remoto.
@@ -40,14 +40,16 @@ Lo que hay hoy:
    - Exige un único cliente con un panel `terminal_`.
    - Para un panel, corre `zellij action new-pane` con `--floating` o `--direction right|down`; para una pestaña, `new-tab --name <archivo>`. En los dos casos, con `--cwd` (la carpeta del archivo), `--close-on-exit` y el comando fijo `mise exec -- sh -c 'exec ${VISUAL:-${EDITOR:-nvim}} "+$1" "$2"' sh <línea> <ruta>`.
    - **No reenfoca:** `focus-pane-id` sobre el panel que ya tiene foco termina con error.
-   - Exige el id que devuelve zellij (`terminal_<n>` o el número de la pestaña); sin él, `view.failed`.
+   - **Antes de crear el panel**, comprueba con `mise exec -- sh -c` fijo que la primera palabra de `${VISUAL:-${EDITOR:-nvim}}` es un ejecutable (`command -v`). Va en el mismo `docker exec` que la resolución, si se puede.
+   - **Después**, exige el id que devuelve zellij (`terminal_<n>` o el número de la pestaña). Tras una espera corta y fija, comprueba con `list-panes -a -j` que sigue el panel de ese id, o un panel `terminal` de ese `tab_id`. Si no, `view.failed`.
+   - La espera es táctica: cubre un editor que termina enseguida, no uno que muere más tarde.
 4. **`receive`:**
    - Suma `--from-pane`, `--from-clipboard`, `--downloads`, `--open` y `--notify`.
    - **Sin `--downloads`,** el control de destino ocupado antes de conectarse sigue igual.
    - **Con `--downloads`:**
      - primero se resuelve la fuente, y su nombre da el del archivo;
      - la carpeta se crea con un adaptador del host en `internal/sys/local`;
-     - se publica con `ReceiveFile.PublishFree(base, tope)`, que reintenta el renombrado sin reemplazo sobre el mismo temporal y lo borra solo al agotar el tope.
+     - se publica con `ReceiveFile.PublishFree(candidatos, tope)`, que reintenta el renombrado sin reemplazo sobre el mismo temporal, devuelve el nombre elegido y borra el temporal solo al agotar el tope. La interfaz `receiveTemp` y su doble `fullTemp` suman el método.
    - Publicar y `copyReceived` siguen bajo la exclusión. **`--open` y la notificación corren después de `s.Close()`,** también cuando abrir falla. El tipo se decide sobre el archivo publicado, con su nombre final.
 5. **Host:**
    - El paquete nuevo `internal/sys/desktop` se registra en `allowedInternalImports` (sin dependencias del módulo), y `internal/commands` lo agrega a sus importaciones permitidas. Tiene:
@@ -55,7 +57,7 @@ Lo que hay hoy:
      - `OpenAsText(path)`, con `xdg-mime query default text/plain` y `gtk-launch <app> <archivo>`;
      - `ShowFolder(dir)`, con `xdg-open` sobre la carpeta.
    - `internal/sys/clipboard` generaliza `NotifyConfirm` en `NotifyChoose(summary, body, acciones)`, que devuelve la acción elegida. `NotifyConfirm` pasa a usarla.
-   - Las rutas en mensajes y notificaciones se escapan con `DisplayPath`.
+   - Las rutas en mensajes se escapan con `DisplayPath`. En el cuerpo de una notificación, además, con `interaction.EscapeMarkup`.
 6. **Configuración:**
    - `config.LocalConfig` suma `Interaction`, con `OpenIn`, `DownloadsRoot`, `Keys` y `Workspaces`, validados al leer.
    - La carpeta por defecto sale de `ParseUserDirs`, que lee `~/.config/user-dirs.dirs` y reemplaza `$HOME`; si no, `~/Downloads`.
