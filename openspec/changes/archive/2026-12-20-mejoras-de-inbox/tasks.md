@@ -106,13 +106,13 @@
 - [x] 6.2 En remoto, en `internal/cli/remote_integration_test.go`, con `YOBY_SSH_TARGET` y fuera del sandbox: un envío repetido se reusa, y `inbox list` y `inbox clean` funcionan contra el servidor de pruebas. Si el servidor no está disponible, registrarlo en el handoff y no marcar esta tarea.
 - [x] Tests: internal/cli/remote_integration_test.go
 - [x] 6.3 Verificación: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `gofmt` sin salida, `go test ./...`, la integración con Docker (`YOBY_INTEGRATION=1`) y `mise exec -- openspec validate mejoras-de-inbox --strict`.
-- [ ] 6.4 Validación en vivo con el usuario: pegar dos veces la misma captura con `ctrl+alt+v`, `yoby inbox list` y `yoby inbox clean`, y `yoby receive --clipboard` de una imagen pegada en otra aplicación. Los comandos sobre el entorno del usuario los corre el usuario.
+- [x] 6.4 Validación en vivo con el usuario: pegar dos veces la misma captura con `ctrl+alt+v`, `yoby inbox list` y `yoby inbox clean`, y `yoby receive --clipboard` de una imagen pegada en otra aplicación. Los comandos sobre el entorno del usuario los corre el usuario.
 
 ## 7. Documentación y cierre
 
 - [x] 7.1 ADR-0029 → Aceptado. En `docs/ROADMAP.md`, anotar el cambio en «H6 · Interacción» y quitar las mejoras de la nota de H6.
 - [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
 - [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
 - [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
 

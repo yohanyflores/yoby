@@ -1,7 +1,7 @@
 # Handoff: mejoras-de-inbox
 
 ## Estado
-- **Tarea:** revisión independiente aprobada en la ronda 2 (casilla marcada en `tasks.md`). Corregido el bajo nuevo de la ronda 2 y commiteado en `main` a pedido del usuario, sobre `d99c041`: con entrega `none`, el texto dice «Las rutas no se pegaron en la sesión ni se copiaron al portapapeles del host.» (prueba `TestSendSinEntregaConEscritorFallido`). Verificado: build, `go vet`, `gofmt`, `go test ./...` fuera del sandbox y `openspec validate --strict`. Binario reinstalado.
+- **Tarea:** cambio terminado y archivado el 2026-12-20 a pedido del usuario: tareas completas, revisión aprobada en la ronda 2, validación en vivo hecha, specs sincronizadas, hallazgos durables promovidos.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-20.
 
 ## Roles
@@ -10,16 +10,16 @@
 - **Revisor:** OpenCode/openai/gpt-6.3-astra (plan e implementación)
 
 ## Próximo paso
-- **Usuario:** tarea 6.4 con el binario instalado: pegar dos veces la misma captura, probar `inbox list` e `inbox clean`, y pegar en otra aplicación una imagen recibida con `receive --clipboard`.
-- **Implementador, con autorización del usuario para archivar:** promover los hallazgos durables (casilla «Handoff») y archivar.
+- Ninguno: el cambio está archivado.
 
 ## Hallazgos
-- `TestE2E` recompila yoby: pasar `-overlay` también por `GOFLAGS` al `go build` hijo, con las claves de `go list -f '{{.Dir}}'` desde las rutas lógica y física del repo (pueden diferir). → para el archivado, AGENTS.md §4.
-- `internal/sys/local` no puede importar `internal/interaction` (archtest): `Inbox.FindSame` recibe el criterio de nombre (`eligible func(string) bool`) y `writeInbox` le pasa `interaction.ReusableName`. → pendiente (queda en el código)
+- El usuario validó en vivo la 6.4 el 2026-12-20: captura repetida, `inbox list`, `inbox clean` y `receive --clipboard`; todo funciona. → registro
+- `TestE2E` recompila yoby: pasar `-overlay` también por `GOFLAGS` al `go build` hijo, con las claves de `go list -f '{{.Dir}}'` desde las rutas lógica y física del repo (pueden diferir). → promovido a AGENTS.md §4 (línea de `go test -overlay`).
+- `internal/sys/local` no puede importar `internal/interaction` (archtest): `Inbox.FindSame` recibe el criterio de nombre (`eligible func(string) bool`) y `writeInbox` le pasa `interaction.ReusableName`. → test (la regla de `internal/archtest` lo impide)
 - Probar bytes binarios con un escritor falso de sh: sh no conserva NUL en variables, así que el script solo hace `exec "$FAKE_SELF"` (interno) y el binario de pruebas, por `TestMain`, copia la entrada a un archivo (`clipboard_test.go`). → test
 
-- En remoto, los nombres viajan como cadenas JSON: un nombre que no es UTF-8 válido (solo lo puede crear el contenedor) llega con U+FFFD; `RemoveInbox` lo da por omitido (no existe ese nombre) y nunca borra otro archivo, por la comprobación de `dev:ino`. → pendiente (no se corrige: fuera del alcance de §3.8, no corrompe en silencio)
-- Dentro del sandbox, los paquetes que crean sockets Unix fallan (`operation not permitted`) y la caché de Go en `~/.cache` es de solo lectura: usar `GOCACHE=$TMPDIR/gocache` para los paquetes tocados y la suite completa fuera del sandbox. → pendiente (entorno de la sesión)
+- En remoto, los nombres viajan como cadenas JSON: un nombre que no es UTF-8 válido (solo lo puede crear el contenedor) llega con U+FFFD; `RemoveInbox` lo da por omitido (no existe ese nombre) y nunca borra otro archivo, por la comprobación de `dev:ino`. → no se corrige (fuera del alcance de §3.8, no corrompe en silencio)
+- Dentro del sandbox, los paquetes que crean sockets Unix fallan (`operation not permitted`) y la caché de Go en `~/.cache` es de solo lectura: usar `GOCACHE=$TMPDIR/gocache` para los paquetes tocados y la suite completa fuera del sandbox. → no se promueve (entorno de la sesión del agente, no del repo)
 
 ## Respuesta a la ronda 1 (implementador, 2026-12-20)
 
