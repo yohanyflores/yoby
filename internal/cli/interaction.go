@@ -78,7 +78,11 @@ func (a *App) newInboxListCmd() *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.InboxList(cmd.Context(), commands.InboxOptions{Workspace: firstArg(args)})
+				ws, err := inboxWorkspaceArg(args)
+				if err != nil {
+					return nil, err
+				}
+				return commands.InboxList(cmd.Context(), commands.InboxOptions{Workspace: ws})
 			})
 		},
 	}
@@ -97,7 +101,15 @@ func (a *App) newInboxCleanCmd() *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				opts.Workspace, opts.JSON = firstArg(args), a.jsonOutput
+				ws, err := inboxWorkspaceArg(args)
+				if err != nil {
+					return nil, err
+				}
+				// Un --older-than vacío no es la ausencia del flag.
+				if cmd.Flags().Changed("older-than") && opts.OlderThan == "" {
+					return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "--older-than necesita un plazo: <n>d, <n>h o <n>m")
+				}
+				opts.Workspace, opts.JSON = ws, a.jsonOutput
 				return commands.InboxClean(cmd.Context(), opts)
 			})
 		},
@@ -109,9 +121,15 @@ func (a *App) newInboxCleanCmd() *cobra.Command {
 	return cmd
 }
 
-func firstArg(args []string) string {
+// inboxWorkspaceArg es el workspace del argumento: sin argumento, "" (el de
+// YOBY_WORKSPACE); un argumento vacío ("$ws" sin valor) es un error de uso,
+// no la ausencia de argumento.
+func inboxWorkspaceArg(args []string) (string, error) {
 	if len(args) == 0 {
-		return ""
+		return "", nil
 	}
-	return args[0]
+	if args[0] == "" {
+		return "", commands.NewError(commands.CategoryUsage, "cli.usage", "el workspace no puede ser vacío")
+	}
+	return args[0], nil
 }

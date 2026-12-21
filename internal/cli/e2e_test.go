@@ -122,8 +122,25 @@ func TestE2E(t *testing.T) {
 			"faketerm":   cmdFakeTerm,
 			"fakedocker": cmdFakeDocker,
 			"privdir":    cmdPrivDir,
+			"ageday":     cmdAgeDays,
 		},
 	})
+}
+
+// cmdAgeDays deja la fecha de modificación de args[0] en hace args[1] días
+// (inbox clean).
+func cmdAgeDays(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("uso: ageday <archivo> <días>")
+	}
+	days, err := strconv.Atoi(args[1])
+	if err != nil {
+		ts.Fatalf("ageday: %v", err)
+	}
+	when := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	if err := os.Chtimes(ts.MkAbs(args[0]), when, when); err != nil {
+		ts.Fatalf("ageday: %v", err)
+	}
 }
 
 // cmdPrivDir comprueba que args[0] sea una carpeta real con 0700 y vacía,

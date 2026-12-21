@@ -276,13 +276,17 @@ func inboxCleanAt(ctx context.Context, catalogDir, localFile string, opts InboxO
 		if opts.JSON || !deps.interactive() {
 			return res, nil
 		}
-		ok, err := deps.terminalConfirm(cleanPrompt(res))
+		ok, err := confirmWithContext(ctx, deps.terminalConfirm, cleanPrompt(res))
 		if err != nil {
 			return InboxCleanResult{}, WrapError(CategoryGeneral, "inbox.cancelled", fmt.Sprintf("no se pudo confirmar la limpieza: %v", err), err)
 		}
 		if !ok {
 			return InboxCleanResult{}, NewError(CategoryGeneral, "inbox.cancelled", "limpieza cancelada: no se borró ningún archivo")
 		}
+	}
+	// Un corte (Ctrl+C) antes de borrar no borra nada.
+	if err := ctx.Err(); err != nil {
+		return InboxCleanResult{}, WrapError(CategoryGeneral, "inbox.cancelled", "limpieza cancelada: no se borró ningún archivo", err)
 	}
 
 	res.Confirmed = true
@@ -298,6 +302,28 @@ func inboxCleanAt(ctx context.Context, catalogDir, localFile string, opts InboxO
 		return res, err
 	}
 	return res, nil
+}
+
+// confirmWithContext pregunta con confirm sin quedar atado a la lectura: si
+// el contexto se cancela (Ctrl+C) mientras se espera la respuesta, devuelve
+// su error enseguida y la exclusión se suelta al volver. La lectura que
+// queda pendiente termina con el proceso.
+func confirmWithContext(ctx context.Context, confirm func(string) (bool, error), prompt string) (bool, error) {
+	type answer struct {
+		ok  bool
+		err error
+	}
+	ch := make(chan answer, 1)
+	go func() {
+		ok, err := confirm(prompt)
+		ch <- answer{ok, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case a := <-ch:
+		return a.ok, a.err
+	}
 }
 
 // cleanPrompt es la pregunta de la confirmación: los archivos, con los

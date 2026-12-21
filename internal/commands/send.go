@@ -66,19 +66,34 @@ func (r SendResult) Text() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Enviado a %s:\n", r.Workspace)
-	// Una línea por ruta: la marca «ya estaba» si el primer archivo con esa
-	// ruta reusó uno que ya estaba en inbox/.
-	shown := map[string]bool{}
+	// Una línea por ruta: «ya estaba» si el primer archivo con esa ruta
+	// reusó uno que ya estaba en inbox/, y «repetido en el envío» si otro
+	// archivo del envío tenía el mismo contenido.
+	type line struct {
+		size          int64
+		before, again bool
+	}
+	lines := map[string]*line{}
 	for _, f := range r.Files {
-		if shown[f.Path] {
+		if l, ok := lines[f.Path]; ok {
+			l.again = true
 			continue
 		}
-		shown[f.Path] = true
-		if f.Reused {
-			fmt.Fprintf(&b, "  %s (%s, ya estaba)\n", f.Path, humanSize(f.Size))
-		} else {
-			fmt.Fprintf(&b, "  %s (%s)\n", f.Path, humanSize(f.Size))
+		lines[f.Path] = &line{size: f.Size, before: f.Reused}
+	}
+	for _, p := range r.Paths {
+		l, ok := lines[p]
+		if !ok {
+			continue
 		}
+		notes := []string{humanSize(l.size)}
+		if l.before {
+			notes = append(notes, "ya estaba")
+		}
+		if l.again {
+			notes = append(notes, "repetido en el envío")
+		}
+		fmt.Fprintf(&b, "  %s (%s)\n", p, strings.Join(notes, ", "))
 	}
 	switch r.Delivery {
 	case DeliverySession:
@@ -86,7 +101,7 @@ func (r SendResult) Text() string {
 	case DeliveryClipboard:
 		b.WriteString("Rutas copiadas al portapapeles del host.")
 	default:
-		b.WriteString("Rutas: " + strings.Join(r.Paths, " "))
+		b.WriteString("Las rutas no se pegaron: no hay una sesión con un cliente ni un portapapeles del host.")
 	}
 	return b.String()
 }

@@ -56,6 +56,28 @@ exitcode 2 yoby inbox clean --older-than 7x --yes --json
 stdout '"code":"cli.usage"'
 exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
 
+# Un --older-than vacío es un error de uso, no el plazo por defecto: un
+# archivo de más de 7 días se conserva.
+cp notas.txt $YOBY_TEST_ROOT/workspaces/api-fix/inbox/vieja.txt
+ageday $YOBY_TEST_ROOT/workspaces/api-fix/inbox/vieja.txt 10
+exitcode 2 yoby inbox clean --older-than= --yes --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby inbox clean --older-than '' --yes
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/vieja.txt
+
+# Un workspace vacío como argumento no es el de la ventana.
+exitcode 2 yoby inbox clean '' --all --yes --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby inbox list ''
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+
+# Con el plazo por defecto, se borra lo de más de 7 días y queda lo de hoy.
+exec yoby inbox clean --yes --json
+stdout '"name":"vieja.txt"'
+stdout '"removed":true'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/vieja.txt
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+
 # Los dos flags juntos.
 exitcode 2 yoby inbox clean --older-than 1d --all --yes
 exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png

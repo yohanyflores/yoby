@@ -1845,28 +1845,34 @@ func TestTargetServerRemoveInbox(t *testing.T) {
 			root, inbox := inboxFixture(t)
 			writeFixture(t, filepath.Join(inbox, "a.png"), "a", 0o644)
 			writeFixture(t, filepath.Join(inbox, "b\nc.png"), "b", 0o644)
+			writeFixture(t, filepath.Join(inbox, "d.png"), "d", 0o644)
 			list, err := port.ListInbox(root, ws)
 			if err != nil {
 				t.Fatal(err)
 			}
-			a, b := inboxEntryNamed(t, list, "a.png"), inboxEntryNamed(t, list, "b\nc.png")
+			a, b, d := inboxEntryNamed(t, list, "a.png"), inboxEntryNamed(t, list, "b\nc.png"), inboxEntryNamed(t, list, "d.png")
 			// b se reemplaza por renombrado después de elegirla.
 			writeFixture(t, filepath.Join(inbox, "otro"), "del contenedor", 0o644)
 			if err := os.Rename(filepath.Join(inbox, "otro"), filepath.Join(inbox, "b\nc.png")); err != nil {
 				t.Fatal(err)
 			}
+			// El fallo va en medio de una sola llamada: lo que sigue se
+			// borra igual.
 			bad := inboxEntry{Name: "../fuera", Dev: a.Dev, Ino: a.Ino}
-			out, err := port.RemoveInbox(root, ws, []inboxEntry{a, b, bad})
+			out, err := port.RemoveInbox(root, ws, []inboxEntry{a, bad, b, d})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(out) != 3 || out[0] != (removeOutcome{Name: "a.png", Status: removeRemoved}) ||
-				out[1] != (removeOutcome{Name: "b\nc.png", Status: removeSkipped}) ||
-				out[2].Name != "../fuera" || out[2].Status != removeFailed || out[2].Reason == "" {
+			if len(out) != 4 || out[0] != (removeOutcome{Name: "a.png", Status: removeRemoved}) ||
+				out[1].Name != "../fuera" || out[1].Status != removeFailed || out[1].Reason == "" ||
+				out[2] != (removeOutcome{Name: "b\nc.png", Status: removeSkipped}) ||
+				out[3] != (removeOutcome{Name: "d.png", Status: removeRemoved}) {
 				t.Fatalf("out = %#v", out)
 			}
-			if _, err := os.Lstat(filepath.Join(inbox, "a.png")); !os.IsNotExist(err) {
-				t.Fatalf("a.png sigue: %v", err)
+			for _, gone := range []string{"a.png", "d.png"} {
+				if _, err := os.Lstat(filepath.Join(inbox, gone)); !os.IsNotExist(err) {
+					t.Fatalf("%s sigue: %v", gone, err)
+				}
 			}
 			if data, _ := os.ReadFile(filepath.Join(inbox, "b\nc.png")); string(data) != "del contenedor" {
 				t.Fatalf("se tocó el reemplazo: %q", data)

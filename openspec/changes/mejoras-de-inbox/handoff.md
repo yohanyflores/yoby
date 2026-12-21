@@ -1,17 +1,18 @@
 # Handoff: mejoras-de-inbox
 
 ## Estado
-- **Tarea:** implementación terminada: 1.1 a 6.3, 7.1, Arquitectura y Roadmap en `[x]`. Verificado el 2026-12-20: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `gofmt` sin salida, `YOBY_INTEGRATION=1 go test ./...` sin fallos (fuera del sandbox), `TestRemoteSSH` contra yohany@192.168.1.18 y `openspec validate --strict`. Commiteado en `main` a pedido del usuario.
+- **Tarea:** correcciones de la ronda 1 hechas y commiteadas en `main` a pedido del usuario, sobre `80a0ea9`. Verificado el 2026-12-20: build, `go vet ./...`, `gofmt` sin salida, `go test ./...` fuera del sandbox y `openspec validate --strict`. Binario reinstalado en `~/.local/bin/yoby`.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-20.
+- **Revisión:** ronda 1 sobre `80a0ea9`, requiere correcciones. OpenCode/openai/gpt-6.3-astra:revisor, 2026-12-20.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5
 - **Implementador:** claude-code/opus-5.5 (asignado por el usuario el 2026-12-20)
-- **Revisor:** OpenCode/openai/gpt-6.3-astra (plan)
+- **Revisor:** OpenCode/openai/gpt-6.3-astra (plan e implementación)
 
 ## Próximo paso
-- **Usuario:** tarea 6.4, la validación en vivo (instalar el binario y probar `ctrl+alt+v` dos veces, `inbox list`, `inbox clean` y `receive --clipboard`).
-- **Revisor:** revisión independiente de la implementación (última casilla de `tasks.md`), registrando su dictamen aquí.
+- **Revisor:** ronda 2, limitada a las correcciones de abajo («Respuesta a la ronda 1»).
+- **Usuario:** tarea 6.4, la validación en vivo con el binario ya instalado.
 - Quedan para el archivado: los hallazgos durables (casilla «Handoff») y archivar, con autorización del usuario.
 
 ## Hallazgos
@@ -20,6 +21,41 @@
 
 - En remoto, los nombres viajan como cadenas JSON: un nombre que no es UTF-8 válido (solo lo puede crear el contenedor) llega con U+FFFD; `RemoveInbox` lo da por omitido (no existe ese nombre) y nunca borra otro archivo, por la comprobación de `dev:ino`. → pendiente (no se corrige: fuera del alcance de §3.8, no corrompe en silencio)
 - Dentro del sandbox, los paquetes que crean sockets Unix fallan (`operation not permitted`) y la caché de Go en `~/.cache` es de solo lectura: usar `GOCACHE=$TMPDIR/gocache` para los paquetes tocados y la suite completa fuera del sandbox. → pendiente (entorno de la sesión)
+
+## Respuesta a la ronda 1 (implementador, 2026-12-20)
+
+1. Corregido: `--older-than` presente y vacío es `cli.usage` antes de conectar (`cmd.Flags().Changed`). Prueba en `inbox.txtar`: `--older-than=` y `--older-than ''` salen con 2 y conservan un archivo de 10 días (comando nuevo `ageday` en `e2e_test.go`).
+2. Corregido: la pregunta corre en una goroutine y `confirmWithContext` vuelve en cuanto se cancela el contexto, con `inbox.cancelled` (la exclusión se suelta al volver). Además se comprueba `ctx.Err()` justo antes de `RemoveInbox`. Pruebas en `TestInboxCorteDuranteLaPregunta`, en local y en remoto: corte con la lectura todavía bloqueada (vuelve sin más entrada, conserva el archivo y libera el candado), corte al responder y contexto cancelado con `--yes`.
+3. Corregido: el entorno solo se usa sin argumentos (`inboxWorkspaceArg`); un argumento vacío es `cli.usage` en `list` y `clean`. Prueba en `inbox.txtar`.
+4. Corregido: una línea por ruta, con «ya estaba» y/o «repetido en el envío», y sin la lista `Rutas:` duplicada cuando no se pega. Prueba en `TestSendTextoRepetidos`, con las tres formas de entrega.
+5. Corregido en `design.md` (Riesgos): un candidato se lee una vez por cada contenido distinto del mismo tamaño.
+6. `TestInboxExclusionDuranteLaPregunta` (local y remoto) comprueba `workspace.busy` durante la pregunta y que la exclusión se suelta al volver. `TestInboxPlazoPorDefectoEnElCorte` fija el reloj, con archivos un segundo antes del corte, justo en el corte y un segundo después.
+7. En `TestTargetServerRemoveInbox`, el fallo va en medio de una sola llamada con cuatro entradas (borrado, fallido, omitido, borrado) en los dos puertos.
+8. `TestSendCorteAlPegar` lee los bytes de `foto.png` después del error.
+
+Mutaciones por overlay (compilan y fallan por la razón esperada): cortar `RemoveInbox` tras el primer fallo, soltar la exclusión antes de listar, plazo de 1 día, quitar el `ctx.Err()` previo al borrado, preguntar sin contexto y borrar `foto.png` al cortar el pegado. Todas las atrapan las pruebas nuevas.
+
+## Revisión de la implementación (ronda 1)
+
+**Dictamen: requiere correcciones, 2026-12-20.** Referencia: `80a0ea9` en `main`. Sin altos; tres medios bloqueantes y cinco bajos. Pasaron `go test ./...`, `go vet ./...`, `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin salida) y `mise exec -- openspec validate mejoras-de-inbox --strict`. Las integraciones opcionales de Docker y SSH constan en la verificación del implementador.
+
+1. **Medio — `internal/cli/interaction.go:98–105`, `internal/commands/inbox.go:235–244`.** «Limpiar inbox / Plazo inválido» (`specs/interaccion/spec.md:104–108`, tareas 4.2–4.3). En un catálogo temporal, con `vieja.png` de 10 días, `yoby inbox clean api-fix --older-than= --yes --json` salió con 0, informó `removed:true` y borró el archivo. También con `--older-than ''`. El valor vacío explícito se confunde con la ausencia del flag y elude `ParseAge`. Distinguir la presencia con `cmd.Flags().Changed("older-than")` y rechazar el vacío con `cli.usage` (salida 2) antes de conectar. Probar ambos casos en `internal/cli/testdata/script/inbox.txtar` comprobando que se conserva un archivo de más de 7 días.
+
+2. **Medio — `internal/commands/inbox.go:132–134,253–257,275–289`, `internal/sys/clipboard/clipboard.go:266–274`, `cmd/yoby/main.go:16–22`.** «Confirmación de la limpieza» (`specs/interaccion/spec.md:138–146`) y corte de un comando (ADR-0024:23). En una pseudoterminal, enviar `SIGINT` al aparecer `[s/N]` en `yoby inbox clean api-fix`. La señal cancela el contexto, pero la lectura sigue bloqueada: otro `clean` obtiene `workspace.busy`. Escribir `s` después del corte todavía borra el archivo y devuelve 0. Hacer cancelable la espera, devolver `inbox.cancelled` y soltar la exclusión al cancelar; comprobar también el contexto antes de iniciar `RemoveInbox`. Probar que al interrumpir la pregunta el comando termina sin más entrada, conserva el archivo y libera el candado.
+
+3. **Medio — `internal/cli/interaction.go:78–81,97–101,112–117`, `internal/commands/inbox.go:160–166`.** «Workspace de inbox» (`specs/interaccion/spec.md:82`). Con `YOBY_WORKSPACE=api-fix`, `yoby inbox clean "" --all --yes --json` salió con 0 y borró `nueva.txt` de `api-fix`; `list ""` también eligió ese workspace. Un argumento explícito vacío (p. ej., `"$ws"` sin valor) no es la ausencia de argumento. Usar el entorno solo si `len(args) == 0`, rechazar el argumento vacío en ambos subcomandos y probar que no se limpia el workspace de la ventana.
+
+4. **Bajo — `internal/commands/send.go:69–90`, `internal/commands/send_test.go:447–461,731`.** «Contenido repetido en inbox» (`specs/interaccion/spec.md:40,58–60`, tarea 3.2). Con `inbox/` vacía y `a.png` y `b.png` idénticos, `send a.png b.png` marca el segundo como reusado en JSON, pero el texto omite esa marca. Sin sesión ni escritor (`DeliveryNone`), además imprime `/workspace/inbox/a.png` dos veces: en la lista y en `Rutas:`. Agrupar por ruta antes de imprimir, distinguir «reusado en el envío» de «ya estaba» y evitar repetir las rutas al indicar que no se pegaron. Probar las tres formas de entrega.
+
+5. **Bajo — `design.md:56`, `internal/commands/transfer.go:135–142`, `internal/sys/local/inbox.go:234–262,283–288`.** Coste de «Contenido repetido». Al registrar las lecturas de `sameContent` con un overlay, con `previa.png` de 3 bytes y un lote de tres archivos distintos de 3 bytes, se leyó `previa.png` tres veces y el primer archivo nuevo dos. El mapa evita repetir la búsqueda del mismo contenido, pero no garantiza una lectura por candidato y envío. Corregir esa afirmación del diseño para reflejar el coste por contenido distinto del mismo tamaño.
+
+**Cobertura.** Mutaciones independientes en `/tmp`, con `go test -count=1 -overlay … ./internal/commands` y claves de `go list -f '{{.Dir}}'`. Las siguientes pasaron pese a introducir la regresión indicada:
+
+6. **Bajo — `internal/commands/inbox_test.go:195–211,232–245`.** «Otro comando en curso» y «Plazo por defecto» (4.2). `-run '^TestInbox'` pasó al cambiar `defer release()` por `release()` antes de listar y, por separado, al cambiar 7 días por 1. Verificar la exclusión desde `ListInbox` hasta `RemoveInbox`, incluida la pregunta, y fijar el reloj con archivos justo en el corte de 7 días y a ambos lados.
+7. **Bajo — `internal/commands/target_server_test.go:1858–1866`, `internal/commands/inbox_test.go:375–398`.** «Fallo parcial» (4.1–4.2). `-run '^(TestInbox|TestTargetServer.*Inbox)'` pasó al cortar el bucle de `localTarget.RemoveInbox` tras el primer `removeFailed`: el fallo va al final o se llama de a una entrada. Poner el fallo en medio de una única llamada y comprobar el borrado posterior y los tres resultados en ambos puertos.
+8. **Bajo — `internal/commands/send_test.go:640–655`.** «Envío fallido con contenido repetido» (`specs/interaccion/spec.md:71`). `-run '^TestSendCorteAlPegar$'` pasó al eliminar `foto.png` en el doble de Docker antes de devolver el corte, tanto en `list-clients` como en `paste`. Leer y comparar los bytes de `foto.png` tras el error, además de comprobar la ruta en el mensaje.
+
+**Verificado:** el envío local y `__target-send` comparten elección por contenido, exclusión del inodo propio, descarte y reversión. El listado y el borrado son anclados; los dos puertos distinguen omisión, fallo por entrada y error global. Se comprobaron el escape de nombres, los detalles de error, la publicación antes de `WriteData`, los bytes y tipos del portapapeles y las mutaciones de `targetPortRule`. Los escenarios del delta tienen pruebas en las rutas indicadas o en la cobertura previa de envío y X11, con las limitaciones señaladas arriba.
 
 ## Revisión del plan (ronda 3)
 

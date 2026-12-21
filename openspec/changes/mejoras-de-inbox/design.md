@@ -53,5 +53,5 @@ Hoy, `writeInbox` (`internal/commands/transfer.go`) crea cada archivo con su nom
 ## Risks / Trade-offs
 
 - [El nombre `-1` existe por un instante antes de borrarse por repetido] → Solo lo ve un proceso del contenedor que mire `inbox/` en ese momento, y el borrado comprueba `dev:ino`.
-- [Una `inbox/` con muchos archivos del mismo tamaño] → Solo se hashean los de igual tamaño, y cada uno se lee una vez por envío.
+- [Una `inbox/` con muchos archivos del mismo tamaño] → Solo se hashean los de igual tamaño. Cada contenido distinto del envío hace una búsqueda, así que un candidato se lee una vez por cada contenido distinto del mismo tamaño (también un archivo creado antes en el mismo envío); un contenido repetido en el envío no vuelve a buscar.
 - [`TestRemoteSSH` depende del servidor de pruebas y de `YOBY_SSH_TARGET`] → Las pruebas unitarias del puerto remoto usan el ssh falso de `target_server_test.go`. La prueba real se corre con `YOBY_SSH_TARGET`, fuera del sandbox; si el servidor no está disponible, se registra en el handoff.

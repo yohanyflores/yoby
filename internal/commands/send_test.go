@@ -651,6 +651,10 @@ func TestSendCorteAlPegar(t *testing.T) {
 			if len(sf.cb.written) != 0 {
 				t.Fatalf("no debía ir al portapapeles: %q", sf.cb.written)
 			}
+			// Lo enviado se conserva: la escritura ya había terminado.
+			if data, err := os.ReadFile(filepath.Join(sf.inbox, "foto.png")); err != nil || string(data) != "PNG" {
+				t.Fatalf("foto.png después del corte: %q, %v", data, err)
+			}
 		})
 	}
 }
@@ -772,4 +776,32 @@ func TestSendRepetido(t *testing.T) {
 			t.Fatalf("quedó la copia: %v", err)
 		}
 	})
+}
+
+// El texto de un envío con repetidos: una línea por ruta, con «ya estaba» o
+// «repetido en el envío», en las tres formas de entrega y sin repetir las
+// rutas al final.
+func TestSendTextoRepetidos(t *testing.T) {
+	files := []SentFile{
+		{Source: "/h/a.png", Path: "/workspace/inbox/a.png", Size: 3},
+		{Source: "/h/b.png", Path: "/workspace/inbox/a.png", Size: 3, Reused: true},
+		{Source: "/h/c.png", Path: "/workspace/inbox/previa.png", Size: 5, Reused: true},
+	}
+	paths := []string{"/workspace/inbox/a.png", "/workspace/inbox/previa.png"}
+	for delivery, tail := range map[string]string{
+		DeliverySession:   "Rutas escritas en la sesión.",
+		DeliveryClipboard: "Rutas copiadas al portapapeles del host.",
+		DeliveryNone:      "Las rutas no se pegaron",
+	} {
+		t.Run(delivery, func(t *testing.T) {
+			text := SendResult{Workspace: "api-fix", Files: files, Paths: paths, Delivery: delivery}.Text()
+			if strings.Count(text, "/workspace/inbox/a.png") != 1 || strings.Count(text, "/workspace/inbox/previa.png") != 1 {
+				t.Fatalf("una ruta aparece más de una vez:\n%s", text)
+			}
+			if !strings.Contains(text, "/workspace/inbox/a.png (3 B, repetido en el envío)") ||
+				!strings.Contains(text, "/workspace/inbox/previa.png (5 B, ya estaba)") || !strings.Contains(text, tail) {
+				t.Fatalf("texto:\n%s", text)
+			}
+		})
+	}
 }

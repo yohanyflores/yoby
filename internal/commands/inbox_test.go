@@ -28,12 +28,14 @@ type inboxCmdFixture struct {
 	prompts     []string
 	// beforeConfirm corre al preguntar, entre elegir y borrar.
 	beforeConfirm func()
+	// ctx es el contexto de los comandos (por defecto, Background).
+	ctx context.Context
 }
 
 func newInboxCmdFixture(t *testing.T, remote bool) *inboxCmdFixture {
 	t.Helper()
 	sf := newSendFixture(t)
-	f := &inboxCmdFixture{sf: sf, inbox: sf.inbox, ws: "api-fix"}
+	f := &inboxCmdFixture{sf: sf, inbox: sf.inbox, ws: "api-fix", ctx: context.Background()}
 	if remote {
 		f.inbox, f.ws = remoteSendFixture(t, sf), "api-remoto"
 	}
@@ -63,7 +65,7 @@ func (f *inboxCmdFixture) list(opts InboxOptions) (InboxListResult, error) {
 }
 
 func (f *inboxCmdFixture) clean(opts InboxOptions) (InboxCleanResult, error) {
-	return inboxCleanAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, opts, f.deps)
+	return inboxCleanAt(f.ctx, f.sf.fx.catalogDir, f.sf.fx.localFile, opts, f.deps)
 }
 
 // put deja en inbox/ un archivo con fecha de modificación de hace age.
@@ -443,6 +445,142 @@ func TestInboxBorradoParcial(t *testing.T) {
 		}
 		if !slices.Equal(fileNames(res.Files), []string{"b\nc.png"}) || !res.Files[0].Removed {
 			t.Fatalf("reintento = %+v", res)
+		}
+	})
+}
+
+// project es el proyecto de Compose del workspace del fixture: el que toma
+// la exclusión.
+func (f *inboxCmdFixture) project() string {
+	if f.ws == "api-remoto" {
+		return "yoby-1000-api-remoto"
+	}
+	return testProject
+}
+
+// La exclusión se toma antes de listar y se mantiene durante la pregunta
+// hasta terminar de borrar; al volver, se suelta.
+func TestInboxExclusionDuranteLaPregunta(t *testing.T) {
+	bothInboxFixtures(t, func(t *testing.T, f *inboxCmdFixture) {
+		f.put(t, "vieja.png", "x", 10*day)
+		f.interactive, f.answer = true, true
+		var busyErr error
+		f.beforeConfirm = func() {
+			release, err := f.sf.deps.open.localTarget().LockWorkspace(f.project())
+			if err == nil {
+				release()
+			}
+			busyErr = err
+		}
+		if _, err := f.clean(InboxOptions{Workspace: f.ws}); err != nil {
+			t.Fatal(err)
+		}
+		requireCode(t, busyErr, "workspace.busy", CategoryGeneral)
+		release, err := f.sf.deps.open.localTarget().LockWorkspace(f.project())
+		if err != nil {
+			t.Fatalf("la exclusión no se soltó: %v", err)
+		}
+		release()
+	})
+}
+
+// El plazo por defecto es de 7 días exactos: se borra lo anterior al corte y
+// se conserva lo que está justo en el corte o después.
+func TestInboxPlazoPorDefectoEnElCorte(t *testing.T) {
+	f := newInboxCmdFixture(t, false)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.Local)
+	f.deps.now = func() time.Time { return now }
+	at := func(name string, mod time.Time) {
+		p := filepath.Join(f.inbox, name)
+		writeFixture(t, p, "x", 0o644)
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cut := now.Add(-7 * day)
+	at("antes.png", cut.Add(-time.Second))
+	at("justo.png", cut)
+	at("despues.png", cut.Add(time.Second))
+	at("ayer.png", now.Add(-day))
+	res, err := f.clean(InboxOptions{Workspace: f.ws, Yes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fileNames(res.Files), []string{"antes.png"}) {
+		t.Fatalf("elegidos = %v", fileNames(res.Files))
+	}
+	if got := f.names(t); !slices.Equal(got, []string{"ayer.png", "despues.png", "justo.png"}) {
+		t.Fatalf("inbox = %v", got)
+	}
+}
+
+// Ctrl+C mientras se espera la respuesta: el comando vuelve sin más entrada
+// con inbox.cancelled, conserva los archivos y suelta la exclusión; una
+// respuesta que llega después no borra nada.
+func TestInboxCorteDuranteLaPregunta(t *testing.T) {
+	bothInboxFixtures(t, func(t *testing.T, f *inboxCmdFixture) {
+		f.put(t, "vieja.png", "x", 10*day)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.ctx = ctx
+		f.interactive = true
+		asked := make(chan struct{})
+		late := make(chan struct{})
+		f.deps.terminalConfirm = func(string) (bool, error) {
+			close(asked)
+			<-late // la lectura sigue bloqueada después del corte
+			return true, nil
+		}
+		defer close(late)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := f.clean(InboxOptions{Workspace: f.ws})
+			errc <- err
+		}()
+		<-asked
+		cancel()
+		select {
+		case err := <-errc:
+			requireCode(t, err, "inbox.cancelled", CategoryGeneral)
+		case <-time.After(5 * time.Second):
+			t.Fatal("el comando siguió esperando la respuesta después del corte")
+		}
+		if !slices.Equal(f.names(t), []string{"vieja.png"}) {
+			t.Fatalf("se borró: %v", f.names(t))
+		}
+		release, err := f.sf.deps.open.localTarget().LockWorkspace(f.project())
+		if err != nil {
+			t.Fatalf("la exclusión no se soltó: %v", err)
+		}
+		release()
+	})
+
+	// Un contexto ya cancelado al llegar al borrado (con --yes no hay
+	// pregunta): no se borra nada.
+	t.Run("corte antes de borrar con --yes", func(t *testing.T) {
+		f := newInboxCmdFixture(t, false)
+		f.put(t, "vieja.png", "x", 10*day)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.ctx = ctx
+		_, err := f.clean(InboxOptions{Workspace: f.ws, Yes: true})
+		requireCode(t, err, "inbox.cancelled", CategoryGeneral)
+		if !slices.Equal(f.names(t), []string{"vieja.png"}) {
+			t.Fatalf("se borró: %v", f.names(t))
+		}
+	})
+
+	// Un corte justo al confirmar: tampoco se borra.
+	t.Run("corte con la respuesta ya dada", func(t *testing.T) {
+		f := newInboxCmdFixture(t, false)
+		f.put(t, "vieja.png", "x", 10*day)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.ctx = ctx
+		f.interactive = true
+		f.deps.terminalConfirm = func(string) (bool, error) { cancel(); return true, nil }
+		_, err := f.clean(InboxOptions{Workspace: f.ws})
+		requireCode(t, err, "inbox.cancelled", CategoryGeneral)
+		if !slices.Equal(f.names(t), []string{"vieja.png"}) {
+			t.Fatalf("se borró: %v", f.names(t))
 		}
 	})
 }
