@@ -1,5 +1,24 @@
 ## MODIFIED Requirements
 
+### Requirement: Workspace de send y receive
+`yoby send` y `yoby receive` SHALL actuar sobre el workspace de `--workspace <ws>`, o de `YOBY_WORKSPACE` si no se indica, en su target del catálogo. Sin ninguno, MUST fallar con código 1 y `workspace.not_specified`. SHALL tomar la exclusión del workspace hasta terminar (`receive --open` la suelta antes de abrir): con otro comando en curso falla con `workspace.busy`. Con el contenedor ausente, ajeno a esa raíz o no listo, MUST fallar como `yoby attach`, sin escribir nada.
+
+#### Scenario: Workspace por la ventana
+- **WHEN** el usuario ejecuta `yoby send foto.png` con `YOBY_WORKSPACE=api-fix` y sin `--workspace`
+- **THEN** el archivo va al workspace `api-fix`, en su target
+
+#### Scenario: Sin workspace
+- **WHEN** el usuario ejecuta `yoby send foto.png` sin `--workspace` ni `YOBY_WORKSPACE`
+- **THEN** el comando falla con código 1 y `error.code` vale `workspace.not_specified`
+
+#### Scenario: Otro comando en curso
+- **WHEN** `yoby open --recreate api-fix` está en curso y el usuario ejecuta `yoby send --workspace api-fix foto.png`
+- **THEN** el comando falla con `workspace.busy` sin escribir nada
+
+#### Scenario: Notificación de receive --open esperando
+- **WHEN** `yoby receive --downloads --open herramienta` muestra la notificación con botones y el usuario ejecuta `yoby send --workspace api-fix foto.png`
+- **THEN** el envío no falla con `workspace.busy`
+
 ### Requirement: Recibir archivos
 `yoby receive <ruta> [<destino>]` SHALL traer al host un archivo regular del contenedor, leído como su usuario. Una ruta relativa parte de `/workspace`, salvo una ruta señalada. Sin destino va a la carpeta actual, salvo con `--downloads`, y en una carpeta, dentro. El archivo final MUST aparecer solo completo, con su tamaño comprobado, y MUST NOT reemplazar uno existente (`receive.exists`). Una ruta que falta o no es un archivo regular falla con `receive.invalid_file`.
 
@@ -18,14 +37,18 @@
 ## ADDED Requirements
 
 ### Requirement: Abrir una ruta en el workspace
-`yoby view [--workspace <ws>] [--in <lugar>] <ruta>[:<línea>[:<columna>]]` SHALL abrir un archivo regular del contenedor con el editor de la sesión de zellij del workspace, en la línea indicada si la hay. El workspace se elige como en `send` y `receive`, con la misma exclusión.
+`yoby view [--workspace <ws>] [--in <lugar>] <ruta>[:<línea>[:<columna>]]` SHALL abrir un archivo regular del contenedor con el editor del workspace, en un panel nuevo de su sesión de zellij, en la línea indicada si la hay. El editor es `$VISUAL` o `$EDITOR` del entorno de mise del workspace, y si no hay ninguno, `nvim`, que trae la imagen. El workspace se elige como en `send` y `receive`, con la misma exclusión.
 
 #### Scenario: Abrir en un panel flotante
 - **WHEN** la ventana de `api-fix` es el único cliente y el usuario ejecuta `yoby view internal/commands/inbox.go:42` con `YOBY_WORKSPACE=api-fix`
 - **THEN** en la sesión aparece un panel flotante con el editor en la línea 42 de ese archivo
 
+#### Scenario: Sin editor configurado
+- **WHEN** ni la sesión ni el entorno de mise del workspace definen `VISUAL` ni `EDITOR`, y el usuario ejecuta `yoby view README.md`
+- **THEN** `README.md` se abre con `nvim`
+
 ### Requirement: Lugar donde abre view
-`--in` SHALL valer `floating`, `right`, `down` o `tab`. Sin `--in`, `yoby view` SHALL usar el lugar configurado para el workspace, que por defecto es `floating`. `right` y `down` abren junto al panel con foco, y `tab`, en una pestaña nueva con el nombre del archivo.
+`--in` SHALL valer `floating`, `right`, `down` o `tab`. Sin `--in`, `yoby view` SHALL usar el lugar configurado para el workspace, que por defecto es `floating`. `right` y `down` abren junto al panel con foco, y `tab`, en una pestaña nueva con el nombre del archivo. Ningún lugar MUST cerrar ni reemplazar un panel que ya estaba.
 
 #### Scenario: Abrir a la derecha
 - **WHEN** el usuario ejecuta `yoby view --in right README.md`
@@ -36,6 +59,7 @@
 - La sesión no existe o no tiene exactamente un cliente conectado: `view.no_client`.
 - Hay `YOBY_LANE`, o es una ventana de lane: `view.lane_unsupported`.
 - El archivo es binario, con un byte nulo al principio: `view.binary`, y el mensaje sugiere descargarlo.
+- zellij no informa el panel o la pestaña nuevos: `view.failed`. MUST NOT informar éxito sin un panel abierto.
 
 #### Scenario: Sin cliente conectado
 - **WHEN** nadie está conectado a la sesión de `api-fix` y el usuario ejecuta `yoby view --workspace api-fix README.md`
@@ -46,7 +70,7 @@
 - **THEN** el comando falla con `view.binary` y la sesión no cambia
 
 ### Requirement: Rutas señaladas
-En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una ruta señalada SHALL resolverse en el contenedor. Una ruta absoluta se usa tal cual. Una relativa se busca primero en la carpeta del panel con foco del único cliente de la sesión, si lo hay y no es una lane, y después dentro de cada repositorio del workspace. Si ningún candidato es un archivo regular, MUST fallar con `path.not_found`, y si lo es más de uno, con `path.ambiguous`, nombrando los candidatos.
+En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una ruta señalada SHALL resolverse en el contenedor. Una ruta absoluta se usa tal cual. Una relativa se busca en la carpeta del panel con foco del único cliente de la sesión, si lo hay y no es una lane: si ahí es un archivo regular, se usa ese. Si no, se busca dentro de cada repositorio del workspace.
 
 #### Scenario: Relativa a la carpeta del panel
 - **WHEN** el panel con foco está en `/workspace/repositories/api` y el usuario ejecuta `yoby view internal/x.go`
@@ -55,6 +79,13 @@ En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una 
 #### Scenario: Relativa encontrada en un repositorio
 - **WHEN** el panel con foco está en `/workspace` y solo el repositorio `api` tiene `internal/x.go`
 - **THEN** `yoby view internal/x.go` abre `/workspace/repositories/api/internal/x.go`
+
+#### Scenario: La carpeta del panel gana a los repositorios
+- **WHEN** el panel con foco está en `/workspace/repositories/api`, y `api` y `web` tienen `README.md`
+- **THEN** `yoby view README.md` abre `/workspace/repositories/api/README.md`
+
+### Requirement: Ruta señalada que no se resuelve
+Si ningún candidato de una ruta señalada es un archivo regular, MUST fallar con `path.not_found`. Si en los repositorios lo es más de uno, MUST fallar con `path.ambiguous`, nombrando los candidatos.
 
 #### Scenario: Dos repositorios con la misma ruta
 - **WHEN** los repositorios `api` y `web` tienen `README.md` y el panel con foco está en `/workspace`
@@ -83,11 +114,11 @@ Con `--from-clipboard`, `yoby view` y `yoby receive` SHALL tomar la ruta señala
 - **THEN** ese archivo queda en la carpeta de descargas de `api-fix`
 
 ### Requirement: Forma de la ruta del portapapeles
-Antes de conectarse al target o leer el catálogo, el texto del portapapeles MUST tener forma de ruta: una sola línea sin caracteres de control, de 4096 bytes o menos, y con una `/` o una extensión (`.algo`) en el nombre. Si no, MUST fallar con `path.invalid` sin enviar el texto a ningún lado.
+Antes de conectarse al target o leer el catálogo, y quitando un salto de línea final, el texto del portapapeles MUST tener forma de ruta: una sola línea sin caracteres de control, de 4096 bytes o menos, y con una `/` o una extensión (`.algo`) en el nombre. Si no, MUST fallar con `path.invalid` sin enviar el texto a ningún lado ni repetirlo en el mensaje.
 
 #### Scenario: Texto que no es una ruta
 - **WHEN** el portapapeles tiene `hunter2` o un texto de dos líneas, y el usuario ejecuta `yoby view --from-clipboard`
-- **THEN** el comando falla con `path.invalid` sin conectarse al target
+- **THEN** el comando falla con `path.invalid` sin conectarse al target, y el mensaje no incluye el texto
 
 ### Requirement: Descargar al host
 Con `--downloads`, `yoby receive` SHALL guardar el archivo en la carpeta de descargas del workspace, y la crea si falta. Por defecto es `<descargas>/yoby/<ws>`, donde `<descargas>` es `XDG_DOWNLOAD_DIR` de `~/.config/user-dirs.dirs` o, si no está, `~/Downloads`. Si el nombre está ocupado, SHALL usar otro libre con `-1`, `-2`… antes de la extensión, y MUST NOT reemplazar ningún archivo. Un `<destino>` junto con `--downloads` es un error de uso.

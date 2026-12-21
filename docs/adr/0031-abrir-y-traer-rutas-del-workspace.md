@@ -25,34 +25,39 @@ Elegimos la **opción 3**.
   - **El portapapeles del host:** yoby lee el texto de `CLIPBOARD`. Como puede haberlo escrito el contenedor, o puede ser cualquier cosa que copió el usuario, antes de conectarse a nada se exige que tenga forma de ruta: una línea sin caracteres de control, de 4096 bytes o menos, y con una `/` o una extensión. Solo un texto así sale del host, y solo cuando el usuario pulsa el atajo.
 - **Cómo se resuelve, en el contenedor.**
   - Una ruta absoluta se usa tal cual.
-  - Una relativa se busca primero en la carpeta del panel con foco del único cliente de la sesión, con `zellij action list-clients` y el `pane_cwd` de `zellij action list-panes --json`. Después se busca en cada repositorio de `/workspace/repositories`.
+  - Una relativa se busca primero en la carpeta del panel con foco del único cliente de la sesión: `zellij action list-clients` da `terminal_N`, y el `pane_cwd` sale de la entrada de `zellij action list-panes --json` con `id` N que no es un plugin. Si ahí hay un archivo regular, gana. Si no, se busca en cada repositorio de `/workspace/repositories`, y ahí más de un candidato es ambiguo.
   - Un candidato cuenta solo si es un archivo regular para el usuario del contenedor, comprobado con `docker exec`. Así, una ruta solo alcanza lo que el contenedor ya ve. Si hay más de un candidato, se informan y no se elige ninguno.
 - **Abrir en el workspace.**
-  - Con `zellij action edit` dentro del contenedor, en la sesión del workspace, con su editor. Va en un panel flotante, junto al panel con foco (`--direction`) o en una pestaña nueva.
+  - Con `zellij action new-pane` (flotante o con `--direction`) o `zellij action new-tab`, dentro del contenedor, con un comando inicial fijo. No se usa `zellij action edit`, porque depende del `EDITOR` del servidor de zellij, que la imagen no define. Una prueba con la imagen v3 devolvió 0 sin abrir nada.
+  - El comando fijo es `mise exec -- sh -c '…'`. Elige `$VISUAL`, después `$EDITOR` del entorno de mise del workspace, y si no hay ninguno, `nvim`, que trae la imagen. La línea y la ruta le llegan como argumentos, nunca dentro del script.
+  - El éxito se acredita solo con el id del panel o de la pestaña que devuelve zellij. Ningún lugar cierra ni reemplaza un panel que ya estaba.
   - Solo con exactamente un cliente conectado, que es el que dio la orden.
   - Un archivo binario no se abre en el editor.
 - **Traer al host.**
-  - Con el transporte de `receive` del ADR-0028, hacia la carpeta de descargas del workspace.
-  - Si el nombre está ocupado, se prueba con `-1`, `-2`… al publicar con el renombrado que no reemplaza.
+  - Con el transporte de `receive` del ADR-0028, hacia la carpeta de descargas del workspace, que crea el adaptador del host.
+  - Si el nombre está ocupado, se reintenta con `-1`, `-2`… el renombrado que no reemplaza, sobre el mismo temporal, que solo se borra si se agotan los intentos.
   - El archivo queda con `0644`.
+  - **La exclusión del workspace** se mantiene hasta publicar el archivo y, con `--clipboard`, copiarlo. Abrir en el host y mostrar la notificación ocurren después de soltarla, también si fallan, porque una notificación con botones espera al usuario.
 - **Abrir en el host.**
-  - yoby decide el tipo por las firmas del contenido y exige que la extensión corresponda a ese tipo. No le pregunta al escritorio, porque sus herramientas no coinciden: en el host de desarrollo, `xdg-mime` dio `text/plain` para un `.sh` y `text/x-shellscript` para un `.txt` con shebang. `xdg-open` elige la aplicación por su cuenta.
+  - yoby decide el tipo por las firmas del contenido y exige que la extensión del nombre publicado corresponda a ese tipo. El texto se valida en el archivo entero: UTF-8 válido y sin bytes nulos. No le pregunta al escritorio, porque sus herramientas no coinciden: en el host de desarrollo, `xdg-mime` dio `text/plain` para un `.sh` y `text/x-shellscript` para un `.txt` con shebang. `xdg-open` elige la aplicación por su cuenta.
   - **Con `xdg-open`:** imágenes, PDF, audio y video, en una lista cerrada de formatos.
   - **El texto** (UTF-8 sin bytes nulos) se abre siempre con la aplicación de `text/plain` del escritorio (`xdg-mime query default text/plain`, lanzada con `gtk-launch`), nunca con la de su propio tipo, que para un script o un HTML podría ejecutarlo.
   - **Lo demás no se abre.** Una notificación con botones ofrece abrirlo como texto o mostrar la carpeta.
 - **Configuración.**
   - Va en `local.toml`, en `[interaction]`, con una tabla por workspace que la reemplaza. La carpeta de descargas es una ruta de cada máquina, y yoby ya escribe ese archivo sin commits ni catálogo.
   - `yoby workspace settings` la lee y la cambia, y la usará el panel del workspace.
-  - Los atajos van a la línea `-o map` de kitty, así que solo se aceptan letras minúsculas, dígitos, `+`, `_` y `-`: un espacio permitiría agregar acciones a kitty.
+  - **Atajos.** Van a la línea `-o map` de kitty, así que solo se aceptan letras minúsculas, dígitos, `+`, `_` y `-`, sin un `-` al principio: un espacio permitiría agregar acciones, y un `-` inicial kitty lo lee como opción de `map`.
+  - **El programa de cada atajo** termina en `--`, para que la ruta elegida nunca se lea como opción.
+  - **El binario de yoby** se cita en la línea, pero kitty expande variables en dos lecturas. Por eso los atajos de rutas solo se agregan si su ruta tiene letras, dígitos, `/`, `.`, `_`, `+` y `-`.
 
 ## Consecuencias
 
 - **Positivas:**
-  - El contenedor no gana ningún poder en el host. Solo puede mostrar rutas de sus propios archivos, y nada se abre en el host con una aplicación que pueda ejecutarlo.
+  - El contenedor no gana ningún poder en el host. Solo puede mostrar rutas de sus propios archivos. yoby solo despacha por tipo los formatos de la lista, y para esos, `xdg-open` elige la aplicación del escritorio. El texto va siempre a la aplicación de `text/plain`.
   - Abrir y traer comparten la resolución de rutas, en local y en remoto.
   - No hace falta ningún proceso que vigile, ni un canal nuevo.
 - **Negativas / Trade-offs:**
-  - Si el usuario copió una contraseña con `/` o con forma de extensión y pulsa el atajo, ese texto viaja a su target como ruta. Se acepta: el gesto es explícito, y el target es suyo.
+  - Si el usuario copió una contraseña con `/` o con forma de extensión y pulsa el atajo, ese texto viaja a su target como ruta. Se acepta, porque el gesto es explícito y el target es suyo, y lo dice la ayuda del comando. Un texto rechazado nunca se repite en un mensaje.
   - Una ruta relativa que no está en la carpeta del panel ni en un repositorio no se encuentra.
   - Los hints son solo de kitty: ghostty queda sin atajos de rutas.
   - Un documento de oficina, un archivo comprimido o cualquier tipo fuera de la lista no se abre directo: pide un clic en «Mostrar carpeta».
