@@ -101,7 +101,7 @@ func (r SendResult) Text() string {
 	case DeliveryClipboard:
 		b.WriteString("Rutas copiadas al portapapeles del host.")
 	default:
-		b.WriteString("Las rutas no se pegaron: no hay una sesión con un cliente ni un portapapeles del host.")
+		b.WriteString("Las rutas no se pegaron en la sesión ni se copiaron al portapapeles del host.")
 	}
 	return b.String()
 }

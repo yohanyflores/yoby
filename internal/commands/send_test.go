@@ -30,6 +30,8 @@ type fakeClipboard struct {
 	// writtenData guarda lo que recibe WriteData: el tipo y los bytes.
 	writtenData []clipboardData
 	writeErr    error
+	// textErr hace fallar WriteText.
+	textErr error
 }
 
 type clipboardData struct {
@@ -43,6 +45,9 @@ func (c *fakeClipboard) Read(_ context.Context, mime string) ([]byte, error) {
 }
 func (c *fakeClipboard) CanWrite() bool { return c.canWrite }
 func (c *fakeClipboard) WriteText(_ context.Context, text string) error {
+	if c.textErr != nil {
+		return c.textErr
+	}
 	c.written = append(c.written, text)
 	return nil
 }
@@ -791,7 +796,7 @@ func TestSendTextoRepetidos(t *testing.T) {
 	for delivery, tail := range map[string]string{
 		DeliverySession:   "Rutas escritas en la sesión.",
 		DeliveryClipboard: "Rutas copiadas al portapapeles del host.",
-		DeliveryNone:      "Las rutas no se pegaron",
+		DeliveryNone:      "Las rutas no se pegaron en la sesión ni se copiaron al portapapeles del host.",
 	} {
 		t.Run(delivery, func(t *testing.T) {
 			text := SendResult{Workspace: "api-fix", Files: files, Paths: paths, Delivery: delivery}.Text()
@@ -803,5 +808,24 @@ func TestSendTextoRepetidos(t *testing.T) {
 				t.Fatalf("texto:\n%s", text)
 			}
 		})
+	}
+}
+
+// Con un cliente y una lane, si el escritor del portapapeles falla, la
+// entrega es none y el texto no afirma que falte la sesión o el portapapeles.
+func TestSendSinEntregaConEscritorFallido(t *testing.T) {
+	sf := newSendFixture(t)
+	sf.cb.textErr = errors.New("wl-copy falló")
+	sf.env["YOBY_LANE"] = "ui"
+	res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "foto.png", "PNG")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Delivery != DeliveryNone {
+		t.Fatalf("delivery = %q", res.Delivery)
+	}
+	text := res.Text()
+	if strings.Contains(text, "no hay una sesión") || !strings.Contains(text, "no se pegaron en la sesión ni se copiaron al portapapeles") {
+		t.Fatalf("texto:\n%s", text)
 	}
 }

@@ -1,9 +1,8 @@
 # Handoff: mejoras-de-inbox
 
 ## Estado
-- **Tarea:** correcciones de la ronda 1 hechas y commiteadas en `main` a pedido del usuario, sobre `80a0ea9`. Verificado el 2026-12-20: build, `go vet ./...`, `gofmt` sin salida, `go test ./...` fuera del sandbox y `openspec validate --strict`. Binario reinstalado en `~/.local/bin/yoby`.
+- **Tarea:** revisión independiente aprobada en la ronda 2 (casilla marcada en `tasks.md`). Corregido el bajo nuevo de la ronda 2 y commiteado en `main` a pedido del usuario, sobre `d99c041`: con entrega `none`, el texto dice «Las rutas no se pegaron en la sesión ni se copiaron al portapapeles del host.» (prueba `TestSendSinEntregaConEscritorFallido`). Verificado: build, `go vet`, `gofmt`, `go test ./...` fuera del sandbox y `openspec validate --strict`. Binario reinstalado.
 - **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-20.
-- **Revisión:** ronda 1 sobre `80a0ea9`, requiere correcciones. OpenCode/openai/gpt-6.3-astra:revisor, 2026-12-20.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5
@@ -11,11 +10,11 @@
 - **Revisor:** OpenCode/openai/gpt-6.3-astra (plan e implementación)
 
 ## Próximo paso
-- **Revisor:** ronda 2, limitada a las correcciones de abajo («Respuesta a la ronda 1»).
-- **Usuario:** tarea 6.4, la validación en vivo con el binario ya instalado.
-- Quedan para el archivado: los hallazgos durables (casilla «Handoff») y archivar, con autorización del usuario.
+- **Usuario:** tarea 6.4 con el binario instalado: pegar dos veces la misma captura, probar `inbox list` e `inbox clean`, y pegar en otra aplicación una imagen recibida con `receive --clipboard`.
+- **Implementador, con autorización del usuario para archivar:** promover los hallazgos durables (casilla «Handoff») y archivar.
 
 ## Hallazgos
+- `TestE2E` recompila yoby: pasar `-overlay` también por `GOFLAGS` al `go build` hijo, con las claves de `go list -f '{{.Dir}}'` desde las rutas lógica y física del repo (pueden diferir). → para el archivado, AGENTS.md §4.
 - `internal/sys/local` no puede importar `internal/interaction` (archtest): `Inbox.FindSame` recibe el criterio de nombre (`eligible func(string) bool`) y `writeInbox` le pasa `interaction.ReusableName`. → pendiente (queda en el código)
 - Probar bytes binarios con un escritor falso de sh: sh no conserva NUL en variables, así que el script solo hace `exec "$FAKE_SELF"` (interno) y el binario de pruebas, por `TestMain`, copia la entrada a un archivo (`clipboard_test.go`). → test
 
@@ -34,6 +33,23 @@
 8. `TestSendCorteAlPegar` lee los bytes de `foto.png` después del error.
 
 Mutaciones por overlay (compilan y fallan por la razón esperada): cortar `RemoveInbox` tras el primer fallo, soltar la exclusión antes de listar, plazo de 1 día, quitar el `ctx.Err()` previo al borrado, preguntar sin contexto y borrar `foto.png` al cortar el pegado. Todas las atrapan las pruebas nuevas.
+
+## Revisión de la implementación (ronda 2)
+
+**Dictamen: aprobado, 2026-12-20.** Alcance: `80a0ea9..d99c041` en `main` (el diff sin commitear estaba vacío). Los tres medios tienen pruebas que fallan sin la corrección. Sin altos ni medios nuevos dentro de §3.8.
+
+1. **Medio resuelto — plazo vacío.** Con `vieja.png` de 10 días, `--older-than=` y `--older-than ''` con `--yes --json` dieron `cli.usage` (2) y conservaron los bytes. También fallan antes de resolver el target, incluso sin catálogo. Sin el flag solo se borró la vieja. Quitar la guarda hizo fallar `inbox.txtar:63` (salida 0 y `removed:true`).
+2. **Medio resuelto — Ctrl+C.** En pseudoterminal, otro `clean` dio `workspace.busy` durante `[s/N]`. Con `SIGINT` el proceso salió con 1 sin más entrada; una «s» tardía no borró nada y otro `clean --json` informó `pending`. La lectura pendiente es aceptable en este CLI: solo entrega la respuesta por un canal con búfer y `main` sale con `os.Exit` al volver de `RunContext`. `TestInboxCorteDuranteLaPregunta` verificó `inbox.cancelled` y liberación local y remota; con `inbox.go` de la base agotó la espera en ambos puertos. Anular solo `ctx.Err()` antes de `RemoveInbox` hizo fallar el caso `--yes`.
+3. **Medio resuelto — workspace vacío.** Con `YOBY_WORKSPACE=api-fix`, `list ""` y `clean "" --all --yes` dieron `cli.usage` (2) sin tocar los archivos. Sin argumento se usó el entorno y sin ambos se obtuvo `workspace.not_specified` (1). Quitar la guarda hizo fallar `inbox.txtar:69` por borrar el contenido de la ventana.
+4. **Bajo resuelto — repetidos.** `TestSendTextoRepetidos` falló con el texto anterior en las tres entregas. Verifiqué también ambas marcas juntas en una sola línea por ruta en `session`, `clipboard` y `none`; JSON conserva los dos orígenes con `reused:true` y una sola ruta en `paths`.
+5. **Bajo resuelto — coste.** `design.md:56` refleja la búsqueda por contenido distinto, no por envío. `chosen` evita repetirla y `FindSame` lee como máximo una vez por búsqueda cada candidato del mismo tamaño, hasta encontrar coincidencia.
+6. **Bajo resuelto — exclusión y plazo.** `TestInboxExclusionDuranteLaPregunta` detectó soltar antes de listar en ambos puertos. Una sonda temporal confirmó `workspace.busy` al entrar en `ListInbox`, durante la pregunta y al entrar y salir de `RemoveInbox`; al volver quedó libre. `TestInboxPlazoPorDefectoEnElCorte` detectó cambiar 7 días por 1; solo se borra lo estrictamente anterior al corte.
+7. **Bajo resuelto — fallo parcial.** `TestTargetServerRemoveInbox` detectó cortar tras el primer fallo en ambos puertos: dos resultados en lugar de cuatro. Comprueba también el borrado posterior y que el reemplazo se conserva.
+8. **Bajo resuelto — corte al pegar.** `TestSendCorteAlPegar` detectó eliminar `foto.png` en `list-clients` y en `paste`. Comprueba los bytes `PNG`, la ruta y `target.ssh_failed`.
+
+**Verificación:** pasaron `go test ./...`, `go vet ./...`, `gofmt -l $(git ls-files -co --exclude-standard '*.go')` (sin salida) y `mise exec -- openspec validate mejoras-de-inbox --strict`. Las nueve mutaciones independientes (siete de `commands` y dos del CLI) pasaron `go vet -overlay` y fallaron en la prueba esperada con `go test -count=1 -overlay`, con claves de `go list -f '{{.Dir}}'`.
+
+**Nuevo, bajo — `internal/commands/send.go:104,418–437`.** «Rutas en la sesión», entrega `none`. Reproducido con `newSendFixture`: un cliente conectado, `YOBY_LANE=ui` y un escritor disponible cuyo `WriteText` falla. `send` informa correctamente las rutas y `delivery:"none"`, pero afirma que no hay sesión con cliente ni portapapeles. La lane hace ambiguo el destino y el fallo del escritor no implica que falte. Sugerencia: «Las rutas no se pegaron en la sesión ni se copiaron al portapapeles del host».
 
 ## Revisión de la implementación (ronda 1)
 
