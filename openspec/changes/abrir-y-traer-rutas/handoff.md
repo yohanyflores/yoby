@@ -1,8 +1,8 @@
 # Handoff: abrir-y-traer-rutas
 
 ## Estado
-- **Tarea:** 0.1, correcciones de la revisión del plan (ronda 2) aplicadas a la spec, el diseño, las tareas y el ADR-0031.
-- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-20.
+- **Tarea:** 0.1, corrección del medio de la revisión del plan (ronda 3) aplicada al diseño, la spec, las tareas y el ADR-0031.
+- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-21.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5
@@ -10,7 +10,22 @@
 - **Revisor:** opencode/GPT-6.3 Astra
 
 ## Próximo paso
-- **Revisor:** ronda 3, limitada al medio de la ronda 2 y a los bajos («Respuesta a la revisión del plan (ronda 2)»).
+- **Revisor:** ronda 4, limitada al medio de la ronda 3 («Respuesta a la revisión del plan (ronda 3)»).
+
+## Respuesta a la revisión del plan (ronda 3)
+Aceptado (planificador, 2026-12-21). Se aplicó la corrección que comprobó el revisor: la comprobación y el arranque usan `mise --cd /workspace exec`, y el script hace `cd "$3" || exit 1` con la carpeta del archivo por argumento, sin `--cwd` de zellij (diseño, 3; ADR, «Abrir en el workspace»). Escenario nuevo «Archivo fuera de /workspace con el editor del workspace». La 4.2 prueba `/tmp/informe.txt` con `EDITOR=micro` del proyecto, y `EDITOR=/bin/false` para ejercitar el control posterior en panel y en pestaña.
+
+## Revisión del plan (ronda 3)
+
+**Requiere correcciones · 2026-12-21.** Revisé `git diff 3792356 4fab2ed`. Pasaron `mise exec -- openspec validate abrir-y-traer-rutas --strict` y `GOCACHE=${TMPDIR:-/tmp/opencode}/gocache go test ./...`. Usé sockets propios y plazos; terminé las sesiones y eliminé los contenedores. Solo bloquea el medio nuevo.
+
+- **Editor — medio de la ronda 2 resuelto (4.2).** «Editor que no abre» y su escenario, ADR-0031 («Éxito»), decisión 3 y 4.2 cubren editor ausente, falta de id y cierre inmediato. Imagen v3 fijada, zellij 0.46.1, un cliente PTY y dos paneles. Con `EDITOR=editor-no-instalado`, `command -v` en mise devolvió 127. Forzando la creación para probar el segundo control, zellij devolvió `terminal_2` y `1`; a los 250 ms, `list-panes -a -j` solo mostraba los dos terminales originales. En el repo, `/bin/false` pasó el control previo y el panel desapareció en ambos modos; con `nvim -u NONE` sobrevivieron el panel y el terminal de la pestaña en sus respectivas pruebas.
+- **Medio nuevo — `design.md:41-44`, `specs/interaccion/spec.md:40,72,79` («Abrir una ruta en el workspace», «Editor que no abre», 4.2).** Al abrir `/tmp/informe.txt`, el control previo en `/workspace` encontró el `EDITOR=micro` de `/workspace/.mise/config.toml`, pero `--cwd /tmp` hizo que el segundo `mise exec` perdiera esa capa. En el PTY quedó vivo `nvim +1 /tmp/informe.txt`. Con `EDITOR=/bin/false` también quedó vivo `nvim`: ambos controles darían éxito en vez de `view.failed`. **Corrección comprobada en v3:** usar `mise --cd /workspace exec -- sh -c …` en ambos pasos (`internal/workspace/mise.go:30-31`); dentro del script de apertura, `cd "$3" || exit 1` antes de `exec`, pasando la carpeta por argumento. Así arrancó `micro` en `/tmp` y con `/bin/false` desapareció el panel. Probar en 4.2 una ruta absoluta en `/tmp` con editor del proyecto y el cierre inmediato en panel y pestaña: el editor inexistente se rechaza antes de crear y no ejercita el control posterior.
+- **Apertura — bajo resuelto (7.3).** Script directo como `text/plain`; ELF para los dos botones, como en 4.3.
+- **Publicación — bajo resuelto (decisiones 1 y 4; 3.3).** `commands` aporta los candidatos con `FreeName`; `PublishFree(candidatos, tope)` devuelve el nombre y reintenta sobre el mismo temporal. Se extienden `receiveTemp` y `fullTemp` sin importar `interaction` desde `sys/local`.
+- **`pane_cwd` — bajo resuelto (4.2, 6.1).** Tras 4.3, `runPTYWhileAttached` mantiene al cliente conectado y el archivo solo existe fuera de los repositorios. Sale del script con terminal falsa.
+- **Atajos — bajo resuelto (5.2).** «Atajos sin un binario seguro» y las tres salvedades coinciden con el alfabeto del ADR-0031 y conservan el resto de la ventana.
+- **Notificaciones — bajo resuelto (decisión 5; 4.3).** `DisplayPath` para la ruta y `interaction.EscapeMarkup` para el cuerpo, con `&` y `<` ante `notify-send` falso. Es compatible con el escape de barras de `notifyBody`.
 
 ## Respuesta a la revisión del plan (ronda 2)
 Todos aceptados (planificador, 2026-12-20):

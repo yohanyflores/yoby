@@ -38,9 +38,10 @@ Lo que hay hoy:
 3. **`yoby view`, en `internal/commands/view.go`:**
    - Usa `openTransferSession(…, false)`: la exclusión y el contenedor listo.
    - Exige un único cliente con un panel `terminal_`.
-   - Para un panel, corre `zellij action new-pane` con `--floating` o `--direction right|down`; para una pestaña, `new-tab --name <archivo>`. En los dos casos, con `--cwd` (la carpeta del archivo), `--close-on-exit` y el comando fijo `mise exec -- sh -c 'exec ${VISUAL:-${EDITOR:-nvim}} "+$1" "$2"' sh <línea> <ruta>`.
+   - Para un panel, corre `zellij action new-pane` con `--floating` o `--direction right|down`; para una pestaña, `new-tab --name <archivo>`. En los dos casos, con `--close-on-exit` y el comando fijo `mise --cd /workspace exec -- sh -c 'cd "$3" || exit 1; exec ${VISUAL:-${EDITOR:-nvim}} "+$1" "$2"' sh <línea> <ruta> <carpeta del archivo>`.
+   - **Las capas siempre desde `/workspace`** (`workspace.LayersWorkDir`), en la comprobación y en el arranque: con `--cwd` en la carpeta del archivo, un archivo fuera de `/workspace` (`/tmp/informe.txt`) perdía la capa del proyecto, y arrancaba otro editor. La carpeta del archivo se toma dentro del script, por argumento.
    - **No reenfoca:** `focus-pane-id` sobre el panel que ya tiene foco termina con error.
-   - **Antes de crear el panel**, comprueba con `mise exec -- sh -c` fijo que la primera palabra de `${VISUAL:-${EDITOR:-nvim}}` es un ejecutable (`command -v`). Va en el mismo `docker exec` que la resolución, si se puede.
+   - **Antes de crear el panel**, comprueba con `mise --cd /workspace exec -- sh -c` fijo que la primera palabra de `${VISUAL:-${EDITOR:-nvim}}` es un ejecutable (`command -v`). Va en el mismo `docker exec` que la resolución, si se puede.
    - **Después**, exige el id que devuelve zellij (`terminal_<n>` o el número de la pestaña). Tras una espera corta y fija, comprueba con `list-panes -a -j` que sigue el panel de ese id, o un panel `terminal` de ese `tab_id`. Si no, `view.failed`.
    - La espera es táctica: cubre un editor que termina enseguida, no uno que muere más tarde.
 4. **`receive`:**

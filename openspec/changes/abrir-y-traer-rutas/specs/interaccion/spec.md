@@ -43,6 +43,10 @@
 - **WHEN** la ventana de `api-fix` es el único cliente y el usuario ejecuta `yoby view internal/commands/inbox.go:42` con `YOBY_WORKSPACE=api-fix`
 - **THEN** en la sesión aparece un panel flotante con el editor en la línea 42 de ese archivo
 
+#### Scenario: Archivo fuera de /workspace con el editor del workspace
+- **WHEN** la configuración de mise del workspace define `EDITOR=micro` y el usuario ejecuta `yoby view /tmp/informe.txt`
+- **THEN** `/tmp/informe.txt` se abre con `micro`
+
 #### Scenario: Sin editor configurado
 - **WHEN** ni la sesión ni el entorno de mise del workspace definen `VISUAL` ni `EDITOR`, y el usuario ejecuta `yoby view README.md`
 - **THEN** `README.md` se abre con `nvim`

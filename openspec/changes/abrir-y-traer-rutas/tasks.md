@@ -74,7 +74,9 @@
     - la geometría en los dos ejes demuestra que se partió el panel con foco;
     - la pestaña tiene el nombre del archivo y un id;
     - el panel original sigue vivo;
-    - con `EDITOR=editor-no-instalado` en mise, falla con `view.failed` en panel y en pestaña, sin dejar paneles nuevos;
+    - con `EDITOR=editor-no-instalado` en mise, falla con `view.failed` antes de crear un panel;
+    - con `EDITOR=/bin/false` en `/workspace/.mise/config.toml`, falla con `view.failed` en panel y en pestaña, sin dejar paneles nuevos (ejercita el control posterior);
+    - `/tmp/informe.txt` con `EDITOR=micro` en `/workspace/.mise/config.toml` abre `micro`, no `nvim`, en `/tmp`;
     - al terminar la 4.3, `receive --from-pane` con el panel con foco en una carpeta fuera de los repositorios, con el archivo solo ahí, demuestra que se usó `pane_cwd`.
 - [ ] Tests: internal/commands/view_test.go
 - [ ] Tests: internal/cli/open_integration_test.go

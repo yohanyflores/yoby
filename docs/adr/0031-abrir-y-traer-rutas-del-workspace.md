@@ -29,7 +29,7 @@ Elegimos la **opción 3**.
   - Un candidato cuenta solo si es un archivo regular para el usuario del contenedor, comprobado con `docker exec`. Así, una ruta solo alcanza lo que el contenedor ya ve. Si hay más de un candidato, se informan y no se elige ninguno.
 - **Abrir en el workspace.**
   - Con `zellij action new-pane` (flotante o con `--direction`) o `zellij action new-tab`, dentro del contenedor, con un comando inicial fijo. No se usa `zellij action edit`, porque depende del `EDITOR` del servidor de zellij, que la imagen no define. Una prueba con la imagen v3 devolvió 0 sin abrir nada.
-  - El comando fijo es `mise exec -- sh -c '…'`. Elige `$VISUAL`, después `$EDITOR` del entorno de mise del workspace, y si no hay ninguno, `nvim`, que trae la imagen. La línea y la ruta le llegan como argumentos, nunca dentro del script.
+  - El comando fijo es `mise --cd /workspace exec -- sh -c '…'`, con las capas cargadas siempre desde `/workspace`, aunque el archivo esté fuera; la carpeta del archivo se toma dentro del script. Elige `$VISUAL`, después `$EDITOR` del entorno de mise del workspace, y si no hay ninguno, `nvim`, que trae la imagen. La línea y la ruta le llegan como argumentos, nunca dentro del script.
   - **Éxito.** El id que devuelve zellij solo acredita que el panel se creó. Antes de crearlo, yoby comprueba que el editor elegido existe en el entorno de mise del workspace. Después, que el panel de ese id, o un panel de esa pestaña, sigue vivo. Si no, falla, porque con `--close-on-exit` un editor que no arranca deja la sesión como estaba (lo comprobó la revisión del plan).
   - Ningún lugar cierra ni reemplaza un panel que ya estaba.
   - Solo con exactamente un cliente conectado, que es el que dio la orden.
