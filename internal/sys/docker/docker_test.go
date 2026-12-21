@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,6 +81,35 @@ func TestParseInspectOutput(t *testing.T) {
 	h := got[1]
 	if h.Health != "starting" {
 		t.Errorf("con healthcheck: Health=%q", h.Health)
+	}
+}
+
+// TestParseInspectNetworks lee la IP de cada red, como la da `docker
+// inspect` para un contenedor de compose (tarea 1.2 de puertos).
+func TestParseInspectNetworks(t *testing.T) {
+	raw := `[
+		{"Id": "una", "NetworkSettings": {"Networks": {"yoby-1000-api_default": {"IPAddress": "172.23.0.2", "GlobalIPv6Address": ""}}}},
+		{"Id": "varias", "NetworkSettings": {"Networks": {
+			"yoby-1000-api_default": {"IPAddress": "172.23.0.2"},
+			"otra": {"IPAddress": "10.9.0.4"},
+			"solo6": {"IPAddress": "", "GlobalIPv6Address": "fd00::2"}}}},
+		{"Id": "detenido", "NetworkSettings": {"Networks": {"yoby-1000-api_default": {"IPAddress": "", "GlobalIPv6Address": ""}}}},
+		{"Id": "sin-redes", "NetworkSettings": {"Networks": {}}}
+	]`
+	got, err := parseInspectOutput([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]string{
+		{"yoby-1000-api_default": "172.23.0.2"},
+		{"yoby-1000-api_default": "172.23.0.2", "otra": "10.9.0.4", "solo6": "fd00::2"},
+		nil,
+		nil,
+	}
+	for i, c := range got {
+		if !maps.Equal(c.Networks, want[i]) {
+			t.Errorf("%s: Networks = %v, esperaba %v", c.ID, c.Networks, want[i])
+		}
 	}
 }
 

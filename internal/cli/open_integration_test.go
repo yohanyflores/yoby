@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,7 +105,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsEnv2 := runPrefix + "-entorno2"
 	wsSend := runPrefix + "-send"
 	wsView := runPrefix + "-view"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend, wsView}
+	wsForward := runPrefix + "-fwd"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend, wsView, wsForward}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -209,6 +212,13 @@ func TestIntegrationOpen(t *testing.T) {
 				var variantBase string
 				env.Values["variantBase"] = &variantBase
 				env.Values["testAgent"] = &testAgent{}
+				var held []net.Conn
+				env.Values["heldConns"] = &held
+				env.Defer(func() {
+					for _, c := range held {
+						_ = c.Close()
+					}
+				})
 				env.Defer(func() {
 					for _, ws := range trackedWS {
 						cleanupWorkspace(ws)
@@ -260,6 +270,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_ENV="+wsEnv,
 					"IT_WS_ENV2="+wsEnv2,
 					"IT_WS_SEND="+wsSend,
+					"IT_WS_FWD="+wsForward,
 				)
 				env.Vars = filtered
 				return nil
@@ -294,6 +305,10 @@ func TestIntegrationOpen(t *testing.T) {
 				"legacycontainer":     cmdLegacyContainer,
 				"checkrunning":        cmdCheckRunning,
 				"checknostart":        cmdCheckNoStart,
+				"freeport":            cmdFreePort,
+				"httpget":             cmdHTTPGet,
+				"holdconn":            cmdHoldConn,
+				"checkclosed":         cmdCheckClosed,
 			},
 		})
 	})
@@ -954,6 +969,84 @@ func cmdLiveHistoryRecreate(ts *testscript.TestScript, neg bool, args []string) 
 	}
 	if !strings.Contains(string(histOut), marker) {
 		ts.Fatalf("el historial del contenedor nuevo no contiene %q:\n%s", marker, string(histOut))
+	}
+}
+
+// cmdFreePort deja en la variable args[0] un puerto libre de 127.0.0.1.
+func cmdFreePort(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: freeport <variable>")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		ts.Fatalf("freeport: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	ts.Setenv(args[0], strconv.Itoa(port))
+}
+
+// cmdHTTPGet pide http://127.0.0.1:<puerto>/ hasta recibir un 200, con un
+// plazo de 30 s, y escribe el cuerpo en la salida del guion (sin curl en el
+// PATH aislado).
+func cmdHTTPGet(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: httpget <puerto>")
+	}
+	url := "http://127.0.0.1:" + args[0] + "/"
+	client := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(30 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				_, _ = ts.Stdout().Write(body)
+				return
+			}
+			last = resp.Status
+		} else {
+			last = err.Error()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	ts.Fatalf("httpget %s: sin respuesta 200 en 30 s (%s)", url, last)
+}
+
+// cmdHoldConn abre una conexión TCP a 127.0.0.1:<puerto> y la deja abierta
+// hasta checkclosed o el final del guion.
+func cmdHoldConn(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: holdconn <puerto>")
+	}
+	c, err := net.DialTimeout("tcp4", "127.0.0.1:"+args[0], 5*time.Second)
+	if err != nil {
+		ts.Fatalf("holdconn: %v", err)
+	}
+	held := ts.Value("heldConns").(*[]net.Conn)
+	*held = append(*held, c)
+}
+
+// cmdCheckClosed comprueba que el otro extremo cerró las conexiones de
+// holdconn.
+func cmdCheckClosed(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("uso: checkclosed")
+	}
+	held := ts.Value("heldConns").(*[]net.Conn)
+	if len(*held) == 0 {
+		ts.Fatalf("checkclosed: no hay conexiones abiertas con holdconn")
+	}
+	for _, c := range *held {
+		_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		buf := make([]byte, 1)
+		_, err := c.Read(buf)
+		var ne net.Error
+		if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+			ts.Fatalf("checkclosed: la conexión a %s sigue abierta (%v)", c.RemoteAddr(), err)
+		}
 	}
 }
 

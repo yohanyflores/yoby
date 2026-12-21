@@ -123,8 +123,23 @@ func TestE2E(t *testing.T) {
 			"fakedocker": cmdFakeDocker,
 			"privdir":    cmdPrivDir,
 			"ageday":     cmdAgeDays,
+			"listentcp":  cmdListenTCP,
 		},
 	})
+}
+
+// cmdListenTCP ocupa un puerto libre de 127.0.0.1 hasta el final del guion
+// y deja su número en la variable args[0] (forward.port_busy).
+func cmdListenTCP(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 1 {
+		ts.Fatalf("uso: listentcp <variable>")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		ts.Fatalf("listentcp: %v", err)
+	}
+	ts.Defer(func() { _ = ln.Close() })
+	ts.Setenv(args[0], strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
 }
 
 // cmdAgeDays deja la fecha de modificación de args[0] en hace args[1] días

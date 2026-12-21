@@ -1,0 +1,49 @@
+# yoby forward sin Docker: la ayuda, puertos inválidos (uso, código 2), sin
+# workspace y un puerto local indicado y ocupado, que falla antes de
+# conectarse (ADR-0030).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+# La ayuda.
+exec yoby forward --help
+stdout 'yoby forward \[<puerto>\[:<local>\]…\]'
+stdout '--workspace'
+stdout '--list'
+stdout '127.0.0.1'
+stdout 'socat'
+
+# Escenario: Puerto mal escrito, antes del catálogo y sin conectarse.
+exitcode 2 yoby forward --workspace no-existe 70000 --json
+stdout '"code":"forward.invalid_port"'
+exitcode 2 yoby forward --workspace api-fix abc --json
+stdout '"code":"forward.invalid_port"'
+exitcode 2 yoby forward --workspace api-fix 5173: --json
+stdout '"code":"forward.invalid_port"'
+exitcode 2 yoby forward --workspace api-fix
+stderr 'al menos un puerto'
+exitcode 2 yoby forward --list 8000 --workspace api-fix
+stderr 'no lleva puertos'
+
+# Escenario: Sin workspace.
+exitcode 1 yoby forward 8000 --json
+stdout '"code":"workspace.not_specified"'
+exitcode 1 yoby forward --list --json
+stdout '"code":"workspace.not_specified"'
+
+# Escenario: Puerto local indicado y ocupado, sin tocar Docker.
+listentcp BUSY
+exitcode 1 yoby forward --workspace api-fix 5173:$BUSY --json
+stdout '"code":"forward.port_busy"'
+! stdout '"ports"'
+env YOBY_WORKSPACE=api-fix
+exitcode 1 yoby forward 5173:$BUSY
+stderr 'está ocupado'
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"

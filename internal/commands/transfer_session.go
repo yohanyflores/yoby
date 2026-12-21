@@ -28,6 +28,15 @@ type transferSession struct {
 	closed          bool
 }
 
+// Release suelta la exclusión sin cerrar la conexión (`forward`, que sigue
+// observando). Se puede llamar más de una vez.
+func (s *transferSession) Release() {
+	if s.release != nil {
+		s.release()
+		s.release = nil
+	}
+}
+
 // Close suelta la exclusión y cierra la conexión con el target. Se puede
 // llamar más de una vez.
 func (s *transferSession) Close() {

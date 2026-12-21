@@ -102,6 +102,9 @@ var targetPortRule = accessRule{
 		// puerto.
 		"internal/commands/pointed.go",
 		"internal/commands/view.go",
+		// Reenvío de puertos (ADR-0030): el contenedor, por el puerto; los
+		// puertos locales y el proxy, por los ayudantes de sys/local.
+		"internal/commands/forward.go",
 	},
 	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
 	// Sin TempDir ni Getwd: son carpetas del target.

@@ -1,0 +1,60 @@
+# yoby forward con Docker real (ADR-0030): una app en todas las interfaces y
+# otra solo en localhost, que se alcanza con un puente; una petición desde el
+# host a cada puerto local; --list; y el corte con una conexión abierta: el
+# reenvío termina con código 0, esa conexión se cierra y el grupo del puente
+# (también el hijo de esa conexión) ya no corre en el contenedor.
+trackws $IT_WS_FWD
+
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_FWD --project $IT_PROJ
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_FWD --json
+stdout '"state":"created"'
+
+# Dos apps en el contenedor: 8000 en todas las interfaces y 5173 solo en
+# 127.0.0.1, como Vite.
+dexec $IT_WS_FWD sh -c 'mkdir -p /tmp/a /tmp/b && echo app-todas > /tmp/a/index.html && echo app-local > /tmp/b/index.html'
+dexec $IT_WS_FWD sh -c 'cd /tmp/a && setsid python3 -m http.server --bind 0.0.0.0 8000 </dev/null >/dev/null 2>&1 &'
+dexec $IT_WS_FWD sh -c 'cd /tmp/b && setsid python3 -m http.server --bind 127.0.0.1 5173 </dev/null >/dev/null 2>&1 &'
+dexec $IT_WS_FWD sh -c 'for i in $(seq 100); do grep -q "0100007F:1435 00000000:0000 0A" /proc/net/tcp && grep -q "00000000:1F40 00000000:0000 0A" /proc/net/tcp && exit 0; sleep 0.1; done; exit 1'
+
+# Escenario: Puertos con distinto alcance (--list), sin reenviar ni arrancar
+# nada.
+exec yoby forward --list --workspace $IT_WS_FWD --json
+stdout '\{"port":5173,"scope":"localhost","reachable":true\}'
+stdout '\{"port":8000,"scope":"all","reachable":true\}'
+exec yoby forward --list --workspace $IT_WS_FWD
+stdout '5173\s+solo localhost'
+stdout '8000\s+todas las interfaces'
+dexec $IT_WS_FWD sh -c 'pgrep -c -x socat || true'
+stdout '^0$'
+
+# Escenario: Target local y Vite que escucha en localhost.
+freeport PA
+freeport PB
+exec yoby forward --workspace $IT_WS_FWD 8000:$PA 5173:$PB &fwd&
+httpget $PA
+stdout 'app-todas'
+httpget $PB
+stdout 'app-local'
+
+# Con el reenvío activo, --list sigue viendo la app de 5173 en localhost:
+# descuenta el puente.
+exec yoby forward --list --workspace $IT_WS_FWD --json
+stdout '\{"port":5173,"scope":"localhost","reachable":true\}'
+
+# Escenario: Cortar el reenvío con una conexión abierta a través del puente:
+# el puente y el hijo de esa conexión corren hasta el corte.
+holdconn $PB
+dexec $IT_WS_FWD sh -c 'for i in $(seq 100); do [ "$(pgrep -c -x socat)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1'
+kill -INT fwd
+wait fwd
+stdout '8000 → 127.0.0.1:[0-9]+$'
+stdout '5173 → 127.0.0.1:[0-9]+ \(con puente\)$'
+checkclosed
+dexec $IT_WS_FWD sh -c 'pgrep -c -x socat || true'
+stdout '^0$'

@@ -3,13 +3,18 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -344,6 +349,79 @@ git clone -q --bare src api.git`, originDir))
 			}
 		})
 	})
+	t.Run("reenviar puertos", func(t *testing.T) {
+		// ADR-0030: ssh -L hacia la IP del contenedor en el servidor, en una
+		// conexión propia. Una app en todas las interfaces no necesita puente.
+		c := cid(t)
+		sshMust("docker exec -u yoby " + c + ` sh -c 'mkdir -p /tmp/fa /tmp/fb && echo app-todas > /tmp/fa/index.html && echo app-local > /tmp/fb/index.html
+cd /tmp/fa && setsid python3 -m http.server --bind 0.0.0.0 18080 </dev/null >/dev/null 2>&1 &
+cd /tmp/fb && setsid python3 -m http.server --bind 127.0.0.1 15173 </dev/null >/dev/null 2>&1 &
+for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp && grep -q "0100007F:3B45 00000000:0000 0A" /proc/net/tcp && exit 0; sleep 0.1; done; exit 1'`)
+
+		out := yoby("forward", "--list", "--workspace", ws, "--json")
+		if !strings.Contains(out, `{"port":18080,"scope":"all","reachable":true}`) || !strings.Contains(out, `{"port":15173,"scope":"localhost","reachable":true}`) {
+			t.Fatalf("forward --list: %s", out)
+		}
+
+		hasSocat := sshMust("docker exec -u yoby "+c+" sh -c 'command -v socat || true'") != ""
+		if !hasSocat {
+			// Escenario: Imagen sin socat al empezar.
+			cmd := exec.Command(binPath, "forward", "--workspace", ws, "--json", "15173")
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(out), `"code":"forward.bridge_unavailable"`) ||
+				!strings.Contains(string(out), "yoby experience upgrade "+ws+" --target srv") {
+				t.Fatalf("forward sin socat: %v\n%s", err, out)
+			}
+		}
+
+		ports := []string{"18080:" + strconv.Itoa(freeHostPort(t))}
+		if hasSocat {
+			ports = append(ports, "15173:"+strconv.Itoa(freeHostPort(t)))
+		}
+		fwd := startForwardGroup(t, binPath, env, append([]string{"forward", "--workspace", ws}, ports...))
+		local := strings.TrimPrefix(ports[0], "18080:")
+		if body := httpGetUntil(t, local, 30*time.Second); body != "app-todas\n" {
+			t.Fatalf("respuesta de 18080: %q", body)
+		}
+		var held net.Conn
+		if hasSocat {
+			localB := strings.TrimPrefix(ports[1], "15173:")
+			if body := httpGetUntil(t, localB, 30*time.Second); body != "app-local\n" {
+				t.Fatalf("respuesta de 15173: %q", body)
+			}
+			// Una conexión abierta a través del puente.
+			var err error
+			if held, err = net.DialTimeout("tcp4", "127.0.0.1:"+localB, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			sshMust("docker exec -u yoby " + c + ` sh -c 'for i in $(seq 100); do [ "$(pgrep -c -x socat)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1'`)
+		}
+		// Ctrl+C: la señal llega al grupo de procesos de yoby forward, también
+		// a sus ssh.
+		fwd.interrupt(t)
+		if code := fwd.wait(t); code != 0 {
+			t.Fatalf("forward terminó con %d:\n%s", code, fwd.output())
+		}
+		if !strings.Contains(fwd.output(), "18080 → 127.0.0.1:"+local) {
+			t.Fatalf("salida de forward:\n%s", fwd.output())
+		}
+
+		t.Run("puente remoto y Ctrl+C", func(t *testing.T) {
+			if !hasSocat {
+				t.Skip("la imagen publicada todavía no trae socat (llega con experience-v4): el puente remoto se prueba después de publicarla")
+			}
+			_ = held.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if _, err := held.Read(make([]byte, 1)); err == nil {
+				t.Fatal("la conexión a través del puente sigue abierta")
+			}
+			if n := sshMust("docker exec -u yoby " + c + " sh -c 'pgrep -c -x socat || true'"); n != "0" {
+				t.Fatalf("quedaron %s procesos socat en el contenedor del servidor", n)
+			}
+		})
+	})
 	t.Run("instalar un agente en el servidor", func(t *testing.T) {
 		out := yoby("agent", "install", "codex", "--target", "srv", "--json")
 		if !strings.Contains(out, `"id":"codex"`) || !strings.Contains(out, `"status":"installed"`) {
@@ -400,3 +478,109 @@ func killProcessesMentioning(t *testing.T, s string) {
 	}
 	time.Sleep(100 * time.Millisecond)
 }
+
+// freeHostPort devuelve un puerto libre de 127.0.0.1 del host.
+func freeHostPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// httpGetUntil pide http://127.0.0.1:<puerto>/ hasta un 200 y devuelve el
+// cuerpo.
+func httpGetUntil(t *testing.T, port string, timeout time.Duration) string {
+	t.Helper()
+	client := &http.Client{Timeout: 3 * time.Second}
+	var last string
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
+		resp, err := client.Get("http://127.0.0.1:" + port + "/")
+		if err != nil {
+			last = err.Error()
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return string(body)
+		}
+		last = resp.Status
+	}
+	t.Fatalf("sin respuesta 200 de 127.0.0.1:%s (%s)", port, last)
+	return ""
+}
+
+// groupProc es un comando en su propio grupo de procesos, como el que la
+// terminal interrumpe con Ctrl+C.
+type groupProc struct {
+	cmd  *exec.Cmd
+	out  *lockedBuffer
+	done chan struct{}
+	code int
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func startForwardGroup(t *testing.T, bin string, env, args []string) *groupProc {
+	t.Helper()
+	p := &groupProc{out: &lockedBuffer{}, done: make(chan struct{})}
+	p.cmd = exec.Command(bin, args...)
+	p.cmd.Env = env
+	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = p.cmd.Wait()
+		p.code = p.cmd.ProcessState.ExitCode()
+		close(p.done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-p.done:
+		default:
+			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+			<-p.done
+		}
+	})
+	return p
+}
+
+func (p *groupProc) interrupt(t *testing.T) {
+	t.Helper()
+	if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *groupProc) wait(t *testing.T) int {
+	t.Helper()
+	select {
+	case <-p.done:
+		return p.code
+	case <-time.After(30 * time.Second):
+		t.Fatalf("el comando no terminó tras la señal:\n%s", p.output())
+	}
+	return -1
+}
+
+func (p *groupProc) output() string { return p.out.String() }

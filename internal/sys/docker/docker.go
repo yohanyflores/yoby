@@ -38,6 +38,10 @@ type ContainerInfo struct {
 	Running       bool
 	Status        string
 	RestartPolicy string
+	// Networks son las redes del contenedor con una IP asignada: nombre de la
+	// red → IPv4 (o, sin ella, IPv6 global). Un contenedor detenido conserva
+	// sus redes con la IP vacía: no aparecen.
+	Networks map[string]string
 }
 
 // ContainerMount es un montaje observado, con su origen, destino y modo de
@@ -260,6 +264,12 @@ type rawContainerInspect struct {
 			Name string `json:"Name"`
 		} `json:"RestartPolicy"`
 	} `json:"HostConfig"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			IPAddress         string `json:"IPAddress"`
+			GlobalIPv6Address string `json:"GlobalIPv6Address"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
@@ -275,6 +285,20 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 		if c.State.Health != nil {
 			health = c.State.Health.Status
 		}
+		var networks map[string]string
+		for name, n := range c.NetworkSettings.Networks {
+			ip := n.IPAddress
+			if ip == "" {
+				ip = n.GlobalIPv6Address
+			}
+			if ip == "" {
+				continue
+			}
+			if networks == nil {
+				networks = map[string]string{}
+			}
+			networks[name] = ip
+		}
 		out = append(out, ContainerInfo{
 			ID:            c.ID,
 			ImageID:       c.Image,
@@ -285,6 +309,7 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 			Running:       c.State.Running,
 			Status:        c.State.Status,
 			RestartPolicy: c.HostConfig.RestartPolicy.Name,
+			Networks:      networks,
 		})
 	}
 	return out, nil

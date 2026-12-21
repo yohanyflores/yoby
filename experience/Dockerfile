@@ -32,6 +32,8 @@ ARG MISE_SHA256_ARM64=b38b571090efbb9058e5048c77e41c092e79daf777afa43c2041e052ee
 # de yazi (ADR-0025). en_US.UTF-8 queda generado, pero LANG sigue en C.UTF-8.
 # gcc y libc6-dev son el compilador de C con su biblioteca estándar: los usan
 # nvim-treesitter y otras herramientas que compilan al instalar.
+# socat es el puente de yoby forward para las apps que escuchan solo en
+# localhost dentro del contenedor (ADR-0030).
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -53,6 +55,7 @@ RUN set -eux; \
         poppler-utils \
         procps \
         python3 \
+        socat \
         sqlite3 \
         unzip \
         xz-utils \

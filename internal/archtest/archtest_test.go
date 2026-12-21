@@ -28,7 +28,8 @@ var allowedInternalImports = map[string][]string{
 	"internal/experience": {"internal/misetools"},
 	"internal/misetools":  {},
 	"internal/identity":   {"internal/catalog", "internal/config", "internal/plan"},
-	// Núcleo puro de send y receive (ADR-0028): no importa nada del módulo.
+	// Núcleo puro de send, receive (ADR-0028) y forward (ADR-0030): no importa
+	// nada del módulo.
 	"internal/interaction":  {},
 	"internal/plan":         {},
 	"internal/target":       {"internal/catalog", "internal/config", "internal/plan"},

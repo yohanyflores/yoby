@@ -1,4 +1,5 @@
-// Package interaction es el núcleo puro de `yoby send`, `yoby receive` e
+// Package interaction es el núcleo puro de `yoby send`, `yoby receive`,
+// `yoby forward` (forward.go, ADR-0030) e
 // `yoby inbox` (ADR-0028, ADR-0029): nombres en inbox/, lectura y escritura
 // de una lista de archivos del portapapeles, elección entre archivos e
 // imagen, el texto de las rutas, el tipo de una imagen por su contenido y la

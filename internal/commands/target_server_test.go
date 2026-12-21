@@ -148,7 +148,8 @@ func TestTargetServerRoundTrip(t *testing.T) {
 		dockerReadImageFile: func(_ context.Context, ref, file string) ([]byte, error) { return []byte(ref + ":" + file), nil },
 		dockerFind: func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
 			return []local.ContainerInfo{{ID: "c1", ImageID: "i1", Running: true, Labels: map[string]string{"k": "v"},
-				Mounts: []local.ContainerMount{{Type: "bind", Source: "/a", Destination: "/b", RW: true}}}}, nil
+				Mounts:   []local.ContainerMount{{Type: "bind", Source: "/a", Destination: "/b", RW: true}},
+				Networks: map[string]string{"p_default": "172.23.0.2"}}}, nil
 		},
 		dockerExec: func(_ context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error) {
 			return container + user + workDir + env["K"] + args[0], nil
