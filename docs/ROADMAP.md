@@ -83,6 +83,18 @@ Decisión del usuario del 2026-12-17: las lanes no son necesarias por ahora y su
   - Harlequin avisa `System Locale Not Set` con el `LANG=C.UTF-8` por defecto de la imagen; se puede apagar con un default de la experiencia (opción `locale` de su configuración). Desde `perfil-propio` la imagen trae `en_US.UTF-8`, disponible aunque no sea el activo por defecto.
   - Un bot (Renovate o Dependabot) que avise cuando sale una base nueva; la base ya va fijada por digest desde H3b.
 
+- **Pestañas de zellij de ancho fijo con marquesina (idea, sin evaluar):** desde zellij 0.45, una pestaña sin nombre muestra el título que manda el programa del panel (`~/…: lazygit - lazygit`), y la barra crece hasta desbordarse en `← +n` / `+n →`. En 0.46.1 ninguna opción fija o limita el ancho de una pestaña, y ningún plugin de zellij desplaza el texto. Hoy se evita con nombres fijos: en el perfil del usuario, crear una pestaña pide su nombre (`NewTab; SwitchToMode "renametab"; TabNameInput 0;`). La marquesina necesitaría una barra de pestañas propia, un plugin WASM que la imagen traiga y que reemplace `zellij:bars`, con texto que se desplaza dentro de un ancho fijo. Falta evaluar si un plugin de terceros (zjstatus u otro) ya lo resuelve, qué pasa con los indicadores de atención de 0.46 y el costo de mantenerla con cada versión de zellij.
+
+- **Configuración de zellij editable por workspace (por planificar):** hoy, lo que se cambia desde la pantalla de configuración de zellij dentro del contenedor se pierde en el próximo `open`, porque yoby aplica el perfil con `mise dot apply --yes --force`. El usuario eligió, el 2026-12-20:
+  - que cada workspace tenga su copia del `config.kdl`, en una carpeta propia que se conserva al recrear el contenedor y que yoby le pasa a zellij con `ZELLIJ_CONFIG_FILE`;
+  - que la copia se siembre con la configuración del perfil en el primer `open` y que yoby no la vuelva a pisar;
+  - un comando para traer esa copia al perfil del catálogo, con diff y confirmación.
+
+  zellij 0.46.1 guarda en el archivo que cargó: lo edita en el lugar conservando los comentarios, deja `config.kdl.bak` en la misma carpeta (que tiene que poder escribirse), pregunta si el archivo cambió por fuera y lo recarga al cambiar. El perfil del usuario despliega el archivo como copia simple, sin plantilla; con una plantilla, traer el archivo generado borraría sus variables, así que el comando la rechazaría. Lo que trae al catálogo lo escribió el contenedor y llega a todos los workspaces: diff con los nombres escapados y confirmación explícita. Cambia en parte el [ADR-0025](adr/0025-configuracion-de-zellij-del-perfil.md), así que lleva un ADR nuevo. Faltan tres decisiones del usuario, con la recomendación del planificador:
+  - dónde se trabaja: un worktree propio;
+  - sin configuración de zellij en el perfil: sin copia por workspace, y se sigue usando la de la imagen;
+  - nombres: `yoby zellij diff|reset|save [<ws>]`, donde `reset` vuelve a sembrar desde el perfil.
+
 - **Audio para los agentes (idea, sin evaluar):** algunos agentes de código (Claude Code, Agy, Codex y quizás otros) aceptan entrada de voz, pero dentro del contenedor no hay dispositivo de audio, y en un target remoto el micrófono está en otra máquina, del otro lado de SSH. Falta investigar:
   - qué agentes la soportan y cómo capturan el audio;
   - si basta con exponer al contenedor el audio del host (por ejemplo, el socket de PipeWire o PulseAudio) en local, y reenviarlo por SSH en remoto, como el agente SSH del [ADR-0006](adr/0006-interaccion-entre-host-y-workspace.md);

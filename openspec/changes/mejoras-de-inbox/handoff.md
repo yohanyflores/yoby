@@ -1,0 +1,96 @@
+# Handoff: mejoras-de-inbox
+
+## Estado
+- **Tarea:** 0.1 cerrada en la ronda 3; plan aprobado y commiteado en `main` a pedido del usuario. La implementación empieza en una sesión nueva.
+- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-20.
+
+## Roles
+- **Planificador:** claude-code/opus-5.5
+- **Implementador:** claude-code/opus-5.5 (asignado por el usuario el 2026-12-20)
+- **Revisor:** OpenCode/openai/gpt-6.3-astra (plan)
+
+## Próximo paso
+Implementador: retomar con el skill `handoff` (leer AGENTS.md, este archivo y `tasks.md`, correr `go test ./...`) y empezar la tarea 1.1 en `internal/interaction`. Se trabaja en `main`: no commitear sin pedido del usuario.
+
+## Hallazgos
+- (ninguno de implementación todavía)
+
+## Revisión del plan (ronda 3)
+
+**Dictamen: aprobado, 2026-12-20.** Revisión limitada a los seis hallazgos de la ronda 2. Pendientes: 0 altos, 0 medios, 0 bajos. Sin correcciones adicionales. `go test ./...` y `mise exec -- openspec validate mejoras-de-inbox --strict` pasaron. Las pruebas nuevas se verificaron como requisitos del plan.
+
+- **Alto resuelto** (`ADR-0029:33`, `design.md:22`, `tasks.md:23,32,45–48`, `specs/interaccion/spec.md:66–68`): `FindSame` excluye el `dev:ino` nuevo incluso con nombre preferido. Se prevén primer envío sin reuso y coincidencia con otro nombre en ambos puertos.
+- **Medios resueltos** (`ADR-0029:33–35`, `design.md:23,32`, `tasks.md:24–25,33,53–55`, `specs/interaccion/spec.md:4–8,39–40,62–79`): `Abort` y `Remove` propagan el error de observación; solo un descarte exitoso retira la copia de `created`. Se genera un nombre libre si no hay candidato reusable y se elige una ruta por contenido. El fallo de escritura revierte lo creado, incluido `a` si `b` lo reusó y falló `c`, sin tocar lo preexistente. El corte al pegar conserva lo enviado.
+- **Bajos resueltos** (`tasks.md:33,62–66,73–81,94`, `ADR-0029:45–47`, `design.md:35`): se exige inyectar el error de observación, probar resultados mixtos y reintento local y remoto, distinguir nombres escapados en texto de los reales en JSON y simular `WriteData` fallido tras publicar en ambos puertos, con `clipboard.unavailable`, ruta y archivo intacto. El ADR reserva el error global de `RemoveInbox` para apertura o transporte.
+
+## Revisión del plan (ronda 2)
+
+**Dictamen: requiere correcciones.** Revisión estática de la respuesta a la ronda 1, 2026-12-20. `go test ./...` y `mise exec -- openspec validate mejoras-de-inbox --strict` pasaron. Los bajos no bloquean.
+
+- **Alto — `design.md:22–23,31`; `tasks.md:23,42`; `internal/sys/local/inbox.go:65,88–95`.** `Commit` solo cierra: con `inbox/` vacío, `FindSame(size, sum, preferido)` encuentra el propio archivo recién creado, que además tiene el nombre preferido. `Abort` lo borraría y se devolvería una ruta inexistente. Pasar a la búsqueda el `InboxFile` actual o su identidad para excluirlo antes de elegir. En 2.1 y 3.1 probar primer envío sin igual (archivo presente, sin reuso) y con un igual de otro nombre (solo sobrevive el anterior), local y remoto.
+- **Medio — `design.md:23,32`; `tasks.md:24,42,51`; `internal/sys/local/inbox.go:99–110`; `internal/sys/local/clones.go:382–387`.** Si al descartar el duplicado falla la observación de su identidad (p. ej. `EIO`), `sameEntry` devuelve `false` y `Abort` devuelve éxito sin borrar. El plan distingue el error solo en `Remove`. Compartir esa comprobación con `Abort`, propagar el fallo, sacar el nuevo de `created` solo tras descartarlo y probar el error de observación además del de borrado: `send.failed` sin anunciar reuso, conservando el preexistente.
+- **Medio — `specs/interaccion/spec.md:4–12,19–27,40,62–68`; ADR-0029:29–35; `tasks.md:48–50`.** Los MODIFIED están completos, pero «Nombre libre» aún exige `-1` si `mi-captura.png` difiere aunque `otra.png` coincida. La línea 40 exige un único archivo y prohíbe borrar cualquier reusado: ya puede haber dos iguales, o `b` reusar el `a` creado por el lote y fallar `c`. Condicionar nombres nuevos y escenarios a que no haya candidato legible y elegible; exigir una elección por contenido, conservar todos los preexistentes y revertir lo creado si falla la escritura, incluido `a`. Acotar al fallo de escritura: un corte **al pegar** conserva lo enviado (`internal/commands/send.go:237–245`).
+- **Bajo — `tasks.md:24–32,58–76`; `internal/cli/cli.go:230–241`.** Un `unlinkat` fallido no prueba un error al observar; `error.details` tampoco prueba el texto (el CLI imprime solo `Message`). En 2.1 inyectar el fallo de observación; en 4.1/4.2 comprobar local y remoto con borrado, omitido y fallido juntos, reintento, nombres escapados en el mensaje y reales en `details` y `list --json`.
+- **Bajo — `tasks.md:34–37,89`; `specs/interaccion/spec.md:138–150`.** 2.2 prueba un escritor que falla, pero los tres escenarios de 5.1 solo prueban como error la falta de escritor. Simular también `WriteData` fallido tras publicar, en ambos puertos, y comprobar `clipboard.unavailable`, ruta en el mensaje y bytes intactos en el host.
+- **Bajo — `design.md:34–37`; ADR-0029:41–50; `AGENTS.md:35–38`.** La respuesta por entrada y el reparto ya están en el ADR, pero solo el diseño reserva el error global de `RemoveInbox` para transporte o apertura. Si no se puede abrir `inbox/`, ese contrato importa tras archivar. Mover esa distinción al ADR y dejar en diseño la ubicación de las operaciones.
+
+**Resuelto:** `ReusableName` excluye controles, espacios y marcado antes de pegar; `DisplayPath` sirve para texto sin modificar el nombre en JSON. Son coherentes la reapertura de `.` desde `O_PATH`, la elección estable por contenido, el descarte de ilegibles en el ADR, `dev:ino` acotado y el resultado por entrada (`inbox.clean_failed` con `error.details`, observación fallida ≠ omisión, corte `target.ssh_failed`). 6.1 pide Docker y bytes reales; 6.2 exige `YOBY_SSH_TARGET` o registrar el bloqueo sin marcarla.
+
+## Respuesta a la revisión del plan (ronda 2)
+Todos aceptados (planificador, 2026-12-20):
+1. **Alto, `FindSame` encuentra el archivo recién creado:** la búsqueda recibe el `dev:ino` del nuevo y lo excluye (ADR, «La copia nueva»; diseño, 1). Pruebas: `FindSame` no devuelve el excluido aunque tenga el nombre preferido (2.1); primer envío sin igual y el mismo contenido con otro nombre, local y remoto (3.1). Escenario «Primer envío de un contenido».
+2. **Medio, `Abort` traga el error al observar:** una observación de identidad que devuelve error, compartida por `Abort` y `Remove`; el nuevo sale de `created` solo si el descarte terminó bien. Pruebas con error de observación inyectado en los dos (2.1) y `Abort` que falla al observar o al borrar (3.1).
+3. **Medio, escenarios y reversión:** «Nombre libre» exige que no haya un reusable; el requisito dice «una sola ruta por contenido» en vez de «un solo archivo»; «MUST NOT borrar» se acota a lo que ya estaba. Requisito nuevo «Envío fallido con contenido repetido», acotado al fallo de escritura (un corte al pegar conserva lo enviado), con el escenario `a`/`b`/`c`.
+4. **Bajo, pruebas de observación y de texto:** 2.1 inyecta el fallo de observación; 4.1 y 4.2 prueban borrado, omitido y fallido juntos, local y remoto, el reintento, y nombres escapados en el mensaje y reales en `details` y `list --json`.
+5. **Bajo, `WriteData` que falla en 5.1:** agregado, en los dos puertos, con `clipboard.unavailable`, la ruta en el mensaje y el archivo intacto.
+6. **Bajo, contrato de errores de `RemoveInbox`:** pasó al ADR («Resultado del borrado»); el diseño lo enlaza.
+
+## Respuesta a la revisión del plan (ronda 1)
+Todos aceptados (planificador, 2026-12-20):
+1. **Alto, nombres ajenos en las rutas:** solo se reusan nombres que yoby podría crear (`ReusableName`: letras, dígitos, `.`, `_`, `-`, sin `.` inicial), así que la ruta pegada es siempre una palabra sin controles. En texto, listado y confirmación muestran los nombres escapados (`DisplayPath`); `--json` da el nombre real. En la spec: «Nombre que yoby no crearía» y «Nombre con un salto de línea». En el ADR: «Candidatos» y «Cómo se muestran los nombres». En las tareas: 1.1, 2.1, 3.1 y 4.2.
+2. **Medio, `O_PATH`:** `Entries` y `FindSame` abren `.` por `openat` en cada recorrido (diseño, 2), con una prueba de dos listados seguidos con una creación intermedia (2.1).
+3. **Medio, elección por lote:** mapa de hash a nombre para todo el envío, con preferencia por el nombre propuesto y, si no, el primero por nombre (ADR, «Elección por contenido»; diseño, 1). Escenario «Dos iguales ya en inbox» y prueba en 3.1.
+4. **Medio, contradicción con «Enviar archivos» y el portapapeles:** los dos requisitos, MODIFIED completos, dicen «salvo contenido repetido». El escenario del reuso pide que no *quede* copia.
+5. **Medio, fallo parcial de `clean`:** `RemoveInbox` devuelve un resultado por entrada (borrado, omitido, fallido), y el error es solo de transporte o de abrir `inbox/`. El comando falla con `inbox.clean_failed`, con los tres grupos en `error.details`. Un fallo al observar cuenta como fallido, no como omitido. Requisito nuevo «Borrado parcial de inbox», ADR y pruebas locales y remotas (4.1, 4.2).
+6. **Medio, candidato ilegible y `Abort` que falla:** el ilegible no cuenta; si `Abort` falla, `send.failed` sin anunciar reuso; un fallo borra solo lo creado en el envío, también lo reusado dentro de él, y nunca un preexistente. Escenario «Envío que falla después de un reuso», ADR y pruebas en 3.1.
+7. **Medio, contratos en el ADR:** el ADR fija la respuesta de `__target-send` (nombre y reuso por entrada; el enmarcado no cambia), el reparto host/target de la limpieza y el resultado por entrada. El diseño solo ubica las piezas.
+8. **Bajo, alcance de `dev:ino`:** el ADR lo acota a un reemplazo visible al comprobar, y `Remove` valida el nombre como un componente. Prueba del reemplazo por renombrado (2.1).
+9. **Bajo, `receive --clipboard`:** el éxito se prueba en la integración con Docker y un `wl-copy` falso (6.1), y en `receive_test.go` con un portapapeles falso que guarda los bytes (5.1). `WriteData` prueba bytes completos, un escritor que falla y solo `wl-copy` (2.2).
+10. **Bajo, tareas:** la 6.2 exige `YOBY_SSH_TARGET` fuera del sandbox o registrar el bloqueo, y la 4.2 lista los casos extra.
+
+## Revisión del plan (ronda 1)
+
+**Dictamen: requiere correcciones.** Revisión estática, 2026-12-20. Los bajos no bloquean. `spec.md` es el delta de `interaccion`.
+
+1. **Alto — ADR-0029:25–30; ADR-0028:36–39; `internal/interaction/interaction.go:236–244`; `internal/commands/send.go:159,231–240,384–400`; `spec.md:77`.** El contenedor puede dejar un regular idéntico llamado `mi foto.png`: al reusarlo, `PathsText` pega dos palabras. Un salto de línea en el nombre puede simular otra entrada en la confirmación de borrado o introducir un salto en el panel pese al contrato «sin Enter». Definir en ADR y spec cómo entregar como una sola ruta los nombres ajenos a yoby sin insertar controles ni cambiar el nombre real. Mostrar y confirmar con escapes, proteger el marcado de notificaciones y probar espacios y saltos de línea en ambos puertos.
+2. **Medio — `design.md:20`; `internal/sys/local/inbox.go:24–33`; `internal/sys/local/anchored.go:55–69`.** `OpenInbox` devuelve `O_PATH`: `ReadDir` sobre un duplicado falla con `EBADF`. Incluso duplicar un descriptor legible comparte la posición. Abrir `.` por `openat` desde el ancla con `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` en cada recorrido. Probar dos listados sobre el mismo `Inbox`, con una creación intermedia.
+3. **Medio — `spec.md:21,35–37`; ADR-0029:29; `design.md:18,37`; `tasks.md:32–39`.** Si ya existen `a.png` y `b.png` idénticos, `send a.png b.png` prefiere un nombre distinto por entrada. Quitar rutas repetidas no elimina esas dos rutas distintas. Fijar una elección por contenido para todo el lote, con preferencia inicial y desempate determinista; conservar la correspondencia por origen y una ruta por contenido en `paths` y la entrega. Probar este caso y distinguir en el aborto lo preexistente de lo creado en el lote.
+4. **Medio — `spec.md:4–12,21,27–29`; `openspec/specs/interaccion/spec.md:54–63`.** «Enviar archivos» sí conserva los tres escenarios, pero si `foto.png` está ocupado por otros bytes y `otra.png` coincide, exige un sufijo y a la vez reusar `otra.png`. La captura ya existente también contradice el nombre obligatorio con fecha. Condicionar los nombres nuevos y sufijos a que no haya coincidencia, modificando también el requisito completo del portapapeles. En el escenario del reuso pedir que no *quede* copia: `Create` sí la crea transitoriamente.
+5. **Medio — `spec.md:58,77`; `design.md:20–25`; `internal/commands/target_server.go:383–387`; `internal/cli/cli.go:201–207`.** Si `clean` borra `a` y falla al borrar `b`, devolver nombres junto con `error` pierde los nombres en remoto y en el CLI. Definir cómo informar borrados, omitidos y fallos en texto y JSON (por ejemplo, error tipado con `Details`), preservando `target.ssh_failed` si se corta el transporte. Probar fallo parcial y reintento local y remoto. `sameEntry` también convierte un fallo de observación en `false` (`internal/sys/local/clones.go:382–387`): distinguirlo de un reemplazo.
+6. **Medio — `design.md:18`; `tasks.md:21–25,32–37`; `internal/commands/transfer.go:86–101,118–127`.** Falta decidir qué pasa si un candidato del mismo tamaño no se puede leer o falla `Abort` al retirar el duplicado. No anunciar reuso exitoso dejando otra copia. Definir el error y probar la limpieza del lote en ambos puertos. `fail` solo recorre `created`: un reusado anterior al lote está protegido si se conserva el `InboxFile` original sin renombrarlo ni sustituirlo por el elegido. Retirar del registro el nuevo ya descartado. Si `a` se creó en el lote y `b` lo reusó, un fallo posterior debe deshacer `a`; aclarar esa excepción en ADR y spec.
+7. **Medio — `design.md:14,18,20–25`; ADR-0029:14,37; `AGENTS.md:35–38`.** El contrato de respuesta sí cambia: `Names` y `Reused` alineados por entrada, aunque el enmarcado y el flujo de bytes sigan iguales. También quedan solo en diseño los datos de selección que vuelven al target y el reparto host/target. Pasar esos contratos duraderos al ADR, corregir «no cambia el protocolo» y dejar en diseño las tácticas y referencias, sin repetir la política del ADR.
+8. **Bajo — `spec.md:58`; ADR-0029:35; `internal/sys/local/clones.go:382–387`.** `dev:ino` detecta un reemplazo por otro inodo visible al comprobar, pero no el reciclado de inodo ni un cambio entre comprobación y `unlinkat`. Acotar la garantía a esa comprobación y probar reemplazo por renombrado, sin mecanismos nuevos para carreras fuera de §3.8. Validar el nombre remoto como componente único antes de operar por descriptor.
+9. **Bajo — `tasks.md:27,60–63`; `internal/cli/testdata/script/send-receive.txtar:1–2,74–78,99–106`; `internal/sys/clipboard/clipboard.go:61–79,155–172`.** El script sin Docker solo llega a errores previos a la recepción. Pasar el éxito del flag a la integración con contenedor o simular también Docker. Verificar bytes completos (incluida la cabecera), no solo argumentos, y un escritor instalado que sale con error: `clipboard.unavailable` con la ruta ya publicada. Probar también solo `wl-copy`.
+10. **Bajo — `tasks.md:44–55,69–71`; `internal/cli/remote_integration_test.go:31–35`.** `YOBY_INTEGRATION=1` no activa `TestRemoteSSH`: exigir `YOBY_SSH_TARGET` en 6.2 o registrar el bloqueo. Explicitar en 4.2 los casos sin workspace, sin `inbox/`, `list` sin candado y `--json` con terminal, que no cubre «probar todos los escenarios». Las rutas `Tests:` son concretas; `internal/commands/inbox_test.go` e `internal/cli/testdata/script/inbox.txtar` son nuevas.
+
+**Encaje comprobado:** `connectAnyTarget` comprueba el formato de raíz; usarlo sin `openTransferSession` (exige Docker), con `LockWorkspace` desde antes de listar hasta terminar `clean`. Las dos operaciones caben en `targetPort` y su servidor. La comparación posterior puede respetar los ADR-0022/0028 con apertura relativa sin enlaces, comprobación de regular sobre el descriptor, exclusión del recién creado y borrado anclado solo del propio archivo.
+
+## Decisiones menores
+Las cuatro primeras, decididas por el usuario el 2026-12-20:
+- **Repetidos:** se reusa el archivo existente aunque tenga otro nombre, y se compara contra todo `inbox/`.
+- **`inbox clean`:** por defecto borra lo de más de 7 días; `--older-than` cambia el plazo y `--all` borra todo; confirma salvo `--yes`.
+- **`receive --clipboard`:** guarda donde hoy (carpeta actual o destino).
+- **`inbox list`:** entra en este cambio.
+
+Las siguientes, del planificador:
+- **`clean` sin `--yes` y sin terminal (o con `--json`) solo informa,** como `experience upgrade` sin `--yes` — Así no se cuelga sin terminal, y la TUI decide con su propia confirmación.
+- **El workspace de `inbox` es posicional, con `YOBY_WORKSPACE` como respaldo** — Como `attach`; dentro de la ventana del workspace basta `yoby inbox list`.
+- **`list` y `clean` no necesitan el contenedor, y `list` no toma la exclusión** — Leen y borran en el target; la limpieza sirve con el workspace detenido.
+- **El tipo para el portapapeles se decide por el contenido** — Un `.png` que no es una imagen va como referencia al archivo.
+
+## Descartado
+- **Que el host mande el hash antes que los bytes** — Cambia el protocolo y abre una carrera (ADR-0029).
+- **Comparar con un archivo temporal antes de crear el nombre final** — Agrega un renombrado anclado (diseño, decisión 1).
+
+## Preguntas para el usuario
+- (ninguna)
