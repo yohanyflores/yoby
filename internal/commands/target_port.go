@@ -7,6 +7,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/target"
 	"io"
 	"io/fs"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -107,8 +108,43 @@ type targetPort interface {
 	// el tamaño a begin y escribe los bytes en el escritor que devuelve.
 	ReceiveFile(ctx context.Context, req receiveRequest, begin func(size int64) (io.Writer, error)) error
 
+	// ListInbox lista los archivos regulares de primer nivel de inbox/ del
+	// workspace, sin seguir enlaces (ADR-0029); sin inbox/, una lista vacía.
+	ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry, error)
+	// RemoveInbox borra de inbox/ cada entrada que sigue siendo la elegida
+	// (mismo nombre y `dev:ino`), con un resultado por entrada. Solo falla
+	// entera si no se puede abrir inbox/ o, en remoto, si se corta el
+	// transporte (ADR-0029, «Resultado del borrado»).
+	RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error)
+
 	// Close termina la conexión con el target (nada en la máquina actual).
 	Close() error
+}
+
+// inboxEntry es un archivo regular de primer nivel de inbox/: su nombre
+// real, su tamaño, su fecha de modificación y su identidad.
+type inboxEntry struct {
+	Name    string    `json:"name"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"mod_time"`
+	Dev     uint64    `json:"dev"`
+	Ino     uint64    `json:"ino"`
+}
+
+// Resultados del borrado de una entrada de inbox/.
+const (
+	removeRemoved = "removed"
+	// removeSkipped: ya no es la elegida o ya no está.
+	removeSkipped = "skipped"
+	removeFailed  = "failed"
+)
+
+// removeOutcome es el resultado del borrado de una entrada de inbox/.
+type removeOutcome struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	// Reason es el motivo de un fallo.
+	Reason string `json:"reason,omitempty"`
 }
 
 // forwardDir es una carpeta de reenvío del target y lo que contiene.

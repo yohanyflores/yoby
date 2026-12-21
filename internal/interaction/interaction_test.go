@@ -213,3 +213,137 @@ func TestDisplayPath(t *testing.T) {
 		t.Errorf("EscapeMarkup = %q", got)
 	}
 }
+
+func TestReusableName(t *testing.T) {
+	cases := map[string]bool{
+		"foto.png":                      true,
+		"clipboard-20261220-101500.png": true,
+		"ok_name-1.tar.gz":              true,
+		"Makefile":                      true,
+		"":                              false,
+		".oculto":                       false,
+		".":                             false,
+		"..":                            false,
+		"mi foto.png":                   false,
+		"a\nb.png":                      false,
+		"a\tb":                          false,
+		"año.png":                       false,
+		"a/b.png":                       false,
+		"<b>x</b>.png":                  false,
+		strings.Repeat("a", 256):        false,
+	}
+	for in, want := range cases {
+		if got := ReusableName(in); got != want {
+			t.Errorf("ReusableName(%q) = %v, se esperaba %v", in, got, want)
+		}
+	}
+	// Todo nombre que crea SanitizeName es reusable.
+	for _, in := range []string{"mi captura.png", ".bashrc", "", "año 2026 (final).pdf", "a\x00b\nc"} {
+		if n := SanitizeName(in); !ReusableName(n) {
+			t.Errorf("SanitizeName(%q) = %q no es reusable", in, n)
+		}
+	}
+}
+
+func TestParseAge(t *testing.T) {
+	ok := map[string]time.Duration{
+		"7d":  7 * 24 * time.Hour,
+		"1d":  24 * time.Hour,
+		"12h": 12 * time.Hour,
+		"30m": 30 * time.Minute,
+		"07d": 7 * 24 * time.Hour,
+	}
+	for in, want := range ok {
+		got, err := ParseAge(in)
+		if err != nil || got != want {
+			t.Errorf("ParseAge(%q) = %v, %v; se esperaba %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "d", "7", "7x", "0d", "-1h", "+1h", "1.5d", " 7d", "7d ", "7D", "1s", "1w", "99999999999999999999d", "40000000d"} {
+		if _, err := ParseAge(in); !errors.Is(err, ErrInvalidAge) {
+			t.Errorf("ParseAge(%q) = %v, se esperaba ErrInvalidAge", in, err)
+		}
+	}
+}
+
+func TestSelectOld(t *testing.T) {
+	type entry struct {
+		name string
+		mod  time.Time
+	}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	items := []entry{
+		{"vieja.png", now.Add(-10 * 24 * time.Hour)},
+		{"nueva.png", now},
+		{"justo.png", cutoff},
+		{"apenas.png", cutoff.Add(-time.Second)},
+	}
+	mod := func(e entry) time.Time { return e.mod }
+	names := func(es []entry) []string {
+		var out []string
+		for _, e := range es {
+			out = append(out, e.name)
+		}
+		return out
+	}
+	if got := names(SelectOld(items, mod, cutoff, false)); !slices.Equal(got, []string{"vieja.png", "apenas.png"}) {
+		t.Errorf("por plazo: %v", got)
+	}
+	if got := names(SelectOld(items, mod, cutoff, true)); !slices.Equal(got, []string{"vieja.png", "nueva.png", "justo.png", "apenas.png"}) {
+		t.Errorf("con all: %v", got)
+	}
+	if got := SelectOld[entry](nil, mod, cutoff, true); len(got) != 0 {
+		t.Errorf("vacío: %v", got)
+	}
+}
+
+func TestClipboardImageType(t *testing.T) {
+	bmp := []byte("BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00")
+	cases := []struct {
+		name   string
+		header []byte
+		want   string
+	}{
+		{"png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), "image/png"},
+		{"jpeg", []byte("\xff\xd8\xff\xe0\x00\x10JFIF"), "image/jpeg"},
+		{"gif87", []byte("GIF87a\x01\x00"), "image/gif"},
+		{"gif89", []byte("GIF89a\x01\x00"), "image/gif"},
+		{"webp", []byte("RIFF\x24\x00\x00\x00WEBPVP8 "), "image/webp"},
+		{"bmp", bmp, "image/bmp"},
+		{"riff que no es webp", []byte("RIFF\x24\x00\x00\x00WAVEfmt "), ""},
+		{"texto que empieza con BM", []byte("BMW es una marca de autos\n"), ""},
+		{".png que no es una imagen", []byte("no soy una imagen\n"), ""},
+		{"pdf", []byte("%PDF-1.7\n"), ""},
+		{"vacío", nil, ""},
+		{"png cortado", []byte("\x89PNG"), ""},
+	}
+	for _, c := range cases {
+		if got := ClipboardImageType(c.header); got != c.want {
+			t.Errorf("%s: ClipboardImageType = %q, se esperaba %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestFileURIList(t *testing.T) {
+	cases := map[string]string{
+		"/home/u/Descargas/informe.pdf": "file:///home/u/Descargas/informe.pdf\r\n",
+		"/home/u/mi informe.pdf":        "file:///home/u/mi%20informe.pdf\r\n",
+		"/home/u/100%.txt":              "file:///home/u/100%25.txt\r\n",
+		"/home/u/a#b?c.txt":             "file:///home/u/a%23b%3Fc.txt\r\n",
+		"/home/u/a\nb.txt":              "file:///home/u/a%0Ab.txt\r\n",
+	}
+	for in, want := range cases {
+		got := FileURIList([]string{in})
+		if got != want {
+			t.Errorf("FileURIList(%q) = %q, se esperaba %q", in, got, want)
+		}
+		back, err := ParseURIList([]byte(got))
+		if err != nil || !slices.Equal(back, []string{in}) {
+			t.Errorf("ida y vuelta de %q: %v, %v", in, back, err)
+		}
+	}
+	if got := FileURIList([]string{"/a", "/b c"}); got != "file:///a\r\nfile:///b%20c\r\n" {
+		t.Errorf("dos rutas: %q", got)
+	}
+}

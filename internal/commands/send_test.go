@@ -27,6 +27,14 @@ type fakeClipboard struct {
 	data     map[string][]byte
 	canWrite bool
 	written  []string
+	// writtenData guarda lo que recibe WriteData: el tipo y los bytes.
+	writtenData []clipboardData
+	writeErr    error
+}
+
+type clipboardData struct {
+	mime string
+	data []byte
 }
 
 func (c *fakeClipboard) Types(context.Context) ([]string, error) { return c.types, nil }
@@ -36,6 +44,17 @@ func (c *fakeClipboard) Read(_ context.Context, mime string) ([]byte, error) {
 func (c *fakeClipboard) CanWrite() bool { return c.canWrite }
 func (c *fakeClipboard) WriteText(_ context.Context, text string) error {
 	c.written = append(c.written, text)
+	return nil
+}
+func (c *fakeClipboard) WriteData(_ context.Context, mime string, r io.Reader) error {
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	c.writtenData = append(c.writtenData, clipboardData{mime: mime, data: data})
 	return nil
 }
 
@@ -649,4 +668,108 @@ func TestSendVentanaPrincipalConLane(t *testing.T) {
 	if err != nil || res.Delivery != DeliveryClipboard || len(sf.pasted()) != 0 {
 		t.Fatalf("res = %+v, err = %v, pegado = %q", res, err, sf.pasted())
 	}
+}
+
+// Contenido repetido (ADR-0029): se reusa el archivo, se marca y cada
+// contenido tiene una sola ruta en lo que se informa, se pega y va al
+// portapapeles.
+func TestSendRepetido(t *testing.T) {
+	t.Run("La misma captura dos veces", func(t *testing.T) {
+		sf := newSendFixture(t)
+		sf.cb.types = []string{"image/png"}
+		sf.cb.data = map[string][]byte{"image/png": []byte("PNGDATA")}
+		first, err := sf.send(SendOptions{Workspace: "api-fix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// La segunda vez, un segundo más tarde: otro nombre propuesto.
+		sf.deps.now = func() time.Time { return time.Date(2026, 12, 20, 9, 5, 8, 0, time.Local) }
+		second, err := sf.send(SendOptions{Workspace: "api-fix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "/workspace/inbox/clipboard-20261220-090507.png"
+		if !slices.Equal(first.Paths, []string{want}) || !slices.Equal(second.Paths, []string{want}) {
+			t.Fatalf("paths = %v, %v", first.Paths, second.Paths)
+		}
+		if first.Files[0].Reused || !second.Files[0].Reused {
+			t.Fatalf("reused = %v, %v", first.Files[0].Reused, second.Files[0].Reused)
+		}
+		if !slices.Equal(sf.inboxNames(t), []string{"clipboard-20261220-090507.png"}) {
+			t.Fatalf("inbox = %v", sf.inboxNames(t))
+		}
+		if !slices.Equal(sf.pasted(), []string{want + " ", want + " "}) {
+			t.Fatalf("pegado = %q", sf.pasted())
+		}
+		raw, _ := json.Marshal(second)
+		if !strings.Contains(string(raw), `"reused":true`) {
+			t.Fatalf("--json sin reused: %s", raw)
+		}
+		if text := second.Text(); !strings.Contains(text, want+" (7 B, ya estaba)") {
+			t.Fatalf("texto:\n%s", text)
+		}
+	})
+
+	t.Run("Repetidos en un mismo envío", func(t *testing.T) {
+		sf := newSendFixture(t)
+		a := hostFile(t, "a.png", "IMG")
+		b := hostFile(t, "b.png", "IMG")
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{a, b}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "/workspace/inbox/a.png"
+		if !slices.Equal(res.Paths, []string{want}) || len(res.Files) != 2 || res.Files[1].Path != want || !res.Files[1].Reused || res.Files[0].Reused {
+			t.Fatalf("res = %+v", res)
+		}
+		if !slices.Equal(sf.inboxNames(t), []string{"a.png"}) {
+			t.Fatalf("inbox = %v", sf.inboxNames(t))
+		}
+		if !slices.Equal(sf.pasted(), []string{want + " "}) {
+			t.Fatalf("pegado = %q", sf.pasted())
+		}
+		if text := res.Text(); strings.Count(text, want) != 1 {
+			t.Fatalf("la ruta aparece más de una vez:\n%s", text)
+		}
+	})
+
+	t.Run("Dos iguales ya en inbox, al portapapeles", func(t *testing.T) {
+		sf := newSendFixture(t)
+		writeFixture(t, filepath.Join(sf.inbox, "a.png"), "IMG", 0o644)
+		writeFixture(t, filepath.Join(sf.inbox, "b.png"), "IMG", 0o644)
+		// Con YOBY_LANE el destino es ambiguo: las rutas van al portapapeles.
+		sf.env["YOBY_LANE"] = "ui"
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Files: []string{hostFile(t, "a.png", "IMG"), hostFile(t, "b.png", "IMG")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "/workspace/inbox/a.png"
+		if !slices.Equal(res.Paths, []string{want}) || res.Files[0].Path != want || res.Files[1].Path != want ||
+			!res.Files[0].Reused || !res.Files[1].Reused {
+			t.Fatalf("res = %+v", res)
+		}
+		if res.Delivery != DeliveryClipboard || !slices.Equal(sf.cb.written, []string{want}) {
+			t.Fatalf("delivery = %s, portapapeles = %q", res.Delivery, sf.cb.written)
+		}
+		if !slices.Equal(sf.inboxNames(t), []string{"a.png", "b.png"}) {
+			t.Fatalf("inbox = %v", sf.inboxNames(t))
+		}
+	})
+
+	t.Run("remoto", func(t *testing.T) {
+		sf := newSendFixture(t)
+		inbox := remoteSendFixture(t, sf)
+		writeFixture(t, filepath.Join(inbox, "previa.png"), "PNGDATA", 0o644)
+		res, err := sf.send(SendOptions{Workspace: "api-remoto", Files: []string{hostFile(t, "foto.png", "PNGDATA")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "/workspace/inbox/previa.png"
+		if !slices.Equal(res.Paths, []string{want}) || !res.Files[0].Reused || !slices.Equal(sf.pasted(), []string{want + " "}) {
+			t.Fatalf("res = %+v, pegado = %q", res, sf.pasted())
+		}
+		if _, err := os.Lstat(filepath.Join(inbox, "foto.png")); !os.IsNotExist(err) {
+			t.Fatalf("quedó la copia: %v", err)
+		}
+	})
 }

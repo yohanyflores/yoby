@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/interaction"
@@ -16,11 +18,14 @@ import (
 )
 
 // ReceiveOptions agrupa los parámetros de
-// `yoby receive [--workspace <ws>] <ruta> [<destino>]`.
+// `yoby receive [--workspace <ws>] [--clipboard] <ruta> [<destino>]`.
 type ReceiveOptions struct {
 	Workspace   string
 	Path        string
 	Destination string
+	// Clipboard deja además el archivo en el portapapeles del host
+	// (ADR-0029).
+	Clipboard bool
 }
 
 // ReceiveResult es el resultado de `yoby receive`.
@@ -29,10 +34,17 @@ type ReceiveResult struct {
 	Source    string `json:"source"`
 	Path      string `json:"path"`
 	Size      int64  `json:"size"`
+	// ClipboardType es el tipo con que quedó en el portapapeles: el de la
+	// imagen, o text/uri-list para cualquier otro archivo.
+	ClipboardType string `json:"clipboard_type,omitempty"`
 }
 
 func (r ReceiveResult) Text() string {
-	return fmt.Sprintf("Recibido %s (%s) desde %s:%s", r.Path, humanSize(r.Size), r.Workspace, r.Source)
+	text := fmt.Sprintf("Recibido %s (%s) desde %s:%s", r.Path, humanSize(r.Size), r.Workspace, r.Source)
+	if r.ClipboardType != "" {
+		text += fmt.Sprintf("\nEn el portapapeles del host como %s.", r.ClipboardType)
+	}
+	return text
 }
 
 // Receive trae al host un archivo regular del contenedor del workspace, sin
@@ -96,7 +108,53 @@ func receiveAt(ctx context.Context, catalogDir, localFile string, opts ReceiveOp
 		}
 		return ReceiveResult{}, WrapError(CategoryGeneral, "receive.invalid_destination", err.Error(), err)
 	}
-	return ReceiveResult{Workspace: wsID.String(), Source: source, Path: final, Size: size}, nil
+	res := ReceiveResult{Workspace: wsID.String(), Source: source, Path: final, Size: size}
+	if opts.Clipboard {
+		if res.ClipboardType, err = copyReceived(ctx, deps, final); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// copyReceived deja en el portapapeles del host el archivo ya guardado en
+// final: una imagen reconocida por su contenido, con sus bytes y su tipo;
+// otro archivo, como una text/uri-list con su ruta (ADR-0029). Devuelve el
+// tipo. Cualquier fallo es clipboard.unavailable y dice dónde quedó el
+// archivo.
+func copyReceived(ctx context.Context, deps sendDeps, final string) (string, error) {
+	fail := func(err error) (string, error) {
+		return "", WrapError(CategoryGeneral, "clipboard.unavailable",
+			fmt.Sprintf("el archivo quedó en %s, pero no se pudo dejar en el portapapeles: %v", final, err), err)
+	}
+	cb, err := deps.openClipboard()
+	if err != nil {
+		return fail(err)
+	}
+	if !cb.CanWrite() {
+		return fail(errors.New("no hay wl-copy ni xclip para escribirlo"))
+	}
+	f, _, err := deps.openHostFile(final)
+	if err != nil {
+		return fail(err)
+	}
+	defer f.Close()
+	header := make([]byte, interaction.ImageHeaderSize)
+	n, err := io.ReadFull(f, header)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return fail(err)
+	}
+	header = header[:n]
+	if mime := interaction.ClipboardImageType(header); mime != "" {
+		if err := cb.WriteData(ctx, mime, io.MultiReader(bytes.NewReader(header), f)); err != nil {
+			return fail(err)
+		}
+		return mime, nil
+	}
+	if err := cb.WriteData(ctx, interaction.URIListType, strings.NewReader(interaction.FileURIList([]string{final}))); err != nil {
+		return fail(err)
+	}
+	return interaction.URIListType, nil
 }
 
 // receiveDestination devuelve la carpeta y el nombre del archivo final: sin

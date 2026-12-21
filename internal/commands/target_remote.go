@@ -443,6 +443,28 @@ func (t *remoteTarget) ReadRootFormat(rootDir string) ([]byte, error) {
 	return *data, nil
 }
 
+func (t *remoteTarget) ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry, error) {
+	var out []inboxEntry
+	if err := t.call(context.Background(), opListInbox, targetArgs{Root: rootDir, Workspace: wsID.String()}, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []inboxEntry{}
+	}
+	return out, nil
+}
+
+func (t *remoteTarget) RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error) {
+	var out []removeOutcome
+	if err := t.call(context.Background(), opRemoveInbox, targetArgs{Root: rootDir, Workspace: wsID.String(), Inbox: entries}, &out); err != nil {
+		return nil, err
+	}
+	if len(out) != len(entries) {
+		return nil, t.sshFailed(fmt.Errorf("%w: remove_inbox devolvió %d resultados para %d entradas", remote.ErrProtocol, len(out), len(entries)))
+	}
+	return out, nil
+}
+
 func (t *remoteTarget) PrepareForward() (forwardDir, error) {
 	var dir forwardDir
 	err := t.call(context.Background(), opPrepareForward, targetArgs{}, &dir)

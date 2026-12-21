@@ -1,7 +1,8 @@
-// Package interaction es el núcleo puro de `yoby send` y `yoby receive`
-// (ADR-0028): nombres en inbox/, lectura de una lista de archivos del
-// portapapeles, elección entre archivos e imagen, y el texto de las rutas.
-// No lee el disco ni ejecuta nada.
+// Package interaction es el núcleo puro de `yoby send`, `yoby receive` e
+// `yoby inbox` (ADR-0028, ADR-0029): nombres en inbox/, lectura y escritura
+// de una lista de archivos del portapapeles, elección entre archivos e
+// imagen, el texto de las rutas, el tipo de una imagen por su contenido y la
+// elección por antigüedad. No lee el disco ni ejecuta nada.
 package interaction
 
 import (
@@ -268,4 +269,122 @@ func DisplayPath(p string) string {
 // escritorio en el cuerpo de una notificación.
 func EscapeMarkup(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
+// ReusableName dice si name es un nombre que yoby podría crear en inbox/
+// (ADR-0029, «Candidatos»): solo letras, dígitos, `.`, `_` y `-`, sin `.`
+// inicial. Solo un archivo con un nombre así se reusa, para que la ruta
+// pegada sea siempre una palabra sin controles.
+func ReusableName(name string) bool {
+	if name == "" || name[0] == '.' || len(name) > 255 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// ErrInvalidAge indica un plazo de `--older-than` que no es `<n>d`, `<n>h`
+// ni `<n>m` con n > 0.
+var ErrInvalidAge = errors.New("plazo inválido: se espera <n>d, <n>h o <n>m, con n mayor que 0")
+
+// maxAge acota un plazo para que no desborde time.Duration.
+const maxAge = 100 * 365 * 24 * time.Hour
+
+// ParseAge lee un plazo de `--older-than`: `<n>d` (días), `<n>h` (horas) o
+// `<n>m` (minutos), con n entero mayor que 0. Cualquier otra forma da
+// ErrInvalidAge.
+func ParseAge(s string) (time.Duration, error) {
+	if len(s) < 2 {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidAge, s)
+	}
+	var unit time.Duration
+	switch s[len(s)-1] {
+	case 'd':
+		unit = 24 * time.Hour
+	case 'h':
+		unit = time.Hour
+	case 'm':
+		unit = time.Minute
+	default:
+		return 0, fmt.Errorf("%w: %q", ErrInvalidAge, s)
+	}
+	digits := s[:len(s)-1]
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("%w: %q", ErrInvalidAge, s)
+		}
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || n <= 0 || n > int64(maxAge/unit) {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidAge, s)
+	}
+	return time.Duration(n) * unit, nil
+}
+
+// SelectOld elige, conservando el orden, los elementos de items modificados
+// antes de cutoff, o todos con all.
+func SelectOld[T any](items []T, modTime func(T) time.Time, cutoff time.Time, all bool) []T {
+	var out []T
+	for _, it := range items {
+		if all || modTime(it).Before(cutoff) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// ImageHeaderSize es cuántos bytes del comienzo de un archivo necesita
+// ClipboardImageType.
+const ImageHeaderSize = 32
+
+// ClipboardImageType reconoce por su cabecera una imagen PNG, JPEG, GIF,
+// WebP o BMP y devuelve su tipo MIME; para cualquier otro contenido, "".
+func ClipboardImageType(header []byte) string {
+	h := string(header)
+	switch {
+	case strings.HasPrefix(h, "\x89PNG\r\n\x1a\n"):
+		return "image/png"
+	case strings.HasPrefix(h, "\xff\xd8\xff"):
+		return "image/jpeg"
+	case strings.HasPrefix(h, "GIF87a"), strings.HasPrefix(h, "GIF89a"):
+		return "image/gif"
+	case len(h) >= 12 && h[:4] == "RIFF" && h[8:12] == "WEBP":
+		return "image/webp"
+	case isBMP(header):
+		return "image/bmp"
+	}
+	return ""
+}
+
+// isBMP reconoce la cabecera de un BMP: `BM` y, en el byte 14, el tamaño de
+// una de las cabeceras DIB conocidas. Solo `BM` lo tendría cualquier texto
+// que empiece así.
+func isBMP(h []byte) bool {
+	if len(h) < 18 || h[0] != 'B' || h[1] != 'M' {
+		return false
+	}
+	dib := uint32(h[14]) | uint32(h[15])<<8 | uint32(h[16])<<16 | uint32(h[17])<<24
+	switch dib {
+	case 12, 40, 52, 56, 64, 108, 124:
+		return true
+	}
+	return false
+}
+
+// FileURIList arma una `text/uri-list` (RFC 2483) con una URI `file://` por
+// ruta absoluta, con los caracteres reservados escapados con `%`, y cada
+// línea terminada en `\r\n`.
+func FileURIList(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		u := url.URL{Scheme: "file", Path: p}
+		b.WriteString(u.String())
+		b.WriteString("\r\n")
+	}
+	return b.String()
 }

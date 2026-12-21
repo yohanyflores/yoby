@@ -76,6 +76,61 @@ func connectTarget(resolved target.Resolved, t localTarget) (targetPort, target.
 	return port, resolved, nil
 }
 
+// openWorkspaceInbox abre inbox/ del workspace por el recorrido anclado;
+// sin la carpeta, nil sin error.
+func openWorkspaceInbox(rootDir string, wsID catalog.ID) (*local.Inbox, error) {
+	in, err := local.OpenInbox(rootDir, "workspaces/"+wsID.String())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, WrapError(CategoryGeneral, "inbox.failed", fmt.Sprintf("no se pudo abrir inbox/ de %s: %v", wsID, err), err)
+	}
+	return in, nil
+}
+
+func (t localTarget) ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry, error) {
+	in, err := openWorkspaceInbox(rootDir, wsID)
+	if err != nil || in == nil {
+		return []inboxEntry{}, err
+	}
+	defer in.Close()
+	entries, err := in.Entries()
+	if err != nil {
+		return nil, WrapError(CategoryGeneral, "inbox.failed", fmt.Sprintf("no se pudo leer inbox/ de %s: %v", wsID, err), err)
+	}
+	out := make([]inboxEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, inboxEntry{Name: e.Name, Size: e.Size, ModTime: e.ModTime, Dev: e.ID.Dev, Ino: e.ID.Ino})
+	}
+	return out, nil
+}
+
+func (t localTarget) RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error) {
+	in, err := openWorkspaceInbox(rootDir, wsID)
+	if err != nil {
+		return nil, err
+	}
+	if in != nil {
+		defer in.Close()
+	}
+	out := make([]removeOutcome, 0, len(entries))
+	for _, e := range entries {
+		o := removeOutcome{Name: e.Name, Status: removeSkipped}
+		if in != nil {
+			removed, err := in.Remove(e.Name, local.InboxEntryID{Dev: e.Dev, Ino: e.Ino})
+			switch {
+			case err != nil:
+				o.Status, o.Reason = removeFailed, err.Error()
+			case removed:
+				o.Status = removeRemoved
+			}
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
 func (t localTarget) ReadRootFormat(rootDir string) ([]byte, error) {
 	f, err := os.Open(target.RootFormatPath(rootDir))
 	if errors.Is(err, fs.ErrNotExist) {

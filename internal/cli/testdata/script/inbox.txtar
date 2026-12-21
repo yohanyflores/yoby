@@ -1,0 +1,84 @@
+# yoby inbox list y clean de punta a punta, sin Docker, con una raíz local
+# (ADR-0029): no necesitan el contenedor.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+mkdir $YOBY_TEST_ROOT/workspaces/api-fix/inbox/tmp
+cp foto.png $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+cp notas.txt $YOBY_TEST_ROOT/workspaces/api-fix/inbox/notas.txt
+
+# La ayuda.
+exec yoby inbox --help
+stdout 'list'
+stdout 'clean'
+exec yoby inbox clean --help
+stdout '--older-than'
+stdout '--all'
+stdout '--yes'
+
+# Sin workspace.
+exitcode 1 yoby inbox list --json
+stdout '"code":"workspace.not_specified"'
+
+# Escenario: Listar, sin la carpeta tmp/.
+exec yoby inbox list api-fix --json
+stdout '"path":"/workspace/inbox/foto.png"'
+stdout '"path":"/workspace/inbox/notas.txt"'
+stdout '"size":4'
+! stdout 'tmp'
+exec yoby inbox list api-fix
+stdout '/workspace/inbox/foto.png'
+
+# El workspace de la ventana.
+env YOBY_WORKSPACE=api-fix
+exec yoby inbox list
+stdout '/workspace/inbox/notas.txt'
+
+# Revisar sin --yes: sin terminal, solo informa.
+exec yoby inbox clean --all
+stdout 'Se borrarían'
+stdout 'No se borró nada'
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+exec yoby inbox clean --all --json
+stdout '"removed":false'
+stdout '"confirmed":false'
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/notas.txt
+
+# Con el plazo por defecto, lo de hoy no se borra.
+exec yoby inbox clean --yes --json
+stdout '"files":\[\]'
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+
+# Escenario: Plazo inválido.
+exitcode 2 yoby inbox clean --older-than 7x --yes --json
+stdout '"code":"cli.usage"'
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+
+# Los dos flags juntos.
+exitcode 2 yoby inbox clean --older-than 1d --all --yes
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+
+# Escenario: Todo, con --yes.
+exec yoby inbox clean --all --yes --json
+stdout '"removed":true'
+stdout '"confirmed":true'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/foto.png
+! exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/notas.txt
+exists $YOBY_TEST_ROOT/workspaces/api-fix/inbox/tmp
+exec yoby inbox list --json
+stdout '"files":\[\]'
+
+# Argumentos.
+exitcode 2 yoby inbox list a b
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- foto.png --
+PNG
+-- notas.txt --
+hola

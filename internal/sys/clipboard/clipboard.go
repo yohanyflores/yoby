@@ -153,23 +153,45 @@ func (c *Clipboard) CanWrite() bool { return c != nil && c.copy != "" }
 // plano sirviéndolo: se lanzan sin heredar las tuberías del comando, con la
 // salida en /dev/null, para no colgar la espera.
 func (c *Clipboard) WriteText(ctx context.Context, text string) error {
-	if !c.CanWrite() {
-		return ErrUnavailable
-	}
 	var args []string
-	if c.Backend == Wayland {
+	if c.CanWrite() && c.Backend == Wayland {
 		args = []string{"--type", "text/plain;charset=utf-8"}
 	} else {
 		args = []string{"-selection", "clipboard", "-i"}
 	}
-	cmd := exec.CommandContext(ctx, c.copy, args...)
-	cmd.Stdin = strings.NewReader(text)
-	cmd.Stdout, cmd.Stderr = nil, nil
-	cmd.WaitDelay = waitDelay
-	if err := cmd.Run(); err != nil {
+	if err := c.write(ctx, args, strings.NewReader(text)); err != nil {
 		return fmt.Errorf("no se pudo dejar el texto en el portapapeles: %w", err)
 	}
 	return nil
+}
+
+// WriteData deja en el portapapeles el contenido de r con el tipo mime
+// (`wl-copy --type <mime>` o `xclip -selection clipboard -t <mime> -i`).
+// Como WriteText, no espera al hijo que queda sirviéndolo.
+func (c *Clipboard) WriteData(ctx context.Context, mime string, r io.Reader) error {
+	var args []string
+	if c.CanWrite() && c.Backend == Wayland {
+		args = []string{"--type", mime}
+	} else {
+		args = []string{"-selection", "clipboard", "-t", mime, "-i"}
+	}
+	if err := c.write(ctx, args, r); err != nil {
+		return fmt.Errorf("no se pudo dejar %s en el portapapeles: %w", mime, err)
+	}
+	return nil
+}
+
+// write lanza el escritor con args y r como entrada, sin heredar las
+// tuberías de salida.
+func (c *Clipboard) write(ctx context.Context, args []string, r io.Reader) error {
+	if !c.CanWrite() {
+		return ErrUnavailable
+	}
+	cmd := exec.CommandContext(ctx, c.copy, args...)
+	cmd.Stdin = r
+	cmd.Stdout, cmd.Stderr = nil, nil
+	cmd.WaitDelay = waitDelay
+	return cmd.Run()
 }
 
 // Notify muestra una notificación del escritorio. Sin notify-send,

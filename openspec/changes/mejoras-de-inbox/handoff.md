@@ -1,8 +1,8 @@
 # Handoff: mejoras-de-inbox
 
 ## Estado
-- **Tarea:** 0.1 cerrada en la ronda 3; plan aprobado y commiteado en `main` a pedido del usuario. La implementación empieza en una sesión nueva.
-- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-20.
+- **Tarea:** implementación terminada: 1.1 a 6.3, 7.1, Arquitectura y Roadmap en `[x]`. Verificado el 2026-12-20: `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `gofmt` sin salida, `YOBY_INTEGRATION=1 go test ./...` sin fallos (fuera del sandbox), `TestRemoteSSH` contra yohany@192.168.1.18 y `openspec validate --strict`. Commiteado en `main` a pedido del usuario.
+- **Agente y fecha:** claude-code/opus-5.5:implementador, 2026-12-20.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5
@@ -10,10 +10,16 @@
 - **Revisor:** OpenCode/openai/gpt-6.3-astra (plan)
 
 ## Próximo paso
-Implementador: retomar con el skill `handoff` (leer AGENTS.md, este archivo y `tasks.md`, correr `go test ./...`) y empezar la tarea 1.1 en `internal/interaction`. Se trabaja en `main`: no commitear sin pedido del usuario.
+- **Usuario:** tarea 6.4, la validación en vivo (instalar el binario y probar `ctrl+alt+v` dos veces, `inbox list`, `inbox clean` y `receive --clipboard`).
+- **Revisor:** revisión independiente de la implementación (última casilla de `tasks.md`), registrando su dictamen aquí.
+- Quedan para el archivado: los hallazgos durables (casilla «Handoff») y archivar, con autorización del usuario.
 
 ## Hallazgos
-- (ninguno de implementación todavía)
+- `internal/sys/local` no puede importar `internal/interaction` (archtest): `Inbox.FindSame` recibe el criterio de nombre (`eligible func(string) bool`) y `writeInbox` le pasa `interaction.ReusableName`. → pendiente (queda en el código)
+- Probar bytes binarios con un escritor falso de sh: sh no conserva NUL en variables, así que el script solo hace `exec "$FAKE_SELF"` (interno) y el binario de pruebas, por `TestMain`, copia la entrada a un archivo (`clipboard_test.go`). → test
+
+- En remoto, los nombres viajan como cadenas JSON: un nombre que no es UTF-8 válido (solo lo puede crear el contenedor) llega con U+FFFD; `RemoveInbox` lo da por omitido (no existe ese nombre) y nunca borra otro archivo, por la comprobación de `dev:ino`. → pendiente (no se corrige: fuera del alcance de §3.8, no corrompe en silencio)
+- Dentro del sandbox, los paquetes que crean sockets Unix fallan (`operation not permitted`) y la caché de Go en `~/.cache` es de solo lectura: usar `GOCACHE=$TMPDIR/gocache` para los paquetes tocados y la suite completa fuera del sandbox. → pendiente (entorno de la sesión)
 
 ## Revisión del plan (ronda 3)
 
@@ -87,6 +93,13 @@ Las siguientes, del planificador:
 - **El workspace de `inbox` es posicional, con `YOBY_WORKSPACE` como respaldo** — Como `attach`; dentro de la ventana del workspace basta `yoby inbox list`.
 - **`list` y `clean` no necesitan el contenedor, y `list` no toma la exclusión** — Leen y borran en el target; la limpieza sirve con el workspace detenido.
 - **El tipo para el portapapeles se decide por el contenido** — Un `.png` que no es una imagen va como referencia al archivo.
+
+Del implementador (2026-12-20):
+- **Códigos:** no poder abrir o leer `inbox/` es `inbox.failed` (la operación entera); `--older-than` inválido o junto con `--all` es `cli.usage` (código de salida 2); un fallo al leer el archivo ya guardado para `receive --clipboard` también es `clipboard.unavailable` con la ruta — Son los únicos casos que la spec no nombraba.
+- **Formas de salida:** `SentFile.reused`; `InboxFile` con `path`, `name`, `size`, `mod_time`, `removed`, `status` (`pending`/`removed`/`skipped`/`failed`) y `reason`; `InboxCleanResult` con `total` y `confirmed`; `ReceiveResult.clipboard_type`; `error.details` de `inbox.clean_failed` con `removed`, `skipped` y `failed` (`name`, `reason`) — Lo que va a consumir la TUI.
+- **Texto de `send`:** una línea por ruta, con «ya estaba» si el primer archivo con esa ruta reusó uno que ya estaba en `inbox/` — Así una ruta aparece una sola vez también en el texto.
+- **Costuras de prueba:** `discardRepeated` (variable en `transfer.go`) simula un descarte fallido en local y en remoto, e `inboxDeps.connect` deja envolver el puerto real para provocar un `unlinkat` fallido en un solo archivo — `inboxObserveHook` está en `sys/local` y no llega desde `commands`.
+- **archtest:** `local.OpenInbox` queda prohibido en los archivos de la regla del puerto, con mutaciones para `inbox.go` — Así `inbox` no puede saltarse el puerto.
 
 ## Descartado
 - **Que el host mande el hash antes que los bytes** — Cambia el protocolo y abre una carrera (ADR-0029).

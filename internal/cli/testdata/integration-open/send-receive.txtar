@@ -1,6 +1,8 @@
 # yoby send y yoby receive con Docker real (ADR-0028): imagen del portapapeles
 # falso, dos archivos con un nombre ocupado y un enlace plantado desde el
-# contenedor, rutas al portapapeles sin cliente, y receive.
+# contenedor, rutas al portapapeles sin cliente, y receive. Además (ADR-0029):
+# un envío repetido se reusa, inbox list e inbox clean sobre el workspace
+# real, y receive --clipboard de una imagen.
 trackws $IT_WS_SEND
 
 exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
@@ -52,11 +54,48 @@ grep '^/workspace/inbox/notas-1.txt /workspace/inbox/informe-1.pdf$' copied.txt
 dexec $IT_WS_SEND sh -c 'stat -c %a /workspace/inbox/notas-1.txt'
 stdout '^644$'
 
+# Escenario: La misma captura dos veces, y el mismo archivo otra vez: se
+# reusa lo que ya estaba y queda una sola copia.
+exec yoby send --json
+stdout '"reused":true'
+dexec $IT_WS_SEND sh -c 'ls /workspace/inbox/clipboard-* | wc -l'
+stdout '^1$'
+exec yoby send --json notas.txt
+stdout '"path":"/workspace/inbox/notas-1.txt"'
+stdout '"reused":true'
+grep '^/workspace/inbox/notas-1.txt$' copied.txt
+dexec $IT_WS_SEND sh -c 'ls /workspace/inbox/notas* | wc -l'
+stdout '^2$'
+
+# Escenario: inbox list sobre el workspace real.
+exec yoby inbox list --json
+stdout '"path":"/workspace/inbox/notas-1.txt"'
+stdout '"path":"/workspace/inbox/informe-1.pdf"'
+! stdout '"name":"informe.pdf"'
+
+# Escenario: inbox clean --all --yes borra los archivos y deja el enlace
+# plantado y su destino.
+exec yoby inbox clean --all --yes --json
+stdout '"removed":true'
+dexec $IT_WS_SEND sh -c 'ls -A /workspace/inbox'
+stdout '^informe.pdf$'
+! stdout 'notas'
+dexec $IT_WS_SEND readlink /workspace/inbox/informe.pdf
+stdout '^/etc/hostname$'
+
 # Escenario: Traer un archivo, a la carpeta actual.
 dexec $IT_WS_SEND sh -c 'echo salida > /workspace/repositories/salida.txt'
 exec yoby receive repositories/salida.txt
 stdout 'salida.txt'
 grep '^salida$' salida.txt
+
+# Escenario: Recibir al portapapeles una imagen: sus bytes, con su tipo.
+dexec $IT_WS_SEND sh -c 'printf "\211PNG\r\n\032\n\000\000\000\rIHDR imagen" > /workspace/repositories/captura.png'
+rm copied.txt
+exec yoby receive --clipboard --json repositories/captura.png
+stdout '"clipboard_type":"image/png"'
+cmp copied.txt captura.png
+grep '^--type image/png$' copied-args.txt
 
 # Escenario: Destino ocupado.
 exitcode 1 yoby receive /workspace/repositories/salida.txt --json
@@ -79,4 +118,5 @@ case "$1" in
 esac
 -- fake-wl-copy --
 #!/bin/sh
+printf '%s\n' "$*" > "$FAKE_DIR/copied-args.txt"
 cat > "$FAKE_DIR/copied.txt"

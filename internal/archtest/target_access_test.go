@@ -96,6 +96,8 @@ var targetPortRule = accessRule{
 		"internal/commands/send.go",
 		"internal/commands/receive.go",
 		"internal/commands/transfer_session.go",
+		// inbox list y clean (ADR-0029): inbox/ solo por el puerto.
+		"internal/commands/inbox.go",
 	},
 	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
 	// Sin TempDir ni Getwd: son carpetas del target.
@@ -112,7 +114,7 @@ var targetPortRule = accessRule{
 		modulePath + "/internal/workspace": {"ObserveTarget", "ObserveForOpen", "ObserveForOpenRepos", "ObserveImport", "ObserveImportedDir",
 			"ObserveWorkspaceReposFormat", "CheckWorkspacePaths", "WorkspaceCheckout", "ObserveTree"},
 		modulePath + "/internal/agent":     {"ObserveAgent", "ObserveNode", "ReadNodeVersion", "ReadVersionOutput"},
-		modulePath + "/internal/sys/local": {"RealPathNearest", "Docker*"},
+		modulePath + "/internal/sys/local": {"RealPathNearest", "Docker*", "OpenInbox"},
 	},
 	exceptions: map[string][]string{
 		// Funciones de host: las llaves del perfil y el perfil del catálogo.
@@ -461,6 +463,12 @@ func TestTargetPortRuleCatchesMutations(t *testing.T) {
 		{"local.RealPathNearest", originFile, func(t *testing.T, src string) string {
 			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutReal() { _, _ = local.RealPathNearest("x") }`)
 		}, "local.RealPathNearest en mutReal"},
+		{"os.ReadDir en inbox", "internal/commands/inbox.go", func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "inboxListAt", `_, _ = os.ReadDir("x")`)
+		}, "os.ReadDir en inboxListAt"},
+		{"local.OpenInbox en inbox", "internal/commands/inbox.go", func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutInbox() { _, _ = local.OpenInbox("x", "y") }`)
+		}, "local.OpenInbox en mutInbox"},
 		{"local.DockerCheckAvailable", agentFile, func(t *testing.T, src string) string {
 			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutDocker() { _ = local.DockerCheckAvailable(nil) }`)
 		}, "local.DockerCheckAvailable en mutDocker"},

@@ -1,8 +1,10 @@
 package clipboard
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -433,4 +435,133 @@ func TestNotifyCuerpoConBarras(t *testing.T) {
 			t.Fatalf("el notificador mostraría %q, se pidió %q", shown, body)
 		}
 	}
+}
+
+// TestMain hace del binario de pruebas un escritor falso: con
+// YOBY_FAKE_COPY_OUT, copia su entrada a ese archivo y sale, con error si
+// hay YOBY_FAKE_COPY_FAIL. El script falso de sh solo hace `exec` (interno)
+// de este binario, así que se comprueban los bytes exactos, incluidos NUL.
+func TestMain(m *testing.M) {
+	if out := os.Getenv("YOBY_FAKE_COPY_OUT"); out != "" {
+		data, _ := io.ReadAll(os.Stdin)
+		_ = os.WriteFile(out, data, 0o644)
+		if os.Getenv("YOBY_FAKE_COPY_FAIL") != "" {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// byteWriter instala un escritor falso que guarda lo recibido y devuelve la
+// ruta donde lo guarda.
+func byteWriter(t *testing.T, dir, name string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "recibido")
+	t.Setenv("YOBY_FAKE_COPY_OUT", out)
+	t.Setenv("FAKE_SELF", self)
+	fakeBin(t, dir, name, `exec "$FAKE_SELF"`)
+	return out
+}
+
+func TestWriteData(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\xff\n\n\x00fin")
+
+	t.Run("wayland recibe los bytes completos con su tipo", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("WAYLAND_DISPLAY", "wayland-1")
+		fakeBin(t, dir, "wl-paste", "")
+		out := byteWriter(t, dir, "wl-copy")
+		c, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteData(context.Background(), "image/png", bytes.NewReader(png)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(out); !bytes.Equal(got, png) {
+			t.Fatalf("bytes recibidos = %q", got)
+		}
+		if got := calls(t, log)["wl-copy"]; !equalCalls(got, [][]string{{"--type", "image/png"}}) {
+			t.Fatalf("argumentos = %q", got)
+		}
+	})
+
+	t.Run("x11 usa xclip con la selección CLIPBOARD", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("DISPLAY", ":0")
+		out := byteWriter(t, dir, "xclip")
+		c, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := "file:///home/u/a.pdf\r\n"
+		if err := c.WriteData(context.Background(), "text/uri-list", strings.NewReader(list)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(out); string(got) != list {
+			t.Fatalf("bytes recibidos = %q", got)
+		}
+		if got := calls(t, log)["xclip"]; !equalCalls(got, [][]string{{"-selection", "clipboard", "-t", "text/uri-list", "-i"}}) {
+			t.Fatalf("argumentos = %q", got)
+		}
+	})
+
+	t.Run("solo wl-copy", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("WAYLAND_DISPLAY", "wayland-1")
+		out := byteWriter(t, dir, "wl-copy")
+		c, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteData(context.Background(), "image/png", bytes.NewReader(png)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(out); !bytes.Equal(got, png) {
+			t.Fatalf("bytes recibidos = %q", got)
+		}
+	})
+
+	t.Run("un escritor que sale con error devuelve el error", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("WAYLAND_DISPLAY", "wayland-1")
+		byteWriter(t, dir, "wl-copy")
+		t.Setenv("YOBY_FAKE_COPY_FAIL", "1")
+		c, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteData(context.Background(), "image/png", bytes.NewReader(png)); err == nil {
+			t.Fatal("se esperaba un error")
+		}
+	})
+
+	t.Run("sin escritor", func(t *testing.T) {
+		c := &Clipboard{Backend: Wayland}
+		if err := c.WriteData(context.Background(), "image/png", bytes.NewReader(png)); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("no espera al hijo que queda en segundo plano", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("WAYLAND_DISPLAY", "wayland-1")
+		fakeBin(t, dir, "wl-copy", `while IFS= read -r l; do :; done; ( exec 0</dev/null; i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done ) &`)
+		c, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := c.WriteData(context.Background(), "text/uri-list", strings.NewReader("file:///a\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("WriteData esperó al hijo: %v", d)
+		}
+	})
 }

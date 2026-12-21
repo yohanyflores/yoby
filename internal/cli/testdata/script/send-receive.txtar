@@ -24,6 +24,7 @@ stdout '--active-window'
 exec yoby receive --help
 stdout 'yoby receive <ruta> \[<destino>\]'
 stdout '--workspace'
+stdout '--clipboard'
 
 # Escenario: Sin workspace.
 exitcode 1 yoby send foto.png --json
@@ -77,9 +78,19 @@ exitcode 1 yoby receive out.png informe.png --json
 stdout '"code":"receive.exists"'
 cmp informe.png previo.png
 
+# --clipboard: el destino ocupado falla igual, antes de tocar el
+# portapapeles.
+rm fake.log
+exitcode 1 yoby receive --clipboard out.png informe.png --json
+stdout '"code":"receive.exists"'
+cmp informe.png previo.png
+! exists $WORK/fake.log
+
 # Argumentos de receive.
 exitcode 2 yoby receive
 exitcode 2 yoby receive a b c
+exitcode 2 yoby receive --clipboard
+exitcode 2 yoby receive --clipboard=quizas out.png
 
 -- ws-local.toml --
 id = "api-fix"

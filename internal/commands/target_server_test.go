@@ -1595,3 +1595,353 @@ func (c *cancelReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// sendPorts son los dos puertos para las pruebas de contenido repetido: el
+// local, en el proceso, y el remoto, por el ssh falso con __target-send.
+func sendPorts() map[string]func() targetPort {
+	return map[string]func() targetPort{
+		"local":  func() targetPort { return localTarget{} },
+		"remoto": func() targetPort { return transferTarget(&transferRunner{noise: loginNoise, handler: sendHandler}) },
+	}
+}
+
+// sendNamed envía files (nombre y contenido; un tamaño declarado mayor que
+// el contenido se da con short) a inbox/ de ws.
+func sendNamed(t *testing.T, port targetPort, root string, files ...[2]string) (sendResult, error) {
+	t.Helper()
+	req := sendRequest{Root: root, Workspace: "ws"}
+	var sources []io.Reader
+	for _, f := range files {
+		size := int64(len(f[1]))
+		if strings.HasPrefix(f[1], "short:") {
+			size = 100
+		}
+		req.Files = append(req.Files, sendFile{Name: f[0], Size: size})
+		sources = append(sources, strings.NewReader(f[1]))
+	}
+	return port.SendFiles(context.Background(), req, sources)
+}
+
+// inboxListing devuelve los nombres y contenidos de inbox/.
+func inboxListing(t *testing.T, inbox string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, e := range entries {
+		data, _ := os.ReadFile(filepath.Join(inbox, e.Name()))
+		out[e.Name()] = string(data)
+	}
+	return out
+}
+
+func requireSent(t *testing.T, res sendResult, err error, names []string, reused []bool) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Names, names) || !slices.Equal(res.Reused, reused) {
+		t.Fatalf("names = %q reused = %v; se esperaba %q %v", res.Names, res.Reused, names, reused)
+	}
+}
+
+func requireInbox(t *testing.T, inbox string, want map[string]string) {
+	t.Helper()
+	if got := inboxListing(t, inbox); !reflect.DeepEqual(got, want) {
+		t.Fatalf("inbox/ = %q; se esperaba %q", got, want)
+	}
+}
+
+// Contenido repetido en inbox/ (ADR-0029), igual en local y en remoto.
+func TestTransferSendRepetido(t *testing.T) {
+	for portName, newPort := range sendPorts() {
+		t.Run(portName, func(t *testing.T) {
+			t.Run("primer envío sin igual", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				res, err := sendNamed(t, newPort(), root, [2]string{"foto.png", "img"})
+				requireSent(t, res, err, []string{"foto.png"}, []bool{false})
+				requireInbox(t, inbox, map[string]string{"foto.png": "img"})
+			})
+
+			t.Run("la misma captura dos veces", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				res, err := sendNamed(t, newPort(), root, [2]string{"clipboard-20261220-101500.png", "img"})
+				requireSent(t, res, err, []string{"clipboard-20261220-101500.png"}, []bool{false})
+				res, err = sendNamed(t, newPort(), root, [2]string{"clipboard-20261220-101501.png", "img"})
+				requireSent(t, res, err, []string{"clipboard-20261220-101500.png"}, []bool{true})
+				requireInbox(t, inbox, map[string]string{"clipboard-20261220-101500.png": "img"})
+			})
+
+			t.Run("el mismo contenido con otro nombre", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				writeFixture(t, filepath.Join(inbox, "clipboard-20261220-101500.png"), "img", 0o644)
+				res, err := sendNamed(t, newPort(), root, [2]string{"captura.png", "img"})
+				requireSent(t, res, err, []string{"clipboard-20261220-101500.png"}, []bool{true})
+				requireInbox(t, inbox, map[string]string{"clipboard-20261220-101500.png": "img"})
+			})
+
+			t.Run("el mismo nombre con otro contenido", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				writeFixture(t, filepath.Join(inbox, "foto.png"), "AAA", 0o644)
+				res, err := sendNamed(t, newPort(), root, [2]string{"foto.png", "BBB"})
+				requireSent(t, res, err, []string{"foto-1.png"}, []bool{false})
+				requireInbox(t, inbox, map[string]string{"foto.png": "AAA", "foto-1.png": "BBB"})
+			})
+
+			t.Run("un igual con un nombre que yoby no crearía", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				writeFixture(t, filepath.Join(inbox, "mi foto.png"), "img", 0o644)
+				writeFixture(t, filepath.Join(inbox, "a\nb.png"), "img", 0o644)
+				res, err := sendNamed(t, newPort(), root, [2]string{"mi foto.png", "img"})
+				requireSent(t, res, err, []string{"mi-foto.png"}, []bool{false})
+				requireInbox(t, inbox, map[string]string{"mi foto.png": "img", "a\nb.png": "img", "mi-foto.png": "img"})
+			})
+
+			t.Run("un enlace con el mismo contenido no se reusa", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				outside := filepath.Join(t.TempDir(), "secreto")
+				writeFixture(t, outside, "img", 0o644)
+				if err := os.Symlink(outside, filepath.Join(inbox, "foto.png")); err != nil {
+					t.Fatal(err)
+				}
+				res, err := sendNamed(t, newPort(), root, [2]string{"foto.png", "img"})
+				requireSent(t, res, err, []string{"foto-1.png"}, []bool{false})
+			})
+
+			t.Run("dos iguales en el mismo envío que no estaban", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				res, err := sendNamed(t, newPort(), root, [2]string{"a.png", "img"}, [2]string{"b.png", "img"}, [2]string{"c.txt", "otro"})
+				requireSent(t, res, err, []string{"a.png", "a.png", "c.txt"}, []bool{false, true, false})
+				requireInbox(t, inbox, map[string]string{"a.png": "img", "c.txt": "otro"})
+			})
+
+			t.Run("a.png y b.png iguales que ya estaban", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				writeFixture(t, filepath.Join(inbox, "a.png"), "img", 0o644)
+				writeFixture(t, filepath.Join(inbox, "b.png"), "img", 0o644)
+				res, err := sendNamed(t, newPort(), root, [2]string{"a.png", "img"}, [2]string{"b.png", "img"})
+				requireSent(t, res, err, []string{"a.png", "a.png"}, []bool{true, true})
+				// Se prefiere el nombre propuesto: b.png primero elige b.png.
+				res, err = sendNamed(t, newPort(), root, [2]string{"b.png", "img"}, [2]string{"a.png", "img"})
+				requireSent(t, res, err, []string{"b.png", "b.png"}, []bool{true, true})
+				// Sin el propuesto, el primero por nombre.
+				res, err = sendNamed(t, newPort(), root, [2]string{"x.png", "img"})
+				requireSent(t, res, err, []string{"a.png"}, []bool{true})
+				requireInbox(t, inbox, map[string]string{"a.png": "img", "b.png": "img"})
+			})
+
+			t.Run("un fallo después de reusar un preexistente lo deja intacto", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				writeFixture(t, filepath.Join(inbox, "pre.png"), "img", 0o644)
+				_, err := sendNamed(t, newPort(), root, [2]string{"a.png", "img"}, [2]string{"b.png", "short:corto"})
+				requireErrCode(t, err, "send.failed")
+				requireInbox(t, inbox, map[string]string{"pre.png": "img"})
+			})
+
+			t.Run("un fallo después de reusar algo creado en el mismo envío no deja nada", func(t *testing.T) {
+				root, inbox := inboxFixture(t)
+				_, err := sendNamed(t, newPort(), root, [2]string{"a.png", "img"}, [2]string{"b.png", "img"}, [2]string{"c.png", "short:corto"})
+				requireErrCode(t, err, "send.failed")
+				requireInbox(t, inbox, map[string]string{})
+			})
+
+			for name, discardErr := range map[string]error{
+				"al observar": fmt.Errorf("no se pudo comprobar a.png: %w", syscall.EIO),
+				"al borrar":   fmt.Errorf("no se pudo borrar a.png: %w", syscall.EACCES),
+			} {
+				t.Run("un descarte que falla "+name, func(t *testing.T) {
+					root, inbox := inboxFixture(t)
+					writeFixture(t, filepath.Join(inbox, "pre.png"), "img", 0o644)
+					discardRepeated = func(*local.InboxFile) error { return discardErr }
+					t.Cleanup(func() { discardRepeated = func(f *local.InboxFile) error { return f.Abort() } })
+					res, err := sendNamed(t, newPort(), root, [2]string{"a.png", "img"})
+					requireErrCode(t, err, "send.failed")
+					if slices.Contains(res.Reused, true) || len(res.Names) != 0 {
+						t.Fatalf("se anunció un reuso: %+v", res)
+					}
+					if !strings.Contains(err.Error(), "repetida") {
+						t.Fatalf("err = %v", err)
+					}
+					// El preexistente sigue; la copia nueva se deshace como
+					// creada por el envío.
+					requireInbox(t, inbox, map[string]string{"pre.png": "img"})
+				})
+			}
+		})
+	}
+}
+
+// inboxPorts son el puerto local y el remoto (por el servidor del target en
+// el mismo proceso) para las operaciones de inbox/.
+func inboxPorts(t *testing.T) map[string]targetPort {
+	return map[string]targetPort{"local": localTarget{}, "remoto": connectRemote(t, localTarget{}).port}
+}
+
+func inboxEntryNamed(t *testing.T, entries []inboxEntry, name string) inboxEntry {
+	t.Helper()
+	for _, e := range entries {
+		if e.Name == name {
+			return e
+		}
+	}
+	t.Fatalf("no está %q en %v", name, entries)
+	return inboxEntry{}
+}
+
+// El listado cruza el servidor sin cambios, con nombres con espacios y
+// saltos de línea; sin inbox/, una lista vacía.
+func TestTargetServerListInbox(t *testing.T) {
+	root, inbox := inboxFixture(t)
+	writeFixture(t, filepath.Join(inbox, "foto.png"), "PNG", 0o644)
+	writeFixture(t, filepath.Join(inbox, "mi foto.png"), "x", 0o644)
+	writeFixture(t, filepath.Join(inbox, "a\nb.txt"), "yy", 0o644)
+	if err := os.Mkdir(filepath.Join(inbox, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(inbox, "enlace")); err != nil {
+		t.Fatal(err)
+	}
+	ws := testWsID("ws")
+	localList, lerr := localTarget{}.ListInbox(root, ws)
+	remoteList, rerr := connectRemote(t, localTarget{}).port.ListInbox(root, ws)
+	if lerr != nil || rerr != nil {
+		t.Fatalf("local = %v, remoto = %v", lerr, rerr)
+	}
+	sortEntries := func(es []inboxEntry) {
+		slices.SortFunc(es, func(a, b inboxEntry) int { return strings.Compare(a.Name, b.Name) })
+	}
+	sortEntries(localList)
+	sortEntries(remoteList)
+	if len(localList) != 3 || len(remoteList) != 3 {
+		t.Fatalf("local = %v, remoto = %v", localList, remoteList)
+	}
+	for i := range localList {
+		l, r := localList[i], remoteList[i]
+		if l.Name != r.Name || l.Size != r.Size || l.Dev != r.Dev || l.Ino != r.Ino || !l.ModTime.Equal(r.ModTime) || l.Ino == 0 {
+			t.Fatalf("entrada %d:\n local  = %#v\n remoto = %#v", i, l, r)
+		}
+	}
+	if got := []string{localList[0].Name, localList[1].Name, localList[2].Name}; !slices.Equal(got, []string{"a\nb.txt", "foto.png", "mi foto.png"}) {
+		t.Fatalf("nombres = %q", got)
+	}
+
+	for name, port := range inboxPorts(t) {
+		t.Run("sin inbox "+name, func(t *testing.T) {
+			list, err := port.ListInbox(t.TempDir(), ws)
+			if err != nil || list == nil || len(list) != 0 {
+				t.Fatalf("list = %#v, err = %v", list, err)
+			}
+		})
+	}
+}
+
+// Borrado, omitido y fallido en la misma llamada, igual en local y remoto.
+func TestTargetServerRemoveInbox(t *testing.T) {
+	ws := testWsID("ws")
+	for name, port := range inboxPorts(t) {
+		t.Run(name, func(t *testing.T) {
+			root, inbox := inboxFixture(t)
+			writeFixture(t, filepath.Join(inbox, "a.png"), "a", 0o644)
+			writeFixture(t, filepath.Join(inbox, "b\nc.png"), "b", 0o644)
+			list, err := port.ListInbox(root, ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := inboxEntryNamed(t, list, "a.png"), inboxEntryNamed(t, list, "b\nc.png")
+			// b se reemplaza por renombrado después de elegirla.
+			writeFixture(t, filepath.Join(inbox, "otro"), "del contenedor", 0o644)
+			if err := os.Rename(filepath.Join(inbox, "otro"), filepath.Join(inbox, "b\nc.png")); err != nil {
+				t.Fatal(err)
+			}
+			bad := inboxEntry{Name: "../fuera", Dev: a.Dev, Ino: a.Ino}
+			out, err := port.RemoveInbox(root, ws, []inboxEntry{a, b, bad})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out) != 3 || out[0] != (removeOutcome{Name: "a.png", Status: removeRemoved}) ||
+				out[1] != (removeOutcome{Name: "b\nc.png", Status: removeSkipped}) ||
+				out[2].Name != "../fuera" || out[2].Status != removeFailed || out[2].Reason == "" {
+				t.Fatalf("out = %#v", out)
+			}
+			if _, err := os.Lstat(filepath.Join(inbox, "a.png")); !os.IsNotExist(err) {
+				t.Fatalf("a.png sigue: %v", err)
+			}
+			if data, _ := os.ReadFile(filepath.Join(inbox, "b\nc.png")); string(data) != "del contenedor" {
+				t.Fatalf("se tocó el reemplazo: %q", data)
+			}
+			// Sin inbox/: todas omitidas.
+			out, err = port.RemoveInbox(t.TempDir(), ws, []inboxEntry{a})
+			if err != nil || len(out) != 1 || out[0].Status != removeSkipped {
+				t.Fatalf("sin inbox: %#v, %v", out, err)
+			}
+		})
+	}
+}
+
+// Si no se puede abrir inbox/, la operación entera falla, sin resultados.
+func TestTargetServerInboxNoSeAbre(t *testing.T) {
+	ws := testWsID("ws")
+	for name, port := range inboxPorts(t) {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			wsDir := filepath.Join(root, "workspaces", "ws")
+			if err := os.MkdirAll(wsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), filepath.Join(wsDir, "inbox")); err != nil {
+				t.Fatal(err)
+			}
+			_, err := port.ListInbox(root, ws)
+			requireErrCode(t, err, "inbox.failed")
+			out, err := port.RemoveInbox(root, ws, []inboxEntry{{Name: "a.png", Dev: 1, Ino: 1}})
+			requireErrCode(t, err, "inbox.failed")
+			if out != nil {
+				t.Fatalf("resultados con la operación fallida: %#v", out)
+			}
+		})
+	}
+}
+
+// blockingInboxPort es un puerto cuyo RemoveInbox espera a que lo suelten.
+type blockingInboxPort struct {
+	localTarget
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p blockingInboxPort) RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error) {
+	close(p.started)
+	<-p.release
+	return p.localTarget.RemoveInbox(rootDir, wsID, entries)
+}
+
+// Un corte durante remove_inbox es target.ssh_failed.
+func TestTargetServerCorteEnRemoveInbox(t *testing.T) {
+	p := blockingInboxPort{started: make(chan struct{}), release: make(chan struct{})}
+	conn := connectRemote(t, p)
+	t.Cleanup(func() { close(p.release) })
+	root, _ := inboxFixture(t)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := conn.port.RemoveInbox(root, testWsID("ws"), []inboxEntry{{Name: "a.png", Dev: 1, Ino: 1}})
+		errc <- err
+	}()
+	<-p.started
+	conn.cut()
+	select {
+	case err := <-errc:
+		requireErrCode(t, err, "target.ssh_failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("el host no vio el corte")
+	}
+}
+
+func testWsID(name string) catalog.ID {
+	id, err := catalog.ParseID(name)
+	if err != nil {
+		panic(err)
+	}
+	return id
+}

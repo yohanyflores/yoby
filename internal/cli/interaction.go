@@ -39,6 +39,8 @@ func (a *App) newReceiveCmd() *cobra.Command {
 		Short: "Trae al host un archivo del contenedor del workspace, sin sobrescribir",
 		Long: "Copia un archivo regular del contenedor, leído como su usuario, al host. Una ruta relativa parte de\n" +
 			"/workspace. Sin destino va a la carpeta actual; en una carpeta, dentro.\n\n" +
+			"Con --clipboard, además lo deja en el portapapeles del host: una imagen, con sus bytes y su tipo,\n" +
+			"lista para pegar en otra aplicación; otro archivo, como referencia al archivo guardado.\n\n" +
 			"El workspace es el de --workspace o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -52,5 +54,64 @@ func (a *App) newReceiveCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.Workspace, "workspace", "", "Workspace de origen (por defecto, YOBY_WORKSPACE)")
+	cmd.Flags().BoolVar(&opts.Clipboard, "clipboard", false, "Dejar también el archivo en el portapapeles del host")
 	return cmd
+}
+
+// newInboxCmd agrupa `yoby inbox list` e `yoby inbox clean` (ADR-0029).
+func (a *App) newInboxCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "inbox",
+		Short: "Lista o limpia /workspace/inbox/ de un workspace",
+	}
+	cmd.AddCommand(a.newInboxListCmd(), a.newInboxCleanCmd())
+	return cmd
+}
+
+func (a *App) newInboxListCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "list [<ws>]",
+		Short: "Lista los archivos de /workspace/inbox/, del más nuevo al más viejo",
+		Long: "Lista los archivos regulares de primer nivel de /workspace/inbox/ con su tamaño y su fecha, sin\n" +
+			"seguir enlaces. No necesita el contenedor.\n\n" +
+			"El workspace es el del argumento o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.InboxList(cmd.Context(), commands.InboxOptions{Workspace: firstArg(args)})
+			})
+		},
+	}
+}
+
+func (a *App) newInboxCleanCmd() *cobra.Command {
+	var opts commands.InboxOptions
+	cmd := &cobra.Command{
+		Use:   "clean [<ws>]",
+		Short: "Borra de /workspace/inbox/ los archivos de más de 7 días, o todos",
+		Long: "Borra los archivos regulares de primer nivel de /workspace/inbox/ modificados hace más de 7 días\n" +
+			"(--older-than cambia el plazo y --all borra todos), sin seguir enlaces ni borrar carpetas.\n" +
+			"Pregunta en la terminal antes de borrar; sin terminal, o con --json, solo informa qué borraría,\n" +
+			"salvo con --yes. No necesita el contenedor.\n\n" +
+			"El workspace es el del argumento o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.Workspace, opts.JSON = firstArg(args), a.jsonOutput
+				return commands.InboxClean(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&opts.OlderThan, "older-than", "", "Plazo: <n>d, <n>h o <n>m (por defecto, 7d)")
+	cmd.Flags().BoolVar(&opts.All, "all", false, "Borrar todos los archivos")
+	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "Borrar sin preguntar")
+	cmd.MarkFlagsMutuallyExclusive("older-than", "all")
+	return cmd
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
 }

@@ -1,19 +1,24 @@
 package local
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
+	"slices"
 	"syscall"
+	"time"
 )
 
 // ErrInboxFull indica que se agotaron los nombres candidatos de un archivo.
 var ErrInboxFull = errors.New("no quedan nombres libres en inbox/")
 
 // Inbox es la carpeta inbox/ de un workspace, abierta sin seguir enlaces
-// (ADR-0028). El contenedor la escribe: yoby solo crea archivos nuevos en
-// ella, por su descriptor, sin reemplazar ni seguir lo que encuentra.
+// (ADR-0028). El contenedor la escribe: yoby crea archivos nuevos en ella,
+// la lee, compara y borra solo por su descriptor, sin reemplazar ni seguir
+// lo que encuentra (ADR-0029).
 type Inbox struct {
 	fd      int
 	display string
@@ -85,6 +90,11 @@ func (in *Inbox) Create(candidate func(n int) string, max int) (*InboxFile, erro
 	return nil, fmt.Errorf("%w: %s y sus %d variantes están ocupados en %s", ErrInboxFull, candidate(0), max, in.display)
 }
 
+// ID es la identidad (`dev:ino`) del archivo creado.
+func (f *InboxFile) ID() InboxEntryID {
+	return InboxEntryID{Dev: f.id.dev, Ino: f.id.ino}
+}
+
 // Commit cierra el archivo completo.
 func (f *InboxFile) Commit() error {
 	if err := f.File.Close(); err != nil {
@@ -96,17 +106,184 @@ func (f *InboxFile) Commit() error {
 
 // Abort cierra el archivo y lo borra de inbox/, solo si en su nombre sigue
 // el mismo archivo (`dev:ino`): si el contenedor lo reemplazó, no lo toca.
+// Un error al observar esa identidad, o al borrar, se devuelve.
 func (f *InboxFile) Abort() error {
 	_ = f.File.Close()
 	return f.remove()
 }
 
 func (f *InboxFile) remove() error {
-	if !sameEntry(f.inbox.fd, f.Name, f.id) {
-		return nil
+	_, err := f.inbox.removeIfSame(f.Name, f.ID())
+	return err
+}
+
+// InboxEntryID es la identidad (`dev:ino`) de un archivo de inbox/.
+type InboxEntryID struct {
+	Dev, Ino uint64
+}
+
+// InboxEntry es un archivo regular de primer nivel de inbox/.
+type InboxEntry struct {
+	Name    string
+	Size    int64
+	ModTime time.Time
+	ID      InboxEntryID
+}
+
+// inboxObserveHook, si no es nil, corre antes de observar la identidad de un
+// nombre al descartarlo o borrarlo; un error que devuelva hace de error al
+// observar (pruebas).
+var inboxObserveHook func(name string) error
+
+// observeSame dice si en name sigue el archivo want, sin seguir enlaces.
+// Un nombre ausente u ocupado por otro archivo da false sin error; un fallo
+// al observar se devuelve, para no confundirlo con «otro archivo».
+func (in *Inbox) observeSame(name string, want InboxEntryID) (bool, error) {
+	if inboxObserveHook != nil {
+		if err := inboxObserveHook(name); err != nil {
+			return false, err
+		}
 	}
-	if err := syscall.Unlinkat(f.inbox.fd, f.Name); err != nil && !errors.Is(err, syscall.ENOENT) {
-		return fmt.Errorf("no se pudo borrar %s a medio copiar: %w", f.File.Name(), err)
+	exists, st, err := identityAt(in.fd, name)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	return exists && uint64(st.Dev) == want.Dev && uint64(st.Ino) == want.Ino, nil
+}
+
+// removeIfSame borra name solo si en él sigue want. Devuelve si lo borró.
+func (in *Inbox) removeIfSame(name string, want InboxEntryID) (bool, error) {
+	same, err := in.observeSame(name, want)
+	if err != nil {
+		return false, fmt.Errorf("no se pudo comprobar %s en %s: %w", name, in.display, err)
+	}
+	if !same {
+		return false, nil
+	}
+	if err := syscall.Unlinkat(in.fd, name); err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return false, nil
+		}
+		return false, fmt.Errorf("no se pudo borrar %s en %s: %w", name, in.display, err)
+	}
+	return true, nil
+}
+
+// Remove borra el archivo name de inbox/ solo si sigue siendo id (ADR-0029,
+// «Reparto entre host y target»). Devuelve true si lo borró, y false sin
+// error si ya no está o es otro archivo (omitido). Un nombre que no es un
+// único componente, o un fallo al observar o al borrar, da error.
+func (in *Inbox) Remove(name string, id InboxEntryID) (bool, error) {
+	if err := singleComponent("el nombre del archivo", name); err != nil {
+		return false, err
+	}
+	return in.removeIfSame(name, id)
+}
+
+// openReadableDir abre la propia carpeta para leerla: el descriptor de
+// Inbox es O_PATH, que no se puede leer, y uno compartido compartiría la
+// posición entre recorridos.
+func (in *Inbox) openReadableDir() (*os.File, error) {
+	fd, err := syscall.Openat(in.fd, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo leer %s: %w", in.display, err)
+	}
+	return os.NewFile(uintptr(fd), in.display), nil
+}
+
+// Entries devuelve los archivos regulares de primer nivel de inbox/, en el
+// orden del directorio, sin seguir enlaces: las carpetas, los enlaces y lo
+// que no es un archivo regular se omiten, igual que un nombre que
+// desaparece mientras se recorre.
+func (in *Inbox) Entries() ([]InboxEntry, error) {
+	dir, err := in.openReadableDir()
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo leer %s: %w", in.display, err)
+	}
+	dirfd := int(dir.Fd())
+	var out []InboxEntry
+	for _, name := range names {
+		exists, st, err := identityAt(dirfd, name)
+		if err != nil {
+			return nil, fmt.Errorf("no se pudo leer %s en %s: %w", name, in.display, err)
+		}
+		if !exists || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+			continue
+		}
+		out = append(out, InboxEntry{
+			Name:    name,
+			Size:    st.Size,
+			ModTime: time.Unix(st.Mtim.Sec, st.Mtim.Nsec),
+			ID:      InboxEntryID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)},
+		})
+	}
+	return out, nil
+}
+
+// FindSame busca en inbox/ un archivo regular de primer nivel con tamaño
+// size y SHA-256 sum (ADR-0029, «Contenido repetido»): solo entre los
+// nombres que acepta eligible, sin el archivo exclude, prefiriendo el nombre
+// preferred y, si no, el primero por nombre. Cada candidato se abre sin
+// seguir enlaces y debe ser regular sobre su descriptor; uno que no se puede
+// abrir o leer no cuenta. Devuelve el nombre, o "" si no hay ninguno.
+func (in *Inbox) FindSame(size int64, sum [sha256.Size]byte, preferred string, exclude InboxEntryID, eligible func(string) bool) (string, error) {
+	entries, err := in.Entries()
+	if err != nil {
+		return "", err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.Size == size && e.ID != exclude && eligible(e.Name) {
+			names = append(names, e.Name)
+		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		switch {
+		case a == b:
+			return 0
+		case a == preferred:
+			return -1
+		case b == preferred:
+			return 1
+		case a < b:
+			return -1
+		}
+		return 1
+	})
+	for _, name := range names {
+		if in.sameContent(name, size, sum, exclude) {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+// sameContent dice si name, abierto sin seguir enlaces, es un archivo
+// regular distinto de exclude con tamaño size y SHA-256 sum. Cualquier
+// fallo al abrir o leer cuenta como distinto.
+func (in *Inbox) sameContent(name string, size int64, sum [sha256.Size]byte, exclude InboxEntryID) bool {
+	fd, err := syscall.Openat(in.fd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(fd), path.Join(in.display, name))
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Size != size {
+		return false
+	}
+	if (InboxEntryID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) == exclude {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, size+1))
+	if err != nil || n != size {
+		return false
+	}
+	return [sha256.Size]byte(h.Sum(nil)) == sum
 }

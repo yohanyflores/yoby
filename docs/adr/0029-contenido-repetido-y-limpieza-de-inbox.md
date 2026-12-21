@@ -1,6 +1,6 @@
 # ADR-0029: Contenido repetido y limpieza de inbox
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-20
 
 ## Contexto

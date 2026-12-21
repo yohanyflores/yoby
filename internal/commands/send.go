@@ -37,18 +37,21 @@ const (
 )
 
 // SentFile es un archivo enviado: su origen en el host y su ruta en el
-// contenedor.
+// contenedor. Reused es true si su contenido ya estaba en inbox/, o en otra
+// entrada del mismo envío, y se usó ese archivo (ADR-0029).
 type SentFile struct {
 	Source string `json:"source"`
 	Path   string `json:"path"`
 	Size   int64  `json:"size"`
+	Reused bool   `json:"reused,omitempty"`
 }
 
 // SendResult es el resultado de `yoby send`.
 type SendResult struct {
 	Workspace string     `json:"workspace,omitempty"`
 	Files     []SentFile `json:"files"`
-	Paths     []string   `json:"paths"`
+	// Paths son las rutas en el contenedor, una por contenido.
+	Paths []string `json:"paths"`
 	// Delivery es dónde quedaron las rutas: en la sesión, en el portapapeles
 	// del host o en ningún lado (solo se informan).
 	Delivery string `json:"delivery,omitempty"`
@@ -63,8 +66,19 @@ func (r SendResult) Text() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Enviado a %s:\n", r.Workspace)
+	// Una línea por ruta: la marca «ya estaba» si el primer archivo con esa
+	// ruta reusó uno que ya estaba en inbox/.
+	shown := map[string]bool{}
 	for _, f := range r.Files {
-		fmt.Fprintf(&b, "  %s (%s)\n", f.Path, humanSize(f.Size))
+		if shown[f.Path] {
+			continue
+		}
+		shown[f.Path] = true
+		if f.Reused {
+			fmt.Fprintf(&b, "  %s (%s, ya estaba)\n", f.Path, humanSize(f.Size))
+		} else {
+			fmt.Fprintf(&b, "  %s (%s)\n", f.Path, humanSize(f.Size))
+		}
 	}
 	switch r.Delivery {
 	case DeliverySession:
@@ -97,6 +111,7 @@ type sendClipboard interface {
 	Read(ctx context.Context, mime string) ([]byte, error)
 	CanWrite() bool
 	WriteText(ctx context.Context, text string) error
+	WriteData(ctx context.Context, mime string, r io.Reader) error
 }
 
 // sendDeps son los bordes del host de `send` y `receive`, para probarlos sin
@@ -230,8 +245,12 @@ func sendRun(ctx context.Context, catalogDir, localFile string, opts SendOptions
 	res := SendResult{Workspace: wsID.String()}
 	for i, n := range sent.Names {
 		p := interaction.InboxPath(n)
-		res.Paths = append(res.Paths, p)
-		res.Files = append(res.Files, SentFile{Source: items[i].source, Path: p, Size: items[i].size})
+		// Una sola ruta por contenido, en lo que se informa y se pega.
+		if !slices.Contains(res.Paths, p) {
+			res.Paths = append(res.Paths, p)
+		}
+		reused := i < len(sent.Reused) && sent.Reused[i]
+		res.Files = append(res.Files, SentFile{Source: items[i].source, Path: p, Size: items[i].size, Reused: reused})
 	}
 
 	// 4. Las rutas: en la sesión si es inequívoca; si no, al portapapeles.

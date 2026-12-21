@@ -66,6 +66,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newAttachCmd(),
 		app.newSendCmd(),
 		app.newReceiveCmd(),
+		app.newInboxCmd(),
 		app.newLaneCmd(defaultLaneHandlers()),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),

@@ -3,6 +3,7 @@ package commands
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,9 +45,11 @@ type sendFile struct {
 	Size int64  `json:"size"`
 }
 
-// sendResult son los nombres finales en inbox/, en el orden del pedido.
+// sendResult son los nombres finales en inbox/, en el orden del pedido, y
+// si cada uno se reusó porque su contenido ya estaba (ADR-0029).
 type sendResult struct {
-	Names []string `json:"names"`
+	Names  []string `json:"names"`
+	Reused []bool   `json:"reused,omitempty"`
 }
 
 // receiveRequest pide leer, como user, la ruta path del contenedor.
@@ -68,9 +71,16 @@ type transferReply struct {
 	Error  *wireError      `json:"error,omitempty"`
 }
 
+// discardRepeated descarta la copia nueva de un contenido que ya estaba en
+// inbox/. Es una variable para que las pruebas simulen un descarte fallido.
+var discardRepeated = func(f *local.InboxFile) error { return f.Abort() }
+
 // writeInbox escribe en inbox/ del workspace los archivos de req, en orden:
 // open(i) da los bytes del archivo i. Cada nombre se limpia otra vez y se
-// crea sin reemplazar ni seguir enlaces. Si algo falla, borra lo que creó.
+// crea sin reemplazar ni seguir enlaces. Un contenido que ya está en inbox/,
+// o que ya apareció en el envío, reusa ese archivo y descarta la copia nueva
+// (ADR-0029). Si algo falla, borra lo que creó, también lo que otras
+// entradas reusaron, y nunca lo que ya estaba.
 func writeInbox(ctx context.Context, req sendRequest, open func(i int) io.Reader) (sendResult, error) {
 	wsID, err := catalog.ParseID(req.Workspace)
 	if err != nil {
@@ -91,6 +101,9 @@ func writeInbox(ctx context.Context, req sendRequest, open func(i int) io.Reader
 		return sendResult{}, err
 	}
 	names := make([]string, 0, len(req.Files))
+	reused := make([]bool, 0, len(req.Files))
+	// chosen es el nombre elegido para cada contenido del envío.
+	chosen := map[[sha256.Size]byte]string{}
 	for i, file := range req.Files {
 		base := interaction.SanitizeName(file.Name)
 		f, err := inbox.Create(func(n int) string { return interaction.CandidateName(base, n) }, interaction.MaxSuffix)
@@ -98,7 +111,8 @@ func writeInbox(ctx context.Context, req sendRequest, open func(i int) io.Reader
 			return fail(WrapError(CategoryGeneral, "send.failed", fmt.Sprintf("no se pudo crear %s en inbox/: %v", base, err), err))
 		}
 		created = append(created, f)
-		n, err := io.Copy(f, ctxReader{ctx: ctx, r: open(i)})
+		h := sha256.New()
+		n, err := io.Copy(io.MultiWriter(f, h), ctxReader{ctx: ctx, r: open(i)})
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -118,13 +132,36 @@ func writeInbox(ctx context.Context, req sendRequest, open func(i int) io.Reader
 		if err := f.Commit(); err != nil {
 			return fail(WrapError(CategoryGeneral, "send.failed", err.Error(), err))
 		}
-		names = append(names, f.Name)
+		sum := [sha256.Size]byte(h.Sum(nil))
+		same, ok := chosen[sum]
+		if !ok {
+			same, err = inbox.FindSame(n, sum, base, f.ID(), interaction.ReusableName)
+			if err != nil {
+				return fail(WrapError(CategoryGeneral, "send.failed", fmt.Sprintf("no se pudo comparar %s con inbox/: %v", file.Name, err), err))
+			}
+		}
+		if same == "" {
+			chosen[sum] = f.Name
+			names = append(names, f.Name)
+			reused = append(reused, false)
+			continue
+		}
+		// Repetido: la copia nueva sigue contando como creada hasta que se
+		// descarta bien.
+		if err := discardRepeated(f); err != nil {
+			return fail(WrapError(CategoryGeneral, "send.failed",
+				fmt.Sprintf("no se pudo descartar la copia repetida de %s: %v", file.Name, err), err))
+		}
+		created = created[:len(created)-1]
+		chosen[sum] = same
+		names = append(names, same)
+		reused = append(reused, true)
 	}
 	// Una cancelación antes de terminar el lote no deja nada en inbox/.
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	return sendResult{Names: names}, nil
+	return sendResult{Names: names, Reused: reused}, nil
 }
 
 // ctxReader corta una copia en cuanto se cancela el contexto.

@@ -277,6 +277,36 @@ git clone -q --bare src api.git`, originDir))
 			t.Fatalf("el archivo traído: %q, %v", data, err)
 		}
 	})
+	t.Run("contenido repetido, inbox list e inbox clean", func(t *testing.T) {
+		// ADR-0029: el mismo contenido con otro nombre reusa foto.png, y las
+		// dos operaciones de inbox/ pasan por la copia de yoby del servidor.
+		again := filepath.Join(t.TempDir(), "captura.png")
+		if err := os.WriteFile(again, []byte("PNGDATA"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := yoby("send", "--workspace", ws, "--json", again)
+		if !strings.Contains(out, `"paths":["/workspace/inbox/foto.png"]`) || !strings.Contains(out, `"reused":true`) {
+			t.Fatalf("send repetido: %s", out)
+		}
+		if got := sshMust(fmt.Sprintf("ls -A %q/workspaces/%s/inbox", rootAbs, ws)); got != "foto.png" {
+			t.Fatalf("inbox/ en el servidor: %q", got)
+		}
+		out = yoby("inbox", "list", ws, "--json")
+		if !strings.Contains(out, `"path":"/workspace/inbox/foto.png"`) || !strings.Contains(out, `"size":7`) {
+			t.Fatalf("inbox list: %s", out)
+		}
+		out = yoby("inbox", "clean", ws, "--all", "--json")
+		if !strings.Contains(out, `"removed":false`) || !strings.Contains(out, `"confirmed":false`) {
+			t.Fatalf("inbox clean sin --yes: %s", out)
+		}
+		out = yoby("inbox", "clean", ws, "--all", "--yes", "--json")
+		if !strings.Contains(out, `"removed":true`) {
+			t.Fatalf("inbox clean: %s", out)
+		}
+		if got := sshMust(fmt.Sprintf("ls -A %q/workspaces/%s/inbox", rootAbs, ws)); got != "" {
+			t.Fatalf("inbox/ en el servidor después de limpiar: %q", got)
+		}
+	})
 	t.Run("instalar un agente en el servidor", func(t *testing.T) {
 		out := yoby("agent", "install", "codex", "--target", "srv", "--json")
 		if !strings.Contains(out, `"id":"codex"`) || !strings.Contains(out, `"status":"installed"`) {

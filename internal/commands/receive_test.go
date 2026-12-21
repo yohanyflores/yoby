@@ -295,3 +295,94 @@ func TestReceiveDiscoLleno(t *testing.T) {
 		})
 	}
 }
+
+// Recibir al portapapeles (ADR-0029), en local y en remoto.
+func TestReceivePortapapeles(t *testing.T) {
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01datos de la imagen"
+	setups := map[string]func(t *testing.T, rf *receiveFixture) string{
+		"local": func(t *testing.T, rf *receiveFixture) string { return "api-fix" },
+		"remoto": func(t *testing.T, rf *receiveFixture) string {
+			remoteReceiveFixture(t, rf, &transferRunner{noise: loginNoise})
+			return "api-remoto"
+		},
+	}
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			t.Run("Una imagen", func(t *testing.T) {
+				rf := newReceiveFixture(t)
+				ws := setup(t, rf)
+				rf.files["/workspace/out.png"] = png
+				dir := t.TempDir()
+				rf.deps.getwd = func() (string, error) { return dir, nil }
+				res, err := rf.receive(ReceiveOptions{Workspace: ws, Path: "out.png", Clipboard: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if data, _ := os.ReadFile(filepath.Join(dir, "out.png")); string(data) != png {
+					t.Fatalf("archivo = %q", data)
+				}
+				if len(rf.cb.writtenData) != 1 || rf.cb.writtenData[0].mime != "image/png" || string(rf.cb.writtenData[0].data) != png {
+					t.Fatalf("portapapeles = %q", rf.cb.writtenData)
+				}
+				if res.ClipboardType != "image/png" || !strings.Contains(res.Text(), "como image/png") {
+					t.Fatalf("res = %+v", res)
+				}
+			})
+			t.Run("Otro archivo", func(t *testing.T) {
+				rf := newReceiveFixture(t)
+				ws := setup(t, rf)
+				rf.files["/workspace/informe.pdf"] = "%PDF-1.7"
+				// Un .png que no es una imagen también va como referencia.
+				rf.files["/workspace/falso.png"] = "no soy una imagen"
+				dir := filepath.Join(t.TempDir(), "mis descargas")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				rf.deps.getwd = func() (string, error) { return dir, nil }
+				for _, file := range []string{"informe.pdf", "falso.png"} {
+					res, err := rf.receive(ReceiveOptions{Workspace: ws, Path: file, Clipboard: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := "file://" + strings.ReplaceAll(filepath.Join(dir, file), " ", "%20") + "\r\n"
+					last := rf.cb.writtenData[len(rf.cb.writtenData)-1]
+					if res.ClipboardType != "text/uri-list" || last.mime != "text/uri-list" || string(last.data) != want {
+						t.Fatalf("%s: res = %+v, portapapeles = %q (%s)", file, res, last.data, last.mime)
+					}
+				}
+			})
+			t.Run("Sin portapapeles", func(t *testing.T) {
+				rf := newReceiveFixture(t)
+				ws := setup(t, rf)
+				rf.files["/workspace/out.png"] = png
+				dir := t.TempDir()
+				rf.deps.openClipboard = func() (sendClipboard, error) { return nil, errors.New("no hay wl-copy ni xclip") }
+				_, err := rf.receive(ReceiveOptions{Workspace: ws, Path: "out.png", Destination: dir, Clipboard: true})
+				requireCode(t, err, "clipboard.unavailable", CategoryGeneral)
+				final := filepath.Join(dir, "out.png")
+				if !strings.Contains(err.Error(), final) {
+					t.Fatalf("el mensaje no dice dónde quedó: %v", err)
+				}
+				if data, _ := os.ReadFile(final); string(data) != png {
+					t.Fatalf("archivo = %q", data)
+				}
+			})
+			t.Run("El escritor falla después de publicar", func(t *testing.T) {
+				rf := newReceiveFixture(t)
+				ws := setup(t, rf)
+				rf.files["/workspace/out.png"] = png
+				dir := t.TempDir()
+				rf.cb.writeErr = errors.New("wl-copy: exit status 1")
+				_, err := rf.receive(ReceiveOptions{Workspace: ws, Path: "out.png", Destination: dir, Clipboard: true})
+				requireCode(t, err, "clipboard.unavailable", CategoryGeneral)
+				final := filepath.Join(dir, "out.png")
+				if !strings.Contains(err.Error(), final) {
+					t.Fatalf("el mensaje no dice dónde quedó: %v", err)
+				}
+				if data, _ := os.ReadFile(final); string(data) != png {
+					t.Fatalf("archivo = %q", data)
+				}
+			})
+		})
+	}
+}

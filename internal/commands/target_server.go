@@ -61,6 +61,8 @@ const (
 	opPrepareForward       = "prepare_forward"
 	opWaitForwardSocket    = "wait_forward_socket"
 	opRemoveForward        = "remove_forward"
+	opListInbox            = "list_inbox"
+	opRemoveInbox          = "remove_inbox"
 )
 
 // serverLogRel es el registro del servidor, relativo al home del target:
@@ -97,6 +99,7 @@ type targetArgs struct {
 	N         int               `json:"n,omitempty"`
 	Lock      uint64            `json:"lock,omitempty"`
 	Retained  uint64            `json:"retained,omitempty"`
+	Inbox     []inboxEntry      `json:"inbox,omitempty"`
 }
 
 // applyResult es lo que devuelve la aplicación de un plan además del error:
@@ -560,6 +563,18 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		return p.ResolveCloneOrigins(a.Clones, a.Root)
 	case opReadRootFormat:
 		return p.ReadRootFormat(a.Root)
+	case opListInbox:
+		id, err := wsID()
+		if err != nil {
+			return nil, err
+		}
+		return p.ListInbox(a.Root, id)
+	case opRemoveInbox:
+		id, err := wsID()
+		if err != nil {
+			return nil, err
+		}
+		return p.RemoveInbox(a.Root, id, a.Inbox)
 	}
 	return nil, fmt.Errorf("operación desconocida: %s", op)
 }

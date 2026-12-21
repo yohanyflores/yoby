@@ -1,11 +1,14 @@
 package local
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -197,5 +200,306 @@ func TestInboxAbort(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(inbox, "reemplazado.txt")); err != nil || string(data) != "del contenedor" {
 		t.Fatalf("Abort borró o cambió el reemplazo: %q, %v", data, err)
+	}
+}
+
+func openTestInbox(t *testing.T) (*Inbox, string) {
+	t.Helper()
+	root, dir := inboxRoot(t)
+	in, err := OpenInbox(root, "workspaces/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close() })
+	return in, dir
+}
+
+func entryNames(entries []InboxEntry) []string {
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// reusable imita interaction.ReusableName para las pruebas del borde.
+func reusable(name string) bool {
+	if name == "" || name[0] == '.' {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func writeFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func entryOf(t *testing.T, in *Inbox, name string) InboxEntry {
+	t.Helper()
+	entries, err := in.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name == name {
+			return e
+		}
+	}
+	t.Fatalf("no está %q en %v", name, entryNames(entries))
+	return InboxEntry{}
+}
+
+// Dos listados seguidos sobre el mismo Inbox ven lo creado entre ellos: cada
+// recorrido abre la carpeta de nuevo. Se omiten carpetas y enlaces.
+func TestInboxEntries(t *testing.T) {
+	in, dir := openTestInbox(t)
+	outside := filepath.Join(t.TempDir(), "secreto")
+	writeFile(t, outside, "x")
+	writeFile(t, filepath.Join(dir, "a.png"), "aaa")
+	if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "enlace")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := in.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entryNames(first); !slices.Equal(got, []string{"a.png"}) {
+		t.Fatalf("primer listado: %v", got)
+	}
+	if first[0].Size != 3 || first[0].ModTime.IsZero() || first[0].ID == (InboxEntryID{}) {
+		t.Fatalf("entrada incompleta: %+v", first[0])
+	}
+	writeFile(t, filepath.Join(dir, "b\nc.txt"), "b")
+	second, err := in.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entryNames(second); !slices.Equal(got, []string{"a.png", "b\nc.txt"}) {
+		t.Fatalf("segundo listado: %v", got)
+	}
+}
+
+func TestInboxFindSame(t *testing.T) {
+	sum := sha256.Sum256([]byte("igual"))
+	size := int64(len("igual"))
+
+	t.Run("prefiere el nombre propuesto y si no el primero por nombre", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "b.png"), "igual")
+		writeFile(t, filepath.Join(dir, "c.png"), "igual")
+		writeFile(t, filepath.Join(dir, "a.png"), "otro!")
+		got, err := in.FindSame(size, sum, "c.png", InboxEntryID{}, reusable)
+		if err != nil || got != "c.png" {
+			t.Fatalf("con preferido: %q, %v", got, err)
+		}
+		got, err = in.FindSame(size, sum, "x.png", InboxEntryID{}, reusable)
+		if err != nil || got != "b.png" {
+			t.Fatalf("sin preferido: %q, %v", got, err)
+		}
+	})
+
+	t.Run("no encuentra el propio archivo excluido aunque tenga el nombre preferido", func(t *testing.T) {
+		in, _ := openTestInbox(t)
+		f, err := in.Create(func(int) string { return "foto.png" }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("igual")
+		if err := f.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := in.FindSame(size, sum, "foto.png", f.ID(), reusable)
+		if err != nil || got != "" {
+			t.Fatalf("se encontró a sí mismo: %q, %v", got, err)
+		}
+	})
+
+	t.Run("un enlace con el mismo contenido no se reusa y una carpeta se omite", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		outside := filepath.Join(t.TempDir(), "secreto")
+		writeFile(t, outside, "igual")
+		if err := os.Symlink(outside, filepath.Join(dir, "foto.png")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "carpeta"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := in.FindSame(size, sum, "foto.png", InboxEntryID{}, reusable)
+		if err != nil || got != "" {
+			t.Fatalf("reusó un enlace: %q, %v", got, err)
+		}
+		if data, _ := os.ReadFile(outside); string(data) != "igual" {
+			t.Fatalf("el destino cambió: %q", data)
+		}
+	})
+
+	t.Run("un candidato sin permiso de lectura no cuenta", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root lee sin permisos")
+		}
+		in, dir := openTestInbox(t)
+		p := filepath.Join(dir, "a.png")
+		writeFile(t, p, "igual")
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "b.png"), "igual")
+		got, err := in.FindSame(size, sum, "a.png", InboxEntryID{}, reusable)
+		if err != nil || got != "b.png" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+
+	t.Run("un nombre que yoby no crearía no se reusa", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "mi foto.png"), "igual")
+		writeFile(t, filepath.Join(dir, "a\nb.png"), "igual")
+		writeFile(t, filepath.Join(dir, ".oculto"), "igual")
+		got, err := in.FindSame(size, sum, "mi foto.png", InboxEntryID{}, reusable)
+		if err != nil || got != "" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+
+	t.Run("mismo tamaño con otro contenido no es igual", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "a.png"), "IGUAL")
+		got, err := in.FindSame(size, sum, "a.png", InboxEntryID{}, reusable)
+		if err != nil || got != "" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+}
+
+func TestInboxRemove(t *testing.T) {
+	t.Run("borra el elegido", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "vieja.png"), "x")
+		e := entryOf(t, in, "vieja.png")
+		removed, err := in.Remove(e.Name, e.ID)
+		if err != nil || !removed {
+			t.Fatalf("removed=%v err=%v", removed, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "vieja.png")); !os.IsNotExist(err) {
+			t.Fatalf("sigue: %v", err)
+		}
+		// Ya no está: omitido.
+		removed, err = in.Remove(e.Name, e.ID)
+		if err != nil || removed {
+			t.Fatalf("ausente: removed=%v err=%v", removed, err)
+		}
+	})
+
+	t.Run("un archivo reemplazado por renombrado se omite", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "vieja.png"), "x")
+		e := entryOf(t, in, "vieja.png")
+		writeFile(t, filepath.Join(dir, "otro"), "del contenedor")
+		if err := os.Rename(filepath.Join(dir, "otro"), filepath.Join(dir, "vieja.png")); err != nil {
+			t.Fatal(err)
+		}
+		removed, err := in.Remove(e.Name, e.ID)
+		if err != nil || removed {
+			t.Fatalf("removed=%v err=%v", removed, err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(dir, "vieja.png")); string(data) != "del contenedor" {
+			t.Fatalf("se tocó el reemplazo: %q", data)
+		}
+	})
+
+	t.Run("un enlace en el nombre no se sigue", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		outside := filepath.Join(t.TempDir(), "secreto")
+		writeFile(t, outside, "x")
+		writeFile(t, filepath.Join(dir, "datos"), "x")
+		e := entryOf(t, in, "datos")
+		if err := os.Remove(filepath.Join(dir, "datos")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dir, "datos")); err != nil {
+			t.Fatal(err)
+		}
+		removed, err := in.Remove(e.Name, e.ID)
+		if err != nil || removed {
+			t.Fatalf("removed=%v err=%v", removed, err)
+		}
+		if _, err := os.Stat(outside); err != nil {
+			t.Fatalf("el destino cambió: %v", err)
+		}
+	})
+
+	t.Run("un nombre con barra o .. se rechaza", func(t *testing.T) {
+		in, _ := openTestInbox(t)
+		for _, bad := range []string{"../x", "a/b", "..", ".", ""} {
+			if _, err := in.Remove(bad, InboxEntryID{Dev: 1, Ino: 1}); err == nil {
+				t.Errorf("aceptó %q", bad)
+			}
+		}
+	})
+
+	t.Run("un error al observar devuelve error y no borra", func(t *testing.T) {
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "a.png"), "x")
+		e := entryOf(t, in, "a.png")
+		inboxObserveHook = func(string) error { return syscall.EIO }
+		t.Cleanup(func() { inboxObserveHook = nil })
+		removed, err := in.Remove(e.Name, e.ID)
+		if !errors.Is(err, syscall.EIO) || removed {
+			t.Fatalf("removed=%v err=%v", removed, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "a.png")); err != nil {
+			t.Fatalf("se borró: %v", err)
+		}
+	})
+
+	t.Run("un error al borrar devuelve error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root borra sin permisos")
+		}
+		in, dir := openTestInbox(t)
+		writeFile(t, filepath.Join(dir, "a.png"), "x")
+		e := entryOf(t, in, "a.png")
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0o755) })
+		removed, err := in.Remove(e.Name, e.ID)
+		if err == nil || removed {
+			t.Fatalf("removed=%v err=%v", removed, err)
+		}
+	})
+}
+
+// Un error al observar en Abort se devuelve: no se da por descartado lo que
+// sigue en inbox/.
+func TestInboxAbortErrorAlObservar(t *testing.T) {
+	in, dir := openTestInbox(t)
+	f, err := in.Create(candidates("dup"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("x")
+	if err := f.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	inboxObserveHook = func(string) error { return syscall.EIO }
+	t.Cleanup(func() { inboxObserveHook = nil })
+	if err := f.Abort(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "dup.txt")); err != nil {
+		t.Fatalf("se borró: %v", err)
 	}
 }
