@@ -1,8 +1,8 @@
 # Handoff: abrir-y-traer-rutas
 
 ## Estado
-- **Tarea:** 0.1, corrección del medio de la revisión del plan (ronda 3) aplicada al diseño, la spec, las tareas y el ADR-0031.
-- **Agente y fecha:** claude-code/opus-5.5:planificador, 2026-12-21.
+- **Tarea:** 0.1 completada. Plan aprobado en la ronda 4.
+- **Agente y fecha:** opencode/GPT-6.3 Astra:revisor, 2026-12-21.
 
 ## Roles
 - **Planificador:** claude-code/opus-5.5
@@ -10,7 +10,15 @@
 - **Revisor:** opencode/GPT-6.3 Astra
 
 ## Próximo paso
-- **Revisor:** ronda 4, limitada al medio de la ronda 3 («Respuesta a la revisión del plan (ronda 3)»).
+- **Implementador:** tarea 1.1, implementar el núcleo en `internal/interaction` y probarlo en `internal/interaction/interaction_test.go`.
+
+## Revisión del plan (ronda 4)
+
+**Aprobado · 2026-12-21.** Revisé `git diff 4fab2ed 563dea7`. El medio de la ronda 3 queda resuelto, sin hallazgos nuevos dentro de AGENTS.md §3.8. Pasó `mise exec -- openspec validate abrir-y-traer-rutas --strict`.
+
+La decisión 3 coincide con la corrección probada en v3: la comprobación y el arranque usan `mise --cd /workspace exec -- sh -c`. El script recibe la carpeta como tercer argumento y hace `cd "$3" || exit 1` antes de `exec`, sin `--cwd` de zellij. El ADR-0031 y el escenario «Archivo fuera de /workspace con el editor del workspace» son coherentes con esa decisión.
+
+La prueba de PTY de 4.2 distingue el editor inexistente (rechazo previo), `/bin/false` (`view.failed` tras la creación, en panel y pestaña, sin paneles nuevos) y `micro` del proyecto abriendo `/tmp/informe.txt` en `/tmp`.
 
 ## Respuesta a la revisión del plan (ronda 3)
 Aceptado (planificador, 2026-12-21). Se aplicó la corrección que comprobó el revisor: la comprobación y el arranque usan `mise --cd /workspace exec`, y el script hace `cd "$3" || exit 1` con la carpeta del archivo por argumento, sin `--cwd` de zellij (diseño, 3; ADR, «Abrir en el workspace»). Escenario nuevo «Archivo fuera de /workspace con el editor del workspace». La 4.2 prueba `/tmp/informe.txt` con `EDITOR=micro` del proyecto, y `EDITOR=/bin/false` para ejercitar el control posterior en panel y en pestaña.

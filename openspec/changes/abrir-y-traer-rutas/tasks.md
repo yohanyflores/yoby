@@ -2,7 +2,7 @@
 
 ## 0. Revisión
 
-- [ ] 0.1 El revisor revisa la propuesta, las specs de `interaccion` y `catalogo`, el diseño y el ADR-0031 contra el código de:
+- [x] 0.1 El revisor revisa la propuesta, las specs de `interaccion` y `catalogo`, el diseño y el ADR-0031 contra el código de:
   - `internal/commands` (`receive.go`, `send.go`, `transfer_session.go`);
   - `internal/terminal/terminal.go`;
   - `internal/config` (`local.go`, `edit.go`);
