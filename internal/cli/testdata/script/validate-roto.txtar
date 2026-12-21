@@ -29,6 +29,42 @@ stdout 'targets/README.md'
 stdout 'workspaces/api-fix.toml'
 stdout 'workspaces/sgaweb-bad.toml'
 
+# Con el catálogo arreglado, local.toml con una tabla [interaction.workspaces.<ws>]
+# de un workspace inexistente falla con config.local_invalid (código 1).
+rm $XDG_CONFIG_HOME/yoby/catalog/targets/Dev_01.toml
+rm $XDG_CONFIG_HOME/yoby/catalog/targets/README.md
+rm $XDG_CONFIG_HOME/yoby/catalog/workspaces/sgaweb-bad.toml
+cp ws-valido.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp local-ws-viejo.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby catalog validate
+stderr 'local.toml'
+stderr 'viejo'
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'local.toml'
+stdout 'viejo'
+
+# Un lugar desconocido nombra el campo y los valores aceptados.
+cp local-lugar.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'open_in'
+stdout 'floating'
+
+# Un campo desconocido en [interaction] y un atajo con un espacio nombran el campo.
+cp local-campo.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'abrir_en'
+cp local-atajo.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'interaction.keys.view'
+
+# Con la tabla de un workspace que existe, pasa.
+cp local-ws-valido.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby catalog validate
+
 -- empty.toml --
 -- readme.md --
 no es una entidad
@@ -42,3 +78,23 @@ identity = "personal"
 project = "sgaweb"
 target = "dev-01"
 identity = "personal"
+-- ws-valido.toml --
+project = "sgaweb"
+target = "dev-01"
+identity = "siriux"
+-- local-ws-viejo.toml --
+[interaction.workspaces.viejo]
+open_in = "tab"
+-- local-lugar.toml --
+[interaction]
+open_in = "izquierda"
+-- local-campo.toml --
+[interaction]
+abrir_en = "tab"
+-- local-atajo.toml --
+[interaction.keys]
+view = "ctrl+alt+o launch x"
+-- local-ws-valido.toml --
+[interaction.workspaces.api-fix]
+open_in = "right"
+downloads = "~/proyectos/api/descargas"

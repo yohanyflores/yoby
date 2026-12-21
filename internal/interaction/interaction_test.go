@@ -347,3 +347,203 @@ func TestFileURIList(t *testing.T) {
 		t.Errorf("dos rutas: %q", got)
 	}
 }
+
+func TestParsePointed(t *testing.T) {
+	cases := []struct {
+		raw, path string
+		line      int
+	}{
+		{"internal/x.go:12", "internal/x.go", 12},
+		{"internal/x.go:12:3", "internal/x.go", 12},
+		{"notas:abc", "notas:abc", 0},
+		{"notas:0", "notas:0", 0},
+		{"README.md", "README.md", 0},
+		{":12", ":12", 0},
+		{"dir/:12", "dir/:12", 0},
+		{"/tmp/a b.txt:7", "/tmp/a b.txt", 7},
+	}
+	for _, c := range cases {
+		got, err := ParsePointed(c.raw)
+		if err != nil {
+			t.Fatalf("ParsePointed(%q): %v", c.raw, err)
+		}
+		if got.Full != c.raw || got.Path != c.path || got.Line != c.line {
+			t.Errorf("ParsePointed(%q) = %+v, se esperaba ruta %q y línea %d", c.raw, got, c.path, c.line)
+		}
+		if got.HasSuffix() != (c.line > 0) {
+			t.Errorf("ParsePointed(%q).HasSuffix() = %v", c.raw, got.HasSuffix())
+		}
+	}
+	for _, bad := range []string{"", "a\x00b"} {
+		if _, err := ParsePointed(bad); !errors.Is(err, ErrInvalidPointed) {
+			t.Errorf("ParsePointed(%q): se esperaba ErrInvalidPointed, obtuvo %v", bad, err)
+		}
+	}
+}
+
+func TestClipboardPath(t *testing.T) {
+	long := "/" + strings.Repeat("a", MaxPointedBytes-1)
+	accepted := map[string]string{
+		"/workspace/out.png\n":   "/workspace/out.png",
+		"/workspace/out.png\r\n": "/workspace/out.png",
+		"internal/x.go:12":       "internal/x.go:12",
+		"informe.pdf":            "informe.pdf",
+		long:                     long,
+		long + "\n":              long,
+	}
+	for in, want := range accepted {
+		got, err := ClipboardPath(in)
+		if err != nil || got != want {
+			t.Errorf("ClipboardPath(%.40q) = %.40q, %v; se esperaba %.40q", in, got, err, want)
+		}
+	}
+	rejected := []string{
+		"hunter2",
+		"",
+		"\n",
+		"a/b\nc/d",
+		"/tmp/a\tb",
+		"/tmp/\x1b[31m",
+		long + "a",
+		".bashrc",
+		"secreto.",
+		"/tmp/\xff",
+		"dato/prueba\u2028otra/línea",
+		"dato/prueba\u2029otra/línea",
+	}
+	for _, in := range rejected {
+		_, err := ClipboardPath(in)
+		if !errors.Is(err, ErrInvalidPointed) {
+			t.Errorf("ClipboardPath(%.40q): se esperaba ErrInvalidPointed, obtuvo %v", in, err)
+			continue
+		}
+		if s := strings.TrimSpace(in); s != "" && strings.Contains(err.Error(), s) {
+			t.Errorf("el error repite el texto rechazado: %v", err)
+		}
+	}
+}
+
+func TestPointedCandidates(t *testing.T) {
+	c := PointedCandidates("/tmp/../tmp/informe.txt", "/workspace/repositories/api", []string{"api"})
+	if c.First != "/tmp/informe.txt" || c.Repos != nil {
+		t.Fatalf("absoluta: %+v", c)
+	}
+	c = PointedCandidates("internal/x.go", "/workspace/repositories/api", []string{"api", "web"})
+	if c.First != "/workspace/repositories/api/internal/x.go" {
+		t.Fatalf("carpeta del panel: %+v", c)
+	}
+	wantRepos := []string{"/workspace/repositories/api/internal/x.go", "/workspace/repositories/web/internal/x.go"}
+	if !slices.Equal(c.Repos, wantRepos) {
+		t.Fatalf("repositorios: %q", c.Repos)
+	}
+	if all := c.All(); !slices.Equal(all, []string{wantRepos[0], wantRepos[1]}) {
+		t.Fatalf("All repite el candidato del panel: %q", all)
+	}
+	c = PointedCandidates("internal/x.go", "", []string{"api"})
+	if c.First != "" || !slices.Equal(c.Repos, []string{"/workspace/repositories/api/internal/x.go"}) {
+		t.Fatalf("sin carpeta del panel: %+v", c)
+	}
+	c = PointedCandidates("README.md", "relativa", nil)
+	if c.First != "" || len(c.All()) != 0 {
+		t.Fatalf("una carpeta del panel relativa no cuenta: %+v", c)
+	}
+}
+
+func TestHostOpenKind(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	pdf := []byte("%PDF-1.7\n")
+	elf := []byte("\x7fELF\x02\x01\x01\x00")
+	mp4 := []byte("\x00\x00\x00\x18ftypmp42")
+	mkv := []byte("\x1a\x45\xdf\xa3\x01\x00")
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+	cases := []struct {
+		header []byte
+		name   string
+		text   bool
+		want   OpenKind
+	}{
+		{png, "out.png", false, OpenViewer},
+		{[]byte("%PDF-1.4\n"), "solo-ascii.pdf", true, OpenViewer},
+		{[]byte("ID3 lista de canciones\n"), "notas.mp3", true, OpenViewer},
+		// Sin marca conocida: el visor del tipo no es un poder nuevo (ADR-0031).
+		{[]byte("\x00\x00\x00\x1cftypavif"), "x.mp4", false, OpenViewer},
+		{[]byte("<svg xmlns"), "logo.svg", true, OpenImage},
+		{[]byte("<?xml version"), "LOGO.SVG", true, OpenImage},
+		{[]byte("\x00\x01"), "logo.svg", false, OpenNone},
+		{[]byte("<svg xmlns"), "logo.svg.txt", true, OpenText},
+		{png, "OUT.PNG", false, OpenViewer},
+		{png, "foto.desktop", false, OpenNone},
+		{png, "foto", false, OpenNone},
+		{pdf, "informe.pdf", false, OpenViewer},
+		{pdf, "informe.txt", true, OpenText},
+		{mp4, "video.mp4", false, OpenViewer},
+		{mkv, "video.webm", false, OpenViewer},
+		{mkv, "video.mkv", false, OpenViewer},
+		{wav, "audio.wav", false, OpenViewer},
+		{[]byte("ID3\x04"), "tema.mp3", false, OpenViewer},
+		{[]byte("OggS\x00"), "tema.ogg", false, OpenViewer},
+		{[]byte("fLaC\x00"), "tema.flac", false, OpenViewer},
+		{[]byte("#!/bin/sh\n"), "deploy.sh", true, OpenText},
+		{[]byte("<html>"), "index.html", true, OpenText},
+		{elf, "herramienta", false, OpenNone},
+		{elf, "herramienta.png", false, OpenNone},
+		{[]byte("PK\x03\x04"), "x.jar", false, OpenNone},
+	}
+	for _, c := range cases {
+		if got := HostOpenKind(c.header, c.name, c.text); got != c.want {
+			t.Errorf("HostOpenKind(%q, %q, %v) = %q, se esperaba %q", c.header, c.name, c.text, got, c.want)
+		}
+	}
+}
+
+func TestTextChecker(t *testing.T) {
+	check := func(chunks ...string) bool {
+		var tc TextChecker
+		for _, c := range chunks {
+			if n, err := tc.Write([]byte(c)); n != len(c) || err != nil {
+				t.Fatalf("Write devolvió %d, %v", n, err)
+			}
+		}
+		return tc.Valid()
+	}
+	big := strings.Repeat("línea de texto\n", 4000)
+	valid := [][]string{
+		{"#!/bin/sh\necho hola\n"},
+		{"<!doctype html><p>ñandú</p>"},
+		{"notas en UTF-8: año, café, 日本\n"},
+		{big, big},
+		{"a\xc3", "\xb1b"},            // ñ partida entre dos bloques
+		{"x\xe6\x97", "\xa5", "y"},    // 日 en tres bloques
+		{"\xf0\x9f", "\x98", "\x80z"}, // 😀 en tres bloques
+		{""},
+	}
+	for _, chunks := range valid {
+		if !check(chunks...) {
+			t.Errorf("se esperaba texto válido: %.40q", chunks)
+		}
+	}
+	invalid := [][]string{
+		{big, "tarde\x00"},
+		{big, "tarde\xff"},
+		{big, "\xc3("},
+		{"\x7fELF\x02\x01\x01\x00\x00"},
+		{"corte al final \xe6\x97"},
+	}
+	for _, chunks := range invalid {
+		if check(chunks...) {
+			t.Errorf("se esperaba texto inválido: %.40q", chunks[len(chunks)-1])
+		}
+	}
+}
+
+func TestFreeName(t *testing.T) {
+	if got := FreeName("out.png", 1); got != "out-1.png" {
+		t.Errorf("con extensión: %q", got)
+	}
+	if got := FreeName("herramienta", 2); got != "herramienta-2" {
+		t.Errorf("sin extensión: %q", got)
+	}
+	if got := FreeName("out.png", 0); got != "out.png" {
+		t.Errorf("el primer intento: %q", got)
+	}
+}

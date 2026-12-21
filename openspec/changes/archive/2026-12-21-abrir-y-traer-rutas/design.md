@@ -51,11 +51,13 @@ Lo que hay hoy:
      - primero se resuelve la fuente, y su nombre da el del archivo;
      - la carpeta se crea con un adaptador del host en `internal/sys/local`;
      - se publica con `ReceiveFile.PublishFree(candidatos, tope)`, que reintenta el renombrado sin reemplazo sobre el mismo temporal, devuelve el nombre elegido y borra el temporal solo al agotar el tope. La interfaz `receiveTemp` y su doble `fullTemp` suman el método.
+   - Un `view.binary` con `--notify` muestra «Descargar y abrir» con `NotifyChoose`, después de soltar la exclusión de `view`, y al elegirlo corre `receiveAt` con la ruta resuelta, `--downloads`, `--open` y `--notify`.
    - Publicar y `copyReceived` siguen bajo la exclusión. **`--open` y la notificación corren después de `s.Close()`,** también cuando abrir falla. El tipo se decide sobre el archivo publicado, con su nombre final.
 5. **Host:**
    - El paquete nuevo `internal/sys/desktop` se registra en `allowedInternalImports` (sin dependencias del módulo), y `internal/commands` lo agrega a sus importaciones permitidas. Tiene:
      - `Open(path)`, con `xdg-open`;
      - `OpenAsText(path)`, con `xdg-mime query default text/plain` y `gtk-launch <app> <archivo>`;
+     - `OpenAsImage(path)`, igual con `image/png`, que rechaza una aplicación cuyo `.desktop` (en `$XDG_DATA_HOME` y `$XDG_DATA_DIRS`) declara `WebBrowser` o no aparece (`ErrNoImageApp`); `receive` lo trata como un tipo que no se abre;
      - `ShowFolder(dir)`, con `xdg-open` sobre la carpeta.
    - `internal/sys/clipboard` generaliza `NotifyConfirm` en `NotifyChoose(summary, body, acciones)`, que devuelve la acción elegida. `NotifyConfirm` pasa a usarla.
    - Las rutas en mensajes se escapan con `DisplayPath`. En el cuerpo de una notificación, además, con `interaction.EscapeMarkup`.

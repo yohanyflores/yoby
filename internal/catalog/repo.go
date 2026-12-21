@@ -182,6 +182,16 @@ func ValidateLocalRefs(cat Catalog, local config.LocalConfig) error {
 		}
 	}
 
+	for _, rawID := range slices.Sorted(maps.Keys(local.Interaction.Workspaces)) {
+		id, err := ParseID(rawID)
+		if err == nil {
+			if _, ok := cat.workspaces[id]; ok {
+				continue
+			}
+		}
+		msgs = append(msgs, fmt.Sprintf("interaction.workspaces.%s referencia un workspace inexistente %q", rawID, rawID))
+	}
+
 	if len(msgs) > 0 {
 		return &config.LocalConfigError{
 			File:    file,

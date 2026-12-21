@@ -675,7 +675,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed",
 			fmt.Sprintf("no se pudo determinar la ruta del ejecutable yoby: %v", err), err)
 	}
-	hostPlan := terminal.PlanLaunch(termChoice, wsID, yobyExec)
+	hostPlan := terminal.PlanLaunch(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction))
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
 	}
@@ -1191,4 +1191,14 @@ func checkIdentityKeys(identityID catalog.ID, keys []string) error {
 		}
 	}
 	return nil
+}
+
+// pathKeys son los atajos de rutas de la ventana de kitty, ya resueltos con
+// los valores por defecto (ADR-0031): uno vacío está desactivado.
+func pathKeys(i config.Interaction) map[config.KeyAction]config.KittyKey {
+	out := make(map[config.KeyAction]config.KittyKey, len(config.KeyActions))
+	for _, a := range config.KeyActions {
+		out[a] = i.Key(a)
+	}
+	return out
 }

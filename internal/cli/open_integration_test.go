@@ -102,7 +102,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsEnv := runPrefix + "-entorno"
 	wsEnv2 := runPrefix + "-entorno2"
 	wsSend := runPrefix + "-send"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend}
+	wsView := runPrefix + "-view"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend, wsView}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -313,6 +314,12 @@ func TestIntegrationOpen(t *testing.T) {
 		serialMu.Lock()
 		defer serialMu.Unlock()
 		runIntegrationProfileZellijPTY(t, binPath, modRoot, wsZellij, projName)
+	})
+
+	t.Run("pty_view_and_receive_from_pane", func(t *testing.T) {
+		serialMu.Lock()
+		defer serialMu.Unlock()
+		runIntegrationViewPTY(t, binPath, wsView, projName)
 	})
 
 	// t.Run espera a los scripts paralelos y a sus limpiezas: no debe quedar

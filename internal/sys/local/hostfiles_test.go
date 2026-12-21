@@ -2,10 +2,12 @@ package local
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -154,5 +156,119 @@ func TestResolveHostPathEnlaceConPuntos(t *testing.T) {
 	got, err := ResolveHostPath(dir + "/alias/../foto")
 	if err != nil || got != filepath.Join(dir, "carpeta", "foto") {
 		t.Fatalf("ResolveHostPath = %q, %v", got, err)
+	}
+}
+
+// freeName imita interaction.FreeName (sys/local no importa el núcleo).
+func freeName(name string) func(int) string {
+	return func(n int) string {
+		if n == 0 {
+			return name
+		}
+		stem, ext := strings.TrimSuffix(name, filepath.Ext(name)), filepath.Ext(name)
+		return fmt.Sprintf("%s-%d%s", stem, n, ext)
+	}
+}
+
+// onlyFiles lista los nombres de dir y falla si queda un temporal.
+func onlyFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".yoby-receive-") {
+			t.Fatalf("quedó el temporal %s", e.Name())
+		}
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestReceiveFilePublishFree(t *testing.T) {
+	publish := func(t *testing.T, dir, content string, max int) (string, error) {
+		t.Helper()
+		f, err := CreateReceiveTemp(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		return f.PublishFree(freeName("out.png"), max)
+	}
+	t.Run("libre, ocupado y dos ocupados", func(t *testing.T) {
+		dir := t.TempDir()
+		for i, want := range []string{"out.png", "out-1.png", "out-2.png"} {
+			got, err := publish(t, dir, fmt.Sprint(i), 5)
+			if err != nil || got != want {
+				t.Fatalf("intento %d: %q, %v; se esperaba %q", i, got, err, want)
+			}
+		}
+		for i, name := range []string{"out.png", "out-1.png", "out-2.png"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil || string(data) != fmt.Sprint(i) {
+				t.Fatalf("%s cambió: %q %v", name, data, err)
+			}
+			info, _ := os.Stat(filepath.Join(dir, name))
+			// 0644 es el máximo: la umask puede recortarlo, nunca ejecutable.
+			if perm := info.Mode().Perm(); perm&^0o644 != 0 || perm&0o600 != 0o600 {
+				t.Fatalf("%s: permisos %v", name, perm)
+			}
+		}
+		onlyFiles(t, dir)
+	})
+	t.Run("tope agotado borra el temporal", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, n := range []string{"out.png", "out-1.png"} {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte("viejo"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := publish(t, dir, "nuevo", 1)
+		if !errors.Is(err, fs.ErrExist) {
+			t.Fatalf("err = %v", err)
+		}
+		if names := onlyFiles(t, dir); len(names) != 2 {
+			t.Fatalf("archivos: %q", names)
+		}
+	})
+	t.Run("un enlace ocupa el nombre y no se sigue", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "afuera")
+		if err := os.Symlink(target, filepath.Join(dir, "out.png")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := publish(t, dir, "nuevo", 3)
+		if err != nil || got != "out-1.png" {
+			t.Fatalf("%q, %v", got, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatal("se siguió el enlace")
+		}
+		if l, err := os.Readlink(filepath.Join(dir, "out.png")); err != nil || l != target {
+			t.Fatalf("el enlace cambió: %q %v", l, err)
+		}
+		onlyFiles(t, dir)
+	})
+}
+
+func TestEnsureHostDir(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "Descargas", "yoby", "api-fix")
+	if err := EnsureHostDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureHostDir(dir); err != nil {
+		t.Fatalf("ya existente: %v", err)
+	}
+	file := filepath.Join(base, "archivo")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureHostDir(file); err == nil {
+		t.Fatal("un archivo no es una carpeta")
 	}
 }

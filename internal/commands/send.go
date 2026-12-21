@@ -151,6 +151,16 @@ type sendDeps struct {
 	getwd func() (string, error)
 	// createReceiveTemp crea el temporal de una recepción en dir.
 	createReceiveTemp func(dir string) (receiveTemp, error)
+	// sleep espera d (la espera corta de view).
+	sleep func(d time.Duration)
+	// userHome es el home del usuario en el host (descargas).
+	userHome func() (string, error)
+	// Abrir en el escritorio del host (receive --open).
+	desktopOpen        func(ctx context.Context, path string) error
+	desktopOpenAsText  func(ctx context.Context, path string) error
+	desktopOpenAsImage func(ctx context.Context, path string) error
+	desktopShowFolder  func(ctx context.Context, dir string) error
+	notifyChoose       func(ctx context.Context, summary, body string, critical bool, actions []clipboard.Action) (string, error)
 }
 
 // Send envía archivos, o el portapapeles del host, a inbox/ del workspace y

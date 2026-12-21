@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -97,7 +98,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 			t.Errorf("WindowTitle = %q, esperaba 'yoby · api-fix'", got)
 		}
 
-		pKitty := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/abs/yoby")
+		pKitty := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/abs/yoby", nil)
 		if len(pKitty.Steps) != 1 {
 			t.Fatalf("esperaba 1 paso, obtuvo %d", len(pKitty.Steps))
 		}
@@ -113,7 +114,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 			t.Fatalf("paso kitty inesperado: %+v", stepK)
 		}
 
-		pGhostty := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby")
+		pGhostty := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby", nil)
 		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
 		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix",
 			"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix"}
@@ -168,7 +169,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 
 func TestKittyShortcutQuotesThePath(t *testing.T) {
 	wsID := mustID(t, "api-fix")
-	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby")
+	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby", nil)
 	step := p.Steps[0].(plan.TerminalLaunchStep)
 	want := `map ctrl+alt+v launch --type=background '/home/a b/it'"'"'s/yoby' send --notify`
 	if !slices.Contains(step.Args, want) {
@@ -197,4 +198,189 @@ func TestParseWindow(t *testing.T) {
 			t.Errorf("ParseWindow(%q, %q) = %v, %v, %v", c.class, c.title, ws, lane, ok)
 		}
 	}
+}
+
+// defaultPathKeys son los atajos por defecto, resueltos.
+func defaultPathKeys() map[config.KeyAction]config.KittyKey {
+	var i config.Interaction
+	out := map[config.KeyAction]config.KittyKey{}
+	for _, a := range config.KeyActions {
+		out[a] = i.Key(a)
+	}
+	return out
+}
+
+// mapLines devuelve las líneas `map …` de los atajos de rutas (sin ctrl+alt+v).
+func mapLines(args []string) []string {
+	var out []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-o" && strings.HasPrefix(args[i+1], "map ") && !strings.HasPrefix(args[i+1], "map ctrl+alt+v ") {
+			out = append(out, args[i+1])
+		}
+	}
+	return out
+}
+
+// shellSplit parte una línea como lo hace kitty (shlex, POSIX): comillas
+// simples literales, dobles con escapes de \, y \ fuera de comillas.
+func shellSplit(t *testing.T, line string) []string {
+	t.Helper()
+	var out []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == ' ' || c == '\t':
+			if inWord {
+				out = append(out, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case c == '\'':
+			j := strings.IndexByte(line[i+1:], '\'')
+			if j < 0 {
+				t.Fatalf("comilla simple sin cerrar: %q", line)
+			}
+			cur.WriteString(line[i+1 : i+1+j])
+			i += j + 1
+			inWord = true
+		case c == '"':
+			i++
+			for ; i < len(line) && line[i] != '"'; i++ {
+				if line[i] == '\\' && i+1 < len(line) {
+					i++
+				}
+				cur.WriteByte(line[i])
+			}
+			inWord = true
+		case c == '\\' && i+1 < len(line):
+			i++
+			cur.WriteByte(line[i])
+			inWord = true
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func TestHintsRegex(t *testing.T) {
+	re := regexp.MustCompile(HintsRegex)
+	line := "Edité internal/x.go:12 y generé /workspace/out.png, además de ./a.txt y README.md. Fin."
+	got := re.FindAllString(line, -1)
+	want := []string{"internal/x.go:12", "/workspace/out.png", "./a.txt", "README.md"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, se esperaba %q", got, want)
+	}
+	for _, s := range []string{"x.go:12:3", "out/herramienta", "~/notas.txt"} {
+		if m := re.FindString("ver " + s + " ahora"); m != s {
+			t.Errorf("%q: encontró %q", s, m)
+		}
+	}
+	for _, bad := range []string{"$(id)", "a b", "'x'"} {
+		for _, m := range re.FindAllString(bad, -1) {
+			if strings.ContainsAny(m, "$ '\"") {
+				t.Errorf("%q: el match %q tiene caracteres inseguros", bad, m)
+			}
+		}
+	}
+}
+
+func TestKittyPathKeys(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	launch := func(yoby string, keys map[config.KeyAction]config.KittyKey) []string {
+		p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, yoby, keys)
+		return p.Steps[0].(plan.TerminalLaunchStep).Args
+	}
+
+	t.Run("las diez por defecto", func(t *testing.T) {
+		args := launch("/usr/local/bin/yoby", defaultPathKeys())
+		lines := mapLines(args)
+		if len(lines) != 10 {
+			t.Fatalf("%d líneas: %q", len(lines), lines)
+		}
+		hints := "kitten hints --type=regex --regex " + kittyQuote(HintsRegex) + " --program "
+		want := map[string]string{
+			"ctrl+alt+o":       hints + "'launch --type=background /usr/local/bin/yoby view --notify --'",
+			"ctrl+alt+f":       hints + "'launch --type=background /usr/local/bin/yoby view --in floating --notify --'",
+			"ctrl+alt+right":   hints + "'launch --type=background /usr/local/bin/yoby view --in right --notify --'",
+			"ctrl+alt+down":    hints + "'launch --type=background /usr/local/bin/yoby view --in down --notify --'",
+			"ctrl+alt+t":       hints + "'launch --type=background /usr/local/bin/yoby view --in tab --notify --'",
+			"ctrl+alt+d":       hints + "'launch --type=background /usr/local/bin/yoby receive --from-pane --downloads --open --notify --'",
+			"ctrl+alt+c":       hints + "'launch --type=background /usr/local/bin/yoby receive --from-pane --downloads --clipboard --notify --'",
+			"ctrl+alt+shift+o": "launch --type=background /usr/local/bin/yoby view --from-clipboard --notify",
+			"ctrl+alt+shift+d": "launch --type=background /usr/local/bin/yoby receive --from-clipboard --downloads --open --notify",
+			"ctrl+alt+shift+c": "launch --type=background /usr/local/bin/yoby receive --from-clipboard --downloads --clipboard --notify",
+		}
+		for _, l := range lines {
+			rest := strings.TrimPrefix(l, "map ")
+			key, action, _ := strings.Cut(rest, " ")
+			if want[key] != action {
+				t.Errorf("%s:\n got  %s\n want %s", key, action, want[key])
+			}
+		}
+		// El resto de la ventana sigue igual: ctrl+alt+v y el comando al final.
+		if !slices.Contains(args, "map ctrl+alt+v launch --type=background '/usr/local/bin/yoby' send --notify") ||
+			!slices.Equal(args[len(args)-3:], []string{"/usr/local/bin/yoby", "attach", "api-fix"}) {
+			t.Fatalf("args %q", args)
+		}
+	})
+
+	t.Run("atajo cambiado y desactivado", func(t *testing.T) {
+		keys := defaultPathKeys()
+		keys[config.KeyView] = "ctrl+alt+e"
+		keys[config.KeyViewTab] = ""
+		lines := mapLines(launch("/usr/bin/yoby", keys))
+		joined := strings.Join(lines, "\n")
+		if len(lines) != 9 || !strings.Contains(joined, "map ctrl+alt+e kitten hints") ||
+			strings.Contains(joined, "map ctrl+alt+o ") || strings.Contains(joined, "--in tab") {
+			t.Fatalf("líneas: %q", lines)
+		}
+	})
+
+	t.Run("binario inseguro: sin atajos de rutas", func(t *testing.T) {
+		for _, yoby := range []string{"/home/ana/mis bin/yoby", "/home/it's/yoby", "/home/$USER/yoby", `/home/a"b/yoby`} {
+			args := launch(yoby, defaultPathKeys())
+			if lines := mapLines(args); len(lines) != 0 {
+				t.Fatalf("%q: %q", yoby, lines)
+			}
+			if !slices.Contains(args, "map ctrl+alt+v launch --type=background "+kittyQuote(yoby)+" send --notify") {
+				t.Fatalf("%q: cambió el resto de la ventana: %q", yoby, args)
+			}
+		}
+	})
+
+	t.Run("argv tras las dos lecturas de kitty", func(t *testing.T) {
+		lines := mapLines(launch("/opt/yoby-1.2/bin/yoby", defaultPathKeys()))
+		var line string
+		for _, l := range lines {
+			if strings.HasPrefix(l, "map ctrl+alt+d ") {
+				line = l
+			}
+		}
+		words := shellSplit(t, strings.TrimPrefix(line, "map "))
+		if !slices.Equal(words[:5], []string{"ctrl+alt+d", "kitten", "hints", "--type=regex", "--regex"}) || words[5] != HintsRegex || words[6] != "--program" || len(words) != 8 {
+			t.Fatalf("primera lectura: %q", words)
+		}
+		// kitty agrega la ruta elegida como último argumento del programa.
+		argv := append(shellSplit(t, words[7]), "-x/a b.png")
+		want := []string{"launch", "--type=background", "/opt/yoby-1.2/bin/yoby", "receive", "--from-pane", "--downloads", "--open", "--notify", "--", "-x/a b.png"}
+		if !slices.Equal(argv, want) {
+			t.Fatalf("argv %q", argv)
+		}
+	})
+
+	t.Run("ghostty no recibe atajos de rutas", func(t *testing.T) {
+		p := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/usr/bin/yoby", defaultPathKeys())
+		for _, a := range p.Steps[0].(plan.TerminalLaunchStep).Args {
+			if strings.Contains(a, "map ") || strings.Contains(a, "hints") {
+				t.Fatalf("ghostty con atajos: %q", a)
+			}
+		}
+	})
 }

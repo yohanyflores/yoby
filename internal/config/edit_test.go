@@ -135,3 +135,134 @@ func TestQuoteTOMLStringValidEscapes(t *testing.T) {
 		t.Errorf("QuoteTOMLString = %s, esperaba %s", got, want)
 	}
 }
+
+func TestFormatSetWorkspaceSetting(t *testing.T) {
+	base := `# mi máquina
+this_target = "laptop"
+
+[interaction]
+open_in = "right" # general
+
+[interaction.workspaces.api-fix]
+# lugar propio
+open_in = "tab"
+
+[identities.trabajo]
+keys = ["~/.ssh/trabajo"]
+`
+	t.Run("cambia una clave conservando el resto", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting([]byte(base), "api-fix", SetOpenIn("down"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Replace(base, "open_in = \"tab\"", "open_in = \"down\"", 1)
+		if string(out) != want {
+			t.Fatalf("resultado:\n%s", out)
+		}
+	})
+	t.Run("conserva el comentario de la línea editada", func(t *testing.T) {
+		in := "[interaction.workspaces.api-fix]\nopen_in = 'tab'  # mi lugar\n"
+		out, err := FormatSetWorkspaceSetting([]byte(in), "api-fix", SetOpenIn("down"))
+		if err != nil || string(out) != "[interaction.workspaces.api-fix]\nopen_in = \"down\" # mi lugar\n" {
+			t.Fatalf("%q, %v", out, err)
+		}
+		for line, want := range map[string]string{
+			`open_in = "tab" # mi lugar`:   "# mi lugar",
+			`open_in = "t#b"`:              "",
+			`open_in = "a\"b # x" # fin`:   "# fin",
+			`open_in = 'a#b' #c`:           "#c",
+			`open_in = tab # sin comillas`: "",
+		} {
+			if got := trailingComment(line + "\n"); got != want {
+				t.Errorf("trailingComment(%q) = %q", line, got)
+			}
+		}
+	})
+	t.Run("agrega una clave en la tabla que existe", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting([]byte(base), "api-fix", downloads(t, "~/api/bajadas"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Replace(base, "[interaction.workspaces.api-fix]\n", "[interaction.workspaces.api-fix]\ndownloads = \"~/api/bajadas\"\n", 1)
+		if string(out) != want {
+			t.Fatalf("resultado:\n%s", out)
+		}
+	})
+	t.Run("quita una clave con inherit", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting([]byte(base), "api-fix", SetOpenIn(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Replace(base, "open_in = \"tab\"\n", "", 1)
+		if string(out) != want {
+			t.Fatalf("resultado:\n%s", out)
+		}
+		cfg, err := ParseLocal("local.toml", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in, o := cfg.Interaction.OpenInFor("api-fix"); in != OpenRight || o != OriginLocal {
+			t.Fatalf("debería heredar el general: %q %q", in, o)
+		}
+	})
+	t.Run("crea la tabla al final si falta", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting([]byte(base), "web", SetOpenIn("floating"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := base + "\n[interaction.workspaces.web]\nopen_in = \"floating\"\n"
+		if string(out) != want {
+			t.Fatalf("resultado:\n%s", out)
+		}
+	})
+	t.Run("quitar sin la tabla no cambia nada", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting([]byte(base), "web", SetOpenIn(""))
+		if err != nil || string(out) != base {
+			t.Fatalf("resultado %q, %v", out, err)
+		}
+	})
+	t.Run("archivo vacío", func(t *testing.T) {
+		out, err := FormatSetWorkspaceSetting(nil, "api-fix", downloads(t, "/datos/api"))
+		if err != nil || string(out) != "[interaction.workspaces.api-fix]\ndownloads = \"/datos/api\"\n" {
+			t.Fatalf("resultado %q, %v", out, err)
+		}
+	})
+	t.Run("una tabla en línea no se edita en silencio", func(t *testing.T) {
+		inline := "[interaction.workspaces]\napi-fix = { open_in = \"tab\" }\n"
+		if _, err := FormatSetWorkspaceSetting([]byte(inline), "api-fix", SetOpenIn("down")); err == nil {
+			t.Fatal("se esperaba un error")
+		}
+		// Heredar tampoco puede dar éxito sin quitar el valor.
+		if _, err := FormatSetWorkspaceSetting([]byte(inline), "api-fix", SetOpenIn("")); err == nil {
+			t.Fatal("inherit sobre una tabla en línea: se esperaba un error")
+		}
+	})
+	t.Run("tabla con el nombre entre comillas simples", func(t *testing.T) {
+		quoted := "[interaction.workspaces.'api-fix']\nopen_in = \"tab\"\n"
+		got, err := FormatSetWorkspaceSetting([]byte(quoted), "api-fix", SetOpenIn(""))
+		if err != nil || string(got) != "[interaction.workspaces.'api-fix']\n" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		got, err = FormatSetWorkspaceSetting([]byte(quoted), "api-fix", SetOpenIn("down"))
+		if err != nil || string(got) != "[interaction.workspaces.'api-fix']\nopen_in = \"down\"\n" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+	t.Run("valores inválidos", func(t *testing.T) {
+		if _, err := ParseDownloadsChange("bajadas"); err == nil {
+			t.Error("carpeta relativa aceptada")
+		}
+		if _, err := FormatSetWorkspaceSetting([]byte(base), "api-fix", SettingChange{}); err == nil {
+			t.Error("cambio vacío aceptado")
+		}
+	})
+}
+
+func downloads(t *testing.T, dir string) SettingChange {
+	t.Helper()
+	c, err := ParseDownloadsChange(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}

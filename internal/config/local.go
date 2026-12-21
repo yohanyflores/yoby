@@ -70,13 +70,16 @@ type LocalConfig struct {
 	Terminal   TerminalName
 	Experience ExperienceChannel
 	Identities map[string]LocalIdentity
+	// Interaction es la tabla [interaction] (ADR-0031).
+	Interaction Interaction
 }
 
 type rawLocalConfig struct {
-	ThisTarget string                      `toml:"this_target"`
-	Terminal   *string                     `toml:"terminal"`
-	Experience *string                     `toml:"experience"`
-	Identities map[string]rawLocalIdentity `toml:"identities"`
+	ThisTarget  string                      `toml:"this_target"`
+	Terminal    *string                     `toml:"terminal"`
+	Experience  *string                     `toml:"experience"`
+	Identities  map[string]rawLocalIdentity `toml:"identities"`
+	Interaction *rawInteraction             `toml:"interaction"`
 }
 
 type rawLocalIdentity struct {
@@ -226,12 +229,18 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		}
 	}
 
+	interaction, err := parseInteraction(path, raw.Interaction)
+	if err != nil {
+		return LocalConfig{}, err
+	}
+
 	return LocalConfig{
-		Path:       path,
-		Exists:     true,
-		ThisTarget: raw.ThisTarget,
-		Terminal:   terminalName,
-		Experience: experienceChannel,
-		Identities: identities,
+		Path:        path,
+		Exists:      true,
+		ThisTarget:  raw.ThisTarget,
+		Terminal:    terminalName,
+		Experience:  experienceChannel,
+		Identities:  identities,
+		Interaction: interaction,
 	}, nil
 }

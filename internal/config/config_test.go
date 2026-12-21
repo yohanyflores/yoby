@@ -331,3 +331,129 @@ func TestLoadLocal(t *testing.T) {
 		}
 	})
 }
+
+func TestParseLocalInteraction(t *testing.T) {
+	data := []byte(`
+[interaction]
+open_in = "right"
+downloads_root = "~/bajadas"
+
+[interaction.keys]
+view = "ctrl+alt+e"
+view_tab = ""
+
+[interaction.workspaces.api-fix]
+open_in = "tab"
+downloads = "~/proyectos/api/descargas"
+
+[interaction.workspaces.web]
+`)
+	cfg, err := ParseLocal("local.toml", data)
+	if err != nil {
+		t.Fatalf("ParseLocal: %v", err)
+	}
+	i := cfg.Interaction
+	if got := i.Key(KeyView); got != "ctrl+alt+e" {
+		t.Errorf("atajo cambiado: %q", got)
+	}
+	if got := i.Key(KeyViewTab); got != "" {
+		t.Errorf("atajo desactivado: %q", got)
+	}
+	if got := i.Key(KeyDownloadOpen); got != "ctrl+alt+d" {
+		t.Errorf("atajo por defecto: %q", got)
+	}
+	if in, o := i.OpenInFor("api-fix"); in != OpenTab || o != OriginWorkspace {
+		t.Errorf("lugar del workspace: %q %q", in, o)
+	}
+	if in, o := i.OpenInFor("web"); in != OpenRight || o != OriginLocal {
+		t.Errorf("lugar general: %q %q", in, o)
+	}
+	failRoot := func() (string, error) { return "", errors.New("no debía leerse") }
+	if d, o, err := i.DownloadsFor("api-fix", "/home/ana", failRoot); err != nil || d != "/home/ana/proyectos/api/descargas" || o != OriginWorkspace {
+		t.Errorf("carpeta del workspace: %q %q", d, o)
+	}
+	if d, o, err := i.DownloadsFor("web", "/home/ana", failRoot); err != nil || d != "/home/ana/bajadas/web" || o != OriginLocal {
+		t.Errorf("carpeta general: %q %q", d, o)
+	}
+
+	var empty Interaction
+	if in, o := empty.OpenInFor("api-fix"); in != OpenFloating || o != OriginDefault {
+		t.Errorf("lugar por defecto: %q %q", in, o)
+	}
+	if d, o, err := empty.DownloadsFor("api-fix", "/home/ana", func() (string, error) { return "/home/ana/Descargas/yoby", nil }); err != nil || d != "/home/ana/Descargas/yoby/api-fix" || o != OriginDefault {
+		t.Errorf("carpeta por defecto: %q %q", d, o)
+	}
+	for _, a := range KeyActions {
+		if empty.Key(a) == "" {
+			t.Errorf("sin atajo por defecto para %s", a)
+		}
+	}
+}
+
+func TestParseLocalInteractionInvalid(t *testing.T) {
+	cases := []struct {
+		name, data, field string
+	}{
+		{"lugar desconocido", "[interaction]\nopen_in = \"izquierda\"\n", "interaction.open_in"},
+		{"lugar del workspace", "[interaction.workspaces.api]\nopen_in = \"x\"\n", "interaction.workspaces.api.open_in"},
+		{"atajo con espacio", "[interaction.keys]\nview = \"ctrl+alt+o launch x\"\n", "interaction.keys.view"},
+		{"atajo con - inicial", "[interaction.keys]\nview = \"--foo\"\n", "interaction.keys.view"},
+		{"atajo con mayúsculas", "[interaction.keys]\ndownload_copy = \"Ctrl+c\"\n", "interaction.keys.download_copy"},
+		{"campo desconocido", "[interaction]\nabrir_en = \"tab\"\n", "interaction.abrir_en"},
+		{"atajo desconocido", "[interaction.keys]\nborrar = \"ctrl+x\"\n", "interaction.keys.borrar"},
+		{"carpeta relativa", "[interaction]\ndownloads_root = \"bajadas\"\n", "interaction.downloads_root"},
+		{"carpeta relativa del workspace", "[interaction.workspaces.api]\ndownloads = \"bajadas\"\n", "interaction.workspaces.api.downloads"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseLocal("local.toml", []byte(c.data))
+			var lerr *LocalConfigError
+			if !errors.As(err, &lerr) {
+				t.Fatalf("se esperaba LocalConfigError, obtuvo %v", err)
+			}
+			if lerr.Field != c.field || !strings.Contains(lerr.Error(), "local.toml") {
+				t.Fatalf("campo %q, error %q; se esperaba el campo %q", lerr.Field, lerr.Error(), c.field)
+			}
+		})
+	}
+	_, err := ParseLocal("local.toml", []byte("[interaction]\nopen_in = \"izquierda\"\n"))
+	for _, v := range []string{"floating", "right", "down", "tab"} {
+		if !strings.Contains(err.Error(), v) {
+			t.Errorf("el error no nombra el valor aceptado %q: %v", v, err)
+		}
+	}
+}
+
+func TestParseUserDirs(t *testing.T) {
+	data := []byte("# generado por xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Escritorio\"\nXDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\n")
+	if got, ok := ParseUserDirs(data, "/home/ana"); !ok || got != "/home/ana/Descargas" {
+		t.Errorf("con $HOME: %q %v", got, ok)
+	}
+	if got, ok := ParseUserDirs([]byte("XDG_DOWNLOAD_DIR=\"/datos/bajadas\"\n"), "/home/ana"); !ok || got != "/datos/bajadas" {
+		t.Errorf("absoluta: %q %v", got, ok)
+	}
+	if _, ok := ParseUserDirs([]byte("XDG_DESKTOP_DIR=\"$HOME/Escritorio\"\n"), "/home/ana"); ok {
+		t.Error("sin la línea debería dar false")
+	}
+	if _, ok := ParseUserDirs([]byte("XDG_DOWNLOAD_DIR=\"$OTRA/x\"\n"), "/home/ana"); ok {
+		t.Error("otra variable debería dar false")
+	}
+
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	got, err := DefaultDownloadsRoot(home)
+	if err != nil || got != filepath.Join(home, "Downloads", "yoby") {
+		t.Errorf("sin el archivo: %q %v", got, err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "user-dirs.dirs"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = DefaultDownloadsRoot(home)
+	if err != nil || got != filepath.Join(home, "Descargas", "yoby") {
+		t.Errorf("con el archivo: %q %v", got, err)
+	}
+}

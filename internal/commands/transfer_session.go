@@ -25,10 +25,16 @@ type transferSession struct {
 	// ownZellijConfig dice si el perfil despliega su configuración de zellij.
 	ownZellijConfig bool
 	release         func()
+	closed          bool
 }
 
-// Close suelta la exclusión y cierra la conexión con el target.
+// Close suelta la exclusión y cierra la conexión con el target. Se puede
+// llamar más de una vez.
 func (s *transferSession) Close() {
+	if s.closed {
+		return
+	}
+	s.closed = true
 	if s.release != nil {
 		s.release()
 		s.release = nil
@@ -53,32 +59,42 @@ func workspaceFromEnv(flag string, getenv func(string) string) (string, error) {
 // resolveTransferTarget lee el catálogo y local.toml, y resuelve el workspace y su
 // target, sin conectarse.
 func resolveTransferTarget(catalogDir, localFile, name string) (catalog.Catalog, catalog.ID, target.Resolved, error) {
+	cat, wsID, resolved, _, err := resolveTransferTargetLocal(catalogDir, localFile, name)
+	return cat, wsID, resolved, err
+}
+
+// resolveTransferTargetLocal es resolveTransferTarget, y además devuelve
+// local.toml ya convertido, para no volver a leerlo.
+func resolveTransferTargetLocal(catalogDir, localFile, name string) (catalog.Catalog, catalog.ID, target.Resolved, config.LocalConfig, error) {
+	fail := func(err error) (catalog.Catalog, catalog.ID, target.Resolved, config.LocalConfig, error) {
+		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, config.LocalConfig{}, err
+	}
 	cat, err := loadValidCatalog(catalogDir)
 	if err != nil {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, err
+		return fail(err)
 	}
 	localCfg, err := config.LoadLocal(localFile)
 	if err != nil {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
 	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
+		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
 	wsID, err := catalog.ParseID(name)
 	if err != nil {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, NewError(CategoryGeneral, "workspace.not_found",
-			fmt.Sprintf("el workspace %q no existe en el catálogo", name))
+		return fail(NewError(CategoryGeneral, "workspace.not_found",
+			fmt.Sprintf("el workspace %q no existe en el catálogo", name)))
 	}
 	ws, ok := cat.Workspaces()[wsID]
 	if !ok {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, NewError(CategoryGeneral, "workspace.not_found",
-			fmt.Sprintf("el workspace %q no existe en el catálogo", name))
+		return fail(NewError(CategoryGeneral, "workspace.not_found",
+			fmt.Sprintf("el workspace %q no existe en el catálogo", name)))
 	}
 	resolved := target.Classify(cat.Targets()[ws.Target()], localCfg)
 	if resolved.Kind == target.KindUnreachable {
-		return catalog.Catalog{}, catalog.ID{}, target.Resolved{}, NewError(CategoryGeneral, "target.unreachable", resolved.Reason)
+		return fail(NewError(CategoryGeneral, "target.unreachable", resolved.Reason))
 	}
-	return cat, wsID, resolved, nil
+	return cat, wsID, resolved, localCfg, nil
 }
 
 // openTransferSession se conecta con el target, toma la exclusión del

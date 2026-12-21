@@ -22,9 +22,15 @@ stdout '--workspace'
 stdout '--notify'
 stdout '--active-window'
 exec yoby receive --help
-stdout 'yoby receive <ruta> \[<destino>\]'
+stdout 'yoby receive \[<ruta> \[<destino>\]\]'
 stdout '--workspace'
 stdout '--clipboard'
+stdout '--from-pane'
+stdout '--from-clipboard'
+stdout '--downloads'
+stdout '--open'
+stdout '--notify'
+stdout 'viaja a su target como ruta'
 
 # Escenario: Sin workspace.
 exitcode 1 yoby send foto.png --json
@@ -91,6 +97,28 @@ exitcode 2 yoby receive
 exitcode 2 yoby receive a b c
 exitcode 2 yoby receive --clipboard
 exitcode 2 yoby receive --clipboard=quizas out.png
+exitcode 2 yoby receive --downloads out.png destino
+exitcode 2 yoby receive --from-pane --from-clipboard out.png
+exitcode 2 yoby receive --from-clipboard out.png
+exitcode 2 yoby receive --from-pane ''
+
+# Escenario: Texto que no es una ruta, con --from-clipboard: path.invalid sin
+# conectarse y sin repetir el texto, también en la notificación.
+env WAYLAND_DISPLAY=wayland-test
+env DISPLAY=
+env FAKE_TYPES=text/plain
+env FAKE_TEXT=hunter2
+rm fake.log
+exitcode 1 yoby receive --from-clipboard --downloads --notify --json
+stdout '"code":"path.invalid"'
+! stdout hunter2
+grep 'notify-send --app-name=yoby --urgency=critical -- No se pudo traer · api-fix Lo copiado no parece una ruta' fake.log
+! grep 'notify-send.*hunter2' fake.log
+
+# Un workspace que no existe.
+env FAKE_TEXT=/workspace/out.png
+exitcode 1 yoby receive --from-clipboard --downloads --workspace nada --json
+stdout '"code":"workspace.not_found"'
 
 -- ws-local.toml --
 id = "api-fix"
@@ -106,6 +134,7 @@ previo
 echo "wl-paste $*" >> "$FAKE_LOG"
 case "$1" in
 --list-types) printf '%s\n' "$FAKE_TYPES" ;;
+--no-newline) printf '%s' "$FAKE_TEXT" ;;
 esac
 -- fake-wl-copy --
 #!/bin/sh

@@ -565,3 +565,35 @@ func TestWriteData(t *testing.T) {
 		}
 	})
 }
+
+func TestNotifyChoose(t *testing.T) {
+	actions := []Action{{ID: "text", Label: "Abrir como texto"}, {ID: "folder", Label: "Mostrar carpeta"}}
+	for _, c := range []struct {
+		name, body, want string
+		err              error
+	}{
+		{"acción elegida", "printf 'folder\\n'", "folder", nil},
+		{"cerrada", "", "", nil},
+		{"respuesta desconocida", "printf 'otra\\n'", "", nil},
+		{"sin botones", "echo 'no actions' >&2; exit 1", "", ErrNoConfirmation},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, log := isolated(t)
+			fakeBin(t, dir, "notify-send", c.body)
+			got, err := NotifyChoose(context.Background(), "yoby receive", "a &amp; b", false, actions)
+			if got != c.want || !errors.Is(err, c.err) {
+				t.Fatalf("got %q, err %v", got, err)
+			}
+			want := [][]string{{"--app-name=yoby", "--action=text=Abrir como texto", "--action=folder=Mostrar carpeta", "--wait", "--", "yoby receive", "a &amp; b"}}
+			if args := calls(t, log)["notify-send"]; !equalCalls(args, want) {
+				t.Fatalf("notify-send: %q", args)
+			}
+		})
+	}
+	t.Run("sin notify-send", func(t *testing.T) {
+		_, _ = isolated(t)
+		if _, err := NotifyChoose(context.Background(), "a", "b", false, actions); !errors.Is(err, ErrNoConfirmation) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}

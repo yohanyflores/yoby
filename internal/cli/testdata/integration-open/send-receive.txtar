@@ -106,6 +106,60 @@ exitcode 1 yoby receive repositories --json
 stdout '"code":"receive.invalid_file"'
 ! exists repositories
 
+# Escenario: Descargar con un nombre ocupado (ADR-0031): a la carpeta de
+# descargas del workspace, con el siguiente nombre libre y sin tocar el
+# que estaba.
+exec yoby workspace settings $IT_WS_SEND --downloads $WORK/bajadas
+mkdir bajadas
+cp previo.txt bajadas/salida.txt
+exec yoby receive --downloads --json repositories/salida.txt
+stdout '"path":"[^"]*/bajadas/salida-1.txt"'
+cmp bajadas/salida.txt previo.txt
+grep '^salida$' bajadas/salida-1.txt
+
+# Escenario: Abrir lo descargado según su tipo, con xdg-open, xdg-mime y
+# gtk-launch falsos: una imagen va a su visor; un texto, a la aplicación de
+# text/plain; un binario no se abre. Las carpetas de XDG son del test: el
+# .desktop del editor no depende del host.
+env XDG_DATA_HOME=$WORK/xdgdata
+env XDG_DATA_DIRS=$WORK/xdgvacio
+cp fake-xdg-open $YOBY_ISOLATED_BIN/xdg-open
+cp fake-xdg-mime $YOBY_ISOLATED_BIN/xdg-mime
+cp fake-gtk-launch $YOBY_ISOLATED_BIN/gtk-launch
+chmod 0755 $YOBY_ISOLATED_BIN/xdg-open
+chmod 0755 $YOBY_ISOLATED_BIN/xdg-mime
+chmod 0755 $YOBY_ISOLATED_BIN/gtk-launch
+exec yoby receive --downloads --open --json repositories/captura.png
+stdout '"open":"viewer"'
+grep '^xdg-open .*/bajadas/captura.png$' opened.txt
+exec yoby receive --downloads --open --json /workspace/repositories/salida.txt
+stdout '"path":"[^"]*/bajadas/salida-2.txt"'
+stdout '"open":"text"'
+grep '^gtk-launch micro.desktop .*/bajadas/salida-2.txt$' opened.txt
+dexec $IT_WS_SEND sh -c 'printf "\177ELF\002\001\001\000\000\000" > /workspace/repositories/programa'
+rm opened.txt
+exec yoby receive --downloads --open --json repositories/programa
+stdout '"open":"none"'
+! exists opened.txt
+exists bajadas/programa
+
+-- previo.txt --
+previo
+-- xdgdata/applications/micro.desktop --
+[Desktop Entry]
+Type=Application
+Name=micro
+Categories=Utility;TextEditor;
+Exec=micro %F
+-- fake-xdg-open --
+#!/bin/sh
+printf 'xdg-open %s\n' "$*" >> "$FAKE_DIR/opened.txt"
+-- fake-xdg-mime --
+#!/bin/sh
+[ "$*" = "query default text/plain" ] && printf 'micro.desktop\n'
+-- fake-gtk-launch --
+#!/bin/sh
+printf 'gtk-launch %s\n' "$*" >> "$FAKE_DIR/opened.txt"
 -- notas.txt --
 nuevo
 -- informe.pdf --

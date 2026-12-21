@@ -31,21 +31,60 @@ func (a *App) newSendCmd() *cobra.Command {
 	return cmd
 }
 
+// clipboardWarning es la advertencia de --from-clipboard (ADR-0031).
+const clipboardWarning = "Con --from-clipboard, la ruta sale del portapapeles del host: antes de conectarse se exige que\n" +
+	"tenga forma de ruta (una línea, sin caracteres de control, con una / o una extensión). Un texto\n" +
+	"así viaja a su target como ruta, aunque sea otra cosa que copiaste, como una contraseña con /."
+
+// pointedArgs valida los argumentos de una ruta señalada: con
+// --from-clipboard, ninguno; si no, la ruta y hasta extra más.
+func pointedArgs(fromClipboard bool, args []string, extra int) error {
+	if fromClipboard {
+		if len(args) > 0 {
+			return commands.NewError(commands.CategoryUsage, "cli.usage", "con --from-clipboard la ruta sale del portapapeles: no se indica un argumento")
+		}
+		return nil
+	}
+	if len(args) == 0 || len(args) > 1+extra {
+		return commands.NewError(commands.CategoryUsage, "cli.usage", "indica una ruta")
+	}
+	if args[0] == "" {
+		return commands.NewError(commands.CategoryUsage, "cli.usage", "la ruta no puede ser vacía")
+	}
+	return nil
+}
+
 // newReceiveCmd trae al host un archivo del contenedor del workspace.
 func (a *App) newReceiveCmd() *cobra.Command {
 	var opts commands.ReceiveOptions
 	cmd := &cobra.Command{
-		Use:   "receive <ruta> [<destino>]",
+		Use:   "receive [<ruta> [<destino>]]",
 		Short: "Trae al host un archivo del contenedor del workspace, sin sobrescribir",
 		Long: "Copia un archivo regular del contenedor, leído como su usuario, al host. Una ruta relativa parte de\n" +
 			"/workspace. Sin destino va a la carpeta actual; en una carpeta, dentro.\n\n" +
 			"Con --clipboard, además lo deja en el portapapeles del host: una imagen, con sus bytes y su tipo,\n" +
 			"lista para pegar en otra aplicación; otro archivo, como referencia al archivo guardado.\n\n" +
+			"Con --from-pane, la ruta es una ruta señalada: una relativa se busca primero en la carpeta del\n" +
+			"panel con foco de la sesión y después en los repositorios del workspace, y puede llevar :línea.\n\n" +
+			"Con --downloads, guarda en la carpeta de descargas del workspace (por defecto,\n" +
+			"<descargas>/yoby/<ws>), con -1, -2… si el nombre está ocupado. Con --open, abre lo descargado en\n" +
+			"el host: imágenes, PDF, audio y video con su visor; el texto, con la aplicación de text/plain;\n" +
+			"cualquier otro tipo no se abre, y una notificación ofrece abrirlo como texto o mostrar la carpeta.\n\n" +
+			clipboardWarning + "\n\n" +
 			"El workspace es el de --workspace o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
-		Args: cobra.RangeArgs(1, 2),
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				opts.Path, opts.Destination = args[0], ""
+				if err := pointedArgs(opts.FromClipboard, args, 1); err != nil {
+					return nil, err
+				}
+				if opts.Downloads && len(args) == 2 {
+					return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "<destino> no se puede usar con --downloads")
+				}
+				opts.Path, opts.Destination = "", ""
+				if len(args) > 0 {
+					opts.Path = args[0]
+				}
 				if len(args) == 2 {
 					opts.Destination = args[1]
 				}
@@ -55,6 +94,48 @@ func (a *App) newReceiveCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&opts.Workspace, "workspace", "", "Workspace de origen (por defecto, YOBY_WORKSPACE)")
 	cmd.Flags().BoolVar(&opts.Clipboard, "clipboard", false, "Dejar también el archivo en el portapapeles del host")
+	cmd.Flags().BoolVar(&opts.FromPane, "from-pane", false, "Resolver la ruta en la carpeta del panel con foco y en los repositorios")
+	cmd.Flags().BoolVar(&opts.FromClipboard, "from-clipboard", false, "Tomar la ruta del portapapeles del host (ver la advertencia arriba)")
+	cmd.Flags().BoolVar(&opts.Downloads, "downloads", false, "Guardar en la carpeta de descargas del workspace, con un nombre libre")
+	cmd.Flags().BoolVar(&opts.Open, "open", false, "Abrir en el host lo recibido, según su tipo")
+	cmd.Flags().BoolVar(&opts.Notify, "notify", false, "Mostrar el resultado y los errores como notificación del escritorio")
+	cmd.MarkFlagsMutuallyExclusive("from-pane", "from-clipboard")
+	return cmd
+}
+
+// newViewCmd abre una ruta del workspace con el editor, en su sesión de
+// zellij (ADR-0031).
+func (a *App) newViewCmd() *cobra.Command {
+	var opts commands.ViewOptions
+	cmd := &cobra.Command{
+		Use:   "view [<ruta>[:<línea>[:<columna>]]]",
+		Short: "Abre una ruta del workspace con el editor, en un panel nuevo de su sesión",
+		Long: "Abre un archivo regular del contenedor con el editor del workspace ($VISUAL o $EDITOR del entorno\n" +
+			"de mise, o nvim) en un panel nuevo de la sesión de zellij, en la línea indicada si la hay.\n" +
+			"Necesita exactamente un cliente conectado: la ventana del workspace.\n\n" +
+			"Una ruta relativa se busca primero en la carpeta del panel con foco y después en los repositorios\n" +
+			"del workspace. --in elige el lugar: floating, right, down o tab; sin --in, el configurado con\n" +
+			"`yoby workspace settings` (por defecto, floating).\n\n" +
+			clipboardWarning + "\n\n" +
+			"El workspace es el de --workspace o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				if err := pointedArgs(opts.FromClipboard, args, 0); err != nil {
+					return nil, err
+				}
+				opts.Path = ""
+				if len(args) > 0 {
+					opts.Path = args[0]
+				}
+				return commands.View(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&opts.Workspace, "workspace", "", "Workspace (por defecto, YOBY_WORKSPACE)")
+	cmd.Flags().StringVar(&opts.In, "in", "", "Lugar: floating, right, down o tab (por defecto, el configurado)")
+	cmd.Flags().BoolVar(&opts.FromClipboard, "from-clipboard", false, "Tomar la ruta del portapapeles del host (ver la advertencia arriba)")
+	cmd.Flags().BoolVar(&opts.Notify, "notify", false, "Mostrar el resultado y los errores como notificación del escritorio")
 	return cmd
 }
 

@@ -139,28 +139,64 @@ func CreateReceiveTemp(dir string) (*ReceiveFile, error) {
 // reemplazar (`renameat2` con RENAME_NOREPLACE). Si name existe, borra el
 // temporal y devuelve un error que envuelve fs.ErrExist.
 func (f *ReceiveFile) Publish(name string) error {
-	if err := singleComponent("el nombre de destino", name); err != nil {
-		_ = f.Discard()
-		return err
-	}
+	_, err := f.PublishFree(func(int) string { return name }, 0)
+	return err
+}
+
+// PublishFree cierra el temporal y lo publica sin reemplazar con el primer
+// nombre libre entre candidate(0) … candidate(max): ante un nombre ocupado
+// (también por un enlace, que no se sigue), reintenta el renombrado sobre el
+// mismo temporal. Devuelve el nombre elegido. Solo al agotar los intentos, o
+// ante otro error, borra el temporal; sin nombre libre, el error envuelve
+// fs.ErrExist.
+func (f *ReceiveFile) PublishFree(candidate func(n int) string, max int) (string, error) {
 	if err := f.File.Sync(); err != nil {
 		_ = f.Discard()
-		return err
+		return "", err
 	}
 	if err := f.File.Close(); err != nil {
 		_ = f.Discard()
+		return "", err
+	}
+	dir := filepath.Dir(f.File.Name())
+	dirfd := int(f.dir.Fd())
+	var last string
+	for n := 0; n <= max; n++ {
+		name := candidate(n)
+		if err := singleComponent("el nombre de destino", name); err != nil {
+			_ = f.Discard()
+			return "", err
+		}
+		last = name
+		err := unix.Renameat2(dirfd, f.temp, dirfd, name, unix.RENAME_NOREPLACE)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			_ = f.Discard()
+			return "", &fs.PathError{Op: "rename", Path: filepath.Join(dir, name), Err: err}
+		}
+		f.done = true
+		return name, f.dir.Close()
+	}
+	_ = f.Discard()
+	return "", fmt.Errorf("%s: %w", filepath.Join(dir, last), fs.ErrExist)
+}
+
+// EnsureHostDir crea la carpeta dir del host, con sus padres, si falta
+// (0755), y comprueba que sea una carpeta.
+func EnsureHostDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	dirfd := int(f.dir.Fd())
-	if err := unix.Renameat2(dirfd, f.temp, dirfd, name, unix.RENAME_NOREPLACE); err != nil {
-		_ = f.Discard()
-		if errors.Is(err, unix.EEXIST) {
-			return fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(f.File.Name()), name), fs.ErrExist)
-		}
-		return &fs.PathError{Op: "rename", Path: filepath.Join(filepath.Dir(f.File.Name()), name), Err: err}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
 	}
-	f.done = true
-	return f.dir.Close()
+	if !info.IsDir() {
+		return fmt.Errorf("%s no es una carpeta", dir)
+	}
+	return nil
 }
 
 // Discard cierra y borra el temporal.

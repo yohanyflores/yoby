@@ -21,7 +21,7 @@ var allowedInternalImports = map[string][]string{
 	"cmd/yoby":            {"internal/cli"},
 	"internal/cli":        {"internal/commands"},
 	"internal/tui":        {"internal/commands"},
-	"internal/commands":   {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/interaction", "internal/plan", "internal/sys/clipboard", "internal/sys/local", "internal/sys/remote", "internal/target", "internal/terminal", "internal/workspace"},
+	"internal/commands":   {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/interaction", "internal/plan", "internal/sys/clipboard", "internal/sys/desktop", "internal/sys/local", "internal/sys/remote", "internal/target", "internal/terminal", "internal/workspace"},
 	"internal/agent":      {"internal/catalog", "internal/config", "internal/plan", "internal/target"},
 	"internal/catalog":    {"internal/config", "internal/misetools", "internal/plan"},
 	"internal/config":     {},
@@ -41,6 +41,8 @@ var allowedInternalImports = map[string][]string{
 	"internal/sys/sshagent": {},
 	// Portapapeles, notificaciones y ventana activa del host (ADR-0028).
 	"internal/sys/clipboard": {},
+	// Abrir archivos y carpetas en el escritorio del host (ADR-0031).
+	"internal/sys/desktop": {},
 	// Transporte hacia el target remoto (ADR-0023): mensajes con nombre y
 	// JSON, sin tipos de dominio ni ejecución de planes.
 	"internal/sys/remote":   {},

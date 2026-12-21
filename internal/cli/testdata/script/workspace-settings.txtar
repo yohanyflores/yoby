@@ -1,0 +1,49 @@
+# yoby workspace settings: mostrar, cambiar y volver a heredar el lugar de
+# view y la carpeta de descargas de un workspace en local.toml (ADR-0031).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+exec yoby workspace settings --help
+stdout 'yoby workspace settings <ws>'
+stdout '--open-in'
+stdout '--downloads'
+
+# Escenario: Ver la configuración efectiva, sin nada configurado.
+exec yoby workspace settings api-fix --json
+stdout '"open_in":\{"value":"floating","origin":"default"\}'
+stdout '"downloads":\{"value":"[^"]*/Downloads/yoby/api-fix","origin":"default"\}'
+exec yoby workspace settings api-fix
+stdout 'floating \(default\)'
+
+# Escenario: Cambiar el lugar de un workspace, conservando el resto.
+exec yoby workspace settings api-fix --open-in right --downloads '~/api/bajadas' --json
+stdout '"open_in":\{"value":"right","origin":"workspace"\}'
+stdout '"downloads":\{"value":"[^"]*/api/bajadas","origin":"workspace"\}'
+grep '^this_target = "laptop"$' $XDG_CONFIG_HOME/yoby/local.toml
+grep '^\[interaction.workspaces.api-fix\]$' $XDG_CONFIG_HOME/yoby/local.toml
+grep '^open_in = "right"$' $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby catalog validate
+
+# Escenario: Volver a heredar.
+exec yoby workspace settings api-fix --open-in inherit --json
+stdout '"open_in":\{"value":"floating","origin":"default"\}'
+! grep 'open_in' $XDG_CONFIG_HOME/yoby/local.toml
+grep '^downloads = "~/api/bajadas"$' $XDG_CONFIG_HOME/yoby/local.toml
+grep '^this_target = "laptop"$' $XDG_CONFIG_HOME/yoby/local.toml
+
+# Errores: workspace inexistente, lugar inválido, carpeta relativa y valor vacío.
+exitcode 1 yoby workspace settings nada --json
+stdout '"code":"workspace.not_found"'
+exitcode 2 yoby workspace settings api-fix --open-in izquierda
+exitcode 2 yoby workspace settings api-fix --downloads bajadas
+exitcode 2 yoby workspace settings api-fix --open-in ''
+exitcode 2 yoby workspace settings
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"

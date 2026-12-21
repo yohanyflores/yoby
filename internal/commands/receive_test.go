@@ -2,9 +2,11 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +16,9 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/yohanyflores/yoby/internal/interaction"
+	"github.com/yohanyflores/yoby/internal/sys/clipboard"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/workspace"
@@ -272,6 +277,9 @@ type fullTemp struct{ discarded bool }
 func (*fullTemp) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
 func (*fullTemp) Publish(string) error      { return errors.New("no debía publicarse") }
 func (f *fullTemp) Discard() error          { f.discarded = true; return nil }
+func (*fullTemp) PublishFree(func(int) string, int) (string, error) {
+	return "", errors.New("no debía publicarse")
+}
 
 // Disco lleno en el host: receive.invalid_destination en los dos puertos, y
 // el temporal se descarta.
@@ -384,5 +392,461 @@ func TestReceivePortapapeles(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// hostOpenFixture es pointedFixture con el home, la carpeta de descargas y el
+// escritorio del host falsos. Cada acción del escritorio anota si la
+// exclusión del workspace estaba libre.
+type hostOpenFixture struct {
+	*pointedFixture
+	home       string
+	project    string
+	desktop    []string
+	freeAt     map[string]bool
+	choose     string
+	chooseEr   error
+	openErr    error
+	choices    [][]clipboard.Action
+	noImageApp bool
+}
+
+func newHostOpenFixture(t *testing.T, remote bool) *hostOpenFixture {
+	t.Helper()
+	of := &hostOpenFixture{pointedFixture: newPointedFixture(t, remote), home: t.TempDir(), project: testProject, freeAt: map[string]bool{}}
+	if remote {
+		of.project = "yoby-1000-api-remoto"
+	}
+	cfg := filepath.Join(of.home, ".config")
+	writeFixture(t, filepath.Join(cfg, "user-dirs.dirs"), "XDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\n", 0o644)
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	of.deps.userHome = func() (string, error) { return of.home, nil }
+	record := func(what string) func(context.Context, string) error {
+		return func(_ context.Context, p string) error {
+			of.desktop = append(of.desktop, what+" "+p)
+			of.freeAt[what] = of.lockFree(t)
+			return of.openErr
+		}
+	}
+	of.deps.desktopOpen = record("open")
+	of.deps.desktopOpenAsText = record("text")
+	of.deps.desktopOpenAsImage = func(ctx context.Context, p string) error {
+		if of.noImageApp {
+			return desktop.ErrNoImageApp
+		}
+		return record("image")(ctx, p)
+	}
+	of.deps.desktopShowFolder = record("folder")
+	of.deps.notifyChoose = func(_ context.Context, summary, body string, _ bool, actions []clipboard.Action) (string, error) {
+		of.choices = append(of.choices, actions)
+		of.notified = append(of.notified, summary+"|"+body)
+		of.freeAt["choose"] = of.lockFree(t)
+		return of.choose, of.chooseEr
+	}
+	notify := of.deps.notify
+	of.deps.notify = func(ctx context.Context, summary, body string, critical bool) error {
+		of.freeAt["notify"] = of.lockFree(t)
+		return notify(ctx, summary, body, critical)
+	}
+	return of
+}
+
+// lockFree dice si la exclusión del workspace está libre.
+func (of *hostOpenFixture) lockFree(t *testing.T) bool {
+	t.Helper()
+	release, err := of.deps.open.localTarget().LockWorkspace(of.project)
+	if err != nil {
+		return false
+	}
+	release()
+	return true
+}
+
+func (of *hostOpenFixture) receive(opts ReceiveOptions) (ReceiveResult, error) {
+	if opts.Workspace == "" {
+		opts.Workspace = of.ws
+	}
+	return receiveAt(context.Background(), of.fx.catalogDir, of.fx.localFile, opts, of.deps)
+}
+
+func (of *hostOpenFixture) downloads() string {
+	return filepath.Join(of.home, "Descargas", "yoby", of.ws)
+}
+
+const (
+	pngData = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+	elfData = "\x7fELF\x02\x01\x01\x00\x00\x00"
+)
+
+func TestReceiveDescargas(t *testing.T) {
+	forBothPorts(t, func(t *testing.T, remote bool) {
+		of := newHostOpenFixture(t, remote)
+		of.files["/workspace/repositories/api/out.png"] = pngData
+		res, err := of.receive(ReceiveOptions{Path: "repositories/api/out.png", Downloads: true})
+		if err != nil || res.Path != filepath.Join(of.downloads(), "out.png") {
+			t.Fatalf("primera descarga: %+v, %v", res, err)
+		}
+		// Nombre ocupado: out-1.png, en el resultado, en el portapapeles y al abrir.
+		res, err = of.receive(ReceiveOptions{Path: "repositories/api/out.png", Downloads: true, Clipboard: true, Open: true})
+		want := filepath.Join(of.downloads(), "out-1.png")
+		if err != nil || res.Path != want {
+			t.Fatalf("nombre ocupado: %+v, %v", res, err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(of.downloads(), "out.png")); string(data) != pngData {
+			t.Fatal("out.png cambió")
+		}
+		if n := len(of.cb.writtenData); n != 1 || of.cb.writtenData[0].mime != "image/png" {
+			t.Fatalf("portapapeles: %+v", of.cb.writtenData)
+		}
+		if !slices.Equal(of.desktop, []string{"open " + want}) || res.Open != "viewer" {
+			t.Fatalf("abierto: %q, %q", of.desktop, res.Open)
+		}
+		info, err := os.Stat(want)
+		// 0644 es el máximo: la umask puede recortarlo, nunca ejecutable.
+		if err != nil || info.Mode().Perm()&^0o644 != 0 || info.Mode().Perm()&0o600 != 0o600 {
+			t.Fatalf("permisos: %v %v", info, err)
+		}
+	})
+}
+
+func TestReceiveDescargasDelWorkspace(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.files["/workspace/out.png"] = pngData
+	writeFixture(t, of.fx.localFile, "this_target = \"laptop\"\n\n[interaction.workspaces.api-fix]\ndownloads = \"~/proyectos/api/bajadas\"\n", 0o644)
+	res, err := of.receive(ReceiveOptions{Path: "out.png", Downloads: true})
+	if err != nil || res.Path != filepath.Join(of.home, "proyectos", "api", "bajadas", "out.png") {
+		t.Fatalf("%+v, %v", res, err)
+	}
+}
+
+func TestReceiveDestinoConDescargas(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	_, err := of.receive(ReceiveOptions{Path: "out.png", Downloads: true, Destination: t.TempDir()})
+	requireCode(t, err, "usage.invalid_flag", CategoryUsage)
+	if len(of.execs) != 0 {
+		t.Fatalf("se conectó: %q", of.execs)
+	}
+}
+
+func TestReceiveAbrirPorTipo(t *testing.T) {
+	forBothPorts(t, func(t *testing.T, remote bool) {
+		cases := []struct {
+			file, content, kind, action string
+		}{
+			{"out.png", pngData, "viewer", "open"},
+			{"deploy.sh", "#!/bin/sh\necho hola\n", "text", "text"},
+			{"index.html", "<!doctype html><p>hola</p>\n", "text", "text"},
+			{"logo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>\n", "image", "image"},
+			{"foto.desktop", pngData, "none", ""},
+			{"herramienta", elfData, "none", ""},
+		}
+		for _, c := range cases {
+			of := newHostOpenFixture(t, remote)
+			of.files["/workspace/"+c.file] = c.content
+			res, err := of.receive(ReceiveOptions{Path: c.file, Downloads: true, Open: true})
+			if err != nil || res.Open != c.kind {
+				t.Fatalf("%s: %+v, %v", c.file, res, err)
+			}
+			final := filepath.Join(of.downloads(), c.file)
+			if c.action != "" {
+				if !slices.Equal(of.desktop, []string{c.action + " " + final}) {
+					t.Fatalf("%s: escritorio %q", c.file, of.desktop)
+				}
+			} else {
+				if len(of.desktop) != 0 {
+					t.Fatalf("%s: se abrió: %q", c.file, of.desktop)
+				}
+				if len(of.choices) != 1 || len(of.choices[0]) != 2 || of.choices[0][0].Label != "Abrir como texto" || of.choices[0][1].Label != "Mostrar carpeta" {
+					t.Fatalf("%s: botones %+v", c.file, of.choices)
+				}
+			}
+			if c.kind == "text" && slices.ContainsFunc(of.desktop, func(d string) bool { return strings.HasPrefix(d, "open ") }) {
+				t.Fatalf("%s: texto con xdg-open", c.file)
+			}
+			// En texto y en --json.
+			if !strings.Contains(res.Text(), map[string]string{"viewer": "visor", "text": "como texto", "image": "imágenes", "none": "No se abrió"}[c.kind]) {
+				t.Fatalf("%s: texto %q", c.file, res.Text())
+			}
+			if data, _ := json.Marshal(res); !strings.Contains(string(data), `"open":"`+c.kind+`"`) {
+				t.Fatalf("%s: json %s", c.file, data)
+			}
+		}
+	})
+}
+
+func TestReceiveBotones(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.files["/workspace/herramienta"] = elfData
+	of.choose = actionOpenText
+	res, err := of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Open: true})
+	if err != nil || res.Open != string(interaction.OpenText) {
+		t.Fatalf("abrir como texto: %+v, %v", res, err)
+	}
+	final := filepath.Join(of.downloads(), "herramienta")
+	of.choose = actionShowFolder
+	if res, err = of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Open: true}); err != nil || res.Open != string(interaction.OpenNone) {
+		t.Fatalf("mostrar carpeta: %+v, %v", res, err)
+	}
+	if !slices.Equal(of.desktop, []string{"text " + final, "folder " + of.downloads()}) {
+		t.Fatalf("escritorio: %q", of.desktop)
+	}
+	// Un demonio sin botones: solo se avisa.
+	of.choose, of.chooseEr = "", clipboard.ErrNoConfirmation
+	of.notified = nil
+	if _, err := of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Open: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(of.notified) != 2 || !strings.HasPrefix(of.notified[1], "Descargado sin abrir · api-fix|herramienta-2 quedó en ~/Descargas/yoby/api-fix.") {
+		t.Fatalf("aviso: %q", of.notified)
+	}
+}
+
+func TestReceiveSinEditorDeTexto(t *testing.T) {
+	// Sin editor de texto, el aviso dice que el archivo quedó y por qué no se
+	// abrió, sin MIME ni código.
+	of := newHostOpenFixture(t, false)
+	of.files["/workspace/notas.txt"] = "hola\n"
+	of.deps.desktopOpenAsText = func(context.Context, string) error { return desktop.ErrNoTextApp }
+	_, err := of.receive(ReceiveOptions{Path: "notas.txt", Downloads: true, Open: true, Notify: true})
+	requireCode(t, err, "open.failed", CategoryGeneral)
+	want := "Descargado sin abrir · api-fix|El archivo quedó en ~/Descargas/yoby/api-fix/notas.txt, pero no se pudo abrir: el escritorio no tiene un editor de texto predeterminado que no sea un navegador."
+	if len(of.notified) != 1 || of.notified[0] != want {
+		t.Fatalf("aviso: %q", of.notified)
+	}
+}
+
+func TestReceiveAbrirFalla(t *testing.T) {
+	forBothPorts(t, func(t *testing.T, remote bool) {
+		of := newHostOpenFixture(t, remote)
+		of.files["/workspace/mal\tnombre.png"] = pngData
+		of.openErr = errors.New("sin aplicación")
+		res, err := of.receive(ReceiveOptions{Path: "mal\tnombre.png", Downloads: true, Open: true})
+		requireCode(t, err, "open.failed", CategoryGeneral)
+		final := filepath.Join(of.downloads(), "mal\tnombre.png")
+		if res.Path != final || !strings.Contains(err.Error(), interaction.DisplayPath(final)) || strings.Contains(err.Error(), "\t") {
+			t.Fatalf("res %+v, err %v", res, err)
+		}
+		if _, statErr := os.Stat(final); statErr != nil {
+			t.Fatalf("el archivo debía quedar: %v", statErr)
+		}
+		// La exclusión estaba libre al abrir, aunque abrir falló.
+		if !of.freeAt["open"] {
+			t.Fatal("abrió con la exclusión tomada")
+		}
+	})
+}
+
+// exclusionTemp es un temporal que anota si la exclusión estaba tomada al
+// publicar.
+type exclusionTemp struct {
+	receiveTemp
+	held func() bool
+	seen *bool
+}
+
+func (e exclusionTemp) PublishFree(c func(int) string, max int) (string, error) {
+	*e.seen = e.held()
+	return e.receiveTemp.PublishFree(c, max)
+}
+
+func TestReceiveExclusion(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.files["/workspace/herramienta"] = elfData
+	var heldAtPublish bool
+	of.deps.createReceiveTemp = func(dir string) (receiveTemp, error) {
+		temp, err := local.CreateReceiveTemp(dir)
+		return exclusionTemp{receiveTemp: temp, held: func() bool { return !of.lockFree(t) }, seen: &heldAtPublish}, err
+	}
+	var heldAtCopy bool
+	openCB := of.deps.openClipboard
+	of.deps.openClipboard = func() (sendClipboard, error) {
+		heldAtCopy = !of.lockFree(t)
+		return openCB()
+	}
+	if _, err := of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Clipboard: true, Open: true, Notify: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !heldAtPublish || !heldAtCopy {
+		t.Fatalf("exclusión al publicar %v, al copiar %v", heldAtPublish, heldAtCopy)
+	}
+	if !of.freeAt["choose"] {
+		t.Fatal("la notificación con botones esperó con la exclusión tomada")
+	}
+
+	of.files["/workspace/out.png"] = pngData
+	if _, err := of.receive(ReceiveOptions{Path: "out.png", Downloads: true, Open: true, Notify: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !of.freeAt["open"] || !of.freeAt["notify"] {
+		t.Fatalf("exclusión al abrir o notificar: %v", of.freeAt)
+	}
+}
+
+func TestReceiveNotify(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.files["/workspace/a&b<c>.png"] = pngData
+	if _, err := of.receive(ReceiveOptions{Path: "a&b<c>.png", Downloads: true, Notify: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(of.notified) != 1 || !strings.Contains(of.notified[0], "a&amp;b&lt;c&gt;.png") || strings.Contains(of.notified[0], "a&b") {
+		t.Fatalf("notificación: %q", of.notified)
+	}
+	of.notified = nil
+	_, err := of.receive(ReceiveOptions{Path: "no/existe.txt", FromPane: true, Downloads: true, Notify: true})
+	requireCode(t, err, "path.not_found", CategoryGeneral)
+	if len(of.notified) != 1 || of.notified[0] != "No se pudo traer · api-fix|La ruta no/existe.txt no está en la carpeta del panel ni en los repositorios del workspace." {
+		t.Fatalf("notificación del error: %q", of.notified)
+	}
+	if _, statErr := os.Stat(of.downloads()); statErr == nil {
+		entries, _ := os.ReadDir(of.downloads())
+		if len(entries) != 1 {
+			t.Fatalf("escribió en el host: %v", entries)
+		}
+	}
+}
+
+func TestReceiveDesdeElPanel(t *testing.T) {
+	forBothPorts(t, func(t *testing.T, remote bool) {
+		of := newHostOpenFixture(t, remote)
+		of.panes[0]["pane_cwd"] = "/workspace/repositories/api"
+		of.files["/workspace/repositories/api/out/informe.pdf"] = "%PDF-1.7\n"
+		res, err := of.receive(ReceiveOptions{Path: "out/informe.pdf:3", FromPane: true, Downloads: true})
+		if err != nil || res.Source != "/workspace/repositories/api/out/informe.pdf" || res.Path != filepath.Join(of.downloads(), "informe.pdf") {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		// Sin --downloads, al destino indicado, con el control de ocupado.
+		dest := t.TempDir()
+		writeFixture(t, filepath.Join(dest, "informe.pdf"), "previo", 0o644)
+		_, err = of.receive(ReceiveOptions{Path: "out/informe.pdf", FromPane: true, Destination: dest})
+		requireCode(t, err, "receive.exists", CategoryGeneral)
+	})
+}
+
+func TestReceiveDesdeElPanelConLane(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.env["YOBY_LANE"] = "fix-1"
+	of.panes[0]["pane_cwd"] = "/workspace/repositories/api"
+	of.files["/workspace/repositories/api/README.md"] = "api"
+	of.files["/workspace/repositories/web/README.md"] = "web"
+	// Con una lane se salta la carpeta del panel: los dos repositorios
+	// empatan.
+	_, err := of.receive(ReceiveOptions{Path: "README.md", FromPane: true, Downloads: true})
+	requireCode(t, err, "path.ambiguous", CategoryGeneral)
+	for _, e := range of.execs {
+		if slices.Contains(e, "list-clients") {
+			t.Fatalf("preguntó por la sesión: %q", e)
+		}
+	}
+}
+
+func TestReceiveDesdeElPortapapeles(t *testing.T) {
+	of := newHostOpenFixture(t, false)
+	of.cb.types = []string{"text/plain;charset=utf-8"}
+	of.cb.data = map[string][]byte{"text/plain;charset=utf-8": []byte("/workspace/repositories/api/out.png\n")}
+	of.files["/workspace/repositories/api/out.png"] = pngData
+	res, err := of.receive(ReceiveOptions{FromClipboard: true, Downloads: true})
+	if err != nil || res.Path != filepath.Join(of.downloads(), "out.png") {
+		t.Fatalf("%+v, %v", res, err)
+	}
+}
+
+func TestReceiveSVGSinAplicacionDeImagenes(t *testing.T) {
+	// La aplicación de image/png es un navegador o no existe: el SVG no se
+	// abre, y se ofrecen los botones de los tipos que no se abren.
+	of := newHostOpenFixture(t, false)
+	of.noImageApp = true
+	of.files["/workspace/logo.svg"] = "<svg/>\n"
+	res, err := of.receive(ReceiveOptions{Path: "logo.svg", Downloads: true, Open: true})
+	if err != nil || res.Open != "none" {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if len(of.desktop) != 0 || len(of.choices) != 1 || of.choices[0][0].Label != "Abrir como texto" {
+		t.Fatalf("escritorio %q, botones %+v", of.desktop, of.choices)
+	}
+}
+
+func TestViewBinarioDescargarYAbrir(t *testing.T) {
+	forBothPorts(t, func(t *testing.T, remote bool) {
+		of := newHostOpenFixture(t, remote)
+		of.files["/workspace/repositories/api/out/diagrama.png"] = pngData
+		view := func() error {
+			_, err := viewAt(context.Background(), of.fx.catalogDir, of.fx.localFile,
+				ViewOptions{Workspace: of.ws, Path: "/workspace/repositories/api/out/diagrama.png", Notify: true}, of.deps)
+			return err
+		}
+
+		// Sin elegir: solo la notificación con el botón, después de soltar
+		// la exclusión; no se descarga nada.
+		requireCode(t, view(), "view.binary", CategoryGeneral)
+		if len(of.choices) != 1 || len(of.choices[0]) != 1 || of.choices[0][0].Label != "Descargar y abrir" ||
+			!strings.HasPrefix(of.notified[0], "No se abre en el editor · "+of.ws+"|diagrama.png es un archivo binario") || !of.freeAt["choose"] {
+			t.Fatalf("notificación %q, botones %+v, libre %v", of.notified, of.choices, of.freeAt)
+		}
+		if _, err := os.Stat(of.downloads()); err == nil {
+			t.Fatal("se descargó sin elegirlo")
+		}
+
+		// Al elegirlo: se descarga, se abre con su visor y se notifica.
+		of.choose, of.notified, of.choices = actionDownloadOpen, nil, nil
+		requireCode(t, view(), "view.binary", CategoryGeneral)
+		final := filepath.Join(of.downloads(), "diagrama.png")
+		if data, err := os.ReadFile(final); err != nil || string(data) != pngData {
+			t.Fatalf("descargado: %q, %v", data, err)
+		}
+		if !slices.Equal(of.desktop, []string{"open " + final}) {
+			t.Fatalf("escritorio %q", of.desktop)
+		}
+		if len(of.notified) != 2 || of.notified[1] != "Abierto en el host · "+of.ws+"|diagrama.png (16 B) quedó en ~/Descargas/yoby/"+of.ws+". Se abrió con su visor." {
+			t.Fatalf("notificaciones %q", of.notified)
+		}
+
+		// Un demonio sin botones: solo avisa, con el código.
+		of.choose, of.chooseEr, of.notified = "", clipboard.ErrNoConfirmation, nil
+		requireCode(t, view(), "view.binary", CategoryGeneral)
+		if len(of.notified) != 2 || of.notified[1] != "No se abre en el editor · "+of.ws+"|diagrama.png es un archivo binario. Puedes descargarlo y abrirlo en el host." {
+			t.Fatalf("aviso %q", of.notified)
+		}
+	})
+}
+
+func TestReceiveDescargasSinUserDirs(t *testing.T) {
+	// Con la carpeta del workspace en local.toml, receive --downloads no lee
+	// user-dirs.dirs, aunque sea ilegible.
+	of := newHostOpenFixture(t, false)
+	userDirs := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "user-dirs.dirs")
+	if err := os.Remove(userDirs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(userDirs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "bajadas")
+	data, err := os.ReadFile(of.fx.localFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, of.fx.localFile, string(data)+"\n[interaction.workspaces."+of.ws+"]\ndownloads = \""+dest+"\"\n", 0o600)
+	of.files["/workspace/out.png"] = pngData
+	res, err := of.receive(ReceiveOptions{Path: "out.png", Downloads: true})
+	if err != nil || res.Path != filepath.Join(dest, "out.png") {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	_, err = of.receive(ReceiveOptions{Path: "out.png", Downloads: true, Workspace: of.ws})
+	if err != nil {
+		t.Fatalf("segunda descarga: %v", err)
+	}
+}
+
+func TestPublishCause(t *testing.T) {
+	// La causa de un error de publicación no repite la ruta, que puede
+	// tener un salto de línea.
+	cause := syscall.ENAMETOOLONG
+	for _, err := range []error{
+		&os.LinkError{Op: "rename", Old: "/tmp/.x", New: "/d/x\n<b>.png", Err: cause},
+		&fs.PathError{Op: "open", Path: "/d/x\n.png", Err: cause},
+	} {
+		if got := publishCause(err); got != cause {
+			t.Errorf("publishCause(%v) = %v", err, got)
+		}
 	}
 }

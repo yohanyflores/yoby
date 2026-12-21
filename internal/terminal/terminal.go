@@ -110,11 +110,80 @@ func ParseWindow(class, title string) (wsID catalog.ID, lane bool, ok bool) {
 }
 
 // PlanLaunch arma el plan del host para abrir una ventana independiente conectada
-// a la sesión de wsID mediante `<yobyExecutable> attach <ws>`.
-func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string) plan.Plan {
+// a la sesión de wsID mediante `<yobyExecutable> attach <ws>`. En kitty, pathKeys
+// son los atajos de rutas ya resueltos (ADR-0031): uno vacío está desactivado.
+func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey) plan.Plan {
 	return planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
 		[]string{yobyExecutable, "attach", wsID.String()},
-		map[string]string{"YOBY_WORKSPACE": wsID.String()})
+		map[string]string{"YOBY_WORKSPACE": wsID.String()},
+		PathKeyMaps(yobyExecutable, pathKeys))
+}
+
+// HintsRegex reconoce, en una línea de la pantalla, una ruta: una con al
+// menos una `/`, o un nombre con extensión, con un sufijo `:línea[:columna]`
+// opcional. No incluye espacios, comillas ni `$`, y no termina en `.`.
+const HintsRegex = `(?:[\w.+@~-]*/)+[\w.+@~-]*[\w+@~-](?::\d+){0,2}|[\w+@~-][\w.+@~-]*\.\w+(?::\d+){0,2}`
+
+// pathKeyCommands son, por atajo, el comando de yoby y si toma la ruta con
+// hints (true) o del portapapeles (false).
+var pathKeyCommands = []struct {
+	action config.KeyAction
+	args   string
+	hints  bool
+}{
+	{config.KeyView, "view --notify", true},
+	{config.KeyViewFloating, "view --in floating --notify", true},
+	{config.KeyViewRight, "view --in right --notify", true},
+	{config.KeyViewDown, "view --in down --notify", true},
+	{config.KeyViewTab, "view --in tab --notify", true},
+	{config.KeyDownloadOpen, "receive --from-pane --downloads --open --notify", true},
+	{config.KeyDownloadCopy, "receive --from-pane --downloads --clipboard --notify", true},
+	{config.KeyViewClipboard, "view --from-clipboard --notify", false},
+	{config.KeyDownloadOpenClipboard, "receive --from-clipboard --downloads --open --notify", false},
+	{config.KeyDownloadCopyClipboard, "receive --from-clipboard --downloads --clipboard --notify", false},
+}
+
+// SafeBinaryPath dice si la ruta del binario de yoby puede ir en un atajo de
+// rutas: kitty expande variables en dos lecturas, así que solo se aceptan
+// letras, dígitos, `/`, `.`, `_`, `+` y `-` (ADR-0031).
+func SafeBinaryPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '_' || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// PathKeyMaps arma un `-o map` de kitty por cada atajo de rutas activo de
+// keys (ADR-0031): con hints, kitty corre en segundo plano el programa, que
+// termina en `--`, con la ruta elegida como último argumento; con el
+// portapapeles, el comando sin hints. Con un binario de ruta insegura no
+// arma ninguno; un atajo vacío está desactivado.
+func PathKeyMaps(yoby string, keys map[config.KeyAction]config.KittyKey) []string {
+	if !SafeBinaryPath(yoby) {
+		return nil
+	}
+	var out []string
+	for _, c := range pathKeyCommands {
+		key := keys[c.action]
+		if key == "" {
+			continue
+		}
+		program := "launch --type=background " + yoby + " " + c.args
+		var action string
+		if c.hints {
+			action = "kitten hints --type=regex --regex " + kittyQuote(HintsRegex) + " --program " + kittyQuote(program+" --")
+		} else {
+			action = program
+		}
+		out = append(out, "-o", "map "+string(key)+" "+action)
+	}
+	return out
 }
 
 // PlanLaneLaunch arma el plan del host para abrir una ventana independiente
@@ -123,10 +192,12 @@ func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string) plan.Plan
 func PlanLaneLaunch(choice Choice, wsID, laneID catalog.ID, yobyExecutable string) plan.Plan {
 	return planLaunchWithArgs(choice, wsID, LaneWindowTitle(wsID, laneID),
 		[]string{yobyExecutable, "attach", wsID.String(), "--lane", laneID.String()},
-		map[string]string{"YOBY_WORKSPACE": wsID.String(), "YOBY_LANE": laneID.String()})
+		map[string]string{"YOBY_WORKSPACE": wsID.String(), "YOBY_LANE": laneID.String()}, nil)
 }
 
-func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []string, env map[string]string) plan.Plan {
+// planLaunchWithArgs arma el paso de la ventana. kittyMaps son opciones
+// `-o map …` extra para kitty (los atajos de rutas).
+func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []string, env map[string]string, kittyMaps []string) plan.Plan {
 	class := WindowClass(wsID)
 
 	var args []string
@@ -151,7 +222,8 @@ func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []
 			"--title", title,
 			"-o", "clipboard_control=write-clipboard write-primary",
 			"-o", "map ctrl+alt+v launch --type=background " + kittyQuote(cmdArgs[0]) + " send --notify",
-		}, cmdArgs...)
+		}, kittyMaps...)
+		args = append(args, cmdArgs...)
 	}
 
 	var p plan.Plan

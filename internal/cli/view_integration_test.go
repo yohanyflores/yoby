@@ -1,0 +1,343 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// zellijPaneInfo son los campos de `zellij action list-panes -a -j` que usa
+// la prueba de view.
+type zellijPaneInfo struct {
+	ID         int    `json:"id"`
+	IsPlugin   bool   `json:"is_plugin"`
+	IsFocused  bool   `json:"is_focused"`
+	IsFloating bool   `json:"is_floating"`
+	Exited     bool   `json:"exited"`
+	PaneX      int    `json:"pane_x"`
+	PaneY      int    `json:"pane_y"`
+	TabID      int    `json:"tab_id"`
+	TabName    string `json:"tab_name"`
+	Title      string `json:"title"`
+	PaneCwd    string `json:"pane_cwd"`
+}
+
+func (p zellijPaneInfo) name() string { return fmt.Sprintf("terminal_%d", p.ID) }
+
+// runIntegrationViewPTY prueba `yoby view` y `yoby receive --from-pane` contra
+// zellij real (ADR-0031), en la imagen por defecto y sin perfil, con la
+// ventana del workspace conectada bajo un PTY y una sesión de dos paneles:
+// cada lugar abre nvim en el archivo y la línea, partiendo el panel con foco;
+// un editor que no existe o que termina enseguida falla con view.failed sin
+// dejar paneles; EDITOR de mise elige el editor y la carpeta es la del
+// archivo; y una ruta relativa de receive se resuelve en la carpeta del panel.
+func runIntegrationViewPTY(t *testing.T, binPath, wsName, projName string) {
+	t.Helper()
+
+	workDir := t.TempDir()
+	xdgDir := filepath.Join(workDir, "xdg")
+	homeDir := filepath.Join(workDir, "home")
+	runDir := filepath.Join(workDir, "run")
+	cacheDir := filepath.Join(workDir, "cache")
+	recvDir := filepath.Join(workDir, "recibidos")
+	for _, d := range []string{xdgDir, homeDir, runDir, cacheDir, recvDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shortBase, err := os.MkdirTemp("", "yb-view-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+	shortRoot := filepath.Join(shortBase, "r")
+
+	gitCfgPath := filepath.Join(workDir, "gitconfig")
+	if err := os.WriteFile(gitCfgPath, []byte("[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// PATH aislado, sin kitty ni ghostty ni herramientas del escritorio.
+	pathVal, err := buildIsolatedPath(filepath.Join(workDir, "bin"), isolatedPathOpts{
+		yobyBin:       binPath,
+		extraBinaries: []string{"docker"},
+	})
+	if err != nil {
+		t.Fatalf("buildIsolatedPath: %v", err)
+	}
+	baseEnv := []string{
+		"PATH=" + pathVal,
+		"HOME=" + homeDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runDir,
+		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"TERM=xterm-256color",
+	}
+	runYoby := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = baseEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("yoby %v falló: %v\n%s", args, err, out)
+		}
+	}
+	// yobyJSON corre yoby con --json y devuelve su salida decodificada y si
+	// terminó bien.
+	yobyJSON := func(args ...string) (map[string]any, bool, string) {
+		t.Helper()
+		cmd := exec.Command(binPath, append(args, "--json")...)
+		cmd.Env = baseEnv
+		out, err := cmd.Output()
+		var v map[string]any
+		if jerr := json.Unmarshal(out, &v); jerr != nil {
+			t.Fatalf("yoby %v: salida que no es JSON (%v): %s", args, err, out)
+		}
+		return v, err == nil, string(out)
+	}
+	errCode := func(v map[string]any) string {
+		e, _ := v["error"].(map[string]any)
+		c, _ := e["code"].(string)
+		return c
+	}
+
+	t.Cleanup(func() { cleanupWorkspace(wsName) })
+	runYoby("init")
+	runYoby("identity", "add", "cliente")
+	runYoby("project", "create", projName, "--identity", "cliente")
+	runYoby("target", "add", "laptop", "--this-machine", "--root", shortRoot)
+	wsFile := filepath.Join(xdgDir, "yoby", "catalog", "workspaces", wsName+".toml")
+	if err := os.WriteFile(wsFile, []byte(fmt.Sprintf("id = %q\nproject = %q\ntarget = \"laptop\"\nidentity = \"cliente\"\n", wsName, projName)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runPTYDetach(t, binPath, []string{"open", wsName, "--here"}, baseEnv)
+	cid := wsContainerID(t, wsName)
+
+	inContainer := func(script string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("docker", append([]string{"exec", "-u", "yoby", cid, "sh", "-c", script, "sh"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker exec %q: %v\n%s", script, err, out)
+		}
+		return string(out)
+	}
+	zj := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("docker", append([]string{"exec", "-u", "yoby", cid, "zellij", "--session", wsName, "action"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("zellij action %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	panes := func() []zellijPaneInfo {
+		t.Helper()
+		var all []zellijPaneInfo
+		if err := json.Unmarshal([]byte(zj("list-panes", "-a", "-j")), &all); err != nil {
+			t.Fatalf("list-panes: %v", err)
+		}
+		var out []zellijPaneInfo
+		for _, p := range all {
+			if !p.IsPlugin && !p.Exited {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	paneByName := func(name string) (zellijPaneInfo, bool) {
+		for _, p := range panes() {
+			if p.name() == name {
+				return p, true
+			}
+		}
+		return zellijPaneInfo{}, false
+	}
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+			if ok() {
+				return
+			}
+		}
+		t.Fatalf("timeout esperando: %s\npaneles: %+v", what, panes())
+	}
+	// procArgs devuelve los argumentos de los procesos llamados name.
+	procArgs := func(name string) string {
+		return inContainer(`pgrep -a -x "$1" || true`, name)
+	}
+	// La capa de mise del proyecto está montada en solo lectura: el
+	// EDITOR se escribe en su origen, en el host.
+	miseSrc, err := exec.Command("docker", "inspect", "-f",
+		`{{range .Mounts}}{{if eq .Destination "/workspace/.mise"}}{{.Source}}{{end}}{{end}}`, cid).Output()
+	if err != nil || strings.TrimSpace(string(miseSrc)) == "" {
+		t.Fatalf("origen de /workspace/.mise: %v (%q)", err, miseSrc)
+	}
+	miseConfig := filepath.Join(strings.TrimSpace(string(miseSrc)), "config.toml")
+	origMise, origErr := os.ReadFile(miseConfig)
+	setEditor := func(editor string) {
+		t.Helper()
+		var err error
+		switch {
+		case editor != "":
+			err = os.WriteFile(miseConfig, append(append([]byte{}, origMise...), []byte(fmt.Sprintf("\n[env]\nEDITOR = %q\n", editor))...), 0o644)
+		case origErr == nil:
+			err = os.WriteFile(miseConfig, origMise, 0o644)
+		default:
+			err = os.Remove(miseConfig)
+		}
+		if err != nil {
+			t.Fatalf("EDITOR en la capa de mise: %v", err)
+		}
+	}
+
+	inContainer(`seq 1 200 | sed 's/^/linea-/' > /workspace/repositories/notas.txt
+mkdir -p /tmp/fuera && printf 'solo-fuera\n' > /tmp/fuera/dato.txt
+printf 'informe\n' > /tmp/informe.txt`)
+
+	runPTYWhileAttached(t, binPath, []string{"attach", wsName}, baseEnv, "/workspace/repositories", func(master *os.File) {
+		// Una sesión con dos paneles: el nuevo, a la derecha, queda con foco.
+		orig := strings.TrimSpace(zj("new-pane", "--direction", "right", "--cwd", "/workspace/repositories"))
+		waitFor("el segundo panel con foco", func() bool {
+			p, ok := paneByName(orig)
+			return ok && p.IsFocused
+		})
+
+		closePane := func(name, proc string) {
+			t.Helper()
+			zj("close-pane", "--pane-id", name)
+			waitFor("cerrar "+name, func() bool {
+				_, alive := paneByName(name)
+				return !alive && strings.TrimSpace(procArgs(proc)) == ""
+			})
+			waitFor("el foco vuelve al panel original", func() bool {
+				p, ok := paneByName(orig)
+				if ok && !p.IsFocused {
+					zj("focus-pane-id", orig)
+				}
+				return ok && p.IsFocused
+			})
+		}
+
+		for _, in := range []string{"floating", "right", "down", "tab"} {
+			existing := map[string]bool{}
+			for _, p := range panes() {
+				existing[p.name()] = true
+			}
+			before := len(existing)
+			v, ok, out := yobyJSON("view", "--workspace", wsName, "--in", in, "notas.txt:42")
+			if !ok {
+				t.Fatalf("view --in %s: %s", in, out)
+			}
+			var created zellijPaneInfo
+			waitFor("el panel de view --in "+in, func() bool {
+				for _, p := range panes() {
+					if !existing[p.name()] && p.PaneCwd == "/workspace/repositories" && strings.Contains(procArgs("nvim"), "notas.txt") && len(panes()) == before+1 {
+						if in == "tab" || p.name() == v["pane"] {
+							created = p
+							return true
+						}
+					}
+				}
+				return false
+			})
+			args := procArgs("nvim")
+			if !strings.Contains(args, "nvim +42 /workspace/repositories/notas.txt") {
+				t.Fatalf("view --in %s: nvim con otros argumentos: %q", in, args)
+			}
+			dumped := inContainer(`zellij --session "$1" action dump-screen --pane-id "$2"`, wsName, created.name())
+			if !strings.Contains(dumped, "linea-42") {
+				t.Fatalf("view --in %s: el panel no muestra la línea 42:\n%s", in, dumped)
+			}
+			// El título del panel es el nombre del archivo, no el comando.
+			if in != "tab" && created.Title != "notas.txt" {
+				t.Fatalf("view --in %s: título del panel %q", in, created.Title)
+			}
+			o, alive := paneByName(orig)
+			if !alive {
+				t.Fatalf("view --in %s: el panel original ya no está", in)
+			}
+			switch in {
+			case "floating":
+				if !created.IsFloating {
+					t.Fatalf("floating: el panel no flota: %+v", created)
+				}
+			case "right":
+				if created.IsFloating || created.PaneY != o.PaneY || created.PaneX <= o.PaneX {
+					t.Fatalf("right: no partió el panel con foco a lo ancho: nuevo %+v, original %+v", created, o)
+				}
+			case "down":
+				if created.IsFloating || created.PaneX != o.PaneX || created.PaneY <= o.PaneY {
+					t.Fatalf("down: no partió el panel con foco a lo alto: nuevo %+v, original %+v", created, o)
+				}
+			case "tab":
+				if created.TabID == o.TabID || created.TabName != "notas.txt" || fmt.Sprint(created.TabID) != v["pane"] {
+					t.Fatalf("tab: pestaña %q (%d), resultado %v, original en %d", created.TabName, created.TabID, v["pane"], o.TabID)
+				}
+			}
+			closePane(created.name(), "nvim")
+		}
+
+		// Un editor que no existe: view.failed antes de crear un panel.
+		setEditor("editor-no-instalado")
+		before := len(panes())
+		v, ok, out := yobyJSON("view", "--workspace", wsName, "--in", "right", "notas.txt")
+		if ok || errCode(v) != "view.failed" || !strings.Contains(out, "editor-no-instalado") {
+			t.Fatalf("editor que no existe: %s", out)
+		}
+		if n := len(panes()); n != before {
+			t.Fatalf("editor que no existe: %d paneles, antes %d", n, before)
+		}
+
+		// Un editor que termina enseguida: el control posterior lo detecta,
+		// en un panel y en una pestaña, y no quedan paneles nuevos.
+		setEditor("/bin/false")
+		for _, in := range []string{"right", "tab"} {
+			v, ok, out := yobyJSON("view", "--workspace", wsName, "--in", in, "notas.txt")
+			if ok || errCode(v) != "view.failed" {
+				t.Fatalf("/bin/false en %s: %s", in, out)
+			}
+			waitFor("sin paneles nuevos tras /bin/false en "+in, func() bool { return len(panes()) == before })
+		}
+
+		// EDITOR=micro de mise: abre micro, no nvim, en la carpeta del archivo.
+		setEditor("micro")
+		v, ok, out = yobyJSON("view", "--workspace", wsName, "--in", "floating", "/tmp/informe.txt")
+		if !ok {
+			t.Fatalf("view con micro: %s", out)
+		}
+		waitFor("micro abierto", func() bool { return strings.Contains(procArgs("micro"), "/tmp/informe.txt") })
+		if strings.TrimSpace(procArgs("nvim")) != "" {
+			t.Fatalf("con EDITOR=micro se abrió nvim: %s", procArgs("nvim"))
+		}
+		if cwd := strings.TrimSpace(inContainer(`readlink "/proc/$(pgrep -x micro | head -n1)/cwd"`)); cwd != "/tmp" {
+			t.Fatalf("micro corre en %q, se esperaba /tmp", cwd)
+		}
+		closePane(fmt.Sprint(v["pane"]), "micro")
+		setEditor("")
+
+		// receive --from-pane: el archivo solo está en la carpeta del panel
+		// con foco, fuera de los repositorios.
+		if _, err := master.Write([]byte("cd /tmp/fuera\r")); err != nil {
+			t.Fatalf("escribir en el panel: %v", err)
+		}
+		waitFor("el panel en /tmp/fuera", func() bool {
+			p, ok := paneByName(orig)
+			return ok && p.PaneCwd == "/tmp/fuera"
+		})
+		v, ok, out = yobyJSON("receive", "--from-pane", "--workspace", wsName, "dato.txt", recvDir)
+		if !ok {
+			t.Fatalf("receive --from-pane: %s", out)
+		}
+		data, err := os.ReadFile(filepath.Join(recvDir, "dato.txt"))
+		if err != nil || string(data) != "solo-fuera\n" {
+			t.Fatalf("receive --from-pane: %q, %v (%v)", data, err, v)
+		}
+	})
+
+	_ = exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "kill-session", wsName).Run()
+}

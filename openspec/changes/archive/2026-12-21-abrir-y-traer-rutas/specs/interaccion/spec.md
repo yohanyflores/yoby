@@ -124,11 +124,18 @@ Con `--from-clipboard`, `yoby view` y `yoby receive` SHALL tomar la ruta señala
 - **THEN** ese archivo queda en la carpeta de descargas de `api-fix`
 
 ### Requirement: Forma de la ruta del portapapeles
-Antes de conectarse al target o leer el catálogo, y quitando un salto de línea final, el texto del portapapeles MUST tener forma de ruta: una sola línea sin caracteres de control, de 4096 bytes o menos, y con una `/` o una extensión (`.algo`) en el nombre. Si no, MUST fallar con `path.invalid` sin enviar el texto a ningún lado ni repetirlo en el mensaje.
+Antes de conectarse al target o leer el catálogo, y quitando un salto de línea final, el texto del portapapeles MUST tener forma de ruta: una sola línea sin caracteres de control ni separadores de línea o párrafo de Unicode (U+2028, U+2029), de 4096 bytes o menos, y con una `/` o una extensión (`.algo`) en el nombre. Si no, MUST fallar con `path.invalid` sin enviar el texto a ningún lado ni repetirlo en el mensaje.
 
 #### Scenario: Texto que no es una ruta
 - **WHEN** el portapapeles tiene `hunter2` o un texto de dos líneas, y el usuario ejecuta `yoby view --from-clipboard`
 - **THEN** el comando falla con `path.invalid` sin conectarse al target, y el mensaje no incluye el texto
+
+### Requirement: Lo copiado no se repite
+Si el texto del portapapeles tiene forma de ruta pero no se encuentra o es ambiguo, el mensaje y la notificación MUST NOT repetirlo.
+
+#### Scenario: Ruta copiada que no existe
+- **WHEN** el portapapeles tiene `dato/prueba`, que no está en el workspace, y el usuario ejecuta `yoby receive --from-clipboard --downloads --notify`
+- **THEN** el comando falla con `path.not_found`, y ni el mensaje ni la notificación incluyen `dato/prueba`
 
 ### Requirement: Descargar al host
 Con `--downloads`, `yoby receive` SHALL guardar el archivo en la carpeta de descargas del workspace, y la crea si falta. Por defecto es `<descargas>/yoby/<ws>`, donde `<descargas>` es `XDG_DOWNLOAD_DIR` de `~/.config/user-dirs.dirs` o, si no está, `~/Downloads`. Si el nombre está ocupado, SHALL usar otro libre con `-1`, `-2`… antes de la extensión, y MUST NOT reemplazar ningún archivo. Un `<destino>` junto con `--downloads` es un error de uso.
@@ -142,18 +149,29 @@ Con `--downloads`, `yoby receive` SHALL guardar el archivo en la carpeta de desc
 - **THEN** queda `~/Descargas/yoby/api-fix/out-1.png` y `out.png` no cambia
 
 ### Requirement: Abrir en el host
-Con `--open`, `yoby receive` SHALL abrir con su visor, con `xdg-open`, el archivo ya guardado si su contenido es de un tipo de esta lista y su extensión corresponde a ese tipo: imagen PNG, JPEG, GIF, WebP o BMP; PDF; audio MP3, OGG, FLAC o WAV; video MP4, WebM o MKV. Si no se puede abrir, MUST fallar con `open.failed`, con la ruta del archivo guardado en el mensaje. La salida y `--json` SHALL informar cómo se abrió: `viewer`, `text` o `none`.
+Con `--open`, `yoby receive` SHALL abrir con su visor, con `xdg-open`, el archivo ya guardado si su contenido es de un tipo de esta lista y su extensión corresponde a ese tipo: imagen PNG, JPEG, GIF, WebP o BMP; PDF; audio MP3, OGG, FLAC o WAV; video MP4, WebM o MKV. Si no se puede abrir, MUST fallar con `open.failed`, con la ruta del archivo guardado en el mensaje. La salida y `--json` SHALL informar cómo se abrió: `viewer`, `text`, `image` o `none`.
 
 #### Scenario: Una imagen
 - **WHEN** el usuario ejecuta `yoby receive --downloads --open out.png` y `out.png` es un PNG
 - **THEN** el archivo queda descargado y se abre con `xdg-open`
 
 ### Requirement: Texto abierto como texto
-Con `--open`, un archivo de texto en UTF-8 sin bytes nulos SHALL abrirse con la aplicación de `text/plain` del escritorio, sea cual sea su extensión, y MUST NOT abrirse con `xdg-open`.
+Con `--open`, un archivo de texto en UTF-8 sin bytes nulos que no es de un tipo con visor SHALL abrirse con la aplicación de `text/plain` del escritorio, sea cual sea su extensión, y MUST NOT abrirse con `xdg-open` ni con un navegador. Un tipo con visor va con su visor aunque su contenido sea texto, como un PDF solo en ASCII.
 
 #### Scenario: Un script
 - **WHEN** el usuario ejecuta `yoby receive --downloads --open deploy.sh`
-- **THEN** el archivo queda descargado con permisos `0644` y se abre con la aplicación de `text/plain`, nunca con `xdg-open`
+- **THEN** el archivo queda descargado sin permiso de ejecución, como mucho con `0644`, y se abre con la aplicación de `text/plain`, nunca con `xdg-open`
+
+### Requirement: SVG como imagen
+Con `--open`, un archivo de texto con extensión `.svg` SHALL abrirse con la aplicación de `image/png` del escritorio (`gtk-launch`), y MUST NOT abrirse con `xdg-open` ni con la de `image/svg+xml`, que suele ser un navegador. Si la de `image/png` es un navegador (categoría `WebBrowser` en su `.desktop`) o no existe, MUST NOT abrirse y se trata como un tipo que no se abre.
+
+#### Scenario: Un SVG
+- **WHEN** el usuario ejecuta `yoby receive --downloads --open logo.svg` y la aplicación de `image/png` es un visor de imágenes
+- **THEN** el archivo queda descargado y se abre con ese visor, y la salida dice `image`
+
+#### Scenario: SVG con un navegador para imágenes
+- **WHEN** la aplicación de `image/png` del escritorio es un navegador y el usuario descarga `logo.svg` con `--open`
+- **THEN** no se abre, y una notificación ofrece abrirlo como texto o mostrar la carpeta
 
 ### Requirement: Tipos que no se abren en el host
 Con `--open`, un archivo que no es texto ni está en la lista de tipos con visor MUST NOT abrirse, aunque su extensión parezca la de un tipo con visor: un ejecutable, un `.jar`, un comprimido, un documento de oficina o un formato que no se reconoce. El archivo queda guardado, y una notificación SHALL decirlo y ofrecer los botones «Abrir como texto» y «Mostrar carpeta». Si el escritorio no muestra botones, solo se avisa.
@@ -209,11 +227,18 @@ Cada atajo de rutas SHALL poder cambiarse o desactivarse en `[interaction.keys]`
 - **THEN** la ventana de kitty abre con `ctrl+alt+e` y no con `ctrl+alt+o`
 
 ### Requirement: Resultado como notificación
-Con `--notify`, `yoby view` y `yoby receive` SHALL mostrar el resultado y los errores como notificación del escritorio si `notify-send` está disponible, como `yoby send --notify`.
+Con `--notify`, `yoby view` y `yoby receive` SHALL mostrar el resultado y los errores como notificación del escritorio si `notify-send` está disponible, como `yoby send --notify`. El título SHALL decir qué pasó y en qué workspace; el cuerpo, en lenguaje llano, qué archivo, dónde quedó y qué hacer, o qué falló y cómo seguir, sin códigos de error ni tipos MIME.
 
 #### Scenario: Error con un atajo
 - **WHEN** el usuario elige con `ctrl+alt+o` una ruta que no existe
-- **THEN** aparece una notificación con el error `path.not_found`
+- **THEN** aparece una notificación «No se pudo abrir» que dice que la ruta no está en la carpeta del panel ni en los repositorios del workspace
+
+### Requirement: Descargar un binario desde view
+Con `--notify`, un `view.binary` SHALL mostrar una notificación con el botón «Descargar y abrir», que trae el archivo como `yoby receive --downloads --open --notify`. Si el escritorio no muestra botones, solo se avisa.
+
+#### Scenario: Un binario con el atajo del editor
+- **WHEN** el usuario elige con `ctrl+alt+o` una imagen y pulsa «Descargar y abrir» en la notificación
+- **THEN** la imagen queda en la carpeta de descargas del workspace y se abre con su visor
 
 ### Requirement: Configuración de rutas por workspace
 `yoby workspace settings <ws>` SHALL mostrar el lugar donde abre `view` y la carpeta de descargas del workspace, cada uno con su origen (`default`, `local` o `workspace`), en texto y en `--json`. Con `--open-in <lugar>` o `--downloads <carpeta>` los SHALL cambiar solo para ese workspace en `local.toml`, y con el valor `inherit` volverán a heredar el general. Un workspace que no está en el catálogo MUST fallar con `workspace.not_found`. Una carpeta MUST ser absoluta o empezar con `~/`.

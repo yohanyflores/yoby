@@ -231,21 +231,47 @@ const (
 // pulsa Enviar; cerrar la notificación o dejarla expirar es cancelar. Sin
 // notify-send, o si falla (un demonio sin botones), ErrNoConfirmation.
 func NotifyConfirm(ctx context.Context, summary, body string) (bool, error) {
+	chosen, err := NotifyChoose(ctx, summary, body, true,
+		[]Action{{ID: actionSend, Label: "Enviar"}, {ID: actionCancel, Label: "Cancelar"}})
+	return chosen == actionSend, err
+}
+
+// Action es un botón de una notificación: su identificador y su texto.
+type Action struct {
+	ID, Label string
+}
+
+// NotifyChoose muestra una notificación con un botón por acción y espera la
+// respuesta. Devuelve el ID de la acción elegida, o "" si el usuario la
+// cierra o la deja expirar. Sin notify-send, o si falla (un demonio sin
+// botones), ErrNoConfirmation.
+func NotifyChoose(ctx context.Context, summary, body string, critical bool, actions []Action) (string, error) {
 	bin, err := exec.LookPath("notify-send")
 	if err != nil {
-		return false, ErrNoConfirmation
+		return "", ErrNoConfirmation
 	}
-	args := []string{"--app-name=yoby", "--urgency=critical",
-		"--action=" + actionSend + "=Enviar", "--action=" + actionCancel + "=Cancelar", "--wait",
-		"--", summary, notifyBody(body)}
+	args := []string{"--app-name=yoby"}
+	if critical {
+		args = append(args, "--urgency=critical")
+	}
+	for _, a := range actions {
+		args = append(args, "--action="+a.ID+"="+a.Label)
+	}
+	args = append(args, "--wait", "--", summary, notifyBody(body))
 	out, stderr, err := run(ctx, bin, args, 64*1024)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return "", ctx.Err()
 		}
-		return false, fmt.Errorf("%w: %v %s", ErrNoConfirmation, err, strings.TrimSpace(stderr))
+		return "", fmt.Errorf("%w: %v %s", ErrNoConfirmation, err, strings.TrimSpace(stderr))
 	}
-	return strings.TrimSpace(string(out)) == actionSend, nil
+	chosen := strings.TrimSpace(string(out))
+	for _, a := range actions {
+		if a.ID == chosen {
+			return chosen, nil
+		}
+	}
+	return "", nil
 }
 
 // InteractiveTerminal dice si la entrada estándar y la salida de errores son

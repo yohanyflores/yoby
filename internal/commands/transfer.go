@@ -16,6 +16,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/interaction"
 	"github.com/yohanyflores/yoby/internal/sys/clipboard"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
 )
@@ -207,17 +208,17 @@ func readContainerFile(ctx context.Context, r containerReader, req receiveReques
 			switch ce.ExitCode {
 			case receiveExitNotRegular:
 				return NewError(CategoryGeneral, "receive.invalid_file",
-					fmt.Sprintf("%s no existe en el contenedor o no es un archivo regular", req.Path))
+					fmt.Sprintf("la ruta %s no existe en el contenedor o no es un archivo regular", interaction.DisplayPath(req.Path)))
 			case receiveExitUnreadable:
 				return NewError(CategoryGeneral, "receive.invalid_file",
-					fmt.Sprintf("el usuario del contenedor no puede leer %s", req.Path))
+					fmt.Sprintf("el usuario del contenedor no puede leer %s", interaction.DisplayPath(req.Path)))
 			}
 		}
 		return mapReceiveDockerError(err, req.Path)
 	}
 	size, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
 	if err != nil || size < 0 {
-		return NewError(CategoryGeneral, "receive.failed", fmt.Sprintf("no se pudo leer el tamaño de %s: %q", req.Path, strings.TrimSpace(out)))
+		return NewError(CategoryGeneral, "receive.failed", fmt.Sprintf("no se pudo leer el tamaño de %s: %q", interaction.DisplayPath(req.Path), strings.TrimSpace(out)))
 	}
 	w, err := begin(size)
 	if err != nil {
@@ -235,7 +236,7 @@ func readContainerFile(ctx context.Context, r containerReader, req receiveReques
 	}
 	if counter.n != size {
 		return NewError(CategoryGeneral, "receive.size_mismatch",
-			fmt.Sprintf("%s cambió durante la lectura: se esperaban %d bytes y llegaron %d", req.Path, size, counter.n))
+			fmt.Sprintf("el archivo %s cambió durante la lectura: se esperaban %d bytes y llegaron %d", interaction.DisplayPath(req.Path), size, counter.n))
 	}
 	return nil
 }
@@ -247,7 +248,7 @@ func mapReceiveDockerError(err error, path string) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	return WrapError(CategoryGeneral, "receive.failed", fmt.Sprintf("no se pudo leer %s del contenedor: %v", path, err), err)
+	return WrapError(CategoryGeneral, "receive.failed", fmt.Sprintf("no se pudo leer %s del contenedor: %v", interaction.DisplayPath(path), err), err)
 }
 
 // countWriter cuenta lo escrito y recuerda el error del escritor de abajo.
@@ -622,5 +623,12 @@ func defaultSendDeps() sendDeps {
 		createReceiveTemp: func(dir string) (receiveTemp, error) {
 			return local.CreateReceiveTemp(dir)
 		},
+		sleep:              time.Sleep,
+		userHome:           os.UserHomeDir,
+		desktopOpen:        desktop.Open,
+		desktopOpenAsText:  desktop.OpenAsText,
+		desktopOpenAsImage: desktop.OpenAsImage,
+		desktopShowFolder:  desktop.ShowFolder,
+		notifyChoose:       clipboard.NotifyChoose,
 	}
 }

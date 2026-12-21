@@ -147,6 +147,7 @@ func newSendFixture(t *testing.T) *sendFixture {
 		createReceiveTemp: func(dir string) (receiveTemp, error) {
 			return local.CreateReceiveTemp(dir)
 		},
+		sleep: func(time.Duration) {},
 	}
 	return sf
 }

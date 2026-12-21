@@ -1,0 +1,81 @@
+# yoby view sin Docker: ayuda, errores de uso y errores antes de conectarse,
+# con el portapapeles y las notificaciones falsos en el PATH aislado
+# (ADR-0031).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp fake-wl-paste $YOBY_ISOLATED_BIN/wl-paste
+cp fake-notify-send $YOBY_ISOLATED_BIN/notify-send
+chmod 0755 $YOBY_ISOLATED_BIN/wl-paste
+chmod 0755 $YOBY_ISOLATED_BIN/notify-send
+env FAKE_LOG=$WORK/fake.log
+
+# La ayuda.
+exec yoby view --help
+stdout 'yoby view \[<ruta>\[:<línea>\[:<columna>\]\]\]'
+stdout '--workspace'
+stdout '--in'
+stdout '--from-clipboard'
+stdout '--notify'
+stdout 'viaja a su target como ruta'
+
+# Errores de uso (código 2).
+exitcode 2 yoby view
+exitcode 2 yoby view a b
+exitcode 2 yoby view ''
+exitcode 2 yoby view --from-clipboard README.md
+exitcode 2 yoby view --in izquierda --workspace api-fix README.md --json
+stdout '"code":"usage.invalid_flag"'
+
+# Sin workspace, y un workspace que no existe.
+exitcode 1 yoby view README.md --json
+stdout '"code":"workspace.not_specified"'
+exitcode 1 yoby view --workspace nada README.md --json
+stdout '"code":"workspace.not_found"'
+
+# Una lane: view no abre en su sesión.
+env YOBY_LANE=fix-1
+exitcode 1 yoby view --workspace api-fix README.md --json
+stdout '"code":"view.lane_unsupported"'
+env YOBY_LANE=
+
+# Escenario: Texto que no es una ruta (hunter2 y dos líneas), sin
+# conectarse y sin repetirlo.
+env WAYLAND_DISPLAY=wayland-test
+env FAKE_TYPES=text/plain
+env FAKE_TEXT=hunter2
+exitcode 1 yoby view --from-clipboard --workspace api-fix --notify --json
+stdout '"code":"path.invalid"'
+! stdout hunter2
+grep 'notify-send --app-name=yoby --urgency=critical -- No se pudo abrir · api-fix Lo copiado no parece una ruta' fake.log
+! grep hunter2 fake.log
+env FAKE_TEXT_FILE=$WORK/dos-lineas.txt
+exitcode 1 yoby view --from-clipboard --workspace api-fix --json
+stdout '"code":"path.invalid"'
+
+# Portapapeles vacío.
+env FAKE_TEXT_FILE=
+env FAKE_TYPES=
+exitcode 1 yoby view --from-clipboard --workspace api-fix --json
+stdout '"code":"clipboard.empty"'
+
+-- ws-local.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- fake-wl-paste --
+#!/bin/sh
+echo "wl-paste $*" >> "$FAKE_LOG"
+case "$1" in
+--list-types) [ -n "$FAKE_TYPES" ] && printf '%s\n' "$FAKE_TYPES" ;;
+--no-newline) if [ -n "$FAKE_TEXT_FILE" ]; then cat "$FAKE_TEXT_FILE"; else printf '%s' "$FAKE_TEXT"; fi ;;
+esac
+-- dos-lineas.txt --
+a/b
+c/d
+-- fake-notify-send --
+#!/bin/sh
+echo "notify-send $*" >> "$FAKE_LOG"

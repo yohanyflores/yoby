@@ -98,6 +98,10 @@ var targetPortRule = accessRule{
 		"internal/commands/transfer_session.go",
 		// inbox list y clean (ADR-0029): inbox/ solo por el puerto.
 		"internal/commands/inbox.go",
+		// Rutas señaladas (ADR-0031): se resuelven en el contenedor, por el
+		// puerto.
+		"internal/commands/pointed.go",
+		"internal/commands/view.go",
 	},
 	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
 	// Sin TempDir ni Getwd: son carpetas del target.
@@ -472,6 +476,19 @@ func TestTargetPortRuleCatchesMutations(t *testing.T) {
 		{"local.DockerCheckAvailable", agentFile, func(t *testing.T, src string) string {
 			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutDocker() { _ = local.DockerCheckAvailable(nil) }`)
 		}, "local.DockerCheckAvailable en mutDocker"},
+		{"os.Stat en las rutas señaladas", "internal/commands/pointed.go", func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"os"`), `func mutPointed() { _, _ = os.Stat("x") }`)
+		}, "os.Stat en mutPointed"},
+		{"local.DockerExec en las rutas señaladas", "internal/commands/pointed.go", func(t *testing.T, src string) string {
+			src = addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`)
+			return insertInFunc(t, src, "checkPointed", `_, _ = local.DockerExec(ctx, "c", "u", "", nil)`)
+		}, "local.DockerExec en checkPointed"},
+		{"os.ReadFile en view", "internal/commands/view.go", func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"os"`), `func mutView() { _, _ = os.ReadFile("x") }`)
+		}, "os.ReadFile en mutView"},
+		{"workspace.ObserveTree en view", "internal/commands/view.go", func(t *testing.T, src string) string {
+			return insertInFunc(t, src, "viewRun", `_, _ = workspace.ObserveTree("x", nil)`)
+		}, "workspace.ObserveTree en viewRun"},
 		{"agent.ObserveAgent", agentFile, func(t *testing.T, src string) string {
 			return insertInFunc(t, src, "agentListAt", `_, _ = agent.ObserveAgent(agent.Layout{}, "x")`)
 		}, "agent.ObserveAgent en agentListAt"},

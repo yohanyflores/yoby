@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -306,6 +307,42 @@ git clone -q --bare src api.git`, originDir))
 		if got := sshMust(fmt.Sprintf("ls -A %q/workspaces/%s/inbox", rootAbs, ws)); got != "" {
 			t.Fatalf("inbox/ en el servidor después de limpiar: %q", got)
 		}
+	})
+	t.Run("ver y descargar rutas señaladas", func(t *testing.T) {
+		// ADR-0031: con la ventana conectada, view abre nvim en un panel de
+		// la sesión del servidor, y receive --from-pane resuelve la ruta en
+		// la carpeta del panel con foco (el repositorio clonado).
+		downloads := t.TempDir()
+		yoby("workspace", "settings", ws, "--downloads", downloads)
+		runPTYWhileAttached(t, binPath, []string{"attach", ws}, env, readyMarker, func(*os.File) {
+			out := yoby("view", "--workspace", ws, "--in", "floating", "--json", "README.md:1")
+			var res struct {
+				Path string `json:"path"`
+				Pane string `json:"pane"`
+			}
+			if err := json.Unmarshal([]byte(out), &res); err != nil || res.Path != "/workspace/repositories/api/README.md" || !strings.HasPrefix(res.Pane, "terminal_") {
+				t.Fatalf("view: %v\n%s", err, out)
+			}
+			var procs string
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+				procs = sshMust("docker exec -u yoby " + cid(t) + " sh -c 'pgrep -a -x nvim || true'")
+				if strings.Contains(procs, "nvim +1 /workspace/repositories/api/README.md") {
+					break
+				}
+			}
+			if !strings.Contains(procs, "nvim +1 /workspace/repositories/api/README.md") {
+				t.Fatalf("nvim en el servidor: %q", procs)
+			}
+			sshMust("docker exec -u yoby " + cid(t) + " zellij --session " + ws + " action close-pane --pane-id " + res.Pane)
+
+			out = yoby("receive", "--from-pane", "--downloads", "--workspace", ws, "--json", "README.md")
+			if !strings.Contains(out, `"source":"/workspace/repositories/api/README.md"`) {
+				t.Fatalf("receive --from-pane --downloads: %s", out)
+			}
+			if data, err := os.ReadFile(filepath.Join(downloads, "README.md")); err != nil || string(data) != "hola\n" {
+				t.Fatalf("lo descargado: %q, %v", data, err)
+			}
+		})
 	})
 	t.Run("instalar un agente en el servidor", func(t *testing.T) {
 		out := yoby("agent", "install", "codex", "--target", "srv", "--json")
