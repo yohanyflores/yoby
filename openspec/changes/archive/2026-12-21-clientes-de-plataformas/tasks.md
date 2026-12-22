@@ -34,15 +34,15 @@
 ## 5. Verificación y publicación
 
 - [x] 5.1 `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, `gofmt` según AGENTS.md §1, las integraciones de las tareas 3.2 y 4.2, y `mise exec -- openspec validate clientes-de-plataformas --strict`. Anotar los resultados en el handoff.
-- [ ] 5.2 El usuario publica `experience-v5` e integra el PR que fija su digest en `internal/experience/published.go`.
-- [ ] 5.3 Validación en vivo con el usuario, en el orden de design.md, "Migration Plan": con el yoby que fija `experience-v5`, `yoby experience upgrade --yes` en cada workspace y target; después, su perfil declara los clientes que usa y sus carpetas `identity`, `yoby profile lock` y `yoby open <ws> --recreate`. Comprobar que `gh auth login` en un workspace se ve en otro del mismo perfil de identidad y no en uno de otro perfil, y que la sesión sobrevive a `open --recreate`. Anotar el resultado en el handoff.
+- [x] 5.2 El usuario publica `experience-v5` e integra el PR que fija su digest en `internal/experience/published.go`.
+- [x] 5.3 Validación en vivo con el usuario, en el orden de design.md, "Migration Plan": con el yoby que fija `experience-v5`, `yoby experience upgrade --yes` en cada workspace y target; después, su perfil declara los clientes que usa y sus carpetas `identity`, `yoby profile lock` y `yoby open <ws> --recreate`. Comprobar que `gh auth login` en un workspace se ve en otro del mismo perfil de identidad y no en uno de otro perfil, y que la sesión sobrevive a `open --recreate`. Anotar el resultado en el handoff.
 - Complementario, no bloquea el cierre: probar el login de `twg` (URL y código) desde el contenedor. Si falla por algo propio de `twg`, anotarlo en el handoff como seguimiento aparte.
 
 ## 6. Cierre
 
-- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
 - [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
 
 ## Workflow follow-up

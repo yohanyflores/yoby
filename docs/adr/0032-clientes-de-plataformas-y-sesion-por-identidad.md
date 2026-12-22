@@ -1,6 +1,6 @@
 # ADR-0032: Clientes de plataformas en el perfil y sesión por identidad
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-21
 
 ## Contexto
@@ -44,5 +44,5 @@ Reemplaza en parte el [ADR-0026](./0026-carpetas-del-home-persistentes.md): los 
 - **Negativas / Trade-offs:**
   - Un perfil vacío no trae `gh` ni `glab`: quien los usa los declara y persiste su carpeta.
   - `yoby profile lock` mueve a la vez todas las herramientas del perfil con versión flotante.
-  - Los tokens quedan en el disco del target, y cada target exige su propio login.
+  - Los tokens quedan en el disco del target, y cada target exige su propio login. Algunos clientes renuevan su token reescribiendo la carpeta (`gh` 2.108.0 lo hace cada unas 8 horas), así que el montaje necesita escritura.
   - Mientras un workspace siga con una experiencia que trae `gh`, declararlo en el perfil hace fallar `open` con `profile.experience_tool`: primero `yoby experience upgrade`.

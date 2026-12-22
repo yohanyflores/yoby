@@ -153,7 +153,18 @@ La imagen SHALL incluir las herramientas de la experiencia, cuyos comandos enume
 
 #### Scenario: Herramientas en el PATH
 - **WHEN** el usuario abre un panel nuevo en la sesión del workspace
-- **THEN** `nvim`, `micro`, `fish`, `rg`, `fd`, `fzf`, `bat`, `eza`, `jq`, `yq`, `delta`, `difft`, `yazi`, `lazygit`, `starship`, `zoxide`, `atuin`, `direnv`, `just`, `shfmt`, `shellcheck`, `xh`, `gum`, `glow`, `gomplate`, `resvg`, `ast-grep`, `gitleaks`, `watchexec`, `btop`, `hyperfine`, `gh`, `glab`, `hurl`, `slumber`, `atac`, `lazysql`, `gh-dash`, `csvlens`, `jnv`, `fx`, `lnav`, `dua`, `posting` y `harlequin` están en su `PATH`
+- **THEN** `nvim`, `micro`, `fish`, `rg`, `fd`, `fzf`, `bat`, `eza`, `jq`, `yq`, `delta`, `difft`, `yazi`, `lazygit`, `starship`, `zoxide`, `atuin`, `direnv`, `just`, `shfmt`, `shellcheck`, `xh`, `gum`, `glow`, `gomplate`, `resvg`, `ast-grep`, `gitleaks`, `watchexec`, `btop`, `hyperfine`, `hurl`, `slumber`, `atac`, `lazysql`, `csvlens`, `jnv`, `fx`, `lnav`, `dua`, `posting` y `harlequin` están en su `PATH`
+
+### Requirement: Clientes de plataformas fuera de la imagen
+La imagen MUST NOT incluir clientes de plataformas (`gh`, `gh-dash`, `glab`), ni declararlos entre sus herramientas. El perfil SHALL poder declararlos en su capa de mise sin que `yoby open` falle con `profile.experience_tool`.
+
+#### Scenario: Perfil sin clientes de plataformas
+- **WHEN** el workspace usa la experiencia nueva, ni el perfil ni el proyecto declaran `gh`, `gh-dash` o `glab`, y el usuario abre un panel nuevo en la sesión del workspace
+- **THEN** `gh`, `gh-dash` y `glab` no están en su `PATH`
+
+#### Scenario: Perfil que declara gh
+- **WHEN** `api-fix` usa la experiencia nueva, el proyecto no declara `gh`, `profile/config.toml` declara `gh = "latest"`, `profile/mise.lock` lo fija, y el usuario ejecuta `yoby open api-fix`
+- **THEN** el comando termina con código 0 y `gh --version` muestra la versión fijada en `profile/mise.lock`
 
 ### Requirement: Básicos del sistema
 La imagen SHALL incluir `python3` como lenguaje de script general, `curl`, `sqlite3`, `less`, las herramientas de procesos (`ps`), la descripción de terminal de kitty y de ghostty, un compilador de C (`cc`) con la biblioteca estándar de C, y un locale UTF-8 activo. El locale `en_US.UTF-8` SHALL estar disponible, aunque no sea el activo por defecto.
