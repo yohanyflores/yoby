@@ -63,6 +63,7 @@ const (
 	opRemoveForward        = "remove_forward"
 	opListInbox            = "list_inbox"
 	opRemoveInbox          = "remove_inbox"
+	opReviewWork           = "review_work"
 )
 
 // serverLogRel es el registro del servidor, relativo al home del target:
@@ -575,6 +576,12 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 			return nil, err
 		}
 		return p.RemoveInbox(a.Root, id, a.Inbox)
+	case opReviewWork:
+		id, err := wsID()
+		if err != nil {
+			return nil, err
+		}
+		return p.ReviewWork(ctx, a.Root, id, a.Image)
 	}
 	return nil, fmt.Errorf("operación desconocida: %s", op)
 }

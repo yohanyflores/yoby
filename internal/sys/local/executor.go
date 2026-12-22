@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/docker"
 	"github.com/yohanyflores/yoby/internal/sys/git"
 	"github.com/yohanyflores/yoby/internal/sys/sshagent"
 )
@@ -588,6 +589,15 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 	case plan.ContainerRemoveStep:
 		return runContainerRemoveStep(ctx, s)
 
+	case plan.ContainerStopStep:
+		return docker.StopContainer(ctx, s.Container)
+
+	case plan.NetworkRemoveStep:
+		return docker.RemoveProjectNetwork(ctx, s.Project)
+
+	case plan.DiscardDirStep:
+		return runDiscardDirStep(ctx, s)
+
 	case plan.ImageRemoveStep:
 		return runImageRemoveStep(ctx, s)
 
@@ -824,6 +834,8 @@ func stepPath(step plan.Step) string {
 		return s.Root + "/" + s.Rel
 	case plan.AnchoredRemoveStep:
 		return s.Root + "/" + s.Rel
+	case plan.DiscardDirStep:
+		return s.Root + "/" + s.Name
 	case plan.PrepareClonesStep:
 		return s.Root + "/" + s.Rel + "/.yoby/clones"
 	case plan.PublishRepoStep:

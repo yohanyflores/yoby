@@ -1231,6 +1231,34 @@ func TestRelayRunArgs(t *testing.T) {
 		}
 	})
 
+	// ADR-0033: la revisión de `workspace delete` monta los dos árboles en
+	// solo lectura; lo demás no cambia.
+	t.Run("solo lectura", func(t *testing.T) {
+		opts := RelayRunOptions{
+			Image: "img", Workspace: "ws", WorkspaceDir: "/home/u/ws", RootHash: rootHash, UID: 1000, GID: 1000,
+			RepositoriesDir: "/home/u/ws/repositories", LanesDir: "/home/u/ws/lanes",
+			BinaryPath: "/usr/local/bin/yoby", PID: 10, PIDStart: "100", PIDNS: "200", ContainerName: "yoby-relay-ws-3",
+		}
+		writable, err := RelayRunArgs(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.ReadOnly = true
+		got, err := RelayRunArgs(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Clone(writable)
+		for i, a := range want {
+			if strings.HasSuffix(a, "dst=/home/u/ws/repositories") || strings.HasSuffix(a, "dst=/home/u/ws/lanes") {
+				want[i] = a + ",readonly"
+			}
+		}
+		if slices.Equal(want, writable) || !slices.Equal(got, want) {
+			t.Fatalf("argumentos en solo lectura = %q, quería %q", got, want)
+		}
+	})
+
 	t.Run("sin lanes/", func(t *testing.T) {
 		args, err := RelayRunArgs(RelayRunOptions{
 			Image:           "img",

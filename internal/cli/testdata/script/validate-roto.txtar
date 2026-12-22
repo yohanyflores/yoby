@@ -30,19 +30,28 @@ stdout 'workspaces/api-fix.toml'
 stdout 'workspaces/sgaweb-bad.toml'
 
 # Con el catálogo arreglado, local.toml con una tabla [interaction.workspaces.<ws>]
-# de un workspace inexistente falla con config.local_invalid (código 1).
+# de un workspace inexistente es válido: el workspace pudo borrarse, también
+# desde otro host (ADR-0033). Otros comandos tampoco fallan por ella.
 rm $XDG_CONFIG_HOME/yoby/catalog/targets/Dev_01.toml
 rm $XDG_CONFIG_HOME/yoby/catalog/targets/README.md
 rm $XDG_CONFIG_HOME/yoby/catalog/workspaces/sgaweb-bad.toml
 cp ws-valido.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
 cp local-ws-viejo.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby catalog validate
+exec yoby catalog validate --json
+! stdout 'viejo'
+exec yoby workspace settings api-fix --json
+stdout '"open_in"'
+
+# Un this_target inexistente sigue fallando con config.local_invalid.
+cp local-target-roto.toml $XDG_CONFIG_HOME/yoby/local.toml
 exitcode 1 yoby catalog validate
 stderr 'local.toml'
-stderr 'viejo'
+stderr 'laptop'
 exitcode 1 yoby catalog validate --json
 stdout '"code":"config.local_invalid"'
 stdout 'local.toml'
-stdout 'viejo'
+stdout 'laptop'
 
 # Un lugar desconocido nombra el campo y los valores aceptados.
 cp local-lugar.toml $XDG_CONFIG_HOME/yoby/local.toml
@@ -85,6 +94,8 @@ identity = "siriux"
 -- local-ws-viejo.toml --
 [interaction.workspaces.viejo]
 open_in = "tab"
+-- local-target-roto.toml --
+this_target = "laptop"
 -- local-lugar.toml --
 [interaction]
 open_in = "izquierda"

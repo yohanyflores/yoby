@@ -18,7 +18,7 @@ Un target SHALL ser la máquina actual si y solo si su identificador coincide co
 - **THEN** en esa máquina, `laptop` no es la máquina actual
 
 ### Requirement: Target inalcanzable
-Un target que no es la máquina actual y no declara `ssh` MUST considerarse inalcanzable: un comando que deba operar sobre él SHALL fallar con código 1 y el código de error `target.unreachable`, sin modificar nada. El mensaje SHALL explicar que es otra máquina sin alias SSH y, si `local.toml` no declara `this_target`, sugerir declararlo.
+Un target que no es la máquina actual y no declara `ssh` MUST considerarse inalcanzable: un comando que deba operar sobre él, salvo `yoby workspace list`, SHALL fallar con código 1 y el código de error `target.unreachable`, sin modificar nada. El mensaje SHALL explicar que es otra máquina sin alias SSH y, si `local.toml` no declara `this_target`, sugerir declararlo.
 
 #### Scenario: Otra máquina sin alias
 - **WHEN** `local.toml` declara `this_target = "desktop"`, `laptop` no declara `ssh`, y el usuario crea un workspace en `laptop`
@@ -58,7 +58,7 @@ Un target que no es la máquina actual y declara `ssh` SHALL ser remoto. Yoby SH
 - **THEN** el comando termina con código 0 y el workspace queda en `server`
 
 ### Requirement: Target remoto inaccesible
-Si yoby no puede conectarse por SSH a un target remoto durante las comprobaciones, el comando MUST fallar con código 1 y `target.ssh_failed`, indicando el alias y el diagnóstico de SSH, sin modificar nada. Si la conexión se corta después, también MUST fallar con `target.ssh_failed`, aunque el corte provoque otro error, y el target SHALL quedar como queda en local cuando falla el paso en curso.
+Si yoby no puede conectarse por SSH a un target remoto durante las comprobaciones, el comando, salvo `yoby workspace list`, MUST fallar con código 1 y `target.ssh_failed`, indicando el alias y el diagnóstico de SSH, sin modificar nada. Si la conexión se corta después, también MUST fallar con `target.ssh_failed`, aunque el corte provoque otro error, y el target SHALL quedar como queda en local cuando falla el paso en curso.
 
 #### Scenario: Servidor apagado
 - **WHEN** `server` declara `ssh = "server"`, el servidor no responde y el usuario ejecuta `yoby open api-fix` sobre un workspace de `server`
@@ -67,6 +67,10 @@ Si yoby no puede conectarse por SSH a un target remoto durante las comprobacione
 #### Scenario: Corte durante una consulta a Docker
 - **WHEN** la conexión con `server` se corta mientras yoby consulta el contenedor de `api-fix`
 - **THEN** el comando falla con código 1 y `error.code` vale `target.ssh_failed`, no `docker.error`
+
+#### Scenario: Listar con el servidor apagado
+- **WHEN** el servidor `server` no responde y el usuario ejecuta `yoby workspace list`
+- **THEN** el comando termina con código 0 y los workspaces de `server` muestran `unknown`
 
 ### Requirement: Comandos de lanes en un target remoto
 Los comandos de lanes (`lane open`, `lane list`, `lane diff`, `lane apply`, `lane close` y `attach --lane`) sobre un workspace de un target remoto MUST fallar con código 1 y `target.remote_unsupported`, sin conectarse al target y sin modificar nada.

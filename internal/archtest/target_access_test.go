@@ -105,6 +105,12 @@ var targetPortRule = accessRule{
 		// Reenvío de puertos (ADR-0030): el contenedor, por el puerto; los
 		// puertos locales y el proxy, por los ayudantes de sys/local.
 		"internal/commands/forward.go",
+		// Apagar, listar y borrar (ADR-0033): el target, por el puerto; la
+		// revisión de los repositorios es de su versión local
+		// (target_review.go).
+		"internal/commands/workspace_lifecycle.go",
+		"internal/commands/workspace_list.go",
+		"internal/commands/workspace_delete.go",
 	},
 	forbiddenImports: []string{"syscall", "golang.org/x/sys/unix", "io/ioutil", "os/exec"},
 	// Sin TempDir ni Getwd: son carpetas del target.

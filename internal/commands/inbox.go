@@ -309,20 +309,26 @@ func inboxCleanAt(ctx context.Context, catalogDir, localFile string, opts InboxO
 // su error enseguida y la exclusión se suelta al volver. La lectura que
 // queda pendiente termina con el proceso.
 func confirmWithContext(ctx context.Context, confirm func(string) (bool, error), prompt string) (bool, error) {
+	return askWithContext(ctx, confirm, prompt)
+}
+
+// askWithContext es confirmWithContext para cualquier respuesta.
+func askWithContext[T any](ctx context.Context, ask func(string) (T, error), prompt string) (T, error) {
 	type answer struct {
-		ok  bool
-		err error
+		value T
+		err   error
 	}
 	ch := make(chan answer, 1)
 	go func() {
-		ok, err := confirm(prompt)
-		ch <- answer{ok, err}
+		value, err := ask(prompt)
+		ch <- answer{value, err}
 	}()
 	select {
 	case <-ctx.Done():
-		return false, ctx.Err()
+		var none T
+		return none, ctx.Err()
 	case a := <-ch:
-		return a.ok, a.err
+		return a.value, a.err
 	}
 }
 

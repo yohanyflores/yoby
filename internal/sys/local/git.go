@@ -13,6 +13,7 @@ var (
 	ErrGitIncompatible     = git.ErrIncompatible
 	ErrGitRevisionNotFound = git.ErrRevisionNotFound
 	ErrGitRelay            = git.ErrRelay
+	ErrGitMissingRunner    = git.ErrMissingRunner
 )
 
 type WorktreeEntry = git.WorktreeEntry
@@ -21,6 +22,8 @@ type WorktreeGitPaths = git.WorktreeGitPaths
 type CommitSummary = git.CommitSummary
 type LaneMark = git.LaneMark
 type MergeConflict = git.MergeConflict
+type GitCheckoutReview = git.CheckoutReview
+type GitRefsReview = git.RefsReview
 type MergeTreeResult = git.MergeTreeResult
 type FileChange = git.FileChange
 
@@ -42,6 +45,25 @@ func GitInspectWorktreeStatus(ctx context.Context, worktreeDir string) (Worktree
 
 func GitInspectWorktreeGitPaths(ctx context.Context, worktreeDir string) (WorktreeGitPaths, error) {
 	return git.InspectWorktreeGitPaths(ctx, worktreeDir)
+}
+
+// GitReviewCheckout y GitReviewRefs revisan qué se perdería al borrar un
+// checkout y las referencias de su repositorio (ADR-0033).
+func GitReviewCheckout(ctx context.Context, dir string) (GitCheckoutReview, error) {
+	return git.ReviewCheckout(ctx, dir)
+}
+
+func GitReviewRefs(ctx context.Context, dir string) (GitRefsReview, error) {
+	return git.ReviewRefs(ctx, dir)
+}
+
+func GitCountUnpushed(ctx context.Context, dir, oid string) (int, error) {
+	return git.CountUnpushed(ctx, dir, oid)
+}
+
+// GitPathExists consulta por el relevo si path existe, sin seguirlo.
+func GitPathExists(ctx context.Context, path string) (bool, error) {
+	return git.PathExistsLstat(ctx, path)
 }
 
 func GitReadLaneBase(ctx context.Context, repoDir, branch string) (string, bool, error) {

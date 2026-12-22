@@ -89,6 +89,20 @@ func (testTargetFileRunner) PathExistsLstat(ctx context.Context, path string) (b
 	return PathExistsLstatLocal(path)
 }
 
+func (testTargetFileRunner) DirHasEntries(ctx context.Context, path string) (bool, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return false, ErrTargetNotAllowed
+	}
+	return DirHasEntriesLocal(path)
+}
+
+func (testTargetFileRunner) UnreadablePath(ctx context.Context, paths []string) (string, error) {
+	if !isTargetExecutionAllowed(ctx) {
+		return "", ErrTargetNotAllowed
+	}
+	return UnreadablePathLocal(paths), nil
+}
+
 func (testTargetFileRunner) CheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error) {
 	if !isTargetExecutionAllowed(ctx) {
 		return nil, ErrTargetNotAllowed
@@ -2468,4 +2482,222 @@ exec %q "$@"
 	if !callbackRan {
 		t.Fatalf("R5-A2: el callback bajo prepare debía haberse ejecutado antes de SIGTERM")
 	}
+}
+
+// Trabajo en riesgo de un repositorio antes de borrar el workspace (ADR-0033).
+func TestReviewCheckoutAndRefs(t *testing.T) {
+	requireHostGitRelativeWorktrees(t)
+	isolateGitConfig(t, true)
+	ctx := testTargetCtx()
+
+	// pushed devuelve un repositorio con un commit que ya está en su remoto.
+	pushed := func(t *testing.T) string {
+		t.Helper()
+		repo := initLaneTestRepo(t, "main")
+		commitFilesMap(t, repo, map[string]string{"a.txt": "v1\n", ".gitignore": "node_modules/\n.env\n"}, "c1")
+		origin := filepath.Join(t.TempDir(), "origin.git")
+		laneGit(t, repo, "init", "-q", "--bare", origin)
+		laneGit(t, repo, "remote", "add", "origin", origin)
+		laneGit(t, repo, "push", "-q", "origin", "main")
+		return repo
+	}
+	checkout := func(t *testing.T, dir string) CheckoutReview {
+		t.Helper()
+		res, err := ReviewCheckout(ctx, dir)
+		if err != nil {
+			t.Fatalf("ReviewCheckout: %v", err)
+		}
+		return res
+	}
+	refs := func(t *testing.T, dir string) RefsReview {
+		t.Helper()
+		res, err := ReviewRefs(ctx, dir)
+		if err != nil {
+			t.Fatalf("ReviewRefs: %v", err)
+		}
+		return res
+	}
+	// incomplete exige que la revisión falle sin que parezca del relevo.
+	incomplete := func(t *testing.T, err error, want string) {
+		t.Helper()
+		if err == nil || errors.Is(err, ErrRelay) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, esperaba uno con %q", err, want)
+		}
+	}
+
+	t.Run("limpio y subido", func(t *testing.T) {
+		repo := pushed(t)
+		res := checkout(t, repo)
+		if res.Changes != 0 || res.Hidden != 0 || res.Ignored != 0 || res.Detached || res.CommonDir != filepath.Join(repo, ".git") {
+			t.Fatalf("checkout = %+v", res)
+		}
+		if r := refs(t, repo); len(r.Unpushed) != 0 || r.Stashes != 0 || len(r.Worktrees) != 1 {
+			t.Fatalf("refs = %+v", r)
+		}
+	})
+
+	t.Run("cambios, ignorados y archivos ocultos en el índice", func(t *testing.T) {
+		repo := pushed(t)
+		commitFilesMap(t, repo, map[string]string{"b.txt": "b\n"}, "c2")
+		laneGit(t, repo, "push", "-q", "origin", "main")
+		laneGit(t, repo, "config", "status.showUntrackedFiles", "no")
+		laneGit(t, repo, "update-index", "--assume-unchanged", "b.txt")
+		writeRepoFiles(t, repo, map[string]string{
+			"a.txt": "v2\n", "nuevo/x": "x", "nuevo/y": "y", "b.txt": "oculto\n",
+			"node_modules/p": "1", "node_modules/q": "2", ".env": "SECRETO=1\n",
+		})
+		res := checkout(t, repo)
+		// node_modules/ entera es una entrada.
+		if res.Changes != 3 || res.Hidden != 1 || res.Ignored != 2 {
+			t.Fatalf("checkout = %+v", res)
+		}
+	})
+
+	t.Run("commits de cada rama, stashes y etiqueta sin rama", func(t *testing.T) {
+		repo := pushed(t)
+		laneGit(t, repo, "switch", "-q", "-c", "arreglo-login")
+		commitFilesMap(t, repo, map[string]string{"c.txt": "1"}, "c2")
+		commitFilesMap(t, repo, map[string]string{"c.txt": "2"}, "c3")
+		laneGit(t, repo, "switch", "-q", "-c", "descartada", "main")
+		commitFilesMap(t, repo, map[string]string{"d.txt": "1"}, "c4")
+		laneGit(t, repo, "tag", "vieja")
+		laneGit(t, repo, "switch", "-q", "main")
+		laneGit(t, repo, "branch", "-q", "-D", "descartada")
+		for _, v := range []string{"uno\n", "dos\n"} {
+			writeRepoFiles(t, repo, map[string]string{"a.txt": v})
+			laneGit(t, repo, "stash", "-q")
+		}
+		r := refs(t, repo)
+		if !slices.Equal(r.Unpushed, []UnpushedBranch{{Branch: "arreglo-login", Commits: 2}}) || r.Stashes != 2 {
+			t.Fatalf("refs = %+v", r)
+		}
+		// Un stash sin su registro sigue contando.
+		if err := os.Remove(filepath.Join(repo, ".git", "logs", "refs", "stash")); err != nil {
+			t.Fatal(err)
+		}
+		if r := refs(t, repo); r.Stashes != 1 {
+			t.Fatalf("stash sin registro: %+v", r)
+		}
+	})
+
+	t.Run("sin remoto y sin commits", func(t *testing.T) {
+		repo := initLaneTestRepo(t, "main")
+		if res := checkout(t, repo); res.Changes != 0 || res.Detached {
+			t.Fatalf("sin commits: %+v", res)
+		}
+		if r := refs(t, repo); len(r.Unpushed) != 0 {
+			t.Fatalf("sin commits: %+v", r)
+		}
+		commitFilesMap(t, repo, map[string]string{"a.txt": "v1\n"}, "c1")
+		if r := refs(t, repo); !slices.Equal(r.Unpushed, []UnpushedBranch{{Branch: "main", Commits: 1}}) {
+			t.Fatalf("sin remoto: %+v", r)
+		}
+	})
+
+	t.Run("HEAD separado", func(t *testing.T) {
+		repo := pushed(t)
+		laneGit(t, repo, "switch", "-q", "--detach")
+		if res := checkout(t, repo); !res.Detached || res.DetachedUnpushed != 0 {
+			t.Fatalf("en un commit subido: %+v", res)
+		}
+		commitFilesMap(t, repo, map[string]string{"s.txt": "1"}, "suelto")
+		if res := checkout(t, repo); !res.Detached || res.DetachedUnpushed != 1 {
+			t.Fatalf("con un commit propio: %+v", res)
+		}
+		if r := refs(t, repo); len(r.Unpushed) != 0 {
+			t.Fatalf("refs = %+v", r)
+		}
+	})
+
+	t.Run("rama usada por un worktree", func(t *testing.T) {
+		repo := pushed(t)
+		wt := filepath.Join(filepath.Dir(repo), "lane")
+		laneGit(t, repo, "worktree", "add", "-q", "--relative-paths", "-b", "lane/x", wt)
+		commitFilesMap(t, wt, map[string]string{"w.txt": "1"}, "de la lane")
+		writeRepoFiles(t, wt, map[string]string{"sin-rastrear": "1"})
+		res := checkout(t, wt)
+		if res.Changes != 1 || res.Detached || res.CommonDir != filepath.Join(repo, ".git") {
+			t.Fatalf("worktree = %+v", res)
+		}
+		if res := checkout(t, repo); res.Changes != 0 {
+			t.Fatalf("principal = %+v", res)
+		}
+		r := refs(t, repo)
+		if !slices.Equal(r.Unpushed, []UnpushedBranch{{Branch: "lane/x", Commits: 1}}) || len(r.Worktrees) != 2 {
+			t.Fatalf("refs = %+v", r)
+		}
+	})
+
+	t.Run("dañado y sin repositorio", func(t *testing.T) {
+		repo := pushed(t)
+		if err := os.Remove(filepath.Join(repo, ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReviewCheckout(ctx, repo)
+		incomplete(t, err, "not a git repository")
+		_, err = ReviewCheckout(ctx, t.TempDir())
+		incomplete(t, err, "not a git repository")
+	})
+
+	t.Run("carpeta ilegible", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root lee cualquier carpeta")
+		}
+		repo := pushed(t)
+		priv := filepath.Join(repo, "privada")
+		writeRepoFiles(t, repo, map[string]string{"privada/x": "1"})
+		if err := os.Chmod(priv, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(priv, 0o755)
+		_, err := ReviewCheckout(ctx, repo)
+		incomplete(t, err, "privada")
+	})
+
+	t.Run("rama dañada", func(t *testing.T) {
+		repo := pushed(t)
+		writeRepoFiles(t, repo, map[string]string{".git/refs/heads/rota": "basura\n"})
+		_, err := ReviewRefs(ctx, repo)
+		incomplete(t, err, "refs/heads/rota")
+	})
+
+	t.Run("core.worktree hacia otra copia", func(t *testing.T) {
+		repo := pushed(t)
+		other := filepath.Join(t.TempDir(), "copia")
+		laneGit(t, repo, "clone", "-q", repo, other)
+		writeRepoFiles(t, repo, map[string]string{"a.txt": "cambio\n"})
+		laneGit(t, repo, "config", "core.worktree", other)
+		_, err := ReviewCheckout(ctx, repo)
+		incomplete(t, err, "otra carpeta")
+	})
+
+	t.Run("submódulo con una rama sin subir", func(t *testing.T) {
+		lib := pushed(t)
+		repo := pushed(t)
+		laneGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib, "lib")
+		laneGit(t, repo, "commit", "-qm", "submódulo")
+		laneGit(t, repo, "push", "-q", "origin", "main")
+		sub := filepath.Join(repo, "lib")
+		laneGit(t, sub, "switch", "-q", "-c", "local")
+		commitFilesMap(t, sub, map[string]string{"l.txt": "1"}, "sin subir")
+		laneGit(t, sub, "switch", "-q", "main")
+		if out := laneGit(t, repo, "status", "--porcelain"); out != "" {
+			t.Fatalf("el padre debía estar limpio: %q", out)
+		}
+		_, err := ReviewCheckout(ctx, repo)
+		incomplete(t, err, "submódulos")
+
+		// Un clon que no descargó el submódulo está limpio.
+		clone := filepath.Join(t.TempDir(), "clon")
+		laneGit(t, repo, "clone", "-q", repo, clone)
+		if res := checkout(t, clone); res.Changes != 0 {
+			t.Fatalf("clon sin el submódulo: %+v", res)
+		}
+	})
+
+	t.Run("un fallo del relevo no es un repositorio sin revisar", func(t *testing.T) {
+		if _, err := ReviewCheckout(context.Background(), pushed(t)); !errors.Is(err, ErrMissingRunner) {
+			t.Fatalf("sin ejecutor: %v", err)
+		}
+	})
 }

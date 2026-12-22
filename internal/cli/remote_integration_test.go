@@ -454,6 +454,62 @@ for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp &
 			t.Fatalf("salida inesperada: %s", out)
 		}
 	})
+	t.Run("listar, apagar y volver a abrir", func(t *testing.T) {
+		before := cid(t)
+		state := func(want string) {
+			t.Helper()
+			if out := yoby("workspace", "list", "--json"); !strings.Contains(out, `"workspace":"`+ws+`"`) || !strings.Contains(out, `"state":"`+want+`"`) {
+				t.Fatalf("workspace list, esperaba %s: %s", want, out)
+			}
+		}
+		state("running")
+		if out := yoby("workspace", "stop", ws, "--json"); !strings.Contains(out, `"previous":"running","stopped":true`) {
+			t.Fatalf("workspace stop: %s", out)
+		}
+		state("stopped")
+		runPTYDetachExpecting(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
+		if cid(t) != before {
+			t.Fatal("open debía arrancar el mismo contenedor")
+		}
+	})
+	t.Run("borrar", func(t *testing.T) {
+		// ADR-0033: la revisión corre en el servidor, con la copia de yoby de
+		// ahí y los repositorios en solo lectura.
+		wsRemote := rootAbs + "/workspaces/" + ws
+		repo := wsRemote + "/repositories/api"
+		// mise.toml, de la prueba de import-mise, ya es un cambio sin commitear.
+		sshMust(fmt.Sprintf(`set -e; cd %[1]q; printf '*.md filter=x\n' > .git/info/attributes
+git config filter.x.clean 'sh -c "touch %[2]s/sandbox/ESCRITO %[2]s/lanes/ESCRITO; cat"'
+printf 'HOLA\n' > README.md`, repo, wsRemote))
+		out := yoby("workspace", "delete", ws, "--json")
+		if !strings.Contains(out, `"changes":2`) || !strings.Contains(out, `"at_risk":true,"deleted":false`) {
+			t.Fatalf("revisión: %s", out)
+		}
+		if got := sshMust(fmt.Sprintf("ls %[1]q/sandbox/ESCRITO %[1]q/lanes/ESCRITO 2>/dev/null; true", wsRemote)); got != "" {
+			t.Fatalf("el filtro escribió: %s", got)
+		}
+		cmd := exec.Command(binPath, "workspace", "delete", ws, "--yes", "--json")
+		cmd.Env = env
+		raw, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(raw), `"code":"workspace.unsaved_work"`) {
+			t.Fatalf("--yes con trabajo en riesgo: %v\n%s", err, raw)
+		}
+		sshMust(fmt.Sprintf("test -f %q/README.md", repo))
+
+		if out := yoby("workspace", "delete", ws, "--yes", "--discard-work", ws, "--json"); !strings.Contains(out, `"deleted":true`) {
+			t.Fatalf("workspace delete: %s", out)
+		}
+		left := sshMust(fmt.Sprintf(`ls -d %[1]q %[2]q/workspaces/.deleting-%[3]s 2>/dev/null
+docker ps -aq --filter label=yoby.workspace=%[3]s; docker network ls -q --filter label=com.docker.compose.project=%[4]s; true`, wsRemote, rootAbs, ws, project))
+		if left != "" {
+			t.Fatalf("quedaron restos del workspace en el servidor:\n%s", left)
+		}
+		sshMust(fmt.Sprintf("test -d %q/user", rootAbs))
+		if out := yoby("workspace", "list", "--json"); !strings.Contains(out, `"workspaces":[]`) {
+			t.Fatalf("workspace list después de borrar: %s", out)
+		}
+	})
 	t.Run("sin reenvío vivo al terminar", func(t *testing.T) {
 		if out := sshMust(fmt.Sprintf("find %q -type s 2>/dev/null; true", rootAbs)); out != "" {
 			t.Fatalf("quedaron sockets en la raíz del servidor: %s", out)

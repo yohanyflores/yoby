@@ -1,6 +1,6 @@
 # ADR-0033: Apagar y borrar workspaces
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-22
 
 ## Contexto
@@ -18,7 +18,7 @@ El [ADR-0004](./0004-persistencia-y-montaje.md) fijó que borrar un workspace el
 Elegimos la **opción 3**. Apagar y borrar son dos comandos distintos: `stop` nunca toca datos, y `delete` los borra todos.
 
 - **Qué borra `delete`:** el contenedor y su red, la carpeta entera del workspace en el target y su archivo del catálogo. Nunca `user/`, que comparten los workspaces.
-- **Qué es trabajo en riesgo:** en cada repositorio y cada worktree de lane, los cambios sin commitear, los commits que no están en ninguna rama remota conocida y los stashes. Lo que no se puede revisar entero también cuenta como en riesgo: un aviso de Git, un submódulo con contenido o un checkout que no es el esperado nunca se informan como limpios. Los archivos ignorados por Git se informan, pero no cuentan: casi siempre son dependencias, y contarlos haría escribir el nombre siempre. Las etiquetas tampoco cuentan: una etiqueta descargada puede apuntar a un commit que ya no está en ninguna rama remota.
+- **Qué es trabajo en riesgo:** en cada repositorio y cada worktree de lane, los cambios sin commitear, los commits que no están en ninguna rama remota conocida y los stashes. Lo que no se puede revisar entero también cuenta como en riesgo: un aviso de Git, una operación a medias, un submódulo con contenido, un archivo con un filtro de Git o un checkout que no es el esperado nunca se informan como limpios. Los archivos ignorados por Git se informan, pero no cuentan: casi siempre son dependencias, y contarlos haría escribir el nombre siempre. Las etiquetas tampoco cuentan: una etiqueta descargada puede apuntar a un commit que ya no está en ninguna rama remota.
 - **Confirmación proporcional:** un sí o no cuando todo está a salvo; el nombre exacto del workspace cuando hay trabajo en riesgo. Pedir siempre el nombre lo volvería un reflejo. Sin terminal, `--yes` solo alcanza para el primer caso, y el segundo exige además repetir el nombre en `--discard-work`.
 - **Dónde corre la revisión:** en el contenedor desechable de Git del [ADR-0021](./0021-git-del-workspace-en-un-contenedor-desechable.md), en el target del workspace. En un target remoto lo abre la copia de yoby del target ([ADR-0023](./0023-yoby-en-el-target-remoto.md)), y vuelve solo el resultado. A diferencia de las lanes, ese contenedor monta los repositorios en solo lectura, porque Git puede ejecutar programas que configura el repositorio.
 - **Sin la imagen:** es una excepción a la regla del ADR-0021 de que el comando falla. Si la imagen del workspace no está en Docker o no sirve para la revisión, los repositorios quedan como no revisados y borrar exige el nombre: si no, un workspace viejo no se podría borrar sin descargar antes su imagen. No se descargan imágenes. Que Docker, el contenedor de Git o la conexión fallen durante la revisión no es ese caso: el comando falla y no borra nada.
@@ -36,6 +36,6 @@ Reemplaza en parte el [ADR-0004](./0004-persistencia-y-montaje.md), la regla «B
   - Lo borrado no se recupera, salvo el archivo del catálogo, que queda en su historial de Git.
   - La revisión no se conecta a los remotos: puede avisar de commits que ya se subieron desde otra máquina, y no nota que alguien borró una rama en el remoto.
   - Un secreto que solo está en un archivo ignorado, como un `.env`, se borra con un «sí»: la revisión informa cuántas entradas ignoradas hay.
-  - Un repositorio con submódulos descargados siempre exige escribir el nombre.
+  - Un repositorio con submódulos descargados o con filtros, como Git LFS, siempre exige escribir el nombre.
   - Un error de escritura en el nombre de una tabla `[interaction.workspaces.<ws>]` ya no se detecta.
   - Un servidor que ya no existe impide borrar sus workspaces con yoby: hay que quitar el archivo del catálogo a mano.

@@ -2,7 +2,7 @@
 
 ## Context
 
-Las decisiones durables están en el [ADR-0033](../../../docs/adr/0033-apagar-y-borrar-workspaces.md). Aquí va cómo se implementan.
+Las decisiones durables están en el [ADR-0033](../../../../docs/adr/0033-apagar-y-borrar-workspaces.md). Aquí va cómo se implementan.
 
 Lo que ya existe y se reusa:
 
@@ -29,6 +29,7 @@ Lo que ya existe y se reusa:
 - **Una sola operación nueva del puerto para la revisión, `ReviewWork`.** Recibe la raíz, el workspace y la imagen, y devuelve datos: lo observado por repositorio y por worktree, el contenido de `inbox/`, `sandbox/` y `services/`, y si queda un `.deleting-<ws>`. En remoto la ejecuta entera la copia del target, que abre el relevo ahí mismo. Se descartó exponer el relevo por el protocolo: serían muchas idas y vueltas para el mismo resultado.
 - **Relevo en solo lectura:** `internal/sys/docker/relay.go` suma la opción de montar `repositories/` y `lanes/` en solo lectura; las lanes siguen montándolas con escritura.
 - **Una revisión incompleta no es limpia.** Se reprodujo que Git sale 0 con una carpeta ilegible y con una rama dañada, y solo lo dice en la salida de errores, que el cliente del relevo descarta. La revisión usa una variante que la devuelve: cualquier aviso deja el repositorio como no revisado. Antes comprueba que `rev-parse --show-toplevel` sea el checkout pedido, por `core.worktree`.
+- **Lo que Git calla sin avisar** (reproducido en la revisión de la implementación): omite las ramas y los worktrees de una carpeta ilegible, así que el relevo recorre `refs/`, `packed-refs`, `reftable/` y `worktrees/`; con `core.ignorecase` o `core.checkStat` no ve ciertos archivos, así que `status` anula esas opciones; una operación a medias guarda trabajo fuera de las ramas y los stashes; y un filtro puede dar por limpio un cambio, también desde el índice, así que un archivo con el atributo `filter` deja el repositorio como no revisado, esté o no configurado el filtro.
 - **Submódulos:** no se revisan por dentro. Si el índice tiene uno con contenido, o hay algo en `modules/` del directorio de Git, el repositorio queda como no revisado. Revisarlos en cadena es más código para un caso que igual queda protegido.
 - **Observación por repositorio:** las entradas de `repositories/` y `lanes/` salen del disco y no del proyecto, para incluir los repositorios que el usuario clonó a mano. Los commits sin subir se cuentan por rama local y por HEAD separado de cada worktree, con `rev-list --count <commit> --not --remotes`. Una rama se informa una vez por repositorio, aunque la use una lane. Los ignorados se cuentan como los da `InspectWorktreeStatus`: una carpeta entera es una entrada.
 - **Clasificación pura en `internal/workspace`:** de lo observado a la lista de trabajo en riesgo y a la confirmación que hace falta.

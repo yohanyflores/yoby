@@ -40,8 +40,65 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&branch, "branch", "", "Rama inicial del repositorio principal")
 	_ = createCmd.MarkFlagRequired("project")
 
-	wsCmd.AddCommand(createCmd, a.newWorkspaceSettingsCmd())
+	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd())
 	return wsCmd
+}
+
+func (a *App) newWorkspaceListCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "Lista los workspaces y el estado de su contenedor",
+		Long: "Lista los workspaces del catálogo con su proyecto, su target, su perfil de identidad y el estado de\n" +
+			"su contenedor. Un target que no responde no lo hace fallar: sus workspaces salen como desconocidos,\n" +
+			"con un aviso.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return a.runResult(func() (commands.Result, error) { return commands.WorkspaceList(cmd.Context()) })
+		},
+	}
+}
+
+func (a *App) newWorkspaceStopCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "stop <ws>",
+		Short: "Apaga el contenedor de un workspace sin tocar sus datos",
+		Long: "Detiene el contenedor del workspace sin eliminarlo: se cierran sus sesiones y los procesos que\n" +
+			"tenía, y no cambia ningún dato. `yoby open <ws>` lo vuelve a arrancar.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.WorkspaceStop(cmd.Context(), commands.WorkspaceStopOptions{Workspace: args[0]})
+			})
+		},
+	}
+}
+
+// newWorkspaceDeleteCmd borra un workspace (ADR-0033). El nombre es siempre un
+// argumento: nunca sale de YOBY_WORKSPACE.
+func (a *App) newWorkspaceDeleteCmd() *cobra.Command {
+	var opts commands.WorkspaceDeleteOptions
+	cmd := &cobra.Command{
+		Use:   "delete <ws>",
+		Short: "Borra un workspace: su contenedor, su carpeta y su registro en el catálogo",
+		Long: "Borra el contenedor del workspace, su carpeta con todo su contenido y su registro en el catálogo.\n" +
+			"No se puede deshacer. No toca user/ ni los demás workspaces.\n\n" +
+			"Antes revisa los repositorios. Si todo está a salvo pide un sí o no; si se perdería trabajo (cambios\n" +
+			"sin commitear, commits sin subir, stashes o algo que no se pudo revisar), pide escribir el nombre del\n" +
+			"workspace. Lo que ignora Git, como un .env, se borra: la revisión dice cuántas entradas hay.\n\n" +
+			"Sin terminal o con --json no pregunta: solo informa la revisión, salvo con --yes. Con trabajo en\n" +
+			"riesgo hace falta además --discard-work <ws>, que repite el nombre.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.Workspace, opts.JSON = args[0], a.jsonOutput
+				opts.Discard = cmd.Flags().Changed("discard-work")
+				return commands.WorkspaceDelete(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "Borrar sin preguntar si no hay trabajo en riesgo")
+	cmd.Flags().StringVar(&opts.DiscardWork, "discard-work", "", "Con --yes, borrar también el trabajo en riesgo; repite el nombre del workspace")
+	return cmd
 }
 
 // newWorkspaceSettingsCmd muestra y cambia la configuración de rutas de un

@@ -101,6 +101,14 @@ type Runner interface {
 	StartProc(ctx context.Context, opts ProcOptions) (Proc, error)
 }
 
+// StderrRunner es un Runner que además devuelve la salida de errores de git
+// cuando terminó con 0: Git sale 0 aunque no haya podido leer una parte del
+// repositorio, y solo lo dice ahí (ADR-0033).
+type StderrRunner interface {
+	Runner
+	RunStderr(ctx context.Context, opts RunOptions) (stdout, stderr string, err error)
+}
+
 type runnerContextKey struct{}
 type targetAllowedContextKey struct{}
 
@@ -152,9 +160,14 @@ func TargetRunner() Runner {
 
 type targetRunner struct{}
 
-func (targetRunner) Run(ctx context.Context, opts RunOptions) (string, error) {
+func (r targetRunner) Run(ctx context.Context, opts RunOptions) (string, error) {
+	stdout, _, err := r.RunStderr(ctx, opts)
+	return stdout, err
+}
+
+func (targetRunner) RunStderr(ctx context.Context, opts RunOptions) (string, string, error) {
 	if !isTargetExecutionAllowed(ctx) {
-		return "", ErrTargetNotAllowed
+		return "", "", ErrTargetNotAllowed
 	}
 
 	cmd := exec.CommandContext(ctx, "git", opts.Args...)
@@ -197,7 +210,7 @@ func (targetRunner) Run(ctx context.Context, opts RunOptions) (string, error) {
 
 	if err := cmd.Run(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout.String(), fmt.Errorf("operación interrumpida: %w", ctxErr)
+			return stdout.String(), "", fmt.Errorf("operación interrumpida: %w", ctxErr)
 		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
@@ -207,14 +220,14 @@ func (targetRunner) Run(ctx context.Context, opts RunOptions) (string, error) {
 		detail = RedactCredentials(detail)
 		var execErr *exec.ExitError
 		if errors.As(err, &execErr) {
-			return stdout.String(), &ExitError{Code: execErr.ExitCode(), Detail: detail}
+			return stdout.String(), "", &ExitError{Code: execErr.ExitCode(), Detail: detail}
 		}
 		if detail != "" {
-			return stdout.String(), fmt.Errorf("%w: %s", err, detail)
+			return stdout.String(), "", fmt.Errorf("%w: %s", err, detail)
 		}
-		return stdout.String(), err
+		return stdout.String(), "", err
 	}
-	return stdout.String(), nil
+	return stdout.String(), RedactCredentials(stderr.String()), nil
 }
 
 func (targetRunner) StartProc(ctx context.Context, opts ProcOptions) (Proc, error) {

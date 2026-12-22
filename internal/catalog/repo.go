@@ -149,7 +149,9 @@ func ParseRepository(rawName, rawURL string) (Repository, error) {
 }
 
 // ValidateLocalRefs comprueba que las referencias de local.toml (this_target e
-// identities.<id>) correspondan a entidades existentes en el catálogo.
+// identities.<id>) correspondan a entidades existentes en el catálogo. Una tabla
+// interaction.workspaces.<ws> de un workspace que no existe se ignora: pudo
+// borrarse, también desde otro host (ADR-0033).
 // Devuelve *config.LocalConfigError para que commands lo traduzca a config.local_invalid (código 1).
 func ValidateLocalRefs(cat Catalog, local config.LocalConfig) error {
 	if !local.Exists {
@@ -180,16 +182,6 @@ func ValidateLocalRefs(cat Catalog, local config.LocalConfig) error {
 		if _, ok := cat.identities[id]; !ok {
 			msgs = append(msgs, fmt.Sprintf("identities.%s referencia una identidad inexistente %q", rawID, rawID))
 		}
-	}
-
-	for _, rawID := range slices.Sorted(maps.Keys(local.Interaction.Workspaces)) {
-		id, err := ParseID(rawID)
-		if err == nil {
-			if _, ok := cat.workspaces[id]; ok {
-				continue
-			}
-		}
-		msgs = append(msgs, fmt.Sprintf("interaction.workspaces.%s referencia un workspace inexistente %q", rawID, rawID))
 	}
 
 	if len(msgs) > 0 {

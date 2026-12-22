@@ -628,6 +628,32 @@ func loadWorkspaces(root string) ([]parsedWorkspace, []Problem) {
 	return workspaces, problems
 }
 
+// ParseWorkspaceFile lee la ficha de un workspace fuera de la carpeta del
+// catálogo, por ejemplo del último commit.
+func ParseWorkspaceFile(id ID, data []byte) (Workspace, error) {
+	file := WorkspaceFile(id)
+	var raw rawWorkspace
+	if probs := decodeStrictTOML(file, data, &raw); len(probs) > 0 {
+		return Workspace{}, &ValidationError{Problems: probs}
+	}
+	ws := Workspace{id: id, branch: raw.Branch}
+	for _, ref := range []struct {
+		dst   *ID
+		field string
+		value string
+	}{{&ws.project, "project", raw.Project}, {&ws.target, "target", raw.Target}, {&ws.identity, "identity", raw.Identity}} {
+		parsed, err := ParseID(ref.value)
+		if err != nil {
+			return Workspace{}, &ValidationError{Problems: []Problem{{File: file, Field: ref.field, Message: err.Error()}}}
+		}
+		*ref.dst = parsed
+	}
+	return ws, nil
+}
+
+// WorkspaceFile es la ruta de la ficha de un workspace dentro del catálogo.
+func WorkspaceFile(id ID) string { return "workspaces/" + id.String() + ".toml" }
+
 func hasTOMLSyntaxError(probs []Problem) bool {
 	for _, p := range probs {
 		if p.Field == "" && p.Line > 0 {

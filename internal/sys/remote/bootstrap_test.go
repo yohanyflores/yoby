@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const testServeSubcommand = "__target-serve-test"
@@ -213,6 +214,19 @@ func TestConnectArgs(t *testing.T) {
 		got := strings.Join(calls[i], "\x00")
 		if exp := strings.Join(append(append([]string(nil), want...), line), "\x00"); got != exp {
 			t.Errorf("llamada %d:\n got  %q\n want %q", i, calls[i], append(want, line))
+		}
+	}
+	// Con un plazo de conexión, lo lleva cada ssh, y nada más: el contexto no
+	// tiene plazo, así que una subida lenta no se corta.
+	fx = newFixture(t, filepath.Join(t.TempDir(), "home"))
+	fx.opts.ConnectTimeout = 10 * time.Second
+	connectOK(t, fx)
+	if len(fx.ssh.calls) != 3 {
+		t.Fatalf("llamadas con plazo = %d", len(fx.ssh.calls))
+	}
+	for i, call := range fx.ssh.calls {
+		if n := len(call); n < 5 || strings.Join(call[n-5:n-2], " ") != "-o ConnectTimeout=10 --" {
+			t.Errorf("llamada %d sin el plazo: %q", i, call)
 		}
 	}
 	// Sin ControlPath no hay conexión maestra.

@@ -43,6 +43,8 @@ type RepoFileRunner interface {
 	UndoWorktreeAdd(ctx context.Context, opts UndoWorktreeAddOptions) error
 	WorktreeCheckoutMissing(ctx context.Context, repoDir, worktreeDir string) (bool, error)
 	PathExistsLstat(ctx context.Context, path string) (bool, error)
+	DirHasEntries(ctx context.Context, path string) (bool, error)
+	UnreadablePath(ctx context.Context, paths []string) (string, error)
 	CheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID string) ([]string, error)
 	DetectInProgressOps(ctx context.Context, gitDir string) ([]string, error)
 	ReadIndexHash(ctx context.Context, repoDir string) (hashHex string, exists bool, err error)

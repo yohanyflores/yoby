@@ -38,9 +38,13 @@ type GitRelaySessionOptions struct {
 	MountRepositories bool
 	LanesDir          string
 	MountLanes        bool
-	UID               int
-	GID               int
-	Identity          GitRelayIdentity
+	// ReadOnly monta las dos carpetas en solo lectura: la revisión de
+	// `workspace delete` no puede escribir en ellas, ni siquiera por un
+	// programa que configure el repositorio (ADR-0033). Las lanes no lo usan.
+	ReadOnly bool
+	UID      int
+	GID      int
+	Identity GitRelayIdentity
 }
 
 type relayProcessHandle interface {
@@ -260,6 +264,7 @@ func openGitRelaySessionWithRuntime(ctx context.Context, opts GitRelaySessionOpt
 		Image:        opts.Image,
 		Workspace:    opts.Workspace,
 		WorkspaceDir: opts.WorkspaceDir,
+		ReadOnly:     opts.ReadOnly,
 		RootHash:     rootHash,
 		UID:          opts.UID,
 		GID:          opts.GID,

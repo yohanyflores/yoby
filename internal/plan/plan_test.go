@@ -103,6 +103,9 @@ func TestStepRoundTripJSON(t *testing.T) {
 		ImagePullStep{Image: "ghcr.io/yohanyflores/yoby-experience:main"},
 		ContainerRemoveStep{Container: "c0ffee"},
 		ImageRemoveStep{Image: "sha256:4c03"},
+		ContainerStopStep{Container: "c0ffee"},
+		NetworkRemoveStep{Project: "yoby-1000-api-fix"},
+		DiscardDirStep{Root: "/r/workspaces", Name: "api-fix", Aside: ".deleting-api-fix"},
 		SymlinkStep{Target: "releases/3", Link: "/r/user/agents/claude/current", Replace: true},
 		AgentInstallStep{
 			Image: "localhost/yoby/experience:dev", UID: 1234, GID: 1234,

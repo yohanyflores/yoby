@@ -26,7 +26,10 @@ type Client struct {
 	closed       bool
 }
 
-var _ git.Runner = (*Client)(nil)
+var (
+	_ git.Runner       = (*Client)(nil)
+	_ git.StderrRunner = (*Client)(nil)
+)
 
 // Dial abre una sesión cliente sobre in (stdout del servidor) y out (stdin del
 // servidor) y realiza el saludo inicial. Si el saludo falla, cierra out y
@@ -155,6 +158,13 @@ func (c *Client) call(ctx context.Context, req Request) (Response, error) {
 
 // Run ejecuta una invocación puntual de git en el servidor del relevo.
 func (c *Client) Run(ctx context.Context, opts git.RunOptions) (string, error) {
+	stdout, _, err := c.RunStderr(ctx, opts)
+	return stdout, err
+}
+
+// RunStderr es Run con la salida de errores de git, también si terminó con 0:
+// ahí avisa de lo que no pudo leer.
+func (c *Client) RunStderr(ctx context.Context, opts git.RunOptions) (string, string, error) {
 	resp, err := c.call(ctx, Request{
 		Op:       OpGit,
 		Dir:      []byte(opts.Dir),
@@ -163,10 +173,10 @@ func (c *Client) Run(ctx context.Context, opts git.RunOptions) (string, error) {
 		Stdin:    opts.Stdin,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !resp.OK {
-		return "", mapRemoteError(resp, opts.Dir)
+		return "", "", mapRemoteError(resp, opts.Dir)
 	}
 	stdout := string(resp.Stdout)
 	stderr := string(resp.Stderr)
@@ -176,9 +186,9 @@ func (c *Client) Run(ctx context.Context, opts git.RunOptions) (string, error) {
 			detail = strings.TrimSpace(stdout)
 		}
 		detail = git.RedactCredentials(detail)
-		return stdout, &git.ExitError{Code: resp.ExitCode, Detail: detail}
+		return stdout, "", &git.ExitError{Code: resp.ExitCode, Detail: detail}
 	}
-	return stdout, nil
+	return stdout, git.RedactCredentials(stderr), nil
 }
 
 // StartProc inicia un proceso interactivo de git en el servidor del relevo.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -136,12 +137,13 @@ func dialRemoteTarget(ctx context.Context, resolved target.Resolved) (*remoteTar
 	}
 	runner := remote.ExecRunner{}
 	conn, err := remote.Connect(ctx, remote.Options{
-		Alias:       resolved.SSH,
-		Binary:      bin,
-		Subcommand:  TargetServeHiddenSubcommand,
-		ExpandRoot:  func(home string) string { return resolved.Expand(home).RootDir },
-		ControlPath: controlPath,
-		Runner:      runner,
+		Alias:          resolved.SSH,
+		Binary:         bin,
+		Subcommand:     TargetServeHiddenSubcommand,
+		ExpandRoot:     func(home string) string { return resolved.Expand(home).RootDir },
+		ControlPath:    controlPath,
+		ConnectTimeout: connectTimeout(ctx),
+		Runner:         runner,
 	})
 	if err != nil {
 		return nil, mapBootstrapError(err)
@@ -149,6 +151,20 @@ func dialRemoteTarget(ctx context.Context, resolved target.Resolved) (*remoteTar
 	rt := newRemoteTarget(resolved.SSH, conn.Client, conn.Diagnostic)
 	rt.closeConn, rt.killConn, rt.runner, rt.copyPath = conn.Close, conn.Kill, runner, conn.Copy
 	return rt, nil
+}
+
+// connectTimeoutKey es la clave de contexto de withConnectTimeout.
+type connectTimeoutKey struct{}
+
+// withConnectTimeout acota cuánto espera `ssh` a que un target remoto acepte la
+// conexión. Solo lo usa `workspace list`, que consulta varios.
+func withConnectTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, connectTimeoutKey{}, d)
+}
+
+func connectTimeout(ctx context.Context) time.Duration {
+	d, _ := ctx.Value(connectTimeoutKey{}).(time.Duration)
+	return d
 }
 
 // controlPathFor es el socket de la conexión maestra del alias: una ruta
@@ -474,6 +490,12 @@ func (t *remoteTarget) RemoveInbox(rootDir string, wsID catalog.ID, entries []in
 		return nil, t.sshFailed(fmt.Errorf("%w: remove_inbox devolvió %d resultados para %d entradas", remote.ErrProtocol, len(out), len(entries)))
 	}
 	return out, nil
+}
+
+func (t *remoteTarget) ReviewWork(ctx context.Context, rootDir string, wsID catalog.ID, image string) (workspace.WorkReview, error) {
+	var out workspace.WorkReview
+	err := t.call(ctx, opReviewWork, targetArgs{Root: rootDir, Workspace: wsID.String(), Image: image}, &out)
+	return out, err
 }
 
 func (t *remoteTarget) PrepareForward() (forwardDir, error) {

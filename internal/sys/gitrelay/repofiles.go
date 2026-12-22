@@ -15,6 +15,8 @@ const (
 	OpWorktreeUndoAdd         = "worktree.undo_add"
 	OpWorktreeCheckoutMissing = "worktree.checkout_missing"
 	OpWorktreePathExists      = "worktree.path_exists"
+	OpRepoDirHasEntries       = "repo.dir_has_entries"
+	OpRepoUnreadablePath      = "repo.unreadable_path"
 	OpRepoCheckCollisions     = "repo.check_collisions"
 	OpRepoDetectInProgressOps = "repo.detect_in_progress_ops"
 	OpRepoReadIndexHash       = "repo.read_index_hash"
@@ -35,6 +37,14 @@ type worktreePairParams struct {
 
 type pathParam struct {
 	Path string `json:"path"`
+}
+
+type pathsParam struct {
+	Paths []string `json:"paths"`
+}
+
+type pathResult struct {
+	Path string `json:"path,omitempty"`
 }
 
 type repoDirParam struct {
@@ -148,6 +158,22 @@ func (c *Client) CheckTargetCollisions(ctx context.Context, repoDir, targetOID, 
 		return nil, err
 	}
 	return res.Collisions, nil
+}
+
+func (c *Client) DirHasEntries(ctx context.Context, path string) (bool, error) {
+	var res existsResult
+	if _, err := c.CallFileOp(ctx, OpRepoDirHasEntries, 0, pathParam{Path: path}, &res); err != nil {
+		return false, err
+	}
+	return res.Exists, nil
+}
+
+func (c *Client) UnreadablePath(ctx context.Context, paths []string) (string, error) {
+	var res pathResult
+	if _, err := c.CallFileOp(ctx, OpRepoUnreadablePath, 0, pathsParam{Paths: paths}, &res); err != nil {
+		return "", err
+	}
+	return res.Path, nil
 }
 
 func (c *Client) DetectInProgressOps(ctx context.Context, gitDir string) ([]string, error) {
@@ -289,6 +315,14 @@ func (r *serverLocalRunner) CheckTargetCollisions(ctx context.Context, repoDir, 
 	return git.CheckTargetCollisionsLocal(git.WithRunner(ctx, r), repoDir, targetOID, treeOID)
 }
 
+func (r *serverLocalRunner) DirHasEntries(_ context.Context, path string) (bool, error) {
+	return git.DirHasEntriesLocal(path)
+}
+
+func (r *serverLocalRunner) UnreadablePath(_ context.Context, paths []string) (string, error) {
+	return git.UnreadablePathLocal(paths), nil
+}
+
 func (r *serverLocalRunner) DetectInProgressOps(_ context.Context, gitDir string) ([]string, error) {
 	return git.DetectInProgressOpsLocal(gitDir), nil
 }
@@ -428,6 +462,26 @@ func (s *relayServer) registerBuiltinFileOps() {
 			return nil, 0, err
 		}
 		return existsResult{Exists: exists}, 0, nil
+	}
+
+	s.fileOps[OpRepoDirHasEntries] = func(_ context.Context, _ *HandleRegistry, _ uint64, raw json.RawMessage) (any, uint64, error) {
+		var p pathParam
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, 0, fmt.Errorf("parámetros inválidos en %s: %w", OpRepoDirHasEntries, err)
+		}
+		has, err := git.DirHasEntriesLocal(p.Path)
+		if err != nil {
+			return nil, 0, err
+		}
+		return existsResult{Exists: has}, 0, nil
+	}
+
+	s.fileOps[OpRepoUnreadablePath] = func(_ context.Context, _ *HandleRegistry, _ uint64, raw json.RawMessage) (any, uint64, error) {
+		var p pathsParam
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, 0, fmt.Errorf("parámetros inválidos en %s: %w", OpRepoUnreadablePath, err)
+		}
+		return pathResult{Path: git.UnreadablePathLocal(p.Paths)}, 0, nil
 	}
 
 	s.fileOps[OpRepoCheckCollisions] = func(ctx context.Context, _ *HandleRegistry, _ uint64, raw json.RawMessage) (any, uint64, error) {

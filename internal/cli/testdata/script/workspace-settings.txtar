@@ -37,6 +37,9 @@ grep '^this_target = "laptop"$' $XDG_CONFIG_HOME/yoby/local.toml
 # Errores: workspace inexistente, lugar inválido, carpeta relativa y valor vacío.
 exitcode 1 yoby workspace settings nada --json
 stdout '"code":"workspace.not_found"'
+exitcode 1 yoby workspace settings nada --open-in tab --json
+stdout '"code":"workspace.not_found"'
+! grep 'interaction.workspaces.nada' $XDG_CONFIG_HOME/yoby/local.toml
 exitcode 2 yoby workspace settings api-fix --open-in izquierda
 exitcode 2 yoby workspace settings api-fix --downloads bajadas
 exitcode 2 yoby workspace settings api-fix --open-in ''

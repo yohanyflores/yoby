@@ -263,6 +263,27 @@ func TestTerminalConfirm(t *testing.T) {
 	}
 }
 
+// La línea vuelve tal cual, y el fin de la entrada se distingue de una
+// respuesta: quien exige un nombre exacto no puede aceptar uno a medias.
+func TestTerminalAsk(t *testing.T) {
+	for in, want := range map[string]struct {
+		line string
+		err  error
+	}{
+		"api-fix\n":   {"api-fix", nil},
+		"api-fix\r\n": {"api-fix", nil},
+		" api-fix \n": {" api-fix ", nil},
+		"\n":          {"", nil},
+		"api-fix":     {"api-fix", io.EOF},
+		"":            {"", io.EOF},
+	} {
+		got, err := TerminalAsk(strings.NewReader(in), io.Discard, "? ")
+		if got != want.line || !errors.Is(err, want.err) {
+			t.Errorf("%q: %q, %v; esperaba %q, %v", in, got, err, want.line, want.err)
+		}
+	}
+}
+
 func TestActiveWindow(t *testing.T) {
 	t.Run("sin Hyprland", func(t *testing.T) {
 		dir, _ := isolated(t)

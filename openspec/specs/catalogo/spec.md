@@ -266,7 +266,7 @@ Todo problema de `local.toml` (sintaxis, esquema o referencias al catálogo) SHA
 - **THEN** `yoby catalog validate --json` termina con código 1 y `error.code` vale `config.local_invalid`
 
 ### Requirement: Referencias de local.toml
-`yoby catalog validate` SHALL rechazar un `this_target` que no sea un target del catálogo, una tabla `[identities.<id>]` cuya identidad no exista y una tabla `[interaction.workspaces.<ws>]` cuyo workspace no exista, indicando `local.toml` y la referencia rota.
+`yoby catalog validate` SHALL rechazar un `this_target` que no sea un target del catálogo y una tabla `[identities.<id>]` cuya identidad no exista, indicando `local.toml` y la referencia rota. Una tabla `[interaction.workspaces.<ws>]` cuyo workspace no exista MUST NOT ser un error en ningún comando: SHALL ignorarse, porque el workspace pudo borrarse, también desde otro host.
 
 #### Scenario: Máquina actual inexistente
 - **WHEN** `local.toml` declara `this_target = "laptop"` y no existe `targets/laptop.toml`
@@ -274,7 +274,7 @@ Todo problema de `local.toml` (sintaxis, esquema o referencias al catálogo) SHA
 
 #### Scenario: Workspace inexistente
 - **WHEN** `local.toml` declara `[interaction.workspaces.viejo]` y no existe `workspaces/viejo.toml`
-- **THEN** la validación falla con código 1 e indica `local.toml` y la referencia `viejo`
+- **THEN** `yoby catalog validate` lo considera válido, y `yoby open api-fix` no falla por esa tabla
 
 ### Requirement: Catálogo válido antes de modificarlo
 Un comando que crea una entidad, incluido `yoby workspace create`, MUST fallar con código 3 sin modificar nada si el catálogo ya es inválido, y MUST fallar con código 1 sin modificar nada si la entidad nueva dejaría el catálogo inválido, indicando el problema.

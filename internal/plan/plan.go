@@ -43,6 +43,11 @@ const (
 	KindContainerRemove StepKind = "container_remove"
 	KindImageRemove     StepKind = "image_remove"
 
+	// Apagado y borrado de un workspace (ADR-0033).
+	KindContainerStop StepKind = "container_stop"
+	KindNetworkRemove StepKind = "network_remove"
+	KindDiscardDir    StepKind = "discard_dir"
+
 	// Publicación anclada de la capa de gestión del workspace (ADR-0019).
 	KindAnchoredMkdir  StepKind = "anchored_mkdir"
 	KindAnchoredWrite  StepKind = "anchored_write"
@@ -505,6 +510,41 @@ func (s ContainerRemoveStep) Describe() string {
 }
 func (s ContainerRemoveStep) isStep() {}
 
+// ContainerStopStep detiene por ID el contenedor observado, sin eliminarlo. No
+// tiene deshacer.
+type ContainerStopStep struct {
+	Container string `json:"container"`
+}
+
+func (s ContainerStopStep) Kind() StepKind   { return KindContainerStop }
+func (s ContainerStopStep) Describe() string { return fmt.Sprintf("container_stop %s", s.Container) }
+func (s ContainerStopStep) isStep()          {}
+
+// NetworkRemoveStep elimina la red por defecto del proyecto de compose Project.
+// Que no exista no es un error, y una red con ese nombre que no es del proyecto
+// no se toca. No tiene deshacer.
+type NetworkRemoveStep struct {
+	Project string `json:"project"`
+}
+
+func (s NetworkRemoveStep) Kind() StepKind   { return KindNetworkRemove }
+func (s NetworkRemoveStep) Describe() string { return fmt.Sprintf("network_remove %s", s.Project) }
+func (s NetworkRemoveStep) isStep()          {}
+
+// DiscardDirStep borra la carpeta Name de Root y todo su contenido, sin seguir
+// enlaces: primero la aparta como Aside, en la misma Root, y después borra lo
+// apartado, junto con lo que haya dejado ahí un borrado cortado (ADR-0033). Que
+// no exista no es un error. No tiene deshacer.
+type DiscardDirStep struct {
+	Root  string `json:"root"`
+	Name  string `json:"name"`
+	Aside string `json:"target"`
+}
+
+func (s DiscardDirStep) Kind() StepKind   { return KindDiscardDir }
+func (s DiscardDirStep) Describe() string { return fmt.Sprintf("discard_dir %s/%s", s.Root, s.Name) }
+func (s DiscardDirStep) isStep()          {}
+
 // ImageRemoveStep elimina por ID una imagen retirada, sin forzar ni podar.
 type ImageRemoveStep struct {
 	Image string `json:"image"`
@@ -826,6 +866,12 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
 	case ContainerRemoveStep:
 		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
+	case ContainerStopStep:
+		return stepEnvelope{Kind: KindContainerStop, Container: s.Container}, nil
+	case NetworkRemoveStep:
+		return stepEnvelope{Kind: KindNetworkRemove, Project: s.Project}, nil
+	case DiscardDirStep:
+		return stepEnvelope{Kind: KindDiscardDir, Root: s.Root, Name: s.Name, Target: s.Aside}, nil
 	case ImageRemoveStep:
 		return stepEnvelope{Kind: KindImageRemove, Image: s.Image}, nil
 	case AgentInstallStep:
@@ -957,6 +1003,12 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return ImagePullStep{Image: env.Image}, nil
 	case KindContainerRemove:
 		return ContainerRemoveStep{Container: env.Container}, nil
+	case KindContainerStop:
+		return ContainerStopStep{Container: env.Container}, nil
+	case KindNetworkRemove:
+		return NetworkRemoveStep{Project: env.Project}, nil
+	case KindDiscardDir:
+		return DiscardDirStep{Root: env.Root, Name: env.Name, Aside: env.Target}, nil
 	case KindImageRemove:
 		return ImageRemoveStep{Image: env.Image}, nil
 	case KindAgentInstall, KindAgentVersion:

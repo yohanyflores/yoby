@@ -284,7 +284,10 @@ type Options struct {
 	// HostOS y HostArch son la plataforma del host (por defecto, la de
 	// este proceso).
 	HostOS, HostArch string
-	Runner           Runner
+	// ConnectTimeout, si no es 0, acota solo el establecimiento de cada
+	// conexión (`ssh -o ConnectTimeout`): una subida lenta no se corta.
+	ConnectTimeout time.Duration
+	Runner         Runner
 }
 
 // Conn es una conexión con el servidor de un target.
@@ -331,7 +334,11 @@ func BaseArgs(controlPath string) []string {
 }
 
 func (o Options) args(remoteCmd string) []string {
-	return append(BaseArgs(o.ControlPath), "--", o.Alias, remoteCmd)
+	args := BaseArgs(o.ControlPath)
+	if o.ConnectTimeout > 0 {
+		args = append(args, "-o", "ConnectTimeout="+strconv.Itoa(int(o.ConnectTimeout/time.Second)))
+	}
+	return append(args, "--", o.Alias, remoteCmd)
 }
 
 func (o Options) fail(kind error, diag string, err error, format string, a ...any) *Error {

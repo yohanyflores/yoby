@@ -45,7 +45,10 @@ type localTarget struct {
 	dockerFind          func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	dockerExec          func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
 	dockerExecStream    func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
-	workspaceLockBase   string
+	// openGitRelay abre el contenedor de Git de ReviewWork; nil es
+	// local.OpenGitRelaySession.
+	openGitRelay      func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	workspaceLockBase string
 }
 
 var _ targetPort = localTarget{}
@@ -162,6 +165,7 @@ func (d openDeps) localTarget() localTarget {
 		dockerFind:          d.dockerFindContainers,
 		dockerExec:          d.dockerExec,
 		dockerExecStream:    d.dockerExecStream,
+		openGitRelay:        d.openGitRelay,
 		workspaceLockBase:   d.workspaceLockBase,
 	}
 }

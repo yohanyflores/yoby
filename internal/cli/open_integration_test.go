@@ -107,7 +107,8 @@ func TestIntegrationOpen(t *testing.T) {
 	wsSend := runPrefix + "-send"
 	wsView := runPrefix + "-view"
 	wsForward := runPrefix + "-fwd"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward}
+	wsDelete := runPrefix + "-del"
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward, wsDelete}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -273,6 +274,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_ENV3="+wsEnv3,
 					"IT_WS_SEND="+wsSend,
 					"IT_WS_FWD="+wsForward,
+					"IT_WS_DEL="+wsDelete,
 				)
 				env.Vars = filtered
 				return nil

@@ -1,0 +1,67 @@
+# yoby workspace list, stop y delete sin Docker (ADR-0033): la ayuda, los
+# errores de uso y lo que no necesita el target. El PATH de la prueba no tiene
+# docker.
+exec yoby init
+exec yoby workspace list
+stdout 'No hay workspaces'
+exec yoby workspace list --json
+stdout '"workspaces":\[\]'
+
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+# La ayuda.
+exec yoby workspace --help
+stdout 'list'
+stdout 'stop'
+stdout 'delete'
+exec yoby workspace delete --help
+stdout '--yes'
+stdout '--discard-work'
+stdout 'nombre del'
+
+# Un target que no se puede consultar no hace fallar a list.
+exec yoby workspace list
+stdout 'api-fix +api +laptop +cliente +desconocido'
+stdout 'Aviso: .*laptop'
+exec yoby workspace list --json
+stdout '"workspace":"api-fix","project":"api","target":"laptop","identity":"cliente","state":"unknown"'
+stdout '"warnings":\['
+
+# stop y delete sí fallan, sin cambiar nada.
+exitcode 1 yoby workspace stop api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby workspace delete api-fix --yes --json
+stdout '"code":"docker.unavailable"'
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+# Escenario: --discard-work sin --yes, o con otro nombre, es un error de uso
+# antes de tocar el target.
+exitcode 2 yoby workspace delete api-fix --discard-work api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby workspace delete api-fix --yes --discard-work otro --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby workspace delete api-fix --yes --discard-work ''
+
+# El nombre es siempre un argumento: no sale de YOBY_WORKSPACE.
+env YOBY_WORKSPACE=api-fix
+exitcode 2 yoby workspace delete --yes --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby workspace stop --json
+stdout '"code":"cli.usage"'
+env YOBY_WORKSPACE=
+
+exitcode 1 yoby workspace delete nada --yes --json
+stdout '"code":"workspace.not_found"'
+exitcode 1 yoby workspace stop nada --json
+stdout '"code":"workspace.not_found"'
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"

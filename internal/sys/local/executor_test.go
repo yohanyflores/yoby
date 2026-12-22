@@ -4896,3 +4896,201 @@ func TestRetainedRevertStopsAgent(t *testing.T) {
 // attachMark quita la marca aleatoria de cada attach (docker.AttachIDEnv) de
 // los argumentos anotados, como una línea por argumento o en una sola línea.
 var attachMark = regexp.MustCompile(`-e[ \n]YOBY_ATTACH_ID=[0-9a-f]{24}[ \n]`)
+
+func TestDockerStopAndNetworkSteps(t *testing.T) {
+	dir := t.TempDir()
+	// Un docker falso que anota sus argumentos y responde a `network ls` con
+	// FAKE_NETWORKS.
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1 $2" in
+  "network ls") printf '%b' "$FAKE_NETWORKS" ;;
+  "network rm") [ -z "$FAKE_RM_FAIL" ] || { echo "Error response from daemon: error while removing network: network yoby-1-ws_default id n1 has active endpoints" >&2; exit 1; } ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	run := func(t *testing.T, step plan.Step, networks string) ([]string, error) {
+		t.Helper()
+		log := filepath.Join(t.TempDir(), "log")
+		t.Setenv("FAKE_LOG", log)
+		t.Setenv("FAKE_NETWORKS", networks)
+		err := NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{step}})
+		raw, readErr := os.ReadFile(log)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return strings.Split(strings.TrimSpace(string(raw)), "\n"), err
+	}
+	network := plan.NetworkRemoveStep{Project: "yoby-1-ws"}
+	const ls = `network ls --no-trunc --filter name=yoby-1-ws_default --filter label=com.docker.compose.project=yoby-1-ws --format {{.ID}}	{{.Name}}`
+
+	t.Run("detener", func(t *testing.T) {
+		got, err := run(t, plan.ContainerStopStep{Container: "cid"}, "")
+		if err != nil || !slices.Equal(got, []string{"stop -- cid"}) {
+			t.Fatalf("docker = %q, %v", got, err)
+		}
+	})
+	t.Run("red del proyecto", func(t *testing.T) {
+		// El filtro de Docker es por subcadena: solo cuenta el nombre exacto.
+		got, err := run(t, network, `n0\tx-yoby-1-ws_default\nn1\tyoby-1-ws_default\n`)
+		if err != nil || !slices.Equal(got, []string{ls, "network rm n1"}) {
+			t.Fatalf("docker = %q, %v", got, err)
+		}
+	})
+	t.Run("red ausente o ajena", func(t *testing.T) {
+		got, err := run(t, network, "")
+		if err != nil || !slices.Equal(got, []string{ls}) {
+			t.Fatalf("docker = %q, %v", got, err)
+		}
+	})
+	t.Run("red en uso", func(t *testing.T) {
+		t.Setenv("FAKE_RM_FAIL", "1")
+		if _, err := run(t, network, `n1\tyoby-1-ws_default\n`); err == nil || !strings.Contains(err.Error(), "yoby-1-ws_default") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+// ADR-0033: borrar la carpeta de un workspace no toca nada de afuera.
+func TestDiscardDirStep(t *testing.T) {
+	setup := func(t *testing.T) (root, outside string) {
+		t.Helper()
+		base := t.TempDir()
+		root, outside = filepath.Join(base, "workspaces"), filepath.Join(base, "user")
+		for path, content := range map[string]string{
+			filepath.Join(root, "ws", "repositories", "api", "a.txt"): "a",
+			filepath.Join(root, "ws", "sandbox", "x", "y"):            "y",
+			filepath.Join(root, "otro", "z"):                          "z",
+			filepath.Join(outside, "perfil", "p"):                     "p",
+		} {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root, outside
+	}
+	discard := func(ctx context.Context, root string) error {
+		return NewExecutor().Apply(ctx, plan.Plan{Steps: []plan.Step{plan.DiscardDirStep{Root: root, Name: "ws", Aside: ".deleting-ws"}}})
+	}
+	// intact exige que solo quede lo ajeno al workspace, más extra.
+	intact := func(t *testing.T, root, outside string, extra ...string) {
+		t.Helper()
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		want := append(slices.Clone(extra), "otro")
+		slices.Sort(want)
+		if !slices.Equal(names, want) {
+			t.Errorf("workspaces/ = %q, esperaba %q", names, want)
+		}
+		for _, p := range []string{filepath.Join(root, "otro", "z"), filepath.Join(outside, "perfil", "p")} {
+			if _, err := os.Stat(p); err != nil {
+				t.Errorf("no debía tocar %s: %v", p, err)
+			}
+		}
+	}
+	ctx := context.Background()
+
+	t.Run("con enlaces hacia afuera y carpetas de solo lectura", func(t *testing.T) {
+		root, outside := setup(t)
+		sandbox := filepath.Join(root, "ws", "sandbox")
+		for link, target := range map[string]string{"carpeta": outside, "archivo": filepath.Join(outside, "perfil", "p"), "roto": "/no/existe"} {
+			if err := os.Symlink(target, filepath.Join(sandbox, link)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, mode := range map[string]os.FileMode{"lectura": 0o555, "nada": 0o000} {
+			d := filepath.Join(sandbox, name)
+			if err := os.MkdirAll(filepath.Join(d, "dentro"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "dentro", "f"), nil, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{filepath.Join(d, "dentro"), d} {
+				if err := os.Chmod(p, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := discard(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		intact(t, root, outside)
+	})
+
+	t.Run("con restos de un borrado cortado, y repetido", func(t *testing.T) {
+		root, outside := setup(t)
+		if err := os.MkdirAll(filepath.Join(root, ".deleting-ws", "repositories", "viejo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := discard(ctx, root); err != nil {
+				t.Fatal(err)
+			}
+			intact(t, root, outside)
+		}
+		if err := discard(ctx, filepath.Join(root, "no-existe")); err != nil {
+			t.Fatalf("sin la raíz: %v", err)
+		}
+	})
+
+	t.Run("un enlace en el lugar reservado se rechaza sin tocar nada", func(t *testing.T) {
+		root, outside := setup(t)
+		link := filepath.Join(root, ".deleting-ws")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := discard(ctx, root); err == nil || !strings.Contains(err.Error(), link) {
+			t.Fatalf("error = %v", err)
+		}
+		intact(t, root, outside, ".deleting-ws", "ws")
+		if _, err := os.Stat(filepath.Join(root, "ws", "repositories", "api", "a.txt")); err != nil {
+			t.Errorf("la carpeta del workspace debía seguir entera: %v", err)
+		}
+	})
+
+	t.Run("cancelado antes de empezar", func(t *testing.T) {
+		root, outside := setup(t)
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := discard(cancelled, root); err == nil {
+			t.Fatal("debía fallar")
+		}
+		intact(t, root, outside, "ws")
+	})
+
+	t.Run("un archivo que no se puede borrar", func(t *testing.T) {
+		root, outside := setup(t)
+		real := discardUnlink
+		t.Cleanup(func() { discardUnlink = real })
+		discardUnlink = func(dirfd int, name string) error {
+			if name == "a.txt" {
+				return syscall.EPERM
+			}
+			return real(dirfd, name)
+		}
+		stuck := filepath.Join(root, ".deleting-ws", "repositories", "api", "a.txt")
+		if err := discard(ctx, root); !errors.Is(err, syscall.EPERM) || !strings.Contains(err.Error(), stuck) {
+			t.Fatalf("error = %v, esperaba la ruta %s", err, stuck)
+		}
+		// Lo que queda está apartado: no hay una carpeta a medio borrar.
+		intact(t, root, outside, ".deleting-ws")
+		discardUnlink = real
+		if err := discard(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		intact(t, root, outside)
+	})
+}

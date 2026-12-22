@@ -1,0 +1,116 @@
+# Apagar, listar y borrar un workspace con Docker real (ADR-0033).
+trackws $IT_WS_DEL
+
+exec mkdir -p $WORK/repos/api $WORK/repos/web
+cp readme.txt $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+cp readme.txt $WORK/repos/web/README.md
+exec git -C $WORK/repos/web init
+exec git -C $WORK/repos/web add .
+exec git -C $WORK/repos/web commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api --repo $WORK/repos/web
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_DEL --project $IT_PROJ
+exec yoby workspace list --json
+stdout '"workspace":"'$IT_WS_DEL'".*"state":"not_created"'
+
+# Escenario: Apagar y volver a abrir. Es el mismo contenedor, con su home.
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_DEL --json
+savecid $IT_WS_DEL cid.txt
+dexec $IT_WS_DEL sh -c 'echo hola > ~/nota'
+exec yoby workspace list --json
+stdout '"state":"running"'
+exec yoby workspace stop $IT_WS_DEL --json
+stdout '"previous":"running","stopped":true'
+exec yoby workspace list
+stdout 'apagado'
+exec yoby workspace stop $IT_WS_DEL
+stdout 'ya estaba apagado'
+exec yoby open $IT_WS_DEL --json
+checkcid $IT_WS_DEL cid.txt
+dexec $IT_WS_DEL sh -c 'cat ~/nota'
+stdout '^hola$'
+
+# Recién clonado no hay nada en riesgo: solo informa, sin borrar.
+env WS=$YOBY_TEST_ROOT/workspaces/$IT_WS_DEL
+exec yoby workspace delete $IT_WS_DEL --json
+stdout '"container":"running"'
+stdout '"at_risk":false,"deleted":false'
+
+# Escenario: Filtro que escribe. El contenedor de Git no puede escribir en otro
+# repositorio, aunque la configuración de api se lo pida.
+cp atributos.txt $WS/repositories/api/.gitattributes
+cp cambio.txt $WS/repositories/api/README.md
+exec git -C $WS/repositories/api config filter.x.clean 'sh -c "touch '$WS'/repositories/web/ESCRITO; cat"'
+exec yoby workspace delete $IT_WS_DEL --json
+stdout '"at_risk":true'
+! exists $WS/repositories/web/ESCRITO
+exec git -C $WS/repositories/api config --unset filter.x.clean
+rm $WS/repositories/api/.gitattributes
+exec git -C $WS/repositories/api checkout -- README.md
+
+# Escenario: Trabajo en riesgo con --yes: un commit sin subir.
+exec git -C $WS/repositories/web commit --allow-empty -m 'sin subir'
+exitcode 1 yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"code":"workspace.unsaved_work"'
+stdout '"unpushed":\[\{"branch":"main","commits":1\}\]'
+exec git -C $WS/repositories/web reset --hard 'HEAD~1'
+
+# Escenario: Trabajo en una lane.
+exec yoby lane open $IT_WS_DEL fix-login --json
+cp cambio.txt $WS/lanes/fix-login/api/nuevo.txt
+exitcode 1 yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"code":"workspace.unsaved_work"'
+stdout '"repository":"api","lane":"fix-login","path":"lanes/fix-login/api","changes":1'
+exists $WS/lanes/fix-login/api/nuevo.txt
+checkcid $IT_WS_DEL cid.txt
+
+# Escenario: Descartar repitiendo el nombre. No quedan el contenedor, la red, la
+# carpeta ni el registro.
+exec docker network inspect yoby-$YOBY_HOST_UID-$IT_WS_DEL'_default'
+exec yoby workspace delete $IT_WS_DEL --yes --discard-work $IT_WS_DEL --json
+stdout '"deleted":true'
+exec docker ps -aq --filter label=yoby.workspace=$IT_WS_DEL
+! stdout .
+! exec docker network inspect yoby-$YOBY_HOST_UID-$IT_WS_DEL'_default'
+! exists $WS
+! exists $YOBY_TEST_ROOT/workspaces/.deleting-$IT_WS_DEL
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/$IT_WS_DEL.toml
+exists $YOBY_TEST_ROOT/user
+exec git -C $XDG_CONFIG_HOME/yoby/catalog log -1 --format=%s
+stdout 'borrar workspace '$IT_WS_DEL
+exec docker ps -aq --filter label=yoby.relay=1 --filter label=yoby.workspace=$IT_WS_DEL
+! stdout .
+
+# Escenario: Borrar y volver a crear.
+exec yoby workspace create $IT_WS_DEL --project $IT_PROJ
+exec yoby open $IT_WS_DEL --json
+! checkcid $IT_WS_DEL cid.txt
+
+# Escenario: Red en uso.
+exec docker run -d --rm --label yoby.workspace=$IT_WS_DEL --label yoby.owner=$YOBY_HOST_UID --name $IT_WS_DEL-vecino --network yoby-$YOBY_HOST_UID-$IT_WS_DEL'_default' --entrypoint sleep localhost/yoby/experience:dev 600
+exitcode 1 yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"code":"workspace.delete_failed"'
+stdout 'yoby-'$YOBY_HOST_UID'-'$IT_WS_DEL'_default'
+exists $WS/repositories/api/README.md
+exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/$IT_WS_DEL.toml
+exec docker rm -f $IT_WS_DEL-vecino
+
+# Escenario: Todo a salvo, sin trabajo en riesgo alcanza --yes.
+exec yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"at_risk":false,"deleted":true'
+! exists $WS
+
+-- readme.txt --
+inicial
+-- cambio.txt --
+CAMBIAD
+-- atributos.txt --
+*.md filter=x

@@ -135,7 +135,16 @@ func structureDirExists(dir string) (bool, error) {
 // ListRepos lista las entradas directas de `repositories/` sin seguir enlaces.
 // Si `repositories/` no existe, devuelve (nil, nil).
 func (o AnchoredObserver) ListRepos() ([]AnchoredDirEntry, error) {
-	fd, err := openStructureDir(o.ReposDir)
+	return listStructureDir(o.ReposDir)
+}
+
+// ListLanes lista las entradas directas de `lanes/`, como ListRepos.
+func (o AnchoredObserver) ListLanes() ([]AnchoredDirEntry, error) {
+	return listStructureDir(o.LanesDir)
+}
+
+func listStructureDir(dir string) ([]AnchoredDirEntry, error) {
+	fd, err := openStructureDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
 			return nil, nil
@@ -144,7 +153,7 @@ func (o AnchoredObserver) ListRepos() ([]AnchoredDirEntry, error) {
 	}
 	defer syscall.Close(fd)
 
-	raw, err := readAnchoredDirEntries(fd, o.ReposDir)
+	raw, err := readAnchoredDirEntries(fd, dir)
 	if err != nil {
 		return nil, err
 	}

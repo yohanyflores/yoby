@@ -290,18 +290,31 @@ func isTerminal(f *os.File) bool {
 // TerminalConfirm escribe prompt en out y lee una línea de in: solo «s»,
 // «si», «sí», «y» o «yes» confirman.
 func TerminalConfirm(in io.Reader, out io.Writer, prompt string) (bool, error) {
-	if _, err := io.WriteString(out, prompt); err != nil {
-		return false, err
-	}
-	line, err := bufio.NewReader(in).ReadString('\n')
+	line, err := TerminalAsk(in, out, prompt)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
+	return IsYes(line), nil
+}
+
+// IsYes dice si una respuesta confirma.
+func IsYes(line string) bool {
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "s", "si", "sí", "y", "yes":
-		return true, nil
+		return true
 	}
-	return false, nil
+	return false
+}
+
+// TerminalAsk escribe prompt en out y devuelve, tal cual y sin el fin de línea,
+// la línea que lee de in. Si la entrada termina antes del fin de línea,
+// devuelve lo que llegó con io.EOF.
+func TerminalAsk(in io.Reader, out io.Writer, prompt string) (string, error) {
+	if _, err := io.WriteString(out, prompt); err != nil {
+		return "", err
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), err
 }
 
 // Window es la ventana activa del escritorio.

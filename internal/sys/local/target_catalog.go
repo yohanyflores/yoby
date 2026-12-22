@@ -21,3 +21,9 @@ func runGitInitStep(ctx context.Context, s plan.GitInitStep) error {
 func runGitCommitStep(ctx context.Context, s plan.GitCommitStep) error {
 	return git.CommitFiles(git.AllowTargetExecution(context.WithoutCancel(ctx)), s.Dir, s.Files, s.Message)
 }
+
+// CatalogFileAtHead lee el archivo rel del último commit del catálogo. ok es
+// false si el catálogo no tiene commits o el archivo no está en el último.
+func CatalogFileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bool, err error) {
+	return git.FileAtHead(git.AllowTargetExecution(ctx), dir, rel)
+}

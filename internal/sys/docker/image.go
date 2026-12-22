@@ -99,6 +99,40 @@ func RemoveContainer(ctx context.Context, id string) error {
 	return nil
 }
 
+// StopContainer detiene el contenedor identificado, sin eliminarlo.
+func StopContainer(ctx context.Context, id string) error {
+	_, stderr, err := runDocker(ctx, "stop", "--", id)
+	if err != nil {
+		return dockerOperationError(ctx, "docker stop "+id, stderr, err)
+	}
+	return nil
+}
+
+// RemoveProjectNetwork elimina la red por defecto del proyecto de compose, que
+// `docker rm` conserva. Si no existe no hace nada, y una red con ese nombre que
+// no lleva la etiqueta del proyecto no se toca.
+func RemoveProjectNetwork(ctx context.Context, project string) error {
+	name := project + "_default"
+	const label = "com.docker.compose.project"
+	stdout, stderr, err := runDocker(ctx, "network", "ls", "--no-trunc",
+		"--filter", "name="+name, "--filter", "label="+label+"="+project,
+		"--format", "{{.ID}}\t{{.Name}}")
+	if err != nil {
+		return dockerOperationError(ctx, "docker network ls", stderr, err)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		// El filtro por nombre también acepta los que lo contienen.
+		id, got, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok || got != name {
+			continue
+		}
+		if _, stderr, err := runDocker(ctx, "network", "rm", id); err != nil {
+			return dockerOperationError(ctx, "docker network rm "+name, stderr, err)
+		}
+	}
+	return nil
+}
+
 // RemoveImage pide a Docker que elimine solo esta imagen, sin forzar ni podar.
 func RemoveImage(ctx context.Context, id string) error {
 	_, stderr, err := runDocker(ctx, "image", "rm", "--no-prune", "--", id)

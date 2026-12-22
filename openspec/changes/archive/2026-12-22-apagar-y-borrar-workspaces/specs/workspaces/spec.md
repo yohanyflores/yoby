@@ -99,7 +99,7 @@ En cada repositorio de `repositories/` y cada worktree de `lanes/`, la revisión
 - **THEN** la revisión informa esos commits como no subidos
 
 ### Requirement: Repositorio que no se puede revisar
-Un repositorio o worktree que no se puede revisar entero SHALL informarse como trabajo en riesgo, con su causa: está dañado, no es un repositorio de Git, Git no pudo leer una parte o avisó de un problema, su configuración apunta a otro checkout, tiene submódulos con contenido, o falta la imagen con la que yoby corre Git. MUST NOT tratarse como limpio.
+Un repositorio o worktree que no se puede revisar entero SHALL informarse como trabajo en riesgo, con su causa: está dañado, no es un repositorio de Git, Git no pudo leer una parte o avisó de un problema, su configuración apunta a otro checkout, tiene una operación de Git a medias, submódulos con contenido o archivos con un filtro de Git, o falta la imagen con la que yoby corre Git. MUST NOT tratarse como limpio.
 
 #### Scenario: Repositorio dañado
 - **WHEN** `repositories/api/.git` está dañado y el usuario ejecuta `yoby workspace delete api-fix`
@@ -117,6 +117,18 @@ Un repositorio o worktree que no se puede revisar entero SHALL informarse como t
 - **WHEN** un submódulo de `api` tiene commits sin subir en una rama local, y está de vuelta en el commit que registra `api`, que está limpio
 - **THEN** la revisión informa que `api` tiene submódulos sin revisar y exige escribir el nombre
 
+#### Scenario: Rebase a medias
+- **WHEN** `api` tiene un `git rebase --autostash` detenido a la mitad, que apartó un cambio sin commitear, y el resto está limpio
+- **THEN** la revisión informa que `api` tiene una operación a medias y exige escribir el nombre
+
+#### Scenario: Ramas ilegibles
+- **WHEN** `api` tiene una rama con un commit sin subir, dentro de una carpeta de `.git/refs/heads/` que no se puede leer
+- **THEN** la revisión informa que `api` no se pudo revisar entero
+
+#### Scenario: Filtro que oculta un cambio
+- **WHEN** un archivo rastreado de `api` tiene un cambio, y un filtro de Git hace que `git status` lo dé por limpio
+- **THEN** la revisión informa que `api` tiene archivos con un filtro y exige escribir el nombre
+
 #### Scenario: Falta la imagen
 - **WHEN** la imagen de la experiencia de `api-fix` no está en Docker y el usuario ejecuta `yoby workspace delete api-fix`
 - **THEN** la revisión informa sus repositorios como no revisados, sin descargar nada
@@ -129,7 +141,7 @@ Si Docker deja de responder, o el contenedor de Git no arranca o se cae, `yoby w
 - **THEN** el comando falla con código 1 y `workspace.review_failed`, no pide confirmar y nada cambia
 
 ### Requirement: Confirmación del borrado
-En una terminal interactiva y sin `--json`, `yoby workspace delete` SHALL mostrar la revisión y pedir un sí o no si no hay trabajo en riesgo; si lo hay, SHALL exigir que el usuario escriba el nombre exacto del workspace. `--yes` SHALL reemplazar solo el sí o no, y `--yes --discard-work <ws>` también el nombre. Cualquier otra respuesta, el fin de la entrada o Ctrl+C MUST dejar todo como estaba y fallar con código 1 y `workspace.delete_cancelled`.
+En una terminal interactiva y sin `--json`, `yoby workspace delete` SHALL mostrar la revisión y pedir un sí o no si no hay trabajo en riesgo; si lo hay, SHALL exigir el nombre exacto del workspace. `--yes` SHALL reemplazar solo el sí o no, y `--yes --discard-work <ws>` también el nombre. Otra respuesta, una línea sin terminar o Ctrl+C MUST dejar todo como estaba y fallar con código 1 y `workspace.delete_cancelled`.
 
 #### Scenario: Todo a salvo
 - **WHEN** `api-fix` no tiene trabajo en riesgo y el usuario responde que sí
@@ -138,6 +150,10 @@ En una terminal interactiva y sin `--json`, `yoby workspace delete` SHALL mostra
 #### Scenario: Nombre correcto
 - **WHEN** `api-fix` tiene cambios sin commitear y el usuario escribe `api-fix`
 - **THEN** `api-fix` se borra con esos cambios
+
+#### Scenario: Nombre con espacios o sin terminar
+- **WHEN** `api-fix` tiene cambios sin commitear y el usuario escribe ` api-fix ` y Enter, o `api-fix` y Ctrl+D en vez de Enter
+- **THEN** el comando falla con `workspace.delete_cancelled` y nada cambia
 
 #### Scenario: --yes en una terminal
 - **WHEN** el usuario ejecuta `yoby workspace delete api-fix --yes` en una terminal

@@ -58,6 +58,7 @@ type RelayRunOptions struct {
 	GID             int
 	RepositoriesDir string // vacío si repositories/ no existe y no debe montarse
 	LanesDir        string // vacío si lanes/ no existe y no debe montarse
+	ReadOnly        bool   // monta repositories/ y lanes/ en solo lectura (ADR-0033)
 	BinaryPath      string
 	PID             int
 	PIDStart        string
@@ -269,7 +270,7 @@ func RelayRunArgs(opts RelayRunOptions) ([]string, error) {
 
 	if opts.RepositoriesDir != "" {
 		cleanRepos := filepath.Clean(opts.RepositoriesDir)
-		spec, err := FormatBindMount(cleanRepos, cleanRepos, false)
+		spec, err := FormatBindMount(cleanRepos, cleanRepos, opts.ReadOnly)
 		if err != nil {
 			return nil, fmt.Errorf("docker relay: montar repositories: %w", err)
 		}
@@ -277,7 +278,7 @@ func RelayRunArgs(opts RelayRunOptions) ([]string, error) {
 	}
 	if opts.LanesDir != "" {
 		cleanLanes := filepath.Clean(opts.LanesDir)
-		spec, err := FormatBindMount(cleanLanes, cleanLanes, false)
+		spec, err := FormatBindMount(cleanLanes, cleanLanes, opts.ReadOnly)
 		if err != nil {
 			return nil, fmt.Errorf("docker relay: montar lanes: %w", err)
 		}

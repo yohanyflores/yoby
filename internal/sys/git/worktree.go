@@ -228,6 +228,12 @@ func InspectWorktreeStatus(ctx context.Context, worktreeDir string) (WorktreeSta
 	statusOut, err := runGitSafe(ctx, worktreeDir,
 		"-c", "core.filemode=true",
 		"-c", "core.symlinks=true",
+		// Con estas, Git no vería un archivo sin rastrear que solo difiere en
+		// mayúsculas, ni un cambio que conserva el tamaño y la fecha.
+		"-c", "core.ignorecase=false",
+		"-c", "core.trustctime=true",
+		"-c", "core.checkStat=default",
+		"-c", "core.untrackedCache=false",
 		"--no-optional-locks",
 		"status", "--porcelain=v1", "-z",
 		"--untracked-files=all",

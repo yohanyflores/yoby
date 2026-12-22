@@ -3,15 +3,22 @@ package commands
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
 // El puerto local expande la raíz con el home del usuario y describe la
@@ -235,4 +242,222 @@ func TestResolveCloneOriginsWith(t *testing.T) {
 	if !errors.Is(err, errOriginInWorkspaces) {
 		t.Fatalf("origen dentro de workspaces/ = %v", err)
 	}
+}
+
+// reviewFixture es un workspace con un repositorio subido (api), para revisar
+// lo que se perdería al borrarlo.
+func reviewFixture(t *testing.T) (root, wsDir string) {
+	t.Helper()
+	requireTestGitRelativeWorktrees(t)
+	setupIsolatedEnv(t)
+	root = t.TempDir()
+	wsDir = filepath.Join(root, "workspaces", "ws")
+	for _, sub := range workspace.WorkspaceSubdirs {
+		if err := os.MkdirAll(filepath.Join(wsDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reviewRepo(t, filepath.Join(wsDir, "repositories", "api"))
+	return root, wsDir
+}
+
+// reviewRepo crea en dir un repositorio con un commit que ya está en su remoto.
+func reviewRepo(t *testing.T, dir string) {
+	t.Helper()
+	initTestRepo(t, dir, "main")
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	reviewGit(t, dir, "init", "-q", "--bare", origin)
+	reviewGit(t, dir, "remote", "add", "origin", origin)
+	reviewGit(t, dir, "push", "-q", "origin", "main")
+}
+
+func reviewGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=T", "-c", "user.email=t@example.test"}, args...)...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v en %s: %v\n%s", args, dir, err, out)
+	}
+}
+
+// reviewPort es el puerto local con la imagen "exp" y el relevo en el proceso.
+func reviewPort() localTarget {
+	return localTarget{
+		dockerImageDetails: func(_ context.Context, ref string) (local.ImageInfo, error) {
+			switch ref {
+			case "exp", testExperienceID:
+				return local.ImageInfo{Labels: map[string]string{experience.RelativeWorktreesLabel: "true"}}, nil
+			case "vieja":
+				return local.ImageInfo{}, nil
+			case "caido":
+				return local.ImageInfo{}, fmt.Errorf("%w: no responde", local.ErrDockerUnavailable)
+			}
+			return local.ImageInfo{}, fmt.Errorf("%w: %s", local.ErrDockerImageMissing, ref)
+		},
+		openGitRelay: openInProcessGitRelay,
+	}
+}
+
+// ADR-0033: la revisión sale del disco y no del proyecto, incluye las lanes y
+// los worktrees de otras carpetas, e informa cada rama una sola vez.
+func TestReviewWork(t *testing.T) {
+	ctx := context.Background()
+	wsID := testWsID("ws")
+	review := func(t *testing.T, root, image string) workspace.WorkReview {
+		t.Helper()
+		res, err := reviewPort().ReviewWork(ctx, root, wsID, image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	byPath := func(t *testing.T, res workspace.WorkReview, path string) workspace.CheckoutWork {
+		t.Helper()
+		for _, c := range res.Checkouts {
+			if c.Path == path {
+				return c
+			}
+		}
+		t.Fatalf("la revisión no tiene %s: %+v", path, res.Checkouts)
+		return workspace.CheckoutWork{}
+	}
+
+	t.Run("a salvo, con carpetas auxiliares", func(t *testing.T) {
+		root, wsDir := reviewFixture(t)
+		writeFixture(t, filepath.Join(wsDir, "inbox", "a.png"), "1", 0o600)
+		writeFixture(t, filepath.Join(wsDir, "inbox", "b.png"), "1", 0o600)
+		// Como `inbox list`: ni las carpetas ni los enlaces son archivos.
+		writeFixture(t, filepath.Join(wsDir, "inbox", "tmp", "c.png"), "1", 0o600)
+		if err := os.Symlink("a.png", filepath.Join(wsDir, "inbox", "enlace.png")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(wsDir, "lanes", "vacia"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, filepath.Join(wsDir, "sandbox", "x", "y"), "1", 0o600)
+		writeFixture(t, filepath.Join(root, "workspaces", ".deleting-ws", "resto"), "1", 0o600)
+		res := review(t, root, "exp")
+		if res.AtRisk() || res.Inbox != 2 || !res.Sandbox || res.Services || !res.Leftover || len(res.Checkouts) != 1 || !slices.Equal(res.Lanes, []string{"vacia"}) {
+			t.Fatalf("revisión = %+v", res)
+		}
+	})
+
+	t.Run("lanes, worktrees de un agente y repositorios sin declarar", func(t *testing.T) {
+		root, wsDir := reviewFixture(t)
+		api := filepath.Join(wsDir, "repositories", "api")
+		lane := filepath.Join(wsDir, "lanes", "fix-login", "api")
+		reviewGit(t, api, "worktree", "add", "-q", "--relative-paths", "-b", "lane/fix-login", lane)
+		reviewGit(t, lane, "commit", "-q", "--allow-empty", "-m", "en la lane")
+		writeFixture(t, filepath.Join(lane, "nuevo.go"), "x", 0o600)
+		// Un worktree dentro del repositorio, en una carpeta ignorada, con un
+		// commit que solo apunta su HEAD.
+		writeFixture(t, filepath.Join(api, ".git", "info", "exclude"), ".wt/\n", 0o600)
+		inner := filepath.Join(api, ".wt", "agente")
+		reviewGit(t, api, "worktree", "add", "-q", "--relative-paths", "--detach", inner)
+		reviewGit(t, inner, "commit", "-q", "--allow-empty", "-m", "suelto")
+		// Uno que ya no está en el disco, también con un commit propio.
+		gone := filepath.Join(wsDir, "sandbox", "wt")
+		reviewGit(t, api, "worktree", "add", "-q", "--relative-paths", "--detach", gone)
+		reviewGit(t, gone, "commit", "-q", "--allow-empty", "-m", "perdido")
+		if err := os.RemoveAll(gone); err != nil {
+			t.Fatal(err)
+		}
+		reviewRepo(t, filepath.Join(wsDir, "repositories", "a-mano"))
+		writeFixture(t, filepath.Join(wsDir, "repositories", "notas", "n.txt"), "x", 0o600)
+
+		res := review(t, root, "exp")
+		if len(res.Checkouts) != 5 {
+			t.Fatalf("checkouts = %+v", res.Checkouts)
+		}
+		main := byPath(t, res, "repositories/api")
+		if main.Changes != 0 || main.Ignored != 1 || main.Unreviewed != "" ||
+			!slices.Equal(main.Unpushed, []workspace.UnpushedWork{{Branch: "lane/fix-login", Commits: 1}, {Commits: 1}}) {
+			t.Errorf("api = %+v", main)
+		}
+		if c := byPath(t, res, "lanes/fix-login/api"); c.Lane != "fix-login" || c.Repository != "api" || c.Changes != 1 || len(c.Unpushed) != 0 {
+			t.Errorf("lane = %+v", c)
+		}
+		if c := byPath(t, res, "repositories/api/.wt/agente"); !slices.Equal(c.Unpushed, []workspace.UnpushedWork{{Commits: 1}}) {
+			t.Errorf("worktree interno = %+v", c)
+		}
+		if c := byPath(t, res, "repositories/a-mano"); c.AtRisk() {
+			t.Errorf("clonado a mano = %+v", c)
+		}
+		if c := byPath(t, res, "repositories/notas"); !strings.Contains(c.Unreviewed, "no es un repositorio de Git") {
+			t.Errorf("carpeta suelta = %+v", c)
+		}
+	})
+
+	t.Run("repositorio dañado", func(t *testing.T) {
+		root, wsDir := reviewFixture(t)
+		if err := os.Remove(filepath.Join(wsDir, "repositories", "api", ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		if c := byPath(t, review(t, root, "exp"), "repositories/api"); c.Unreviewed == "" {
+			t.Fatalf("api = %+v", c)
+		}
+	})
+
+	t.Run("sin una imagen que sirva", func(t *testing.T) {
+		root, _ := reviewFixture(t)
+		for _, image := range []string{"", "falta", "vieja"} {
+			if c := byPath(t, review(t, root, image), "repositories/api"); c.Unreviewed == "" {
+				t.Errorf("imagen %q: %+v", image, c)
+			}
+		}
+	})
+
+	t.Run("el relevo recibe los montajes en solo lectura", func(t *testing.T) {
+		root, wsDir := reviewFixture(t)
+		port := reviewPort()
+		var got local.GitRelaySessionOptions
+		port.openGitRelay = func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			got = opts
+			return openInProcessGitRelay(ctx, opts)
+		}
+		if _, err := port.ReviewWork(ctx, root, wsID, "exp"); err != nil {
+			t.Fatal(err)
+		}
+		if !got.ReadOnly || !got.MountRepositories || !got.MountLanes || got.Image != "exp" || got.RepositoriesDir != filepath.Join(wsDir, "repositories") {
+			t.Fatalf("opciones del relevo = %+v", got)
+		}
+	})
+
+	t.Run("sin carpeta no hace falta la imagen", func(t *testing.T) {
+		if res := review(t, t.TempDir(), "caido"); len(res.Checkouts) != 0 || res.AtRisk() {
+			t.Fatalf("revisión = %+v", res)
+		}
+	})
+
+	t.Run("Docker caído es un error", func(t *testing.T) {
+		root, _ := reviewFixture(t)
+		if _, err := reviewPort().ReviewWork(ctx, root, wsID, "caido"); !isCode(err, "docker.unavailable") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("el contenedor de Git se cae a mitad", func(t *testing.T) {
+		root, _ := reviewFixture(t)
+		port := reviewPort()
+		port.openGitRelay = newRelayFaultOpener(t, func(_ string, args []string) bool { return slices.Contains(args, "for-each-ref") }, nil)
+		if _, err := port.ReviewWork(ctx, root, wsID, "exp"); !isCode(err, "workspace.review_failed") {
+			t.Fatalf("error = %v", err)
+		}
+		port.openGitRelay = func(context.Context, local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+			return nil, fmt.Errorf("%w: no arranca", local.ErrGitRelay)
+		}
+		if _, err := port.ReviewWork(ctx, root, wsID, "exp"); !isCode(err, "workspace.review_failed") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("enlace en el lugar reservado", func(t *testing.T) {
+		root, _ := reviewFixture(t)
+		if err := os.Symlink(t.TempDir(), filepath.Join(root, "workspaces", ".deleting-ws")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reviewPort().ReviewWork(ctx, root, wsID, "exp"); !isCode(err, "workspace.delete_failed") {
+			t.Fatalf("error = %v", err)
+		}
+	})
 }

@@ -75,7 +75,7 @@ La imagen SHALL traer una configuración de zellij completa y válida, con copia
 - **THEN** el resultado es `1234`
 
 ### Requirement: Imagen compatible con el motor
-Antes de modificar nada, cada comando MUST comprobar que la imagen que ejecutaría (la del workspace en `open`, el destino en `experience upgrade|rollback`, la actual de yoby en los demás, salvo el contenedor de Git de las lanes) declara el contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, nombrando la imagen. El origen de una actualización no se valida.
+Antes de modificar nada, cada comando MUST comprobar que la imagen que ejecutaría (la del workspace en `open`, el destino en `experience upgrade|rollback`, la actual de yoby en los demás, salvo el contenedor de Git de las lanes y de `workspace delete`) declara el contrato que espera su versión de yoby (ADR-0013) y las etiquetas de herramientas y de dotfiles. Si no, MUST fallar con código 1 y `experience.image_incompatible`, nombrando la imagen. El origen de una actualización no se valida.
 
 #### Scenario: Imagen sin la versión del contrato
 - **WHEN** `local.toml` declara `experience = "local"`, la imagen local no declara la versión del contrato, `api-fix` no tiene contenedor ni experiencia registrada, y el usuario ejecuta `yoby open api-fix`
@@ -625,3 +625,10 @@ La configuración de git del sistema de la imagen SHALL incluir el archivo de id
 #### Scenario: Sin archivo de identidad
 - **WHEN** no hay nada montado en `/etc/yoby/git`, o el archivo de identidad está vacío
 - **THEN** `git status` en un repositorio del contenedor termina con código 0 y no escribe avisos sobre la configuración
+
+### Requirement: Experiencia del contenedor de Git del borrado
+`yoby workspace delete` SHALL usar para su contenedor de Git la experiencia registrada del workspace o, sin registro, la imagen de su propio contenedor, y MUST NOT descargarla ni usar la experiencia actual de yoby. Solo le SHALL exigir la capacidad de worktrees relativos. Si no hay ninguna de las dos, no está en Docker o no tiene esa capacidad, los repositorios SHALL quedar como no revisados (spec `workspaces`, «Repositorio que no se puede revisar»).
+
+#### Scenario: Borrar con una experiencia de otro contrato
+- **WHEN** la experiencia de `api-fix` declara un contrato anterior y la capacidad de worktrees relativos, y el usuario ejecuta `yoby workspace delete api-fix`
+- **THEN** la revisión usa esa experiencia y no falla por el contrato

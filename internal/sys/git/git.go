@@ -337,6 +337,30 @@ func CommitFiles(ctx context.Context, dir string, files []string, message string
 	return nil
 }
 
+// FileAtHead lee el archivo rel, relativo a dir, del último commit. ok es false
+// si no hay commits o el archivo no está en el último.
+func FileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bool, err error) {
+	if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+		var exit *ExitError
+		if errors.As(err, &exit) && exit.Code == 1 {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("git rev-parse HEAD: %w", err)
+	}
+	listed, err := runGit(ctx, dir, "ls-tree", "--name-only", "HEAD", "--", rel)
+	if err != nil {
+		return nil, false, fmt.Errorf("git ls-tree HEAD: %w", err)
+	}
+	if strings.TrimSpace(listed) == "" {
+		return nil, false, nil
+	}
+	out, err := runGit(ctx, dir, "cat-file", "blob", "HEAD:./"+rel)
+	if err != nil {
+		return nil, false, fmt.Errorf("git cat-file: %w", err)
+	}
+	return []byte(out), true, nil
+}
+
 // restoreIndex devuelve el índice de files a las entradas que dio
 // `git ls-files -s -z --full-name` antes de prepararlos: primero los quita y
 // después vuelve a cargar las que había.

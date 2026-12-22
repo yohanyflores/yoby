@@ -276,6 +276,29 @@ func TestStdinNonZeroExitAndMissingDir(t *testing.T) {
 	}
 }
 
+// ADR-0033: Git termina con 0 aunque no pueda leer una referencia o una
+// carpeta, y solo lo dice en la salida de errores.
+func TestRunStderrReturnsWarningsOfSuccessfulGit(t *testing.T) {
+	repo, _, _ := initTestRepo(t)
+	client, _ := startInProcessRelay(t, HelloConfig{}, ServerConfig{})
+	ctx := context.Background()
+
+	opts := git.RunOptions{Dir: repo, Args: []string{"for-each-ref", "refs/heads/"}}
+	if _, stderr, err := client.RunStderr(ctx, opts); err != nil || stderr != "" {
+		t.Fatalf("repositorio sano: stderr %q, %v", stderr, err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "refs", "heads", "rota"), []byte("basura\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := client.RunStderr(ctx, opts)
+	if err != nil || !strings.Contains(stdout, "refs/heads/main") || !strings.Contains(stderr, "refs/heads/rota") {
+		t.Fatalf("rama dañada: stdout %q, stderr %q, %v", stdout, stderr, err)
+	}
+	if got, err := client.Run(ctx, opts); err != nil || got != stdout {
+		t.Fatalf("Run = %q, %v; esperaba la misma salida", got, err)
+	}
+}
+
 func TestUpdateRefStdinFullCycleWithInterleavedGitOp(t *testing.T) {
 	repo, c1, c2 := initTestRepo(t)
 	client, _ := startInProcessRelay(t, HelloConfig{}, ServerConfig{})

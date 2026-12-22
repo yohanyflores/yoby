@@ -101,6 +101,7 @@ var anchoredRoots = map[plan.StepKind]func(plan.Step) string{
 	plan.KindAnchoredRmdir:  func(s plan.Step) string { return s.(plan.AnchoredRmdirStep).Root },
 	plan.KindPrepareClones:  func(s plan.Step) string { return s.(plan.PrepareClonesStep).Root },
 	plan.KindPublishRepo:    func(s plan.Step) string { return s.(plan.PublishRepoStep).Root },
+	plan.KindDiscardDir:     func(s plan.Step) string { return s.(plan.DiscardDirStep).Root },
 }
 
 // noTargetWrites son los pasos que no escriben por ruta en el target: usan un
@@ -116,6 +117,8 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindImagePull,
 	plan.KindAgentInstall,
 	plan.KindContainerRemove,
+	plan.KindContainerStop,
+	plan.KindNetworkRemove,
 	plan.KindImageRemove,
 	plan.KindGitWorktreeAdd,
 	plan.KindGitWorktreeRemove,

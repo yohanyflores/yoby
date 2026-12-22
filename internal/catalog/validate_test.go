@@ -582,6 +582,15 @@ func TestValidateLocalRefs(t *testing.T) {
 		}
 	})
 
+	// ADR-0033: el workspace pudo borrarse, también desde otro host.
+	t.Run("la tabla de un workspace inexistente se ignora", func(t *testing.T) {
+		local := config.LocalConfig{Path: "/tmp/local.toml", Exists: true, ThisTarget: "desktop"}
+		local.Interaction.Workspaces = map[string]config.WorkspaceInteraction{"viejo": {}, "No_Es_Un_ID": {}}
+		if err := ValidateLocalRefs(cat, local); err != nil {
+			t.Fatalf("ValidateLocalRefs = %v", err)
+		}
+	})
+
 	t.Run("this_target inexistente falla indicando local.toml y el target", func(t *testing.T) {
 		local := config.LocalConfig{
 			Path:       "/tmp/local.toml",

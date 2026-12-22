@@ -117,6 +117,12 @@ type targetPort interface {
 	// transporte (ADR-0029, «Resultado del borrado»).
 	RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error)
 
+	// ReviewWork revisa qué se perdería al borrar el workspace, con Git en el
+	// contenedor desechable de image y los repositorios en solo lectura
+	// (ADR-0033). Lo que no se puede revisar vuelve como tal; que falle Docker
+	// o el contenedor de Git es un error.
+	ReviewWork(ctx context.Context, rootDir string, wsID catalog.ID, image string) (workspace.WorkReview, error)
+
 	// Close termina la conexión con el target (nada en la máquina actual).
 	Close() error
 }

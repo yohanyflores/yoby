@@ -3778,6 +3778,7 @@ func stubRemoteDialDown(t *testing.T) {
 var dockerlessKinds = map[plan.StepKind]bool{
 	plan.KindComposeUp: true, plan.KindExec: true, plan.KindMiseLock: true,
 	plan.KindImagePull: true, plan.KindContainerRemove: true, plan.KindImageRemove: true,
+	plan.KindContainerStop: true, plan.KindNetworkRemove: true,
 }
 
 func dockerless(p plan.Plan) plan.Plan {

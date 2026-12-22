@@ -1952,3 +1952,41 @@ func testWsID(name string) catalog.ID {
 	}
 	return id
 }
+
+// La revisión da lo mismo por los dos caminos, y sus fallos llegan con su
+// código; un corte de SSH es target.ssh_failed.
+func TestTargetServerReviewWork(t *testing.T) {
+	ctx := context.Background()
+	root, wsDir := reviewFixture(t)
+	writeFixture(t, filepath.Join(wsDir, "repositories", "api", "nuevo.go"), "x", 0o600)
+	writeFixture(t, filepath.Join(wsDir, "repositories", "notas", "n.txt"), "x", 0o600)
+	writeFixture(t, filepath.Join(wsDir, "inbox", "a.png"), "1", 0o600)
+	ws := testWsID("ws")
+
+	port := reviewPort()
+	c := connectRemote(t, port)
+	for _, image := range []string{"exp", "falta"} {
+		want, wantErr := port.ReviewWork(ctx, root, ws, image)
+		got, gotErr := c.port.ReviewWork(ctx, root, ws, image)
+		requireSame(t, "ReviewWork con "+image, want, got, wantErr, gotErr)
+	}
+	_, err := c.port.ReviewWork(ctx, root, ws, "caido")
+	requireErrCode(t, err, "docker.unavailable")
+
+	port.openGitRelay = func(context.Context, local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+		return nil, fmt.Errorf("%w: no arranca", local.ErrGitRelay)
+	}
+	_, err = connectRemote(t, port).port.ReviewWork(ctx, root, ws, "exp")
+	requireErrCode(t, err, "workspace.review_failed")
+
+	started := make(chan struct{})
+	port.openGitRelay = func(ctx context.Context, _ local.GitRelaySessionOptions) (*local.GitRelaySession, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	cut := connectRemote(t, port)
+	go func() { <-started; cut.cut() }()
+	_, err = cut.port.ReviewWork(ctx, root, ws, "exp")
+	requireErrCode(t, err, "target.ssh_failed")
+}
