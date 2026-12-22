@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/git"
+	"github.com/yohanyflores/yoby/internal/sys/sshagent"
 )
 
 func newInProcessRelayCtx(t *testing.T, id GitRelayIdentity) context.Context {
@@ -201,7 +203,7 @@ func TestExecutorRollbackAndAlwaysOrder(t *testing.T) {
 		plan.GitCloneStep{URL: filepath.Join(base, "no-existe.git"), Dir: filepath.Join(wsDir, "repo")},
 	)
 	p.AddAlways(
-		plan.AgentStopStep{SocketPath: sockPath, LinkPath: linkPath},
+		plan.AgentStopStep{SocketPath: sockPath},
 		plan.RemoveStep{Path: tmpSSHDir, Recursive: true},
 	)
 
@@ -4890,6 +4892,316 @@ func TestRetainedRevertStopsAgent(t *testing.T) {
 	}
 	if _, err := os.Lstat(agentDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("la carpeta del agente debía retirarse: %v", err)
+	}
+}
+
+// agentLinkDir es una carpeta de publicación corta, para sockets Unix.
+func agentLinkDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "yoby-al-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// liveSocket escucha en dir/name; deadSocket deja el archivo sin nadie detrás.
+func liveSocket(t *testing.T, dir, name string, age time.Duration) {
+	t.Helper()
+	l, err := net.Listen("unix", filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	at := time.Now().Add(-age)
+	if err := os.Chtimes(filepath.Join(dir, name), at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deadSocket(t *testing.T, dir, name string) {
+	t.Helper()
+	l, err := net.Listen("unix", filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = l.Close()
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		// Los archivos de estado se comprueban aparte.
+		if e.Name() != "agent.ready" && e.Name() != "agent.order" {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func markReady(t *testing.T, dir string) {
+	t.Helper()
+	if err := sshagent.MarkReady(filepath.Join(dir, "agent-local.sock")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ADR-0035, «Publicación en el workspace»: el selector siempre apunta a una
+// publicación que responde, y una viva ajena nunca se borra.
+func TestAgentLinkStep(t *testing.T) {
+	apply := func(s plan.AgentLinkStep) error {
+		return NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{s}})
+	}
+	for _, tc := range []struct {
+		name    string
+		live    []string // de la más vieja a la más nueva
+		dead    []string
+		link    string
+		prefer  string
+		exclude string
+		want    string // destino del enlace; vacío, sin enlace
+	}{
+		{name: "carpeta vacía"},
+		{name: "publica la suya", live: []string{"agent-local.sock"}, prefer: "agent-local.sock", want: "agent-local.sock"},
+		{name: "la suya reemplaza a otra viva", live: []string{"agent-aaaaaa.sock", "agent-local.sock"}, link: "agent-aaaaaa.sock", prefer: "agent-local.sock", want: "agent-local.sock"},
+		{name: "la preferida está muerta: queda la vigente", live: []string{"agent-aaaaaa.sock"}, dead: []string{"agent-local.sock"}, link: "agent-aaaaaa.sock", prefer: "agent-local.sock", want: "agent-aaaaaa.sock"},
+		{name: "limpiar no cambia una vigente viva aunque haya otra más nueva", live: []string{"agent-aaaaaa.sock", "agent-bbbbbb.sock"}, dead: []string{"agent-cccccc.sock"}, link: "agent-aaaaaa.sock", want: "agent-aaaaaa.sock"},
+		{name: "enlace roto y ninguna viva", dead: []string{"agent-local.sock"}, link: "agent-local.sock"},
+		{name: "enlace a algo que ya no existe", live: []string{"agent-aaaaaa.sock"}, link: "agent-ffffff.sock", want: "agent-aaaaaa.sock"},
+		{name: "se retira una que no es la vigente", live: []string{"agent-aaaaaa.sock", "agent-bbbbbb.sock"}, link: "agent-aaaaaa.sock", exclude: "agent-bbbbbb.sock", want: "agent-aaaaaa.sock"},
+		{name: "se retira la única, todavía viva", live: []string{"agent-aaaaaa.sock"}, link: "agent-aaaaaa.sock", exclude: "agent-aaaaaa.sock"},
+		{name: "un enlace hacia fuera se reemplaza", live: []string{"agent-local.sock"}, link: "../ajeno.sock", want: "agent-local.sock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := agentLinkDir(t)
+			for i, name := range tc.live {
+				liveSocket(t, dir, name, time.Duration(len(tc.live)-i)*time.Minute)
+			}
+			for _, name := range tc.dead {
+				deadSocket(t, dir, name)
+			}
+			if slices.Contains(tc.live, "agent-local.sock") {
+				markReady(t, dir)
+			}
+			if tc.link != "" {
+				if err := os.Symlink(tc.link, filepath.Join(dir, "agent.sock")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := apply(plan.AgentLinkStep{Dir: dir, Prefer: tc.prefer, Exclude: tc.exclude}); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.Readlink(filepath.Join(dir, "agent.sock"))
+			if got != tc.want {
+				t.Errorf("agent.sock -> %q, esperaba %q", got, tc.want)
+			}
+			want := slices.Clone(tc.live)
+			if tc.want != "" {
+				want = append(want, "agent.sock")
+			}
+			slices.Sort(want)
+			if names := dirNames(t, dir); !slices.Equal(names, want) {
+				t.Errorf("la carpeta tiene %v, esperaba %v", names, want)
+			}
+		})
+	}
+
+	// La fecha del socket no cuenta: una ventana local nueva vuelve a publicar
+	// el que ya existía.
+	t.Run("al retirar la vigente queda la última que se publicó", func(t *testing.T) {
+		dir := agentLinkDir(t)
+		markReady(t, dir)
+		liveSocket(t, dir, "agent-local.sock", 3*time.Hour)
+		liveSocket(t, dir, "agent-aaaaaa.sock", 2*time.Hour)
+		liveSocket(t, dir, "agent-bbbbbb.sock", time.Hour)
+		for _, name := range []string{"agent-local.sock", "agent-aaaaaa.sock", "agent-local.sock", "agent-bbbbbb.sock"} {
+			if err := apply(plan.AgentLinkStep{Dir: dir, Prefer: name}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, step := range []struct{ exclude, want string }{
+			{"agent-bbbbbb.sock", "agent-local.sock"},
+			{"agent-local.sock", "agent-aaaaaa.sock"},
+			{"agent-aaaaaa.sock", ""},
+		} {
+			if err := apply(plan.AgentLinkStep{Dir: dir, Exclude: step.exclude}); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.Readlink(filepath.Join(dir, "agent.sock")); got != step.want {
+				t.Errorf("sin %s: agent.sock -> %q, esperaba %q", step.exclude, got, step.want)
+			}
+			if err := os.Remove(filepath.Join(dir, step.exclude)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "agent.order")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sin publicaciones no queda el registro: %v", err)
+		}
+	})
+
+	t.Run("un agente local que no está listo no se publica ni se borra", func(t *testing.T) {
+		dir := agentLinkDir(t)
+		liveSocket(t, dir, "agent-local.sock", 0)
+		check := func(s plan.AgentLinkStep, want string) {
+			t.Helper()
+			if err := apply(s); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.Readlink(filepath.Join(dir, "agent.sock")); got != want {
+				t.Errorf("%+v: agent.sock -> %q, esperaba %q", s, got, want)
+			}
+		}
+		check(plan.AgentLinkStep{Dir: dir}, "")
+		if err := os.Symlink("agent-local.sock", filepath.Join(dir, "agent.sock")); err != nil {
+			t.Fatal(err)
+		}
+		check(plan.AgentLinkStep{Dir: dir}, "")
+		liveSocket(t, dir, "agent-aaaaaa.sock", 0)
+		check(plan.AgentLinkStep{Dir: dir, Prefer: "agent-aaaaaa.sock"}, "agent-aaaaaa.sock")
+		check(plan.AgentLinkStep{Dir: dir, Exclude: "agent-aaaaaa.sock"}, "")
+		if _, err := os.Lstat(filepath.Join(dir, "agent-local.sock")); err != nil {
+			t.Errorf("el socket vivo no se borra: %v", err)
+		}
+	})
+
+	t.Run("un agent.sock que no es un enlace no se toca", func(t *testing.T) {
+		for name, create := range map[string]func(path string) error{
+			"archivo": func(p string) error { return os.WriteFile(p, []byte("x"), 0o600) },
+			"carpeta": func(p string) error { return os.Mkdir(p, 0o700) },
+		} {
+			dir := agentLinkDir(t)
+			liveSocket(t, dir, "agent-local.sock", 0)
+			deadSocket(t, dir, "agent-aaaaaa.sock")
+			if err := create(filepath.Join(dir, "agent.sock")); err != nil {
+				t.Fatal(err)
+			}
+			err := apply(plan.AgentLinkStep{Dir: dir, Prefer: "agent-local.sock"})
+			if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "agent.sock")) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			if names := dirNames(t, dir); !slices.Equal(names, []string{"agent-aaaaaa.sock", "agent-local.sock", "agent.sock"}) {
+				t.Errorf("%s: la carpeta cambió: %v", name, names)
+			}
+		}
+	})
+
+	t.Run("nada fuera de la carpeta cambia, ni lo que no es un socket", func(t *testing.T) {
+		base := agentLinkDir(t)
+		dir := filepath.Join(base, "p")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		deadSocket(t, base, "agent-dddddd.sock")
+		// Un enlace con nombre de publicación hacia un socket de afuera.
+		if err := os.Symlink("../agent-dddddd.sock", filepath.Join(dir, "agent-eeeeee.sock")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "agent-notas.sock"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		deadSocket(t, dir, "otro.sock")
+		if err := apply(plan.AgentLinkStep{Dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+		if names := dirNames(t, dir); !slices.Equal(names, []string{"agent-eeeeee.sock", "agent-notas.sock", "otro.sock"}) {
+			t.Errorf("la carpeta tiene %v", names)
+		}
+		if names := dirNames(t, base); !slices.Equal(names, []string{"agent-dddddd.sock", "p"}) {
+			t.Errorf("afuera quedó %v", names)
+		}
+	})
+
+	t.Run("la carpeta no puede ser un enlace, y puede faltar si no se publica", func(t *testing.T) {
+		base := agentLinkDir(t)
+		if err := os.Symlink(t.TempDir(), filepath.Join(base, "p")); err != nil {
+			t.Fatal(err)
+		}
+		if err := apply(plan.AgentLinkStep{Dir: filepath.Join(base, "p")}); err == nil {
+			t.Error("una carpeta que es un enlace debía rechazarse")
+		}
+		if err := apply(plan.AgentLinkStep{Dir: filepath.Join(base, "falta")}); err != nil {
+			t.Errorf("limpiar una carpeta que falta no es un error: %v", err)
+		}
+		if err := apply(plan.AgentLinkStep{Dir: filepath.Join(base, "falta"), Prefer: "agent-local.sock"}); err == nil {
+			t.Error("publicar en una carpeta que falta debía fallar")
+		}
+	})
+
+	t.Run("una ruta de más de 107 bytes no impide limpiar", func(t *testing.T) {
+		base := agentLinkDir(t)
+		liveSocket(t, base, "agent-aaaaaa.sock", 0)
+		long := filepath.Join(base, strings.Repeat("l", 90))
+		if err := os.Mkdir(long, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(base, "agent-aaaaaa.sock"), filepath.Join(long, "agent-aaaaaa.sock")); err != nil {
+			t.Fatal(err)
+		}
+		if err := apply(plan.AgentLinkStep{Dir: long}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.Readlink(filepath.Join(long, "agent.sock")); got != "agent-aaaaaa.sock" {
+			t.Errorf("agent.sock -> %q", got)
+		}
+	})
+}
+
+// Un plan que arranca y publica el agente persistente: al revertir, lo detiene
+// y devuelve el selector a la publicación ajena; sin fallos, queda.
+func TestPersistentAgentPlanRevertAndKeep(t *testing.T) {
+	ctx := context.Background()
+	dir := agentLinkDir(t)
+	sock := filepath.Join(dir, "agent-local.sock")
+	liveSocket(t, dir, "agent-aaaaaa.sock", time.Minute)
+	if err := os.Symlink("agent-aaaaaa.sock", filepath.Join(dir, "agent.sock")); err != nil {
+		t.Fatal(err)
+	}
+	p := plan.Plan{Steps: []plan.Step{
+		plan.AgentStopStep{SocketPath: sock, ByPID: true},
+		plan.AgentStartStep{SocketPath: sock},
+		plan.AgentReadyStep{SocketPath: sock},
+		plan.AgentLinkStep{Dir: dir, Prefer: "agent-local.sock"},
+	}}
+	failing := plan.Plan{Steps: append(slices.Clone(p.Steps), plan.MkdirStep{Path: "/dev/null/x"})}
+	if err := NewExecutor().Apply(ctx, failing); err == nil {
+		t.Fatal("el plan debía fallar")
+	}
+	if names := dirNames(t, dir); !slices.Equal(names, []string{"agent-aaaaaa.sock", "agent.sock"}) {
+		t.Errorf("al revertir quedó %v", names)
+	}
+	if got, _ := os.Readlink(filepath.Join(dir, "agent.sock")); got != "agent-aaaaaa.sock" {
+		t.Errorf("al revertir agent.sock -> %q", got)
+	}
+
+	if err := NewExecutor().Apply(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshagent.StopBySocket(context.Background(), sock) })
+	ready := func() bool {
+		ok, err := AgentIsReady(ctx, sock)
+		return ok && err == nil
+	}
+	if !ready() {
+		t.Fatal("el agente debía quedar listo después del plan")
+	}
+	// Otra ejecución lo detiene solo con ByPID.
+	stop := func(byPID bool) {
+		if err := NewExecutor().Apply(ctx, plan.Plan{Steps: []plan.Step{plan.AgentStopStep{SocketPath: sock, ByPID: byPID}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stop(false); !ready() {
+		t.Fatal("sin ByPID no se detiene un agente de otra ejecución")
+	}
+	if stop(true); AgentIsAlive(ctx, sock) {
+		t.Fatal("con ByPID debía detenerse")
 	}
 }
 

@@ -138,6 +138,7 @@ func (p *fakeTransferProc) Stdin() io.WriteCloser { return nopWriteCloser{&p.f.i
 func (p *fakeTransferProc) Stdout() io.Reader     { return p.out }
 func (p *fakeTransferProc) Wait() (int, error)    { return p.f.code, nil }
 func (p *fakeTransferProc) Stderr() string        { return "ssh: connection reset" }
+func (p *fakeTransferProc) Terminate()            {}
 func (p *fakeTransferProc) Kill()                 {}
 
 // Output descarta el ruido de la shell de login y lo que sigue a la marca

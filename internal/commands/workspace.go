@@ -177,24 +177,17 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 
 	// Comprobaciones previas del perfil de identidad: largo del socket (en
 	// la máquina actual; en remoto, el del host) y llaves utilizables.
-	agentDir := resolvedTarget.SSHAgentDir(identID)
-	var linkPath string
-	if !isRemote {
-		if _, linkPath, err = identity.ValidateSocketPath(agentDir); err != nil {
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
-		}
+	agent := newLocalAgent(applier, workspaceCreateLockBase(), resolvedTarget.SSHAgentDir(identID), local.AgentIsReady)
+	if isRemote {
+		agent = newHostAgent(applier, workspaceCreateLockBase(), os.Getenv("XDG_RUNTIME_DIR"), identID, local.AgentIsReady)
+	} else if err := agent.checkSocket(); err != nil {
+		return WorkspaceCreateResult{}, err
 	}
 
 	// Exigir siempre llaves declaradas y existentes en local.toml, incluso si ya hay
-	// un agente respondiendo en agent.sock (spec "Perfil sin llaves utilizables").
-	expandedKeys, keyErr := identity.ResolveKeys(identID, localCfg, homeDir)
-	if keyErr != nil {
-		if errors.Is(keyErr, identity.ErrNoKeys) {
-			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
-		}
-		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
-	}
-	if err := checkIdentityKeys(identID, expandedKeys); err != nil {
+	// un agente en marcha (spec "Perfil sin llaves utilizables").
+	expandedKeys, err := profileKeys(identID, localCfg, homeDir)
+	if err != nil {
 		return WorkspaceCreateResult{}, err
 	}
 
@@ -220,20 +213,16 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
 
-	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
 	planInput := workspace.CreatePlanInput{
-		CatalogDir:   catalogDir,
-		WorkspaceID:  wsID,
-		Project:      proj,
-		Target:       resolvedTarget,
-		IdentityID:   identID,
-		Branch:       opts.Branch,
-		Observation:  obs,
-		IdentityKeys: expandedKeys,
-		SSHConfigDir: sshConfigDir,
-		HomeDir:      port.Info().Home,
-		Origins:      origins,
-		CloneNonce:   randomSuffix(),
+		CatalogDir:  catalogDir,
+		WorkspaceID: wsID,
+		Project:     proj,
+		Target:      resolvedTarget,
+		IdentityID:  identID,
+		Branch:      opts.Branch,
+		Observation: obs,
+		Origins:     origins,
+		CloneNonce:  randomSuffix(),
 	}
 
 	// Fase 1: la raíz compartida, aplicada y cerrada antes de exponer el
@@ -250,16 +239,17 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, remoteCreateError(port, wsID, mapCreateApplyError(err), false)
 	}
 
-	// El agente del perfil. En la máquina actual, su candado y la
-	// observación bajo él; el plan del target lo arranca y lo detiene. En
-	// remoto, una sesión del agente en el host y el reenvío hacia el target.
-	var agentAlive bool
-	var cloneEnv map[string]string
-	var hostAgent *hostAgentSession
+	// El agente del perfil, temporal y por su socket propio, si hay algo que
+	// clonar. En remoto, una sesión en el host y el reenvío hacia el target
+	// (ADR-0035).
+	var warnings []string
+	var clone *localClone
+	var hostAgent *agentSession
 	var fwd *agentForward
 	// closeAgent devuelve el error de cerrar el reenvío: un corte ahí se
 	// informa como tal (design.md decisión 12).
 	closeAgent := func() error {
+		warnings = append(warnings, clone.Close()...)
 		var err error
 		if fwd != nil {
 			err = fwd.Close()
@@ -272,36 +262,26 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return err
 	}
 	defer func() { _ = closeAgent() }()
-	needAgent := len(proj.Repositories()) > 0
 	switch {
-	case !isRemote:
-		releaseAgent, err := port.LockShared(ctx, agentDir, agentLockName)
-		if err != nil {
-			return WorkspaceCreateResult{}, err
-		}
-		defer releaseAgent()
-		agentAlive = local.AgentIsAlive(ctx, linkPath)
-	case needAgent:
+	case len(clones) == 0:
+	case isRemote:
 		rt, _ := port.(*remoteTarget)
-		if hostAgent, err = startHostAgentSession(ctx, hostAgentDeps{
-			applier:    applier,
-			lockBase:   workspaceCreateLockBase(),
-			runtimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-			uid:        os.Getuid(),
-			alive:      local.AgentIsAlive,
-		}, identID, expandedKeys); err != nil {
+		if hostAgent, err = agent.startTemporary(ctx, expandedKeys); err != nil {
 			return WorkspaceCreateResult{}, mapCreateApplyError(err)
 		}
-		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, hostAgent.LinkPath); err != nil {
+		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, hostAgent.SocketPath); err != nil {
 			return WorkspaceCreateResult{}, err
 		}
-		cloneEnv = fwd.Dir.GitEnv
+		planInput.CloneEnv = fwd.Dir.GitEnv
+	default:
+		ssh := newCloneSSH(port.TempDir(), agent.socket(), port.Info().Home)
+		if clone, err = openLocalClone(ctx, agent, expandedKeys, ssh); err != nil {
+			return WorkspaceCreateResult{}, mapCreateApplyError(err)
+		}
+		planInput.CloneEnv = ssh.Env
 	}
 
-	// Los planes del target y del host, ahora con el agente observado y
-	// las variables del reenvío.
-	planInput.AgentAlive = agentAlive
-	planInput.CloneEnv = cloneEnv
+	// Los planes del target y del host, ahora con el entorno del clonado.
 	planRes, err := workspace.PlanCreate(planInput)
 	if err != nil {
 		return WorkspaceCreateResult{}, mapPlanCreateError(err)
@@ -323,7 +303,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	} else {
 		err = applyTarget(applyCtx)
 	}
-	// El reenvío y el agente del host terminan con el clonado. Un corte al
+	// El agente y su reenvío terminan con el clonado. Un corte al
 	// cerrar el reenvío detiene la creación antes del plan del host: se
 	// pide la reversión, que el servidor hace igual al recibir EOF si el
 	// canal ya no responde.
@@ -353,7 +333,6 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 
 	// Fase 4: confirmar en el target. Un fallo de los pasos finales es un
 	// aviso: el workspace ya quedó creado y commiteado.
-	var warnings []string
 	if err := retained.Confirm(); err != nil {
 		var cleanErr *local.CleanupError
 		if !errors.As(err, &cleanErr) {

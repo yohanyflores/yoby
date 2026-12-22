@@ -18,6 +18,8 @@ const (
 	KindAgentStart      StepKind = "agent_start"
 	KindAgentAddKey     StepKind = "agent_add_key"
 	KindAgentStop       StepKind = "agent_stop"
+	KindAgentReady      StepKind = "agent_ready"
+	KindAgentLink       StepKind = "agent_link"
 	KindGitInit         StepKind = "git_init"
 	KindGitClone        StepKind = "git_clone"
 	KindGitSwitchBranch StepKind = "git_switch_branch"
@@ -145,7 +147,8 @@ func (s RemoveStep) Kind() StepKind   { return KindRemove }
 func (s RemoveStep) Describe() string { return fmt.Sprintf("remove %s", s.Path) }
 func (s RemoveStep) isStep()          {}
 
-// AgentStartStep inicia un ssh-agent dedicado escuchando en SocketPath con tiempo de vida.
+// AgentStartStep inicia un ssh-agent dedicado escuchando en SocketPath. Con
+// LifetimeSeconds mayor que 0 sus llaves vencen; con 0, no (ADR-0035).
 type AgentStartStep struct {
 	SocketPath      string `json:"socket_path"`
 	LifetimeSeconds int    `json:"lifetime_seconds,omitempty"`
@@ -167,16 +170,46 @@ func (s AgentAddKeyStep) Describe() string {
 }
 func (s AgentAddKeyStep) isStep() {}
 
-// AgentStopStep detiene el agente iniciado por el ejecutor en SocketPath y borra
-// el socket y (si se indica) su enlace simbólico. Nunca guarda el PID en el plan.
+// AgentStopStep detiene el agente de SocketPath y borra su socket y sus
+// archivos de estado. Sin ByPID, solo el que inició esta misma ejecución; con
+// ByPID, también el que dejó otro proceso, con el PID que guardó junto al
+// socket y solo si es de verdad ese agente (ADR-0035). Nunca lleva el PID en
+// el plan ni toca el enlace agent.sock.
 type AgentStopStep struct {
 	SocketPath string `json:"socket_path"`
-	LinkPath   string `json:"link_path,omitempty"`
+	ByPID      bool   `json:"by_pid,omitempty"`
 }
 
 func (s AgentStopStep) Kind() StepKind   { return KindAgentStop }
 func (s AgentStopStep) Describe() string { return fmt.Sprintf("agent_stop %s", s.SocketPath) }
 func (s AgentStopStep) isStep()          {}
+
+// AgentReadyStep deja constancia de que el agente de SocketPath, sin
+// vencimiento, terminó de cargar sus llaves y se puede reutilizar.
+type AgentReadyStep struct {
+	SocketPath string `json:"socket_path"`
+}
+
+func (s AgentReadyStep) Kind() StepKind   { return KindAgentReady }
+func (s AgentReadyStep) Describe() string { return fmt.Sprintf("agent_ready %s", s.SocketPath) }
+func (s AgentReadyStep) isStep()          {}
+
+// AgentLinkStep limpia la carpeta de publicación Dir y deja su enlace
+// agent.sock apuntando a una publicación que acepta conexiones (ADR-0035):
+// borra los agent-*.sock que no las aceptan y elige, en este orden, Prefer, la
+// que ya está enlazada y la última que se publicó, siempre sin contar Exclude
+// ni un agent-local.sock sin agent.ready. Sin ninguna, quita el enlace. Nunca
+// borra una publicación viva. Prefer y Exclude son nombres dentro de Dir y
+// pueden faltar.
+type AgentLinkStep struct {
+	Dir     string `json:"dir"`
+	Prefer  string `json:"prefer,omitempty"`
+	Exclude string `json:"exclude,omitempty"`
+}
+
+func (s AgentLinkStep) Kind() StepKind   { return KindAgentLink }
+func (s AgentLinkStep) Describe() string { return fmt.Sprintf("agent_link %s", s.Dir) }
+func (s AgentLinkStep) isStep()          {}
 
 // GitInitStep inicializa un repositorio git en Dir.
 type GitInitStep struct {
@@ -616,7 +649,9 @@ type stepEnvelope struct {
 	SocketPath             string            `json:"socket_path,omitempty"`
 	LifetimeSeconds        int               `json:"lifetime_seconds,omitempty"`
 	KeyPath                string            `json:"key_path,omitempty"`
-	LinkPath               string            `json:"link_path,omitempty"`
+	ByPID                  bool              `json:"by_pid,omitempty"`
+	Prefer                 string            `json:"prefer,omitempty"`
+	Exclude                string            `json:"exclude,omitempty"`
 	Dir                    string            `json:"dir,omitempty"`
 	URL                    string            `json:"url,omitempty"`
 	Env                    map[string]string `json:"env,omitempty"`
@@ -768,7 +803,11 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case AgentAddKeyStep:
 		return stepEnvelope{Kind: KindAgentAddKey, SocketPath: s.SocketPath, KeyPath: s.KeyPath}, nil
 	case AgentStopStep:
-		return stepEnvelope{Kind: KindAgentStop, SocketPath: s.SocketPath, LinkPath: s.LinkPath}, nil
+		return stepEnvelope{Kind: KindAgentStop, SocketPath: s.SocketPath, ByPID: s.ByPID}, nil
+	case AgentReadyStep:
+		return stepEnvelope{Kind: KindAgentReady, SocketPath: s.SocketPath}, nil
+	case AgentLinkStep:
+		return stepEnvelope{Kind: KindAgentLink, Dir: s.Dir, Prefer: s.Prefer, Exclude: s.Exclude}, nil
 	case GitInitStep:
 		return stepEnvelope{Kind: KindGitInit, Dir: s.Dir}, nil
 	case GitCloneStep:
@@ -902,7 +941,11 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindAgentAddKey:
 		return AgentAddKeyStep{SocketPath: env.SocketPath, KeyPath: env.KeyPath}, nil
 	case KindAgentStop:
-		return AgentStopStep{SocketPath: env.SocketPath, LinkPath: env.LinkPath}, nil
+		return AgentStopStep{SocketPath: env.SocketPath, ByPID: env.ByPID}, nil
+	case KindAgentReady:
+		return AgentReadyStep{SocketPath: env.SocketPath}, nil
+	case KindAgentLink:
+		return AgentLinkStep{Dir: env.Dir, Prefer: env.Prefer, Exclude: env.Exclude}, nil
 	case KindGitInit:
 		return GitInitStep{Dir: env.Dir}, nil
 	case KindGitClone:

@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -460,4 +463,101 @@ func TestReviewWork(t *testing.T) {
 			t.Fatalf("error = %v", err)
 		}
 	})
+}
+
+// portPair es la misma máquina como puerto local y como puerto remoto, por el
+// servidor del target.
+func portPair(t *testing.T) (lt localTarget, byName map[string]targetPort, conn *remoteConn) {
+	t.Helper()
+	home, err := os.MkdirTemp("", "yb-pp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	lt = localTarget{info: targetInfo{Home: home}, applier: local.NewExecutor(), workspaceLockBase: filepath.Join(home, "locks")}
+	conn = connectRemote(t, lt)
+	return lt, map[string]targetPort{"local": lt, "remoto": conn.port}, conn
+}
+
+// ADR-0035: las claves se leen del known_hosts del usuario del target.
+func TestPortObserveKnownHosts(t *testing.T) {
+	lt, ports, _ := portPair(t)
+	writeFixture(t, filepath.Join(lt.info.Home, ".ssh", "known_hosts"), "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n", 0o600)
+	want := []local.KnownHostMatch{
+		{Pattern: "github.com", Lines: []string{"github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"}},
+		{Pattern: "falta.example"},
+	}
+	for name, port := range ports {
+		got, err := port.ObserveKnownHosts(context.Background(), []string{"github.com", "falta.example"})
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, %v", name, got, err)
+		}
+	}
+}
+
+// ADR-0035: la sesión que publica en el target el socket de una ventana.
+func TestPortPublishAgent(t *testing.T) {
+	ctx := context.Background()
+	const name = "agent-1a2b3c.sock"
+	setup := func(t *testing.T) (map[string]targetPort, *remoteConn, string) {
+		lt, ports, conn := portPair(t)
+		dir := filepath.Join(lt.info.Home, "agents")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return ports, conn, dir
+	}
+	for _, path := range []string{"local", "remoto"} {
+		t.Run(path+": espera el socket, lo publica y lo retira", func(t *testing.T) {
+			ports, _, dir := setup(t)
+			foreign, _ := foreignPublication(t, dir)
+			time.AfterFunc(100*time.Millisecond, func() {
+				l, err := net.Listen("unix", filepath.Join(dir, name))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				// Como sshd, no borra el socket al terminar.
+				l.(*net.UnixListener).SetUnlinkOnClose(false)
+				t.Cleanup(func() { _ = l.Close() })
+			})
+			retire, err := ports[path].PublishAgent(ctx, dir, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := linkOf(t, filepath.Join(dir, "agent.sock")); got != name {
+				t.Errorf("agent.sock -> %q", got)
+			}
+			// Se retira aunque el socket siga aceptando conexiones.
+			retire()
+			if got := linkOf(t, filepath.Join(dir, "agent.sock")); got != foreign {
+				t.Errorf("al retirarla agent.sock -> %q, esperaba %q", got, foreign)
+			}
+			if names := dirEntries(t, dir); !slices.Equal(names, []string{foreign, "agent.sock"}) {
+				t.Errorf("quedó %v", names)
+			}
+		})
+
+		t.Run(path+": el socket no aparece a tiempo", func(t *testing.T) {
+			saved := forwardSocketTimeout
+			forwardSocketTimeout = 100 * time.Millisecond
+			t.Cleanup(func() { forwardSocketTimeout = saved })
+			ports, _, dir := setup(t)
+			if _, err := ports[path].PublishAgent(ctx, dir, name); err == nil || !strings.Contains(err.Error(), "no apareció") {
+				t.Errorf("err = %v", err)
+			}
+			if names := dirEntries(t, dir); len(names) != 0 {
+				t.Errorf("quedó %v", names)
+			}
+		})
+
+		t.Run(path+": un nombre que no es de una publicación se rechaza", func(t *testing.T) {
+			ports, _, dir := setup(t)
+			for _, bad := range []string{"agent-local.sock", "agent.sock", "../x.sock", ""} {
+				if _, err := ports[path].PublishAgent(ctx, dir, bad); err == nil {
+					t.Errorf("%q debía rechazarse", bad)
+				}
+			}
+		})
+	}
 }

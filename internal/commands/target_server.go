@@ -64,6 +64,8 @@ const (
 	opListInbox            = "list_inbox"
 	opRemoveInbox          = "remove_inbox"
 	opReviewWork           = "review_work"
+	opPublishAgent         = "publish_agent"
+	opObserveKnownHosts    = "observe_known_hosts"
 )
 
 // serverLogRel es el registro del servidor, relativo al home del target:
@@ -473,6 +475,16 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		}
 		s.removeFwdDir(a.Dir)
 		return nil, nil
+	case opPublishAgent:
+		retire, err := p.PublishAgent(ctx, a.Dir, a.Name)
+		if err != nil {
+			return nil, err
+		}
+		// Como un candado: lo retira el host o, si la conexión termina, el
+		// cierre del servidor.
+		return s.hold(retire), nil
+	case opObserveKnownHosts:
+		return p.ObserveKnownHosts(ctx, a.Args)
 	case opDockerCheck:
 		return nil, p.DockerCheck(ctx)
 	case opDockerCheckCompose:

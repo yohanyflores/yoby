@@ -259,6 +259,65 @@ git clone -q --bare src api.git`, originDir))
 		}
 		session(t, "tras cerrar la ventana de attach")
 	})
+	t.Run("agente del perfil en las ventanas", func(t *testing.T) {
+		// ADR-0035: cada ventana publica el agente del host por su conexión, la
+		// reabre si cae y la retira al cerrarse.
+		agentDir := rootAbs + "/user/ssh-agents/perfil"
+		hostSocket := filepath.Join(runDir, "yoby", "agents", "perfil", "agent-local.sock")
+		published := func() string {
+			t.Helper()
+			return sshMust(fmt.Sprintf("readlink %q/agent.sock; true", agentDir))
+		}
+		seesKey := func() bool {
+			out, err := sshOut("docker exec -u yoby " + cid(t) + " ssh-add -l")
+			return err == nil && strings.Contains(out, marker)
+		}
+		first := startPTYWindow(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
+		if !seesKey() {
+			t.Fatalf("el contenedor no ve la llave del perfil; agent.sock -> %q\n%s", published(), first.output())
+		}
+		firstSocket := published()
+
+		second := startPTYWindow(t, binPath, []string{"attach", ws}, env, readyMarker)
+		if got := published(); got == firstSocket || !seesKey() {
+			t.Errorf("la segunda ventana debía publicar la suya: %q", got)
+		}
+		second.close()
+		if got := published(); got != firstSocket || !seesKey() {
+			t.Errorf("al cerrar la segunda, agent.sock -> %q, esperaba %q", got, firstSocket)
+		}
+
+		// Un corte del reenvío: se reabre con otro socket.
+		killPublication(t, hostSocket)
+		var after string
+		for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+			if after = published(); after != "" && after != firstSocket && seesKey() {
+				break
+			}
+		}
+		if after == "" || after == firstSocket || !seesKey() {
+			t.Fatalf("después del corte, agent.sock -> %q (antes %q)", after, firstSocket)
+		}
+
+		// Un proceso del contenedor con la conexión al agente abierta no impide
+		// cerrarla.
+		sshMust("docker exec -d -u yoby " + cid(t) + ` python3 -c 'import os,socket,time
+s=socket.socket(socket.AF_UNIX); s.connect(os.environ["SSH_AUTH_SOCK"]); time.sleep(120)'`)
+		time.Sleep(time.Second)
+		first.close()
+		if left := sshMust(fmt.Sprintf("ls -A %q", agentDir)); left != "" {
+			t.Errorf("quedaron publicaciones en el servidor: %q", left)
+		}
+		if seesKey() {
+			t.Error("sin ventanas, el contenedor no debía alcanzar el agente")
+		}
+		if pids := publicationPIDs(t, hostSocket); len(pids) != 0 {
+			t.Errorf("quedaron conexiones que podrían firmar: %v", pids)
+		}
+		if _, err := os.Lstat(hostSocket); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("el agente del host debía detenerse: %v", err)
+		}
+	})
 	t.Run("enviar y traer un archivo", func(t *testing.T) {
 		// ADR-0028: por una conexión propia de ssh con la copia de yoby del
 		// servidor; sin cliente conectado ni portapapeles, las rutas solo se
@@ -541,6 +600,40 @@ func killProcessesMentioning(t *testing.T, s string) {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 	}
 	time.Sleep(100 * time.Millisecond)
+}
+
+// publicationPIDs son los ssh del host que reenvían el agente de hostSocket.
+func publicationPIDs(t *testing.T, hostSocket string) []int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		data, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		argv := strings.Split(string(data), "\x00")
+		if filepath.Base(argv[0]) == "ssh" && slices.ContainsFunc(argv, func(a string) bool { return strings.HasSuffix(a, ":"+hostSocket) }) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// killPublication corta de golpe el reenvío del agente de una ventana.
+func killPublication(t *testing.T, hostSocket string) {
+	t.Helper()
+	pids := publicationPIDs(t, hostSocket)
+	if len(pids) != 1 {
+		t.Fatalf("esperaba un ssh publicando el agente, hay %v", pids)
+	}
+	if err := syscall.Kill(pids[0], syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // freeHostPort devuelve un puerto libre de 127.0.0.1 del host.

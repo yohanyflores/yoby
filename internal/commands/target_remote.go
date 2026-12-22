@@ -42,6 +42,9 @@ type remoteTarget struct {
 	// `ssh -t` del attach (remote.Attach; los tests lo reemplazan).
 	copyPath  string
 	attachRun func(alias string, args []string) error
+	// publishRunner ejecuta el ssh que publica el agente de una ventana; nil es
+	// remote.WindowRunner.
+	publishRunner remote.Runner
 }
 
 // attach conecta la terminal con la sesión del workspace: aplica en el
@@ -510,6 +513,20 @@ func (t *remoteTarget) WaitForwardSocket(ctx context.Context, socket string) err
 
 func (t *remoteTarget) RemoveForward(dir string) error {
 	return t.call(context.Background(), opRemoveForward, targetArgs{Dir: dir}, nil)
+}
+
+func (t *remoteTarget) PublishAgent(ctx context.Context, dir, name string) (func(), error) {
+	var id uint64
+	if err := t.call(ctx, opPublishAgent, targetArgs{Dir: dir, Name: name}, &id); err != nil {
+		return nil, err
+	}
+	return t.release(id), nil
+}
+
+func (t *remoteTarget) ObserveKnownHosts(ctx context.Context, patterns []string) ([]local.KnownHostMatch, error) {
+	var out []local.KnownHostMatch
+	err := t.call(ctx, opObserveKnownHosts, targetArgs{Args: patterns}, &out)
+	return out, err
 }
 
 // mapBootstrapError traduce un fallo del arranque de la conexión

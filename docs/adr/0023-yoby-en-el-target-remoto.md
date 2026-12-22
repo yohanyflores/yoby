@@ -1,6 +1,6 @@
 # ADR-0023: yoby en el target remoto
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0028](./0028-envio-y-recepcion-de-archivos.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0028](./0028-envio-y-recepcion-de-archivos.md) y [ADR-0035](./0035-agente-ssh-en-el-workspace.md)
 - **Fecha:** 2026-12-17
 
 ## Contexto

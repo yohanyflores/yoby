@@ -44,6 +44,16 @@ func AgentIsAlive(ctx context.Context, socketPath string) bool {
 	return sshagent.IsAlive(ctx, socketPath)
 }
 
+// AgentIsReady informa si el agente de socketPath responde y se puede
+// reutilizar: sin vencimiento y con todas sus llaves cargadas (ADR-0035). Un
+// error significa que no se pudo saber.
+func AgentIsReady(ctx context.Context, socketPath string) (bool, error) {
+	return sshagent.IsReady(ctx, socketPath)
+}
+
+// AgentExists informa si queda algo de un agente en socketPath.
+func AgentExists(socketPath string) bool { return sshagent.Exists(socketPath) }
+
 // HasTerminal informa si la entrada estándar es una terminal real (isatty mediante TCGETS).
 // No usa os.ModeCharDevice solo porque /dev/null también es un dispositivo de caracteres.
 func HasTerminal() bool {
@@ -529,7 +539,7 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 			state.undo = append(state.undo, undoAction{
 				path: sock,
 				fn: func() error {
-					return stopTrackedAgent(state, sock, "")
+					return stopTrackedAgent(state, sock)
 				},
 			})
 		}
@@ -539,7 +549,27 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return sshagent.AddKey(ctx, s.SocketPath, s.KeyPath, state.hasTTY)
 
 	case plan.AgentStopStep:
-		return stopTrackedAgent(state, s.SocketPath, s.LinkPath)
+		if _, tracked := state.startedAgents[s.SocketPath]; s.ByPID && !tracked {
+			return sshagent.StopBySocket(ctx, s.SocketPath)
+		}
+		return stopTrackedAgent(state, s.SocketPath)
+
+	case plan.AgentReadyStep:
+		// Sin deshacer propio: detener el agente borra también la marca.
+		return sshagent.MarkReady(s.SocketPath)
+
+	case plan.AgentLinkStep:
+		if err := applyAgentLink(s); err != nil {
+			return err
+		}
+		if recordUndo && s.Prefer != "" {
+			back := plan.AgentLinkStep{Dir: s.Dir, Exclude: s.Prefer}
+			state.undo = append(state.undo, undoAction{
+				path: filepath.Join(s.Dir, agentLinkName),
+				fn:   func() error { return applyAgentLink(back) },
+			})
+		}
+		return nil
 
 	case plan.GitInitStep:
 		return runGitInitStep(ctx, s)
@@ -717,26 +747,13 @@ func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
 	return nil
 }
 
-func stopTrackedAgent(state *runState, socketPath, linkPath string) error {
+func stopTrackedAgent(state *runState, socketPath string) error {
 	pid, ok := state.startedAgents[socketPath]
 	if !ok {
 		return nil
 	}
 	delete(state.startedAgents, socketPath)
-
-	var errs []error
-	if err := sshagent.Stop(context.Background(), pid); err != nil {
-		errs = append(errs, err)
-	}
-	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, err)
-	}
-	if linkPath != "" {
-		if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return sshagent.StopTracked(context.Background(), socketPath, pid)
 }
 
 func missingDirs(target string) ([]string, error) {
@@ -824,6 +841,10 @@ func stepPath(step plan.Step) string {
 		return s.SocketPath
 	case plan.AgentStopStep:
 		return s.SocketPath
+	case plan.AgentReadyStep:
+		return s.SocketPath
+	case plan.AgentLinkStep:
+		return filepath.Join(s.Dir, agentLinkName)
 	case plan.GitCloneStep:
 		return s.Dir
 	case plan.GitLaneIntegrateStep:

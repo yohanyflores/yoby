@@ -16,6 +16,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/target"
 )
@@ -82,9 +83,9 @@ var byPathWrites = map[plan.StepKind]func(plan.Step) (paths []string, gitDir boo
 	plan.KindSymlink:    func(s plan.Step) ([]string, bool) { return []string{s.(plan.SymlinkStep).Link}, false },
 	plan.KindAgentStart: func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentStartStep).SocketPath}, false },
 	plan.KindAgentStop: func(s plan.Step) ([]string, bool) {
-		st := s.(plan.AgentStopStep)
-		return []string{st.SocketPath, st.LinkPath}, false
+		return []string{s.(plan.AgentStopStep).SocketPath}, false
 	},
+	plan.KindAgentReady:      func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentReadyStep).SocketPath}, false },
 	plan.KindAgentVersion:    func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentVersionStep).Output}, false },
 	plan.KindGitInit:         func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitInitStep).Dir}, true },
 	plan.KindGitClone:        func(s plan.Step) ([]string, bool) { return []string{s.(plan.GitCloneStep).Dir}, true },
@@ -101,6 +102,7 @@ var anchoredRoots = map[plan.StepKind]func(plan.Step) string{
 	plan.KindAnchoredRmdir:  func(s plan.Step) string { return s.(plan.AnchoredRmdirStep).Root },
 	plan.KindPrepareClones:  func(s plan.Step) string { return s.(plan.PrepareClonesStep).Root },
 	plan.KindPublishRepo:    func(s plan.Step) string { return s.(plan.PublishRepoStep).Root },
+	plan.KindAgentLink:      func(s plan.Step) string { return s.(plan.AgentLinkStep).Dir },
 	plan.KindDiscardDir:     func(s plan.Step) string { return s.(plan.DiscardDirStep).Root },
 }
 
@@ -240,7 +242,7 @@ func TestMountAndWriteRule(t *testing.T) {
 }
 
 // mountRulePlans arma los planes de create, open (con y sin repositorios por
-// clonar, con y sin agente vivo), de la publicación de open y de lane open, y
+// clonar), del agente, de la publicación de open y de lane open, y
 // devuelve también, por plan, el compose.json que escriben PlanOpen y
 // PlanOpenPublish, que es el que aplican `open` y `lane open`.
 func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, resolved target.Resolved, laneID catalog.ID) (map[string]plan.Plan, map[string]string) {
@@ -257,61 +259,62 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 		}
 		t.Fatalf("el plan %s no escribe %s", name, path)
 	}
-	for _, alive := range []bool{false, true} {
-		for _, missing := range []bool{false, true} {
-			existing := map[string]bool{}
-			for _, r := range proj.Repositories() {
-				existing[r.Name()] = !missing
-			}
-			in := OpenPlanInput{
-				Workspace:    ws,
-				Project:      proj,
-				Target:       resolved,
-				Observation:  OpenObservation{ExistingRepos: existing},
-				OwnerUID:     1000,
-				OwnerGID:     1000,
-				ImageRef:     experience.LocalImageRef,
-				AgentAlive:   alive,
-				IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-				SSHConfigDir: "/tmp/yoby-ssh-test",
-				HomeDir:      "/home/ana",
-				CloneNonce:   "n0",
-				// Carpetas persistentes de los tres niveles (ADR-0026 y ADR-0032).
-				Persist: persistOfAllLevels(t),
-			}
-			variant := fmt.Sprintf("(agente vivo %v, faltan repos %v)", alive, missing)
-			res, err := PlanOpen(in)
-			if err != nil {
-				t.Fatalf("PlanOpen: %v", err)
-			}
-			plans["open "+variant] = res.Plan
-			composeOf("open "+variant, res.Plan, res.ComposePath)
-			publish, err := PlanOpenPublish(in)
-			if err != nil {
-				t.Fatalf("PlanOpenPublish: %v", err)
-			}
-			plans["publicación de open "+variant] = publish
-			composeOf("publicación de open "+variant, publish, ComposeFilePath(wsDir))
+	// El agente del perfil en la máquina actual: el que deja open, el temporal
+	// de create y lane open, y su detención (ADR-0035).
+	agentDir := resolved.SSHAgentDir(ws.Identity())
+	for name, in := range map[string]identity.AgentPlanInput{
+		"agente persistente": {AgentDir: agentDir, Keys: []string{"/home/ana/.ssh/cliente"}, Publish: true},
+		"agente listo":       {AgentDir: agentDir, Ready: true, Publish: true},
+		"agente temporal":    {AgentDir: agentDir, Keys: []string{"/home/ana/.ssh/cliente"}, Temporary: true},
+	} {
+		plans[name] = identity.BuildAgentPlan(in)
+	}
+	plans["detención del agente"] = identity.StopAgentPlan(agentDir, true)
+	for _, missing := range []bool{false, true} {
+		existing := map[string]bool{}
+		for _, r := range proj.Repositories() {
+			existing[r.Name()] = !missing
+		}
+		in := OpenPlanInput{
+			Workspace:   ws,
+			Project:     proj,
+			Target:      resolved,
+			Observation: OpenObservation{ExistingRepos: existing},
+			OwnerUID:    1000,
+			OwnerGID:    1000,
+			ImageRef:    experience.LocalImageRef,
+			CloneNonce:  "n0",
+			// Carpetas persistentes de los tres niveles (ADR-0026 y ADR-0032).
+			Persist: persistOfAllLevels(t),
+		}
+		variant := fmt.Sprintf("(faltan repos %v)", missing)
+		res, err := PlanOpen(in)
+		if err != nil {
+			t.Fatalf("PlanOpen: %v", err)
+		}
+		plans["open "+variant] = res.Plan
+		composeOf("open "+variant, res.Plan, res.ComposePath)
+		publish, err := PlanOpenPublish(in)
+		if err != nil {
+			t.Fatalf("PlanOpenPublish: %v", err)
+		}
+		plans["publicación de open "+variant] = publish
+		composeOf("publicación de open "+variant, publish, ComposeFilePath(wsDir))
 
-			created, err := PlanCreate(CreatePlanInput{
-				CatalogDir:   "/tmp/catalogo",
-				WorkspaceID:  ws.ID(),
-				Project:      proj,
-				Target:       resolved,
-				IdentityID:   ws.Identity(),
-				Branch:       ws.Branch(),
-				AgentAlive:   alive,
-				IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-				SSHConfigDir: "/tmp/yoby-ssh-test",
-				HomeDir:      "/home/ana",
-				CloneNonce:   "n0",
-			})
-			if err != nil {
-				t.Fatalf("PlanCreate: %v", err)
-			}
-			for phase, cp := range createPhases(created) {
-				plans[fmt.Sprintf("create, %s (agente vivo %v)", phase, alive)] = cp
-			}
+		created, err := PlanCreate(CreatePlanInput{
+			CatalogDir:  "/tmp/catalogo",
+			WorkspaceID: ws.ID(),
+			Project:     proj,
+			Target:      resolved,
+			IdentityID:  ws.Identity(),
+			Branch:      ws.Branch(),
+			CloneNonce:  "n0",
+		})
+		if err != nil {
+			t.Fatalf("PlanCreate: %v", err)
+		}
+		for phase, cp := range createPhases(created) {
+			plans["create, "+phase] = cp
 		}
 	}
 	// En un target remoto, el plan del target clona con el agente reenviado.
@@ -324,7 +327,6 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 		Target:      remoteTarget,
 		IdentityID:  ws.Identity(),
 		Branch:      ws.Branch(),
-		HomeDir:     "/home/ana",
 		CloneNonce:  "n0",
 		CloneEnv:    map[string]string{"SSH_AUTH_SOCK": "/tmp/yoby-1000/fwd/ab/agent.sock"},
 	})
@@ -380,13 +382,13 @@ func TestMountRuleCoversCreatePhases(t *testing.T) {
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, "/home/ana")
 	resolved.RootDir = "/tmp/yb"
 	plans, composes := mountRulePlans(t, ws, proj, resolved, laneID)
-	compose := composes["open (agente vivo false, faltan repos false)"]
+	compose := composes["open (faltan repos false)"]
 	if compose == "" {
 		t.Fatalf("sin compose de open: %v", slices.Sorted(maps.Keys(composes)))
 	}
 	bad := plan.WriteFileStep{Path: filepath.Join(resolved.IdentityDir(ws.Identity()), "plantado"), Content: "x"}
 	for _, phase := range []string{"raíz compartida", "target", "host"} {
-		for _, prefix := range []string{"create, " + phase + " (agente vivo false)", "create remoto, " + phase} {
+		for _, prefix := range []string{"create, " + phase, "create remoto, " + phase} {
 			mutated := maps.Clone(plans)
 			p := mutated[prefix]
 			p.Steps = append(slices.Clone(p.Steps), bad)
@@ -411,7 +413,7 @@ func TestMountRuleIdentityHome(t *testing.T) {
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, "/home/ana")
 	resolved.RootDir = "/tmp/yb"
 	plans, composes := mountRulePlans(t, ws, proj, resolved, laneID)
-	compose := composes["open (agente vivo false, faltan repos false)"]
+	compose := composes["open (faltan repos false)"]
 	source := filepath.Join(IdentityHomeDir(resolved.RootDir, ws.Identity()), ".config", "gh")
 	if !strings.Contains(compose, strconv.Quote(source)) {
 		t.Fatalf("compose.json no monta la carpeta identity %s:\n%s", source, compose)

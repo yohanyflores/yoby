@@ -34,7 +34,6 @@ func TestPlanRoundTripJSON(t *testing.T) {
 	original.AddAlways(
 		AgentStopStep{
 			SocketPath: "/tmp/root/user/ssh-agents/cliente/agent-local.sock",
-			LinkPath:   "/tmp/root/user/ssh-agents/cliente/agent.sock",
 		},
 		RemoveStep{Path: "/tmp/yoby-ssh", Recursive: true},
 	)
@@ -62,7 +61,12 @@ func TestStepRoundTripJSON(t *testing.T) {
 		RemoveStep{Path: "/a/tmp", Recursive: true},
 		AgentStartStep{SocketPath: "/a/agent-local.sock", LifetimeSeconds: 900},
 		AgentAddKeyStep{SocketPath: "/a/agent.sock", KeyPath: "/home/u/.ssh/id"},
-		AgentStopStep{SocketPath: "/a/agent-local.sock", LinkPath: "/a/agent.sock"},
+		AgentStartStep{SocketPath: "/a/agent-local.sock"},
+		AgentStopStep{SocketPath: "/a/agent-local.sock"},
+		AgentStopStep{SocketPath: "/a/agent-local.sock", ByPID: true},
+		AgentReadyStep{SocketPath: "/a/agent-local.sock"},
+		AgentLinkStep{Dir: "/a", Prefer: "agent-local.sock"},
+		AgentLinkStep{Dir: "/a", Exclude: "agent-1a2b3c.sock"},
 		GitInitStep{Dir: "/a/b"},
 		GitCloneStep{URL: "/origen/repo", Dir: "/destino/repo", Env: map[string]string{"SSH_AUTH_SOCK": "/a/agent.sock"}},
 		GitSwitchBranchStep{Dir: "/destino/repo", Branch: "fix-1"},

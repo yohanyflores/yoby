@@ -1740,3 +1740,85 @@ func TestWorkspaceCreateRemote(t *testing.T) {
 		}
 	})
 }
+
+// cloneSpy aplica de verdad y anota, en el momento de clonar, el entorno de
+// Git y las llaves del agente que ese entorno nombra.
+type cloneSpy struct {
+	planApplier
+	real  *local.Executor
+	env   map[string]string
+	keys  []string
+	ready bool
+}
+
+func newCloneSpy(inner planApplier) *cloneSpy {
+	return &cloneSpy{planApplier: inner, real: local.NewExecutor()}
+}
+
+func (c *cloneSpy) observe(p plan.Plan) {
+	for _, s := range p.Steps {
+		if g, ok := s.(plan.GitCloneStep); ok {
+			c.env = g.Env
+			c.keys = agentKeys(g.Env["SSH_AUTH_SOCK"])
+			c.ready = agentReady(g.Env["SSH_AUTH_SOCK"])
+		}
+	}
+}
+
+func (c *cloneSpy) Apply(ctx context.Context, p plan.Plan) error {
+	c.observe(p)
+	return c.planApplier.Apply(ctx, p)
+}
+
+func (c *cloneSpy) ApplyRetained(ctx context.Context, p plan.Plan) (*local.Retained, error) {
+	c.observe(p)
+	return c.real.ApplyRetained(ctx, p)
+}
+
+// requireTemporaryClone exige que el clonado haya usado el agente propio, con
+// la llave de local.toml y por su socket, y que al terminar no quede nada de él.
+func requireTemporaryClone(t *testing.T, spy *cloneSpy, agentDir string) {
+	t.Helper()
+	socket := filepath.Join(agentDir, "agent-local.sock")
+	if spy.env["SSH_AUTH_SOCK"] != socket || !strings.HasPrefix(spy.env["GIT_SSH_COMMAND"], "ssh -F ") {
+		t.Errorf("entorno del clonado = %v, esperaba el socket propio", spy.env)
+	}
+	if !slices.Equal(spy.keys, []string{"cliente"}) || spy.ready {
+		t.Errorf("durante el clonado: llaves %q, listo %v; esperaba solo cliente en un agente temporal", spy.keys, spy.ready)
+	}
+	for _, name := range []string{"agent-local.sock", "agent.pid", "agent.ready"} {
+		if _, err := os.Lstat(filepath.Join(agentDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("no debía quedar %s: %v", name, err)
+		}
+	}
+	config := strings.TrimSuffix(strings.TrimPrefix(spy.env["GIT_SSH_COMMAND"], "ssh -F '"), "'")
+	if _, err := os.Lstat(filepath.Dir(config)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no debía quedar el config SSH %s: %v", config, err)
+	}
+}
+
+// Spec identidades, «Clonado temporal con la publicación de otro host» y
+// «Clonado temporal sin publicación», con `workspace create`.
+func TestWorkspaceCreateTemporaryAgent(t *testing.T) {
+	for _, foreign := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicación ajena viva: %v", foreign), func(t *testing.T) {
+			ctx, catDir, localFile, targetRoot := createOriginEnv(t, createBareRepo(t, t.TempDir(), "api"))
+			agentDir := filepath.Join(targetRoot, "user", "ssh-agents", "cliente")
+			want := ""
+			if foreign {
+				want, _ = foreignPublication(t, agentDir)
+				if err := os.Chmod(targetRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spy := newCloneSpy(local.NewExecutor())
+			if _, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "web-fix", Project: "api"}, spy); err != nil {
+				t.Fatal(err)
+			}
+			requireTemporaryClone(t, spy, agentDir)
+			if got := linkOf(t, filepath.Join(agentDir, "agent.sock")); got != want {
+				t.Errorf("agent.sock -> %q, esperaba %q sin cambios", got, want)
+			}
+		})
+	}
+}

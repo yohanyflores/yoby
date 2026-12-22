@@ -12,7 +12,6 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
-	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/target"
 )
@@ -239,24 +238,18 @@ type cloneInput struct {
 	Workspace    catalog.Workspace
 	Project      catalog.Project
 	WorkspaceDir string
-	AgentDir     string
 	Observation  OpenObservation
-	AgentAlive   bool
-	IdentityKeys []string
-	SSHConfigDir string
-	HomeDir      string
 	RootDir      string
 	Origins      map[string]string
 	CloneNonce   string
-	// Remote: el agente es el del host, reenviado; CloneEnv es su entorno.
-	Remote   bool
-	CloneEnv map[string]string
+	CloneEnv     map[string]string
 }
 
-// addMissingClones agrega el agente temporal y el clonado de los repositorios
-// que faltan, en la carpeta privada y con su publicación en `repositories/`
-// (ADR-0021), con un punto de control tras cada uno, y detiene el agente antes
-// de levantar el contenedor. Sin repositorios faltantes no agrega nada.
+// addMissingClones agrega el clonado de los repositorios que faltan, en la
+// carpeta privada y con su publicación en `repositories/` (ADR-0021), con un
+// punto de control tras cada uno. El agente no es parte del plan: vive en una
+// sesión aparte y llega en CloneEnv (ADR-0035). Sin repositorios faltantes no
+// agrega nada.
 func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 	repos := in.Project.Repositories()
 	var missingIndices []int
@@ -269,22 +262,6 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 		return nil, nil
 	}
 
-	var agentPlan identity.AgentPlanResult
-	gitEnv := in.CloneEnv
-	if !in.Remote {
-		var err error
-		agentPlan, err = identity.BuildAgentPlan(identity.AgentPlanInput{
-			AgentDir:     in.AgentDir,
-			AgentAlive:   in.AgentAlive,
-			Keys:         in.IdentityKeys,
-			SSHConfigDir: in.SSHConfigDir,
-			HomeDir:      in.HomeDir,
-		})
-		if err != nil {
-			return nil, err
-		}
-		gitEnv = agentPlan.GitEnv
-	}
 	origins := make([]string, len(missingIndices))
 	for i, idx := range missingIndices {
 		origin, err := cloneOrigin(repos[idx], in.Origins)
@@ -293,8 +270,6 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 		}
 		origins[i] = origin
 	}
-	p.Add(agentPlan.Plan.Steps...)
-	p.AddAlways(agentPlan.Plan.AlwaysSteps...)
 	p.Add(plan.PrepareClonesStep{Root: in.RootDir, Rel: workspaceRel(in.Workspace.ID())})
 
 	var planned []PlannedRepo
@@ -312,7 +287,7 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 			Repo:         repo,
 			Origin:       origins[i],
 			Nonce:        in.CloneNonce,
-			Env:          gitEnv,
+			Env:          in.CloneEnv,
 			Branch:       branch,
 		})
 		p.Add(plan.CheckpointStep{Label: "repo:" + repo.Name()})
@@ -321,16 +296,6 @@ func addMissingClones(p *plan.Plan, in cloneInput) ([]PlannedRepo, error) {
 			URL:       origins[i],
 			Dir:       filepath.Join(in.WorkspaceDir, "repositories", repo.Name()),
 			IsPrimary: isPrimary,
-		})
-	}
-
-	// Detener el agente temporal antes de levantar el contenedor para que ningún
-	// proceso del contenedor alcance sus llaves durante el arranque (I2). El
-	// AgentStopStep en AlwaysSteps se mantiene como red de seguridad ante fallos.
-	if !in.Remote && !in.AgentAlive {
-		p.Add(plan.AgentStopStep{
-			SocketPath: agentPlan.SocketPath,
-			LinkPath:   agentPlan.LinkPath,
 		})
 	}
 	return planned, nil

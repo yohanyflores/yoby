@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -237,7 +238,7 @@ func defaultOpenDeps() openDeps {
 		gitInspectStatus:    local.GitInspectWorktreeStatus,
 		gitInspectPaths:     local.GitInspectWorktreeGitPaths,
 		gitWorktreeMissing:  local.GitWorktreeCheckoutMissing,
-		agentIsAlive:        local.AgentIsAlive,
+		agentIsReady:        local.AgentIsReady,
 		executable:          os.Executable,
 		ownerUID:            os.Getuid(),
 		ownerGID:            os.Getgid(),
@@ -331,6 +332,41 @@ func (t localTarget) RemoveForward(dir string) error {
 		return fmt.Errorf("%s no es una carpeta de reenvío de %s", dir, parent)
 	}
 	return os.RemoveAll(dir)
+}
+
+// publishedSocket es el nombre de la publicación de una ventana remota.
+var publishedSocket = regexp.MustCompile(`^agent-[0-9a-f]{6}\.sock$`)
+
+func (t localTarget) PublishAgent(ctx context.Context, dir, name string) (func(), error) {
+	if !publishedSocket.MatchString(name) {
+		return nil, fmt.Errorf("nombre de publicación inválido: %q", name)
+	}
+	socket := filepath.Join(dir, name)
+	if err := t.WaitForwardSocket(ctx, socket); err != nil {
+		return nil, err
+	}
+	apply := func(ctx context.Context, p plan.Plan) error {
+		release, err := t.LockShared(ctx, dir, agentLockName)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return t.applier.Apply(ctx, p)
+	}
+	retire := func() {
+		p := linkPlan(dir, "", name)
+		p.Add(plan.RemoveStep{Path: socket})
+		_ = apply(context.Background(), p)
+	}
+	if err := apply(ctx, linkPlan(dir, name, "")); err != nil {
+		retire()
+		return nil, err
+	}
+	return retire, nil
+}
+
+func (t localTarget) ObserveKnownHosts(ctx context.Context, patterns []string) ([]local.KnownHostMatch, error) {
+	return local.KnownHosts(ctx, t.info.Home, patterns)
 }
 
 // retainingApplier es un aplicador que puede dejar el plan abierto, como

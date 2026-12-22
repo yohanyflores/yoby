@@ -140,8 +140,8 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 12 {
-				t.Errorf("esperaba los siete montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 13 {
+				t.Errorf("esperaba los ocho montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
 			}
 			// Montajes de las capas de mise: instalaciones escribibles, el
 			// proyecto y el perfil en solo lectura. Los de los agentes: las
@@ -160,6 +160,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				"/persistent/identities/cliente":      {composeLiteral(tc.root + "/user/identities/cliente"), false},
 				"/run/yoby/agent":                     {composeLiteral(tc.root + "/user/ssh-agents/cliente"), true},
 				"/etc/yoby/git":                       {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/git"), true},
+				"/etc/ssh/ssh_config.d":               {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/ssh"), true},
 			}
 			for _, v := range svc.Volumes {
 				w, ok := wantMise[v.Target]
@@ -239,18 +240,17 @@ func stepKinds(p plan.Plan) []plan.StepKind {
 
 func TestPlanOpenOrder(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
+	cloneEnv := map[string]string{"SSH_AUTH_SOCK": "/tmp/yb/user/ssh-agents/cliente/agent-local.sock"}
 
 	res, err := PlanOpen(OpenPlanInput{
-		Workspace:    ws,
-		Project:      proj,
-		Target:       resolved,
-		Observation:  OpenObservation{ExistingRepos: map[string]bool{}},
-		OwnerUID:     1000,
-		OwnerGID:     1000,
-		ImageRef:     experience.LocalImageRef,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		ImageRef:    experience.LocalImageRef,
+		CloneEnv:    cloneEnv,
 	})
 	if err != nil {
 		t.Fatalf("PlanOpen: %v", err)
@@ -261,8 +261,9 @@ func TestPlanOpenOrder(t *testing.T) {
 		t.Fatalf("primer paso = %#v, esperaba MkdirStep(%s, 0700)", res.Plan.Steps[0], resolved.RootDir)
 	}
 
-	// Desde el checkpoint de estructura: agente, clonado con sus checkpoints,
-	// parada del agente, configuración de compose y compose up.
+	// Desde el checkpoint de estructura: clonado con sus checkpoints,
+	// configuración de compose y compose up. El agente va en su propia sesión
+	// (ADR-0035).
 	start := -1
 	for i, s := range res.Plan.Steps {
 		if cp, ok := s.(plan.CheckpointStep); ok && cp.Label == "estructura" {
@@ -272,13 +273,12 @@ func TestPlanOpenOrder(t *testing.T) {
 	if start < 0 {
 		t.Fatal("falta el checkpoint de estructura")
 	}
-	// Hitos del plan: los detalles internos del agente (sockets, enlace, llave
-	// y config SSH temporal) se prueban en internal/identity.
 	yobyDir := resolved.WorkspaceDir(ws.ID()) + "/.yoby/"
 	var tail []plan.StepKind
 	for _, s := range res.Plan.Steps[start+1:] {
 		switch st := s.(type) {
-		case plan.AgentStartStep, plan.CheckpointStep, plan.AgentStopStep, plan.ComposeUpStep:
+		case plan.AgentStartStep, plan.AgentAddKeyStep, plan.AgentReadyStep, plan.AgentLinkStep, plan.AgentStopStep,
+			plan.CheckpointStep, plan.ComposeUpStep:
 			tail = append(tail, s.Kind())
 		case plan.PrepareClonesStep:
 			if st.Root != resolved.RootDir || st.Rel != "workspaces/api-fix" {
@@ -286,8 +286,8 @@ func TestPlanOpenOrder(t *testing.T) {
 			}
 			tail = append(tail, s.Kind())
 		case plan.GitCloneStep:
-			if !strings.HasPrefix(st.Dir, yobyDir+"clones/") {
-				t.Errorf("el clon debe ir en .yoby/clones/: %+v", st)
+			if !strings.HasPrefix(st.Dir, yobyDir+"clones/") || !reflect.DeepEqual(st.Env, cloneEnv) {
+				t.Errorf("el clon debe ir en .yoby/clones/ con CloneEnv: %+v", st)
 			}
 			tail = append(tail, s.Kind())
 		case plan.GitSwitchBranchStep:
@@ -307,11 +307,9 @@ func TestPlanOpenOrder(t *testing.T) {
 		}
 	}
 	want := []plan.StepKind{
-		plan.KindAgentStart,
 		plan.KindPrepareClones,
 		plan.KindGitClone, plan.KindGitSwitchBranch, plan.KindPublishRepo, plan.KindCheckpoint,
 		plan.KindGitClone, plan.KindPublishRepo, plan.KindCheckpoint,
-		plan.KindAgentStop,
 		plan.KindWriteFile, plan.KindWriteFile,
 		plan.KindComposeUp,
 	}
@@ -341,8 +339,8 @@ func TestPlanOpenOrder(t *testing.T) {
 	if res.ProjectName != "yoby-1000-api-fix" || res.ConfigHash == "" || len(res.ClonedRepos) != 2 {
 		t.Errorf("resultado = %+v", res)
 	}
-	if len(res.Plan.AlwaysSteps) == 0 {
-		t.Errorf("esperaba AlwaysSteps para detener el agente y limpiar el config SSH")
+	if len(res.Plan.AlwaysSteps) != 0 {
+		t.Errorf("la limpieza del agente es de su sesión: %v", res.Plan.AlwaysSteps)
 	}
 }
 
@@ -355,7 +353,6 @@ func TestPlanOpenWithoutMissingRepos(t *testing.T) {
 		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
 		OwnerUID:    1000,
 		OwnerGID:    1000,
-		HomeDir:     "/home/ana",
 	})
 	if err != nil {
 		t.Fatalf("PlanOpen: %v", err)
@@ -380,16 +377,13 @@ func TestPlanOpenWithoutMissingRepos(t *testing.T) {
 func TestPlanOpenOnlySecondRepoMissing(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
 	res, err := PlanOpen(OpenPlanInput{
-		Workspace:    ws,
-		Project:      proj,
-		Target:       resolved,
-		Observation:  OpenObservation{ExistingRepos: map[string]bool{"api": true}},
-		OwnerUID:     1000,
-		OwnerGID:     1000,
-		ImageRef:     experience.LocalImageRef,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		ImageRef:    experience.LocalImageRef,
 	})
 	if err != nil {
 		t.Fatalf("PlanOpen: %v", err)
@@ -471,7 +465,6 @@ func TestPlanOpenRecreate(t *testing.T) {
 		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
 		OwnerUID:    1000,
 		OwnerGID:    1000,
-		HomeDir:     "/home/ana",
 		Recreate:    true,
 	})
 	if err != nil {
@@ -674,7 +667,6 @@ func TestPlanOpenUserDirs(t *testing.T) {
 		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
 		OwnerUID:    1000,
 		OwnerGID:    1000,
-		HomeDir:     "/home/ana",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -697,7 +689,6 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 		},
 		OwnerUID: 1000,
 		OwnerGID: 1000,
-		HomeDir:  "/home/ana",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -747,17 +738,14 @@ func TestPlanOpenPrepareAndPublish(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
 	mise := ProjectMise{Layer: proj.Mise(), Artifacts: map[string][]byte{"guard-x": []byte("g")}}
 	in := OpenPlanInput{
-		Workspace:    ws,
-		Project:      proj,
-		Target:       resolved,
-		Observation:  OpenObservation{ExistingRepos: map[string]bool{"api": false, "shared": true}},
-		OwnerUID:     1000,
-		OwnerGID:     1000,
-		ImageRef:     "img",
-		IdentityKeys: []string{"/home/ana/.ssh/id"},
-		SSHConfigDir: "/tmp/ssh-cfg",
-		HomeDir:      "/home/ana",
-		Mise:         &mise,
+		Workspace:   ws,
+		Project:     proj,
+		Target:      resolved,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": false, "shared": true}},
+		OwnerUID:    1000,
+		OwnerGID:    1000,
+		ImageRef:    "img",
+		Mise:        &mise,
 	}
 	res, err := PlanOpen(in)
 	if err != nil {
@@ -775,8 +763,8 @@ func TestPlanOpenPrepareAndPublish(t *testing.T) {
 			t.Fatalf("la preparación no publica capas: %#v", w)
 		}
 	}
-	if last := prepare[len(prepare)-1]; last.Kind() != plan.KindAgentStop {
-		t.Errorf("la preparación termina deteniendo el agente temporal: %#v", last)
+	if last := prepare[len(prepare)-1]; last.Kind() != plan.KindCheckpoint {
+		t.Errorf("la preparación termina en el punto de control del último clon: %#v", last)
 	}
 	publish, err := PlanOpenPublish(in)
 	if err != nil {
@@ -1061,7 +1049,6 @@ func TestPlanOpenCreatesEnvironmentDirsKeepingContent(t *testing.T) {
 		Observation: OpenObservation{RootExists: true, RootIsDir: true, RootPerm: 0o700, ExistingRepos: map[string]bool{"api": true, "shared": true}},
 		OwnerUID:    1000,
 		OwnerGID:    1000,
-		HomeDir:     "/home/ana",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1204,7 +1191,6 @@ func TestPlanOpenPersistDirs(t *testing.T) {
 		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
 		OwnerUID:    1000,
 		OwnerGID:    1000,
-		HomeDir:     "/home/ana",
 		Persist: []catalog.PersistDir{
 			mustPersist(t, "~/.local/state/nvim", "workspace"),
 			mustPersist(t, "~/.local/share/nvim", "user"),
@@ -1309,6 +1295,74 @@ func TestPlanOpenPublishWritesGitIdentity(t *testing.T) {
 		if writeAt < 0 || upAt < writeAt {
 			t.Errorf("git/config debía escribirse antes de compose up (%+v): escritura %d, compose %d", id, writeAt, upAt)
 		}
+	}
+}
+
+// ADR-0035: open escribe ssh/ con pasos anclados antes de Compose, sin cambiar
+// el hash; lane open (KnownHosts nil) no lo toca, y las dos aseguran la carpeta
+// con la estructura.
+func TestPlanOpenPublishWritesKnownHosts(t *testing.T) {
+	ws, proj, resolved := composeOpenFixture(t)
+	in := OpenPlanInput{
+		Workspace: ws, Project: proj, Target: resolved, OwnerUID: 1000, OwnerGID: 1000, ImageRef: experience.LocalImageRef,
+		Observation: OpenObservation{ExistingRepos: map[string]bool{"api": true, "shared": true}},
+	}
+	publishWith := func(content *string) (map[string]plan.AnchoredWriteStep, string) {
+		t.Helper()
+		in.KnownHosts = content
+		p, err := PlanOpenPublish(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writes := map[string]plan.AnchoredWriteStep{}
+		compose := ""
+		for _, s := range p.Steps {
+			switch st := s.(type) {
+			case plan.AnchoredWriteStep:
+				if strings.HasPrefix(st.Rel, "workspaces/api-fix/ssh/") {
+					if compose != "" {
+						t.Error("las claves van antes de la configuración de Compose")
+					}
+					writes[filepath.Base(st.Rel)] = st
+				}
+			case plan.WriteFileStep:
+				if strings.HasSuffix(st.Path, "/compose.json") {
+					compose = st.Content
+				}
+			}
+		}
+		return writes, compose
+	}
+	one, two, none := "github.com ssh-ed25519 AAAA\n", "github.com ssh-ed25519 BBBB\n", ""
+	first, firstCompose := publishWith(&one)
+	want := map[string]plan.AnchoredWriteStep{
+		"known_hosts": {Root: resolved.RootDir, Rel: "workspaces/api-fix/ssh/known_hosts", Data: []byte(one), Perm: 0o644},
+		"yoby.conf":   {Root: resolved.RootDir, Rel: "workspaces/api-fix/ssh/yoby.conf", Data: []byte(RenderSSHConfig()), Perm: 0o644},
+	}
+	if !reflect.DeepEqual(first, want) {
+		t.Errorf("escrituras = %+v", first)
+	}
+	if _, second := publishWith(&two); second != firstCompose {
+		t.Error("otra clave no debe cambiar la configuración del contenedor")
+	}
+	if writes, _ := publishWith(&none); len(writes) != 2 || len(writes["known_hosts"].Data) != 0 {
+		t.Errorf("sin servidores se escribe un known_hosts vacío: %+v", writes)
+	}
+	if writes, lane := publishWith(nil); len(writes) != 0 || lane != firstCompose {
+		t.Errorf("sin KnownHosts no se toca ssh/ y la configuración es la misma: %+v", writes)
+	}
+	res, err := PlanOpen(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Plan.Steps[:res.StructureSteps], plan.Step(plan.MkdirStep{Path: SSHDir(res.WorkspaceDir), Perm: 0o755})) {
+		t.Error("la estructura debía crear ssh/")
+	}
+	// Un contenedor creado antes del montaje queda desactualizado.
+	const beforeSSH = "656f647ed0728efe860717688d7318aeee20120d7bcd03ef9872f44a46401966"
+	created := Container{ImageID: "sha256:x", Labels: map[string]string{LabelConfig: beforeSSH}}
+	if !IsStale(created, "sha256:x", res.ConfigHash, res.LegacyConfigHash) {
+		t.Error("un contenedor sin el montaje de ssh/ debía darse por desactualizado")
 	}
 }
 

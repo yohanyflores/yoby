@@ -22,7 +22,9 @@ const (
 	// LocalSocketName es el socket real en el que escucha ssh-agent en la máquina actual.
 	LocalSocketName = "agent-local.sock"
 
-	// AgentLinkName es el enlace simbólico relativo que apunta al socket activo.
+	// AgentLinkName es el selector: el enlace simbólico relativo hacia la
+	// publicación vigente. Puede apuntar a la de otro host, así que yoby nunca
+	// usa su agente por él (ADR-0035).
 	AgentLinkName = "agent.sock"
 )
 
@@ -90,79 +92,89 @@ func GitSSHEnv(sshConfigPath, agentSocketPath string) map[string]string {
 	}
 }
 
-// AgentPlanInput agrupa los datos ya observados para armar el plan del agente del perfil.
+// AgentPlanInput agrupa los datos ya observados para armar el plan del agente
+// del perfil, el de la máquina actual o el del host (ADR-0035).
 type AgentPlanInput struct {
-	AgentDir     string
-	AgentAlive   bool
-	Keys         []string
-	SSHConfigDir string
-	HomeDir      string
+	// AgentDir es la carpeta del socket propio; Parents, las carpetas de
+	// arriba que se crean con 0700 si faltan.
+	AgentDir string
+	Parents  []string
+	// Ready indica que ya hay un agente que responde, sin vencimiento y con
+	// todas sus llaves cargadas.
+	Ready bool
+	Keys  []string
+	// Temporary arranca un agente con vencimiento que se detiene al cerrar el
+	// plan, y que nunca queda listo para otro comando.
+	Temporary bool
+	// Publish apunta el selector de AgentDir al agente. Uno temporal nunca lo
+	// toca.
+	Publish bool
 }
 
-// AgentPlanResult agrupa el plan puro del agente y las variables de entorno para git.
-type AgentPlanResult struct {
-	Plan          plan.Plan
-	SocketPath    string
-	LinkPath      string
-	SSHConfigPath string
-	GitEnv        map[string]string
-}
-
-// BuildAgentPlan arma el plan puro para preparar el agente del perfil y el config SSH temporal.
-// Si AgentAlive es true, reutiliza el agente existente sin iniciarlo, sin cargar llaves y sin detenerlo.
-// Si AgentAlive es false, limpia cualquier socket/enlace viejo, inicia ssh-agent con -t 900,
-// crea el enlace relativo agent.sock -> agent-local.sock, carga las llaves y registra su detención en AlwaysSteps.
-func BuildAgentPlan(in AgentPlanInput) (AgentPlanResult, error) {
-	socketPath, linkPath, err := ValidateSocketPath(in.AgentDir)
-	if err != nil {
-		return AgentPlanResult{}, err
-	}
-	if strings.TrimSpace(in.SSHConfigDir) == "" {
-		return AgentPlanResult{}, errors.New("el directorio temporal para el config SSH no puede estar vacío")
-	}
-
-	sshConfigPath := filepath.Join(in.SSHConfigDir, "config")
+// BuildAgentPlan arma el plan puro del agente del perfil, siempre por su
+// socket propio. Uno listo se reutiliza sin tocarlo. Si no hay, o el que
+// responde no está listo (una carga cortada o un temporal huérfano), detiene
+// el que haya y arranca otro con las llaves de Keys.
+func BuildAgentPlan(in AgentPlanInput) plan.Plan {
+	socketPath, _ := AgentPaths(in.AgentDir)
 	var p plan.Plan
-
-	if !in.AgentAlive {
-		addAgentSteps(&p, in.AgentDir, in.Keys)
+	if !in.Ready {
+		for _, dir := range in.Parents {
+			p.Add(plan.MkdirStep{Path: dir, Perm: 0o700})
+		}
+		lifetime := 0
+		if in.Temporary {
+			lifetime = AgentLifetimeSeconds
+		}
+		p.Add(
+			plan.MkdirStep{Path: in.AgentDir, Perm: 0o700},
+			plan.AgentStopStep{SocketPath: socketPath, ByPID: true},
+			plan.AgentStartStep{SocketPath: socketPath, LifetimeSeconds: lifetime},
+		)
+		for _, keyPath := range in.Keys {
+			p.Add(plan.AgentAddKeyStep{SocketPath: socketPath, KeyPath: keyPath})
+		}
+		if in.Temporary {
+			p.AddAlways(plan.AgentStopStep{SocketPath: socketPath})
+		} else {
+			p.Add(plan.AgentReadyStep{SocketPath: socketPath})
+		}
 	}
-
-	p.Add(
-		plan.MkdirStep{Path: in.SSHConfigDir, Perm: 0o700},
-		plan.WriteFileStep{
-			Path:    sshConfigPath,
-			Content: SSHConfigContent(linkPath, in.HomeDir),
-			Perm:    0o600,
-		},
-	)
-	p.AddAlways(plan.RemoveStep{Path: in.SSHConfigDir, Recursive: true})
-
-	return AgentPlanResult{
-		Plan:          p,
-		SocketPath:    socketPath,
-		LinkPath:      linkPath,
-		SSHConfigPath: sshConfigPath,
-		GitEnv:        GitSSHEnv(sshConfigPath, linkPath),
-	}, nil
+	if in.Publish && !in.Temporary {
+		p.Add(plan.AgentLinkStep{Dir: in.AgentDir, Prefer: LocalSocketName})
+	}
+	return p
 }
 
-// addAgentSteps agrega a p el arranque del agente temporal en agentDir, la
-// carga de las llaves y su detención en AlwaysSteps.
-func addAgentSteps(p *plan.Plan, agentDir string, keys []string) {
-	socketPath, linkPath := AgentPaths(agentDir)
-	p.Add(
-		plan.MkdirStep{Path: agentDir, Perm: 0o700},
-		plan.RemoveStep{Path: socketPath},
-		plan.RemoveStep{Path: linkPath},
-		plan.AgentStartStep{SocketPath: socketPath, LifetimeSeconds: AgentLifetimeSeconds},
-		plan.SymlinkStep{Target: LocalSocketName, Link: linkPath},
-	)
-	for _, keyPath := range keys {
-		p.Add(plan.AgentAddKeyStep{SocketPath: linkPath, KeyPath: keyPath})
+// StopAgentPlan detiene el agente de agentDir que dejó otro proceso. Con
+// publish, antes quita su publicación: el selector pasa a otra que responda o
+// desaparece.
+func StopAgentPlan(agentDir string, publish bool) plan.Plan {
+	socketPath, _ := AgentPaths(agentDir)
+	var p plan.Plan
+	if publish {
+		p.Add(plan.AgentLinkStep{Dir: agentDir, Exclude: LocalSocketName})
 	}
-	p.AddAlways(plan.AgentStopStep{SocketPath: socketPath, LinkPath: linkPath})
+	p.Add(plan.AgentStopStep{SocketPath: socketPath, ByPID: true})
+	return p
 }
+
+// CloneSSHPlan escribe en dir el config SSH con que Git clona en la máquina
+// actual por el socket propio del agente, y lo borra al cerrar el plan.
+// Devuelve también las variables de Git.
+func CloneSSHPlan(dir, agentSocketPath, homeDir string) (plan.Plan, map[string]string) {
+	configPath, content, env := TargetSSHConfig(dir, agentSocketPath, homeDir)
+	var p plan.Plan
+	p.Add(
+		plan.MkdirStep{Path: dir, Perm: 0o700},
+		plan.WriteFileStep{Path: configPath, Content: content, Perm: 0o600},
+	)
+	p.AddAlways(plan.RemoveStep{Path: dir, Recursive: true})
+	return p, env
+}
+
+// PublishedSocketName es el nombre de la publicación de una ventana remota.
+func PublishedSocketName(suffix string) string { return "agent-" + suffix + ".sock" }
 
 // HostAgentBase es la carpeta de yoby en la máquina actual que guarda los
 // agentes para un target remoto: `$XDG_RUNTIME_DIR/yoby` si runtimeDir es
@@ -175,7 +187,7 @@ func HostAgentBase(runtimeDir string, uid int) string {
 }
 
 // HostAgentDir es la carpeta del agente del perfil en la máquina actual para
-// clonar en un target remoto: fuera de toda raíz de yoby.
+// los targets remotos: fuera de toda raíz de yoby.
 func HostAgentDir(base string, identityID catalog.ID) string {
 	return filepath.Join(base, "agents", identityID.String())
 }
@@ -193,37 +205,9 @@ func ValidateHostSocketPath(agentDir string) (socketPath, linkPath string, err e
 	return socketPath, linkPath, nil
 }
 
-// HostAgentPlanInput son los datos ya observados del agente del host.
-type HostAgentPlanInput struct {
-	Base       string
-	AgentDir   string
-	AgentAlive bool
-	Keys       []string
-}
-
-// BuildHostAgentPlan arma el plan del agente del perfil en la máquina actual
-// para un target remoto, con las mismas reglas que BuildAgentPlan (agente
-// vivo reutilizado, temporal con -t 900 y detención en AlwaysSteps), sin el
-// config SSH, que va en el target (TargetSSHConfig).
-func BuildHostAgentPlan(in HostAgentPlanInput) (AgentPlanResult, error) {
-	socketPath, linkPath, err := ValidateHostSocketPath(in.AgentDir)
-	if err != nil {
-		return AgentPlanResult{}, err
-	}
-	var p plan.Plan
-	if !in.AgentAlive {
-		p.Add(
-			plan.MkdirStep{Path: in.Base, Perm: 0o700},
-			plan.MkdirStep{Path: filepath.Dir(in.AgentDir), Perm: 0o700},
-		)
-		addAgentSteps(&p, in.AgentDir, in.Keys)
-	}
-	return AgentPlanResult{Plan: p, SocketPath: socketPath, LinkPath: linkPath}, nil
-}
-
-// TargetSSHConfig es el config SSH y las variables de Git del clonado en un
-// target remoto: el config va en fwdDir, usa el socket reenviado y el
-// known_hosts del home del target (design.md decisión 6).
+// TargetSSHConfig es el config SSH y las variables de Git de un clonado: el
+// config va en fwdDir, usa el socket indicado (en un target remoto, el
+// reenviado) y el known_hosts del home del target (design.md decisión 6).
 func TargetSSHConfig(fwdDir, forwardedSocket, targetHome string) (configPath, content string, env map[string]string) {
 	configPath = filepath.Join(fwdDir, "config")
 	return configPath, SSHConfigContent(forwardedSocket, targetHome), GitSSHEnv(configPath, forwardedSocket)

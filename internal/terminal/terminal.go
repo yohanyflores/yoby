@@ -112,9 +112,15 @@ func ParseWindow(class, title string) (wsID catalog.ID, lane bool, ok bool) {
 // PlanLaunch arma el plan del host para abrir una ventana independiente conectada
 // a la sesión de wsID mediante `<yobyExecutable> attach <ws>`. En kitty, pathKeys
 // son los atajos de rutas ya resueltos (ADR-0031): uno vacío está desactivado.
-func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey) plan.Plan {
+// agentHandoff, si no es vacía, es la marca con que la ventana confirma que ya
+// sostiene el agente SSH (ADR-0035).
+func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey, agentHandoff string) plan.Plan {
+	attach := []string{yobyExecutable, "attach", wsID.String()}
+	if agentHandoff != "" {
+		attach = append(attach, "--agent-handoff", agentHandoff)
+	}
 	return planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
-		[]string{yobyExecutable, "attach", wsID.String()},
+		attach,
 		map[string]string{"YOBY_WORKSPACE": wsID.String()},
 		PathKeyMaps(yobyExecutable, pathKeys))
 }

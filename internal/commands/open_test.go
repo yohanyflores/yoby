@@ -26,7 +26,6 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
-	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
@@ -66,7 +65,24 @@ func setupOpenFixture(t *testing.T, localTOML string, projectTOML string, branch
 	t.Helper()
 	xdg := setupIsolatedEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	// El usuario ya conoce el servidor de los repositorios del fixture. Solo
+	// aquí, que acaba de aislar HOME: setupOpenFixtureFiles no lo garantiza.
+	writeKnownHosts(t, "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n")
 	return setupOpenFixtureFiles(t, xdg, localTOML, projectTOML, branch)
+}
+
+// realHome es el HOME con que arrancó el proceso de los tests: el del usuario.
+var realHome = os.Getenv("HOME")
+
+// writeKnownHosts escribe el known_hosts del HOME aislado del test. Falla si
+// HOME sigue siendo el del usuario: escribir ahí borraría el suyo.
+func writeKnownHosts(t *testing.T, content string) {
+	t.Helper()
+	home := os.Getenv("HOME")
+	if home == "" || home == realHome {
+		t.Fatalf("HOME no está aislado (%q): no se escribe known_hosts", home)
+	}
+	writeFixture(t, filepath.Join(home, ".ssh", "known_hosts"), content, 0o600)
 }
 
 // setupOpenFixtureFiles escribe el catálogo, local.toml y la raíz del fixture
@@ -84,7 +100,6 @@ func setupOpenFixtureFiles(t *testing.T, xdg, localTOML, projectTOML, branch str
 
 	catDir := filepath.Join(xdg, "yoby", "catalog")
 	localFile := filepath.Join(xdg, "yoby", "local.toml")
-
 	if projectTOML == "" {
 		projectTOML = "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n"
 	}
@@ -172,7 +187,52 @@ func findSequence(wsDir string, lists ...[]local.ContainerInfo) func(context.Con
 	}
 }
 
+// windowApplier es el aplicador del host de los tests: al lanzar la ventana,
+// confirma el traspaso del agente como lo haría su `yoby attach`.
+type windowApplier struct {
+	planApplier
+	lockBase string
+}
+
+func (a windowApplier) Apply(ctx context.Context, p plan.Plan) error {
+	if err := a.planApplier.Apply(ctx, p); err != nil {
+		return err
+	}
+	if mark := launchedHandoff(p); mark != "" {
+		return agentPlace{lockBase: a.lockBase}.confirmHandoff(mark)
+	}
+	return nil
+}
+
+// launchedHandoff es la marca del traspaso de la ventana que lanza p, o vacío.
+func launchedHandoff(p plan.Plan) string {
+	for _, s := range p.Steps {
+		if l, ok := s.(plan.TerminalLaunchStep); ok {
+			if i := slices.Index(l.Args, "--agent-handoff"); i >= 0 {
+				return l.Args[i+1]
+			}
+		}
+	}
+	return ""
+}
+
+// planWith devuelve el último plan aplicado con un paso de tipo kind.
+func planWith(t *testing.T, plans []plan.Plan, kind plan.StepKind) plan.Plan {
+	t.Helper()
+	for i := len(plans) - 1; i >= 0; i-- {
+		if hasStep(plans[i], kind) {
+			return plans[i]
+		}
+	}
+	t.Fatalf("no se aplicó ningún plan con %s", kind)
+	return plan.Plan{}
+}
+
 func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDeps {
+	lockBase := filepath.Join(filepath.Dir(fx.rootDir), "runtime")
+	if hostApplier != nil {
+		hostApplier = windowApplier{hostApplier, lockBase}
+	}
 	return openDeps{
 		targetApplier:     targetApplier,
 		hostApplier:       hostApplier,
@@ -195,11 +255,13 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		dockerReadImageFile: testReadExperienceLockfile,
 		// Sin contenedor antes de aplicar; uno nuevo y listo después.
 		dockerFindContainers: findSequence(fx.wsDir, nil, []local.ContainerInfo{projectContainer("cid-new", true, "healthy")}),
-		agentIsAlive:         func(ctx context.Context, socketPath string) bool { return false },
-		executable:           func() (string, error) { return "/abs/yoby", nil },
-		ownerUID:             1000,
-		ownerGID:             1000,
-		workspaceLockBase:    filepath.Join(filepath.Dir(fx.rootDir), "runtime"),
+		// Un agente del perfil ya en marcha: lo que hace open sin él se prueba en
+		// attach_agent_test.go, con agentes reales.
+		agentIsReady:      func(ctx context.Context, socketPath string) (bool, error) { return true, nil },
+		executable:        func() (string, error) { return "/abs/yoby", nil },
+		ownerUID:          1000,
+		ownerGID:          1000,
+		workspaceLockBase: lockBase,
 	}
 }
 
@@ -271,7 +333,8 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("sin repositorios que clonar no exige llaves ni inicia agente", func(t *testing.T) {
+	// Spec identidades, «Abrir sin poder cargar las llaves».
+	t.Run("sin repositorios que clonar no exige llaves ni inicia agente: avisa", func(t *testing.T) {
 		fx := setupOpenFixture(t, "this_target = \"laptop\"\n", "", "")
 		if err := os.MkdirAll(filepath.Join(fx.wsDir, "repositories", "api"), 0o755); err != nil {
 			t.Fatal(err)
@@ -284,6 +347,7 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		hostApp := &openRecordingApplier{}
 		deps := makeTestDeps(fx, targetApp, hostApp)
 		deps.dockerFindContainers = findSequence(fx.wsDir, nil, []local.ContainerInfo{projectContainer("cid-new-1234", true, "healthy")})
+		deps.agentIsReady = func(context.Context, string) (bool, error) { return false, nil }
 
 		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
 		if err != nil {
@@ -292,8 +356,16 @@ func TestOpenPreflightOrderAndErrors(t *testing.T) {
 		if res.Container.ID != "cid-new-1234" || res.Container.State != "created" || res.Terminal != "kitty" {
 			t.Fatalf("OpenResult inesperado: %+v", res)
 		}
-		if len(targetApp.plans) != 5 || len(targetApp.plans[3].AlwaysSteps) != 0 {
-			t.Errorf("no debía iniciar ningún agente cuando todos los repos existen")
+		for _, p := range targetApp.plans {
+			if hasStep(p, plan.KindAgentStart) || len(p.AlwaysSteps) != 0 {
+				t.Errorf("no debía iniciar ningún agente sin llaves: %+v", p)
+			}
+		}
+		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "sin el agente SSH de cliente") {
+			t.Errorf("debía avisar que la ventana queda sin agente: %q", res.Warnings)
+		}
+		if mark := launchedHandoff(hostApp.plans[0]); mark != "" {
+			t.Errorf("sin agente no hay traspaso: %q", mark)
 		}
 	})
 }
@@ -388,7 +460,7 @@ func TestOpenSecondCloneFailurePreservesFirstAndStructure(t *testing.T) {
 		t.Fatalf("reintento con aplicador de prueba falló: %v", err)
 	}
 	var clonedDirs []string
-	for _, s := range retryTarget.plans[1].Steps {
+	for _, s := range planWith(t, retryTarget.plans, plan.KindGitClone).Steps {
 		if gc, ok := s.(plan.GitCloneStep); ok {
 			clonedDirs = append(clonedDirs, filepath.Base(gc.Dir))
 		}
@@ -759,7 +831,8 @@ func TestOpenComposeEngineChecks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt --here --recreate falló: %v", err)
 		}
-		up := targetApp.plans[3].Steps[len(targetApp.plans[3].Steps)-1].(plan.ComposeUpStep)
+		publish := planWith(t, targetApp.plans, plan.KindComposeUp)
+		up := publish.Steps[len(publish.Steps)-1].(plan.ComposeUpStep)
 		if !up.Recreate || up.Project != testProject {
 			t.Errorf("ComposeUpStep = %+v, esperaba Recreate en %s", up, testProject)
 		}
@@ -1726,13 +1799,13 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt: %v", err)
 		}
-		if len(targetApp.plans) != 5 {
-			t.Fatalf("se esperaban los planes del perfil, la estructura, el registro, compose y las capas, hubo %d", len(targetApp.plans))
+		if len(targetApp.plans) != 6 {
+			t.Fatalf("se esperaban los planes del perfil, la estructura, el registro, el agente, compose y las capas, hubo %d", len(targetApp.plans))
 		}
 		ready := workspace.Container{ID: "cid-new", ImageID: testExperienceID}
 		wantLayers, _ := workspace.LayersPlan(ready, testExperienceID)
-		if !reflect.DeepEqual(targetApp.plans[4], wantLayers) {
-			t.Errorf("plan de las capas:\n got  %#v\n want %#v", targetApp.plans[4], wantLayers)
+		if layers := targetApp.plans[len(targetApp.plans)-1]; !reflect.DeepEqual(layers, wantLayers) {
+			t.Errorf("plan de las capas:\n got  %#v\n want %#v", layers, wantLayers)
 		}
 		if len(hostApp.plans) != 1 {
 			t.Error("después de las capas se conecta la terminal")
@@ -3508,7 +3581,7 @@ func TestOpenWorkspaceExclusionFirst(t *testing.T) {
 		}
 		defer releaseWorkspaceLock(releaseAgent)
 		observed := false
-		deps.agentIsAlive = func(context.Context, string) bool { observed = true; return false }
+		deps.agentIsReady = func(context.Context, string) (bool, error) { observed = true; return false, nil }
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
@@ -3544,219 +3617,154 @@ func TestOpenWorkspaceExclusionFirst(t *testing.T) {
 	})
 }
 
-// Dos open del mismo perfil: el segundo observa el agente solo cuando el
-// primero terminó la preparación, que lo detiene. Así ninguno detiene el
-// agente del otro.
-func TestOpenAgentLockCoversObservationToStop(t *testing.T) {
-	fx := agentOpenFixture(t)
-	var mu sync.Mutex
-	var events []string
-	record := func(e string) {
-		mu.Lock()
-		defer mu.Unlock()
-		events = append(events, e)
-	}
-	seen := func(e string) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Contains(events, e)
-	}
-
-	inPrepare := make(chan struct{})
-	release := make(chan struct{})
-	firstApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-		if hasStep(p, plan.KindGitClone) {
-			if !slices.ContainsFunc(p.AlwaysSteps, func(s plan.Step) bool { return s.Kind() == plan.KindAgentStop }) {
-				t.Error("la detención del agente debía cerrar la preparación")
-			}
-			record("1:preparación")
-			close(inPrepare)
-			<-release
-			record("1:detenido")
-		}
-		return nil
-	}}
-	first := makeTestDeps(fx, firstApp, &openRecordingApplier{})
-	first.agentIsAlive = func(context.Context, string) bool { record("1:observa"); return false }
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, first)
-		firstDone <- err
-	}()
-	<-inPrepare
-
-	errStop := errors.New("fin de la prueba")
-	secondApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
-		if hasStep(p, plan.KindGitClone) {
-			return errStop
-		}
-		return nil
-	}}
-	second := makeTestDeps(fx, secondApp, &openRecordingApplier{})
-	second.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) { return nil, nil }
-	second.agentIsAlive = func(context.Context, string) bool { record("2:observa"); return false }
-	secondDone := make(chan error, 1)
-	go func() {
-		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-otro"}, second)
-		secondDone <- err
-	}()
-	time.Sleep(300 * time.Millisecond)
-	if seen("2:observa") {
-		t.Fatal("el segundo observó el agente mientras el primero lo usaba")
-	}
-	close(release)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("primer open: %v", err)
-	}
-	if err := <-secondDone; !errors.Is(err, errStop) {
-		t.Fatalf("segundo open: %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.Equal(events, []string{"1:observa", "1:preparación", "1:detenido", "2:observa"}) {
-		t.Fatalf("orden = %v", events)
-	}
-}
-
-// hostAgentTestDeps usa el ejecutor real con una carpeta de ejecución corta.
-func hostAgentTestDeps(t *testing.T) (hostAgentDeps, string) {
+// hostAgentTest es el agente del host con el ejecutor real y una carpeta de
+// ejecución corta.
+func hostAgentTest(t *testing.T) agentPlace {
 	t.Helper()
 	run, err := os.MkdirTemp("", "yb-run-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(run) })
-	return hostAgentDeps{
-		applier:    local.NewExecutor(),
-		lockBase:   filepath.Join(run, "locks"),
-		runtimeDir: run,
-		uid:        os.Getuid(),
-		alive:      local.AgentIsAlive,
-	}, filepath.Join(run, "yoby", "agents", "cliente")
+	a := newHostAgent(local.NewExecutor(), filepath.Join(run, "locks"), run, catalogID(t, "cliente"), local.AgentIsReady)
+	if want := filepath.Join(run, "yoby", "agents", "cliente"); a.dir != want {
+		t.Fatalf("carpeta del agente = %s, esperaba %s", a.dir, want)
+	}
+	t.Cleanup(func() { _ = a.stop(context.Background()) })
+	return a
 }
 
-// Spec identidades, «Agente del perfil para un target remoto»: el agente
-// dedicado del host, con las mismas reglas que en la máquina actual.
-func TestHostAgentSession(t *testing.T) {
-	id, _ := catalog.ParseID("cliente")
+// Spec identidades, «Agente del perfil para un target remoto» y «Agente
+// temporal»: la sesión con que clonan `workspace create` y `lane open`.
+func TestTemporaryAgentSession(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("agente temporal del host que el cierre detiene", func(t *testing.T) {
-		d, dir := hostAgentTestDeps(t)
+	t.Run("el cierre detiene el agente que arrancó la sesión", func(t *testing.T) {
+		a := hostAgentTest(t)
 		key := generateSSHKey(t, t.TempDir(), "cliente")
-		s, err := startHostAgentSession(ctx, d, id, []string{key})
+		s, err := a.startTemporary(ctx, []string{key})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.LinkPath != filepath.Join(dir, "agent.sock") || !local.AgentIsAlive(ctx, s.LinkPath) {
-			t.Fatalf("el agente debía vivir en %s: %+v", dir, s)
+		if s.SocketPath != filepath.Join(a.dir, "agent-local.sock") || !local.AgentIsAlive(ctx, s.SocketPath) {
+			t.Fatalf("el agente debía vivir en %s: %+v", a.dir, s)
+		}
+		if agentReady(s.SocketPath) {
+			t.Error("un agente temporal nunca queda listo para otro comando")
+		}
+		if _, err := os.Lstat(filepath.Join(a.dir, "agent.sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("una sesión temporal no crea el selector: %v", err)
 		}
 		// El candado de la carpeta del agente queda tomado mientras dura.
 		lctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer cancel()
-		if f, err := acquireSharedLock(lctx, d.lockBase, dir, agentLockName, d.uid); err == nil {
-			releaseWorkspaceLock(f)
+		if release, err := a.lock(lctx); err == nil {
+			release()
 			t.Fatal("el candado del agente debía estar tomado durante la sesión")
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if local.AgentIsAlive(ctx, s.LinkPath) {
+		if local.AgentIsAlive(ctx, s.SocketPath) {
 			t.Fatal("el cierre debía detener el agente temporal")
 		}
-		f, err := acquireSharedLock(ctx, d.lockBase, dir, agentLockName, d.uid)
+		release, err := a.lock(ctx)
 		if err != nil {
 			t.Fatalf("el cierre debía soltar el candado: %v", err)
 		}
-		releaseWorkspaceLock(f)
+		release()
 	})
 
 	t.Run("Dos clonados del mismo perfil a la vez", func(t *testing.T) {
-		d, _ := hostAgentTestDeps(t)
+		a := hostAgentTest(t)
 		key := generateSSHKey(t, t.TempDir(), "cliente")
-		first, err := startHostAgentSession(ctx, d, id, []string{key})
+		first, err := a.startTemporary(ctx, []string{key})
 		if err != nil {
 			t.Fatal(err)
 		}
-		secondStarted := make(chan *hostAgentSession, 1)
-		secondErr := make(chan error, 1)
+		type result struct {
+			s   *agentSession
+			err error
+		}
+		started := make(chan result, 1)
 		go func() {
-			s, err := startHostAgentSession(ctx, d, id, []string{key})
-			secondErr <- err
-			secondStarted <- s
+			s, err := a.startTemporary(ctx, []string{key})
+			started <- result{s, err}
 		}()
 		select {
-		case <-secondErr:
+		case <-started:
 			t.Fatal("el segundo no debía usar el agente mientras el primero clona")
 		case <-time.After(300 * time.Millisecond):
 		}
-		if !local.AgentIsAlive(ctx, first.LinkPath) {
+		if !local.AgentIsAlive(ctx, first.SocketPath) {
 			t.Fatal("el agente del primero debía seguir vivo")
 		}
 		if err := first.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-secondErr; err != nil {
-			t.Fatalf("el segundo debía terminar bien: %v", err)
+		second := <-started
+		if second.err != nil {
+			t.Fatalf("el segundo debía terminar bien: %v", second.err)
 		}
-		second := <-secondStarted
-		if !local.AgentIsAlive(ctx, second.LinkPath) {
+		if !local.AgentIsAlive(ctx, second.s.SocketPath) {
 			t.Fatal("el segundo debía tener su agente")
 		}
-		if err := second.Close(); err != nil {
+		if err := second.s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if local.AgentIsAlive(ctx, second.LinkPath) {
+		if local.AgentIsAlive(ctx, second.s.SocketPath) {
 			t.Fatal("al terminar los dos no debía quedar el agente que yoby arrancó")
 		}
 	})
 
-	t.Run("agente vivo reutilizado", func(t *testing.T) {
-		d, dir := hostAgentTestDeps(t)
-		d.alive = func(context.Context, string) bool { return true }
-		s, err := startHostAgentSession(ctx, d, id, []string{"/no/se/usa"})
+	t.Run("un agente listo se reutiliza y sigue en marcha", func(t *testing.T) {
+		a := hostAgentTest(t)
+		key := generateSSHKey(t, t.TempDir(), "cliente")
+		if started, err := a.ensure(ctx, []string{key}, nil); err != nil || !started {
+			t.Fatalf("ensure = %v, %v", started, err)
+		}
+		s, err := a.startTemporary(ctx, []string{"/no/se/usa"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("no debía arrancar otro agente: %v", err)
+		if !agentReady(a.socket()) {
+			t.Error("el agente que no arrancó la sesión debía seguir en marcha")
 		}
 	})
 
 	t.Run("un ssh-add que falla detiene el agente", func(t *testing.T) {
-		d, dir := hostAgentTestDeps(t)
+		a := hostAgentTest(t)
 		bad := filepath.Join(t.TempDir(), "rota")
 		if err := os.WriteFile(bad, []byte("no es una llave"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := startHostAgentSession(ctx, d, id, []string{bad})
+		_, err := a.startTemporary(ctx, []string{bad})
 		var stepErr *local.StepError
 		if !errors.As(err, &stepErr) || stepErr.Step.Kind() != plan.KindAgentAddKey {
 			t.Fatalf("debía fallar ssh-add: %v", err)
 		}
-		socket, link := identity.AgentPaths(dir)
-		if local.AgentIsAlive(ctx, link) || local.AgentIsAlive(ctx, socket) {
+		if local.AgentIsAlive(ctx, a.socket()) {
 			t.Fatal("el agente debía detenerse")
 		}
-		if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(a.socket()); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("no debía quedar el socket: %v", err)
 		}
-		f, err := acquireSharedLock(ctx, d.lockBase, dir, agentLockName, d.uid)
+		release, err := a.lock(ctx)
 		if err != nil {
 			t.Fatalf("el fallo debía soltar el candado: %v", err)
 		}
-		releaseWorkspaceLock(f)
+		release()
 	})
 
 	t.Run("socket del host de más de 107 bytes", func(t *testing.T) {
-		d, _ := hostAgentTestDeps(t)
-		d.runtimeDir = "/run/" + strings.Repeat("x", 90)
-		_, err := startHostAgentSession(ctx, d, id, nil)
+		runtimeDir := "/run/" + strings.Repeat("x", 90)
+		a := newHostAgent(local.NewExecutor(), t.TempDir(), runtimeDir, catalogID(t, "cliente"), local.AgentIsReady)
+		_, err := a.startTemporary(ctx, nil)
 		requireCode(t, err, "identity.socket_path_too_long", CategoryGeneral)
-		if !strings.Contains(err.Error(), d.runtimeDir) || !strings.Contains(err.Error(), "XDG_RUNTIME_DIR") {
+		if !strings.Contains(err.Error(), runtimeDir) || !strings.Contains(err.Error(), "XDG_RUNTIME_DIR") {
 			t.Errorf("debía indicar la ruta y sugerir XDG_RUNTIME_DIR: %v", err)
 		}
 	})
@@ -3852,6 +3860,10 @@ type remoteOpenEnv struct {
 	attachArgs          [][]string
 	attachErr           error
 	onAttach            func()
+	// pub publica el agente de las ventanas; sessions son las sesiones que
+	// corren los próximos attach (attach_agent_test.go).
+	pub      *publishRunner
+	sessions chan func()
 }
 
 func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
@@ -3875,18 +3887,26 @@ func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
 		"targets/remoto.toml":     "id = \"remoto\"\nssh = \"srv-remoto\"\nroot = \"~/yoby\"\n",
 		"workspaces/api-fix.toml": wsTOML,
 	})
-	targetHome := t.TempDir()
+	// Corto: la carpeta del agente del target lleva sockets Unix.
+	targetHome, err := os.MkdirTemp("", "yb-tgt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(targetHome) })
 	e := &remoteOpenEnv{
-		fx: fx, host: &openRecordingApplier{}, srv: &serverApplier{real: local.NewExecutor()},
+		sessions: make(chan func(), 8),
+		fx:       fx, host: &openRecordingApplier{}, srv: &serverApplier{real: local.NewExecutor()},
 		fwd: &forwardRunner{}, targetHome: targetHome, rootDir: filepath.Join(targetHome, "yoby"),
 	}
 	e.wsDir = filepath.Join(e.rootDir, "workspaces", "api-fix")
 	e.deps = makeTestDeps(fx, &openRecordingApplier{}, e.host)
 	e.deps.workspaceLockBase = filepath.Join(run, "host-locks")
+	e.deps.hostApplier = windowApplier{e.host, e.deps.workspaceLockBase}
 	srvFx := fx
 	srvFx.rootDir, srvFx.wsDir = e.rootDir, e.wsDir
 	e.srvDeps = makeTestDeps(srvFx, e.srv, nil)
 	e.srvDeps.workspaceLockBase = filepath.Join(run, "target-locks")
+	e.pub = &publishRunner{lockBase: e.srvDeps.workspaceLockBase}
 	lt := e.srvDeps.localTarget()
 	lt.info = targetInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, UID: 1000, GID: 1000, Home: targetHome}
 	e.port = &hookPort{localTarget: lt}
@@ -3896,6 +3916,7 @@ func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
 		conn := e.conn
 		rt := conn.port
 		rt.alias, rt.copyPath, rt.runner = r.SSH, "/home/u/.cache/yoby/bin/yoby-ab", e.fwd
+		rt.publishRunner = e.pub
 		var once sync.Once
 		rt.closeConn = func() error {
 			once.Do(func() {
@@ -3908,6 +3929,11 @@ func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
 			e.attachArgs = append(e.attachArgs, args)
 			if e.onAttach != nil {
 				e.onAttach()
+			}
+			select {
+			case session := <-e.sessions:
+				session()
+			default:
 			}
 			return e.attachErr
 		}
@@ -5048,4 +5074,97 @@ func TestRemoteAttachTerminalEnv(t *testing.T) {
 	if got.Env["TERM"] != "xterm-ghostty" || got.Env["COLORTERM"] != "truecolor" {
 		t.Errorf("Env recibido en el target = %v", got.Env)
 	}
+}
+
+// Spec workspaces, «Claves de los servidores Git del workspace», «Host que
+// falta en el known_hosts del target» y «Claves aplicadas sin recrear».
+func TestOpenKnownHosts(t *testing.T) {
+	const keyA, keyB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf"
+	known := func(t *testing.T, content string) {
+		t.Helper()
+		writeKnownHosts(t, content)
+	}
+	// container es el contenedor que quedó de la configuración publicada.
+	run := func(t *testing.T, fx openFixture, published bool) (OpenResult, error) {
+		t.Helper()
+		container := projectContainer("cid", true, "healthy")
+		if published {
+			container.Labels[workspace.LabelConfig] = publishedConfigHash(t, fx.wsDir)
+		}
+		deps := makeTestDeps(fx, &serverApplier{real: local.NewExecutor()}, &openRecordingApplier{})
+		deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{container})
+		return openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+	}
+	file := func(fx openFixture) string {
+		data, _ := os.ReadFile(filepath.Join(fx.wsDir, "ssh", "known_hosts"))
+		return string(data)
+	}
+
+	t.Run("solo los servidores del proyecto, y una clave nueva se aplica sin recrear", func(t *testing.T) {
+		fx := readyFixture(t)
+		known(t, "github.com,privado.example "+keyA+" nota\ngitlab.com "+keyB+"\n")
+		if _, err := run(t, fx, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := file(fx); got != "github.com "+keyA+"\n" {
+			t.Errorf("known_hosts = %q", got)
+		}
+		if conf, _ := os.ReadFile(filepath.Join(fx.wsDir, "ssh", "yoby.conf")); string(conf) != workspace.RenderSSHConfig() {
+			t.Errorf("yoby.conf = %q", conf)
+		}
+		known(t, "github.com "+keyB+"\n")
+		res, err := run(t, fx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := file(fx); got != "github.com "+keyB+"\n" {
+			t.Errorf("known_hosts después de cambiar la clave = %q", got)
+		}
+		if hasStaleWarning(res.Warnings) {
+			t.Errorf("no debía avisar de un contenedor desactualizado: %q", res.Warnings)
+		}
+	})
+
+	t.Run("host que falta sin nada que clonar: código 0 con aviso", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, map[string]string{"projects/api/project.toml": "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nname = \"api\"\nurl = \"ssh://git@git.cliente.com:2222/org/api.git\"\n"})
+		res, err := run(t, fx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+			return strings.Contains(w, "[git.cliente.com]:2222") && strings.Contains(w, "ssh -p 2222 -T git@git.cliente.com")
+		}) {
+			t.Errorf("avisos = %q", res.Warnings)
+		}
+		if got := file(fx); got != "" {
+			t.Errorf("known_hosts = %q, esperaba vacío", got)
+		}
+	})
+
+	t.Run("host que falta con un clonado pendiente: falla el clonado", func(t *testing.T) {
+		fx := setupOpenFixture(t, "this_target = \"laptop\"\n\n[identities.cliente]\nkeys = [\""+clienteKey(t)+"\"]\n", "", "")
+		// Un ssh que responde como el de verdad ante un host desconocido.
+		bin := t.TempDir()
+		writeFixture(t, filepath.Join(bin, "ssh"), "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 255\n", 0o700)
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+		known(t, "")
+		_, err := run(t, fx, false)
+		requireCode(t, err, "workspace.open_failed", CategoryGeneral)
+		if !strings.Contains(err.Error(), "Host key verification failed") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("sin repositorios SSH: sin avisos y sin claves", func(t *testing.T) {
+		fx := readyFixture(t)
+		writeCatalog(t, fx, map[string]string{"projects/api/project.toml": "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"https://github.com/org/api.git\"\n"})
+		res, err := run(t, fx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "known_hosts") }) || file(fx) != "" {
+			t.Errorf("avisos = %q, known_hosts = %q", res.Warnings, file(fx))
+		}
+	})
 }

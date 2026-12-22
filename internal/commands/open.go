@@ -87,6 +87,10 @@ func (r OpenResult) Text() string {
 type AttachOptions struct {
 	Workspace string
 	Lane      string
+	// AgentHandoff es la marca del `yoby open` que lanzó esta ventana: al
+	// tomar su referencia al agente SSH, la ventana se la confirma (ADR-0035).
+	AgentHandoff string
+	Progress     io.Writer
 }
 
 // AttachResult es el resultado vacío de `yoby attach` (termina con código 0 sin salida extra).
@@ -124,7 +128,7 @@ type openDeps struct {
 	gitInspectStatus    func(ctx context.Context, worktreeDir string) (local.WorktreeStatus, error)
 	gitInspectPaths     func(ctx context.Context, worktreeDir string) (local.WorktreeGitPaths, error)
 	gitWorktreeMissing  func(ctx context.Context, repoDir, worktreeDir string) (bool, error)
-	agentIsAlive        func(ctx context.Context, socketPath string) bool
+	agentIsReady        agentReadyFunc
 	executable          func() (string, error)
 	ownerUID            int
 	ownerGID            int
@@ -299,35 +303,22 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// 6. Largo de la ruta del socket del agente: en la máquina actual, el de
 	// la raíz; en remoto, el del host, solo si hay que clonar (decisión 6).
 	agentDir := resolvedTarget.SSHAgentDir(ws.Identity())
-	var linkPath string
-	if !isRemote {
-		if _, linkPath, err = identity.ValidateSocketPath(agentDir); err != nil {
-			return OpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+	agent := deps.localAgent(agentDir)
+	if isRemote {
+		agent = deps.hostAgent(ws.Identity())
+	}
+	missingRepos := obs.MissingReposCount(proj)
+	if !isRemote || missingRepos > 0 {
+		if err := agent.checkSocket(); err != nil {
+			return OpenResult{}, err
 		}
 	}
 
-	// 7. Llaves del perfil (SOLO si faltan repositorios por clonar).
-	var expandedKeys []string
-	missingRepos := obs.MissingReposCount(proj)
-	if missingRepos > 0 {
-		// En remoto, el largo del socket del host va antes que las llaves
-		// («Comprobaciones antes de abrir»).
-		if isRemote {
-			if err := checkHostAgentSocket(deps.hostAgentDeps(), ws.Identity()); err != nil {
-				return OpenResult{}, err
-			}
-		}
-		keys, keyErr := identity.ResolveKeys(ws.Identity(), localCfg, homeDir)
-		if keyErr != nil {
-			if errors.Is(keyErr, identity.ErrNoKeys) {
-				return OpenResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
-			}
-			return OpenResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
-		}
-		if err := checkIdentityKeys(ws.Identity(), keys); err != nil {
-			return OpenResult{}, err
-		}
-		expandedKeys = keys
+	// 7. Llaves del perfil. Si faltan repositorios por clonar, son un
+	// requisito; si no, sin ellas la ventana queda sin agente (ADR-0035).
+	expandedKeys, keysErr := profileKeys(ws.Identity(), localCfg, homeDir)
+	if missingRepos > 0 && keysErr != nil {
+		return OpenResult{}, keysErr
 	}
 
 	stored, err := readStoredExperience(port, wsDir, wsID)
@@ -417,8 +408,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 
-	sshConfigDir := filepath.Join(port.TempDir(), "yoby-ssh-"+randomSuffix())
-
 	// Orígenes de los repos que faltan: un local relativo se resuelve contra
 	// la carpeta actual y uno dentro de workspaces/ se rechaza antes de
 	// modificar nada (ADR-0021). En remoto, uno relativo se rechaza: en el
@@ -440,52 +429,74 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, err
 	}
 
-	// El candado del agente, con espera y después de la exclusión del
-	// workspace, cubre desde observar si el agente vive hasta que la
-	// preparación lo detiene (design.md decisión 6).
-	// En remoto, la sesión del agente del host (con su candado) y el
-	// reenvío hacia el target cubren el clonado.
-	agentAlive := false
-	releaseAgent := func() {}
+	// La referencia al agente, después de la exclusión del workspace: una
+	// ventana que se cierra mientras este open trabaja no lo detiene
+	// (ADR-0035). Desde aquí, cerrar la terminal cancela en vez de terminar
+	// el proceso, para alcanzar a soltarla.
+	ctx, stopHangup := hangupContext(ctx)
+	defer stopHangup()
+	ref, err := agent.hold(ctx)
+	if err != nil {
+		return OpenResult{}, err
+	}
+	agentStarted, agentReady := false, false
+	defer func() {
+		// Si open falla, no deja el agente que arrancó ni el que quedó sin
+		// ventanas entretanto. Uno que ya estaba huérfano sigue como estaba.
+		printWarning(opts.Progress, stopAgentWarning(ws.Identity(), wsID, ref.release(context.Background(), agentStarted || !ref.alone)))
+	}()
+	// ensureAgent deja listo el agente. Sin nada que clonar, un problema no
+	// impide abrir: la ventana queda sin agente, con un aviso.
+	agentWarnings := []string{}
+	ensureAgent := func() error {
+		if isRemote && missingRepos == 0 {
+			if err := checkPublicationPath(agentDir); err != nil {
+				agentWarnings = append(agentWarnings, windowAgentWarning(ws, localCfg, err))
+				return nil
+			}
+		}
+		started, err := agent.ensure(ctx, expandedKeys, keysErr)
+		agentStarted, agentReady = started, err == nil
+		if err == nil || missingRepos > 0 || ctx.Err() != nil {
+			return err
+		}
+		if !needsNoAgent(ws.Identity(), localCfg, proj) {
+			agentWarnings = append(agentWarnings, windowAgentWarning(ws, localCfg, err))
+		}
+		return nil
+	}
+
+	// Lo que el clonado tiene abierto: en remoto, el reenvío del agente del
+	// host; en la máquina actual, el config SSH con el socket propio.
 	var cloneEnv map[string]string
-	var hostAgent *hostAgentSession
+	var ssh cloneSSH
+	var clone *localClone
 	var fwd *agentForward
-	closeAgent := func() error {
-		var err error
-		if fwd != nil {
-			err = fwd.Close()
-			fwd = nil
+	closeClone := func() error {
+		warnings = append(warnings, clone.Close()...)
+		if fwd == nil {
+			return nil
 		}
-		if hostAgent != nil {
-			_ = hostAgent.Close()
-			hostAgent = nil
-		}
+		err := fwd.Close()
+		fwd = nil
 		return err
 	}
-	defer func() { _ = closeAgent() }()
-	if missingRepos > 0 && isRemote {
-		rt, _ := port.(*remoteTarget)
-		if hostAgent, err = startHostAgentSession(ctx, deps.hostAgentDeps(), ws.Identity(), expandedKeys); err != nil {
+	defer func() { _ = closeClone() }()
+	if isRemote {
+		if err := ensureAgent(); err != nil {
 			return OpenResult{}, mapTargetApplyError(err)
 		}
-		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, hostAgent.LinkPath); err != nil {
+	}
+	switch {
+	case missingRepos > 0 && isRemote:
+		rt, _ := port.(*remoteTarget)
+		if fwd, err = openAgentForward(ctx, port, rt.runner, rt.alias, agent.socket()); err != nil {
 			return OpenResult{}, err
 		}
 		cloneEnv = fwd.Dir.GitEnv
-	} else if missingRepos > 0 {
-		release, err := port.LockShared(ctx, agentDir, agentLockName)
-		if err != nil {
-			return OpenResult{}, err
-		}
-		agentReleased := false
-		releaseAgent = func() {
-			if !agentReleased {
-				agentReleased = true
-				release()
-			}
-		}
-		defer releaseAgent()
-		agentAlive = deps.agentIsAlive(ctx, linkPath)
+	case missingRepos > 0:
+		ssh = newCloneSSH(port.TempDir(), agent.socket(), targetHome)
+		cloneEnv = ssh.Env
 	}
 
 	legacyRef := ""
@@ -501,10 +512,6 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		OwnerGID:       ownerGID,
 		ImageRef:       imageRef,
 		LegacyImageRef: legacyRef,
-		AgentAlive:     agentAlive,
-		IdentityKeys:   expandedKeys,
-		SSHConfigDir:   sshConfigDir,
-		HomeDir:        targetHome,
 		Recreate:       opts.Recreate,
 		Origins:        origins,
 		CloneNonce:     randomSuffix(),
@@ -538,40 +545,62 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		_, _ = fmt.Fprintln(opts.Progress, "Levantando contenedor del workspace...")
 	}
 
-	// Primera fase: estructura (y el registro de la experiencia, si faltaba) y
-	// clonado de los repositorios que faltan. Si un clon falla, no se publica
-	// la capa nueva ni se levanta compose.
-	prepare := plan.Plan{Steps: planRes.Plan.Steps[:planRes.PrepareSteps], AlwaysSteps: planRes.Plan.AlwaysSteps}
+	// Primera fase: estructura (y el registro de la experiencia, si faltaba),
+	// el agente y el clonado de los repositorios que faltan. Si un clon falla,
+	// no se publica la capa nueva ni se levanta compose.
+	structure := plan.Plan{Steps: planRes.Plan.Steps[:planRes.StructureSteps]}
+	if err := applyTargetPlan(ctx, deps, structure, &warnings); err != nil {
+		return OpenResult{}, err
+	}
 	if stored.Current().ID() == "" {
-		structure := plan.Plan{Steps: prepare.Steps[:planRes.StructureSteps]}
-		if err := port.Apply(ctx, structure); err != nil {
-			return OpenResult{}, mapTargetApplyError(err)
-		}
 		if err := writeWorkspaceExperience(ctx, port, wsDir, stored.Upgrade(image.Identity)); err != nil {
 			return OpenResult{}, invalidWorkspaceExperience(wsID, err)
 		}
-		prepare.Steps = prepare.Steps[planRes.StructureSteps:]
 	}
-	if len(prepare.Steps) > 0 || len(prepare.AlwaysSteps) > 0 {
-		applyPrepare := func(ctx context.Context) error { return applyTargetPlan(ctx, deps, prepare, &warnings) }
-		var err error
+	if !isRemote {
+		if err := ensureAgent(); err != nil {
+			return OpenResult{}, mapTargetApplyError(err)
+		}
+		if missingRepos > 0 {
+			if clone, err = applyCloneSSH(ctx, agent.applier, ssh); err != nil {
+				return OpenResult{}, mapTargetApplyError(err)
+			}
+		}
+	}
+	if clones := (plan.Plan{Steps: planRes.Plan.Steps[planRes.StructureSteps:planRes.PrepareSteps]}); len(clones.Steps) > 0 {
+		applyClones := func(ctx context.Context) error { return applyTargetPlan(ctx, deps, clones, &warnings) }
 		if fwd != nil {
-			err = fwd.Run(ctx, applyPrepare)
+			err = fwd.Run(ctx, applyClones)
 		} else {
-			err = applyPrepare(ctx)
+			err = applyClones(ctx)
 		}
 		if err != nil {
 			return OpenResult{}, err
 		}
 	}
-	// El reenvío, el agente del host y el candado del agente terminan con el
-	// clonado, antes de Compose. Un corte al cerrar el reenvío se informa
-	// como tal.
-	closeErr := findTransport(closeAgent())
-	releaseAgent()
-	if closeErr != nil {
+	// El reenvío y el config SSH terminan con el clonado, antes de Compose. Un
+	// corte al cerrar el reenvío se informa como tal.
+	if closeErr := findTransport(closeClone()); closeErr != nil {
 		return OpenResult{}, closeErr
 	}
+	// En remoto, la ventana publica el agente por su conexión; open solo limpia
+	// lo que dejó una que terminó de golpe.
+	if isRemote {
+		if err := cleanPublications(ctx, port, agentDir); err != nil {
+			if findTransport(err) != nil {
+				return OpenResult{}, err
+			}
+			agentWarnings = append(agentWarnings, windowAgentWarning(ws, localCfg, err))
+		}
+	}
+	warnings = append(warnings, agentWarnings...)
+
+	// Claves de los servidores Git del proyecto, del known_hosts del target.
+	knownHosts, hostWarnings, err := observeKnownHosts(ctx, port, proj, resolvedTarget.Target.ID())
+	if err != nil {
+		return OpenResult{}, err
+	}
+	warnings = append(warnings, hostWarnings...)
 
 	// Segunda fase: con el checkout ya clonado, se observa la importación de
 	// mise y se publican las capas y compose.
@@ -590,6 +619,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		LegacyImageRef: legacyRef,
 		Recreate:       opts.Recreate,
 		Mise:           &projectMise,
+		KnownHosts:     &knownHosts,
 	}))
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
@@ -644,19 +674,22 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		// Los avisos de la importación de mise y los de la identidad de git
 		// (lectura del host y experiencia que no la incluye), antes de la
 		// sesión interactiva.
-		if opts.Progress != nil {
-			for _, w := range importWarnings {
-				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
-			}
-			for _, w := range envWarnings {
-				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+w)
-			}
-			if gitWarning != "" {
-				_, _ = fmt.Fprintln(opts.Progress, "Aviso: "+gitWarning)
-			}
+		// Los del agente y de los servidores Git también: después de la sesión
+		// ya no sirven.
+		for _, w := range slices.Concat(importWarnings, envWarnings, []string{gitWarning}, agentWarnings, hostWarnings) {
+			printWarning(opts.Progress, w)
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
+		// Este open es la ventana: conserva su referencia, y en remoto publica
+		// el agente por su propia conexión.
+		window := &agentWindow{place: agent, ref: ref}
+		defer func() { printWarning(opts.Progress, stopAgentWarning(ws.Identity(), wsID, window.end())) }()
+		if isRemote && agentReady {
+			if err := window.publish(ctx, port, agentDir); err != nil {
+				printWarning(opts.Progress, windowAgentWarning(ws, localCfg, err))
+			}
+		}
 		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
 			return OpenResult{}, err
 		}
@@ -675,9 +708,26 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed",
 			fmt.Sprintf("no se pudo determinar la ruta del ejecutable yoby: %v", err), err)
 	}
-	hostPlan := terminal.PlanLaunch(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction))
+	handoff := ""
+	if agentReady {
+		handoff = randomSuffix()
+	}
+	hostPlan := terminal.PlanLaunch(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction), handoff)
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
+	}
+	// Sostener el agente hasta que la ventana tome su referencia, ya sin la
+	// exclusión del workspace: otro comando puede usarlo entretanto.
+	if agentReady {
+		releaseLock()
+		if !agent.awaitHandoff(ctx, handoff) {
+			warnings = append(warnings, fmt.Sprintf(
+				"la ventana de %s no se conectó a tiempo y puede quedar sin el agente SSH de %s; si se abrió, ciérrala y ejecuta `yoby open %s` otra vez",
+				wsID, ws.Identity(), wsID))
+		}
+	}
+	if w := stopAgentWarning(ws.Identity(), wsID, ref.release(context.Background(), agentReady || !ref.alone)); w != "" {
+		warnings = append(warnings, w)
 	}
 
 	return OpenResult{
@@ -735,12 +785,27 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 			"se requiere una terminal interactiva en la entrada y la salida estándar para conectarse a un workspace")
 	}
 
+	// La referencia al agente SSH, lo antes posible: el `open` que lanzó esta
+	// ventana la espera para soltar la suya. Hasta soltarla, cerrar la terminal
+	// cancela en vez de terminar el proceso (ADR-0035).
+	ctx, stopHangup := hangupContext(ctx)
+	defer stopHangup()
+	var window *agentWindow
+	defer func() { printWarning(opts.Progress, stopAgentWarning(ws.Identity(), wsID, window.end())) }()
+	isRemote := resolvedTarget.Kind == target.KindRemote
+	if isRemote {
+		window = beginAgentWindow(ctx, deps.hostAgent(ws.Identity()), opts.AgentHandoff)
+	}
 	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, deps.localTarget())
 	if err != nil {
 		return AttachResult{}, err
 	}
 	defer port.Close()
 	deps.target = port
+	agentDir := resolvedTarget.SSHAgentDir(ws.Identity())
+	if !isRemote {
+		window = beginAgentWindow(ctx, deps.localAgent(agentDir), opts.AgentHandoff)
+	}
 
 	// 5. Docker disponible.
 	if err := port.DockerCheck(ctx); err != nil {
@@ -770,6 +835,14 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		return AttachResult{}, err
 	}
 
+	// El agente, antes de conectar la terminal: después, la pantalla es de la
+	// sesión.
+	if err := window.publish(ctx, port, agentDir); err != nil {
+		if !errors.Is(err, errNoWindowAgent) || !needsNoAgent(ws.Identity(), localCfg, proj) {
+			printWarning(opts.Progress, windowAgentWarning(ws, localCfg, err))
+		}
+	}
+
 	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
 		return AttachResult{}, err
 	}
@@ -780,6 +853,9 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 // máquina actual, con el plan del host; en un target remoto, cierra antes la
 // conexión del protocolo y se conecta por `ssh -t` (design.md decisión 7).
 func attachWorkspace(ctx context.Context, deps openDeps, port targetPort, hostPlan plan.Plan) error {
+	if err := ctx.Err(); err != nil {
+		return WrapError(CategoryGeneral, "workspace.attach_failed", err.Error(), err)
+	}
 	if rt, ok := port.(*remoteTarget); ok {
 		_ = rt.Close()
 		return rt.attach(hostPlan)
@@ -799,20 +875,61 @@ func (d openDeps) hostTerminalEnv() workspace.TerminalEnv {
 	return d.terminalEnv()
 }
 
-// hostAgentDeps son las dependencias del agente del host de un clonado
-// remoto, con el aplicador y los candados de la máquina actual.
-func (d openDeps) hostAgentDeps() hostAgentDeps {
-	base := d.workspaceLockBase
-	if base == "" {
-		base = defaultWorkspaceLockBase()
+// localAgent es el agente SSH del perfil en la máquina actual, y hostAgent, el
+// que usan sus ventanas en los targets remotos (ADR-0035).
+func (d openDeps) localAgent(agentDir string) agentPlace {
+	return newLocalAgent(d.targetApplier, d.workspaceLockBase, agentDir, d.agentIsReady)
+}
+
+func (d openDeps) hostAgent(identityID catalog.ID) agentPlace {
+	return newHostAgent(d.hostApplier, d.workspaceLockBase, os.Getenv("XDG_RUNTIME_DIR"), identityID, d.agentIsReady)
+}
+
+// cleanPublications quita de la carpeta de publicación de un target los
+// sockets muertos y el selector roto.
+func cleanPublications(ctx context.Context, port targetPort, agentDir string) error {
+	release, err := port.LockShared(ctx, agentDir, agentLockName)
+	if err != nil {
+		return err
 	}
-	return hostAgentDeps{
-		applier:    d.hostApplier,
-		lockBase:   base,
-		runtimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-		uid:        os.Getuid(),
-		alive:      d.agentIsAlive,
+	defer release()
+	return port.Apply(ctx, linkPlan(agentDir, "", ""))
+}
+
+// observeKnownHosts arma ssh/known_hosts del workspace con las claves que el
+// usuario del target ya conoce de los servidores Git del proyecto, y un aviso
+// por cada servidor que no conoce.
+func observeKnownHosts(ctx context.Context, port targetPort, proj catalog.Project, targetID catalog.ID) (string, []string, error) {
+	patterns := workspace.SSHHostPatterns(proj.Repositories())
+	if len(patterns) == 0 {
+		return "", nil, nil
 	}
+	found, err := port.ObserveKnownHosts(ctx, patterns)
+	if err != nil {
+		return "", nil, WrapError(CategoryGeneral, "workspace.observe_failed",
+			fmt.Sprintf("no se pudo leer el known_hosts del target %s: %v", targetID, err), err)
+	}
+	matches := make([]workspace.KnownHostMatch, 0, len(found))
+	for _, m := range found {
+		matches = append(matches, workspace.KnownHostMatch(m))
+	}
+	content, missing := workspace.RenderKnownHosts(matches)
+	var warnings []string
+	for _, host := range missing {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s no está en el known_hosts del target %s, así que ssh lo rechazará dentro del workspace; conéctate una vez a él desde el target (`%s`), verifica su clave y vuelve a abrir",
+			host, targetID, sshCommandFor(host)))
+	}
+	return content, warnings, nil
+}
+
+// sshCommandFor es el comando para conectarse a un servidor escrito como en
+// known_hosts: `host` o `[host]:puerto`.
+func sshCommandFor(pattern string) string {
+	if host, port, ok := strings.Cut(strings.TrimPrefix(pattern, "["), "]:"); ok {
+		return "ssh -p " + port + " -T git@" + host
+	}
+	return "ssh -T git@" + pattern
 }
 
 // checkMiseLayers hace las comprobaciones de las capas de mise de `yoby open`,

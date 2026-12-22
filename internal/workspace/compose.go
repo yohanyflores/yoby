@@ -183,6 +183,9 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			// La identidad de git, en solo lectura y siempre, para que su
 			// contenido no cambie el hash (ADR-0027).
 			readOnly(GitIdentityDir(in.WorkspaceDir), ContainerGitIdentityDir),
+			// Las claves de los servidores Git, igual: en solo lectura y
+			// siempre (ADR-0035).
+			readOnly(SSHDir(in.WorkspaceDir), ContainerSSHConfigDir),
 			// Capas de mise (ADR-0014): las instalaciones, compartidas y
 			// escribibles; el proyecto y el workspace, y el perfil, en solo lectura.
 			bind(MiseDataDir(in.RootDir), ContainerMiseDataDir),
@@ -289,14 +292,8 @@ type OpenPlanInput struct {
 	OwnerGID       int
 	ImageRef       string
 	LegacyImageRef string
-	AgentAlive     bool
-	IdentityKeys   []string
-	SSHConfigDir   string
-	HomeDir        string
 	Recreate       bool
-	// Origins, CloneNonce y CloneEnv: ver CreatePlanInput. En un target
-	// remoto, CloneEnv es el entorno del reenvío del agente del host y el
-	// plan no arma ni detiene un agente.
+	// Origins, CloneNonce y CloneEnv: ver CreatePlanInput.
 	Origins    map[string]string
 	CloneNonce string
 	CloneEnv   map[string]string
@@ -308,6 +305,9 @@ type OpenPlanInput struct {
 	// de open reciben las mismas.
 	Persist     []catalog.PersistDir
 	GitIdentity GitIdentity
+	// KnownHosts es el contenido de ssh/known_hosts (RenderKnownHosts). nil no
+	// toca ssh/: `lane open` conserva lo que publicó `open` (ADR-0035).
+	KnownHosts *string
 }
 
 // OpenPlanResult contiene el plan del target y los metadatos calculados sin tocar el disco.
@@ -329,9 +329,9 @@ type OpenPlanResult struct {
 
 // PlanOpen arma el plan puro del target para `yoby open`:
 //  1. Estructura de carpetas (raíz con 0700 primero) + CheckpointStep.
-//  2. Agente temporal y clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
+//  2. Clonado solo de los repositorios faltantes (con CheckpointStep tras cada clon).
 //  3. Capas del proyecto y del workspace en mise/, con escritura atómica.
-//  4. Escritura atómica de git/config, `.yoby/compose.json` y `.yoby/compose.env`.
+//  4. Escritura atómica de git/config, las claves de ssh/, `.yoby/compose.json` y `.yoby/compose.env`.
 //  5. `docker compose up`.
 //
 // La copia del perfil en user/profile/ va en un plan aparte (PlanProfileSync).
@@ -381,16 +381,10 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 		Workspace:    in.Workspace,
 		Project:      in.Project,
 		WorkspaceDir: wsDir,
-		AgentDir:     agentDir,
 		Observation:  in.Observation,
-		AgentAlive:   in.AgentAlive,
-		IdentityKeys: in.IdentityKeys,
-		SSHConfigDir: in.SSHConfigDir,
-		HomeDir:      in.HomeDir,
 		RootDir:      rootDir,
 		Origins:      in.Origins,
 		CloneNonce:   in.CloneNonce,
-		Remote:       remote,
 		CloneEnv:     in.CloneEnv,
 	})
 	if err != nil {
@@ -433,6 +427,15 @@ func addOpenPublish(p *plan.Plan, in OpenPlanInput, wsDir, cfgContent string) {
 		// La identidad de git, siempre y también vacía, para que una
 		// identidad retirada deje de aplicarse (ADR-0027).
 		plan.WriteFileStep{Path: GitIdentityPath(wsDir), Content: RenderGitIdentity(in.GitIdentity), Perm: 0o644, Atomic: true},
+	)
+	if in.KnownHosts != nil {
+		sshRel := path.Join(workspaceRel(in.Workspace.ID()), "ssh")
+		p.Add(
+			plan.AnchoredWriteStep{Root: in.Target.RootDir, Rel: path.Join(sshRel, SSHKnownHostsFile), Data: []byte(*in.KnownHosts), Perm: 0o644},
+			plan.AnchoredWriteStep{Root: in.Target.RootDir, Rel: path.Join(sshRel, SSHConfigFile), Data: []byte(RenderSSHConfig()), Perm: 0o644},
+		)
+	}
+	p.Add(
 		plan.WriteFileStep{Path: composePath, Content: cfgContent, Perm: 0o644, Atomic: true},
 		plan.WriteFileStep{Path: envPath, Content: "", Perm: 0o644, Atomic: true},
 		plan.ComposeUpStep{

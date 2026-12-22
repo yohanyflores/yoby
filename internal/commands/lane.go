@@ -9,13 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
-	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
@@ -798,26 +796,16 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
 	}
 
-	agentDir := lc.resolvedTarget.SSHAgentDir(lc.ws.Identity())
-	_, linkPath, err := identity.ValidateSocketPath(agentDir)
-	if err != nil {
-		return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.socket_path_too_long", err.Error(), err)
+	agent := deps.localAgent(lc.resolvedTarget.SSHAgentDir(lc.ws.Identity()))
+	if err := agent.checkSocket(); err != nil {
+		return LaneOpenResult{}, err
 	}
 	var expandedKeys []string
-	agentAlive := false
 	missingRepos := obs.MissingReposCount(lc.proj)
 	if missingRepos > 0 {
-		keys, keyErr := identity.ResolveKeys(lc.ws.Identity(), lc.localCfg, lc.homeDir)
-		if keyErr != nil {
-			if errors.Is(keyErr, identity.ErrNoKeys) {
-				return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.no_keys", keyErr.Error(), keyErr)
-			}
-			return LaneOpenResult{}, WrapError(CategoryGeneral, "identity.invalid", keyErr.Error(), keyErr)
-		}
-		if err := checkIdentityKeys(lc.ws.Identity(), keys); err != nil {
+		if expandedKeys, err = profileKeys(lc.ws.Identity(), lc.localCfg, lc.homeDir); err != nil {
 			return LaneOpenResult{}, err
 		}
-		expandedKeys = keys
 	}
 
 	// 4. Candado compartido del workspace.
@@ -915,24 +903,11 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	var clonedNames []string
 	var preparePlanRes *workspace.OpenPlanResult
 	structurePrepared := false
-	sshConfigDir := filepath.Join(os.TempDir(), "yoby-ssh-"+randomSuffix())
 	legacyRef := ""
 	if existing != nil {
 		legacyRef = existing.ImageRef
 	}
 	if missingRepos > 0 {
-		// El candado del agente, con espera y después de la exclusión del
-		// workspace, cubre desde observar si el agente vive hasta que la
-		// preparación lo detiene, como en open (design.md decisión 6).
-		release, err := deps.port().LockShared(ctx, agentDir, agentLockName)
-		if err != nil {
-			return LaneOpenResult{}, err
-		}
-		var agentOnce sync.Once
-		releaseAgent := func() { agentOnce.Do(release) }
-		defer releaseAgent()
-		agentAlive = deps.agentIsAlive(ctx, linkPath)
-
 		// Orígenes de los repos que faltan: un local relativo se resuelve
 		// contra la carpeta actual y uno dentro de workspaces/ se rechaza
 		// antes de clonar (ADR-0021).
@@ -940,6 +915,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
+		ssh := newCloneSSH(os.TempDir(), agent.socket(), lc.homeDir)
 		planRes, err := workspace.PlanOpen(env.planInput(workspace.OpenPlanInput{
 			Workspace:      lc.ws,
 			Project:        lc.proj,
@@ -949,12 +925,9 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			OwnerGID:       deps.ownerGID,
 			ImageRef:       image.Identity.Ref(),
 			LegacyImageRef: legacyRef,
-			AgentAlive:     agentAlive,
-			IdentityKeys:   expandedKeys,
-			SSHConfigDir:   sshConfigDir,
-			HomeDir:        lc.homeDir,
 			Origins:        origins,
 			CloneNonce:     randomSuffix(),
+			CloneEnv:       ssh.Env,
 		}))
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
@@ -963,11 +936,22 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if opts.Progress != nil && len(planRes.ClonedRepos) > 0 {
 			_, _ = fmt.Fprintln(opts.Progress, "Clonando repositorios faltantes...")
 		}
-		prepare := plan.Plan{Steps: planRes.Plan.Steps[:planRes.PrepareSteps], AlwaysSteps: planRes.Plan.AlwaysSteps}
-		if err := applyTargetPlan(ctx, deps, prepare, &warnings); err != nil {
+		structure := plan.Plan{Steps: planRes.Plan.Steps[:planRes.StructureSteps]}
+		if err := applyTargetPlan(ctx, deps, structure, &warnings); err != nil {
 			return LaneOpenResult{}, err
 		}
-		releaseAgent()
+		// Un agente temporal, por su socket propio y sin tocar el selector: la
+		// ventana de una lane no lo sostiene (ADR-0035).
+		clone, err := openLocalClone(ctx, agent, expandedKeys, ssh)
+		if err != nil {
+			return LaneOpenResult{}, mapTargetApplyError(err)
+		}
+		clones := plan.Plan{Steps: planRes.Plan.Steps[planRes.StructureSteps:planRes.PrepareSteps]}
+		err = applyTargetPlan(ctx, deps, clones, &warnings)
+		warnings = append(warnings, clone.Close()...)
+		if err != nil {
+			return LaneOpenResult{}, err
+		}
 		structurePrepared = true
 		for _, r := range planRes.ClonedRepos {
 			clonedNames = append(clonedNames, r.Name)
@@ -1078,7 +1062,6 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 				OwnerGID:       deps.ownerGID,
 				ImageRef:       image.Identity.Ref(),
 				LegacyImageRef: legacyRef,
-				HomeDir:        lc.homeDir,
 			}))
 			if err != nil {
 				return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)

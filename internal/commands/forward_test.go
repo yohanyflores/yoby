@@ -1095,6 +1095,8 @@ func (p *listenProc) Stdin() io.WriteCloser { return nopWriteCloser{io.Discard} 
 func (p *listenProc) Stdout() io.Reader     { return p.r }
 func (p *listenProc) Wait() (int, error)    { return p.code, nil }
 func (p *listenProc) Stderr() string        { return p.stderr }
+func (p *listenProc) Terminate()            { p.Kill() }
+
 func (p *listenProc) Kill() {
 	p.killed.Store(true)
 	p.once.Do(func() {

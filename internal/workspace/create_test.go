@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -84,19 +85,17 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 	identID, _ := catalog.ParseID("cliente")
 
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
+	cloneEnv := map[string]string{"SSH_AUTH_SOCK": "/tmp/yb/user/ssh-agents/cliente/agent-local.sock", "GIT_SSH_COMMAND": "ssh -F '/tmp/yoby-ssh-test/config'"}
 	// Verificar que PlanCreate no toca el disco (ni crea /tmp/yb ni workspaces/api-fix.toml).
 	res, err := PlanCreate(CreatePlanInput{
-		CatalogDir:   catDir,
-		WorkspaceID:  wsID,
-		Project:      cat.Projects()[projID],
-		Target:       resolved,
-		IdentityID:   identID,
-		Branch:       "fix-login",
-		Observation:  TargetObservation{},
-		AgentAlive:   false,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		CatalogDir:  catDir,
+		WorkspaceID: wsID,
+		Project:     cat.Projects()[projID],
+		Target:      resolved,
+		IdentityID:  identID,
+		Branch:      "fix-login",
+		Observation: TargetObservation{},
+		CloneEnv:    cloneEnv,
 	})
 	if err != nil {
 		t.Fatalf("PlanCreate falló: %v", err)
@@ -119,18 +118,17 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 		t.Errorf("commit files = %v, esperaba [workspaces/api-fix.toml]", commitStep.Files)
 	}
 
-	// Debe tener pasos Always para detener agente y borrar config SSH temporal.
-	var hasStop, hasRemoveSSH bool
-	for _, s := range res.All().AlwaysSteps {
-		if s.Kind() == plan.KindAgentStop {
-			hasStop = true
+	// El agente y su configuración SSH viven en una sesión aparte (ADR-0035):
+	// el plan solo consume su entorno.
+	for _, s := range append(res.All().Steps, res.All().AlwaysSteps...) {
+		switch st := s.(type) {
+		case plan.AgentStartStep, plan.AgentAddKeyStep, plan.AgentStopStep, plan.AgentReadyStep, plan.AgentLinkStep:
+			t.Errorf("el plan no lleva pasos del agente: %s", s.Describe())
+		case plan.GitCloneStep:
+			if !reflect.DeepEqual(st.Env, cloneEnv) {
+				t.Errorf("el clonado debía usar CloneEnv: %v", st.Env)
+			}
 		}
-		if rm, ok := s.(plan.RemoveStep); ok && rm.Path == "/tmp/yoby-ssh-test" {
-			hasRemoveSSH = true
-		}
-	}
-	if !hasStop || !hasRemoveSSH {
-		t.Errorf("AlwaysSteps incompletos: hasStop=%v hasRemoveSSH=%v", hasStop, hasRemoveSSH)
 	}
 
 	// Clonado privado (ADR-0021): preparar .yoby/clones, y por repo clonar
@@ -210,14 +208,12 @@ func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {
 
 	t.Run("raíz accesible por otros falla con ErrInsecureRoot", func(t *testing.T) {
 		_, err := PlanCreate(CreatePlanInput{
-			CatalogDir:   catDir,
-			WorkspaceID:  wsID,
-			Project:      cat.Projects()[projID],
-			Target:       resolved,
-			IdentityID:   identID,
-			Observation:  TargetObservation{RootExists: true, RootIsDir: true, RootPerm: 0o755},
-			SSHConfigDir: "/tmp/ssh-1",
-			HomeDir:      "/home/ana",
+			CatalogDir:  catDir,
+			WorkspaceID: wsID,
+			Project:     cat.Projects()[projID],
+			Target:      resolved,
+			IdentityID:  identID,
+			Observation: TargetObservation{RootExists: true, RootIsDir: true, RootPerm: 0o755},
 		})
 		if !errors.Is(err, ErrInsecureRoot) {
 			t.Fatalf("esperaba ErrInsecureRoot, obtuvo: %v", err)
@@ -229,14 +225,12 @@ func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {
 
 	t.Run("carpeta de workspace ya existente falla con ErrWorkspaceDirExists", func(t *testing.T) {
 		_, err := PlanCreate(CreatePlanInput{
-			CatalogDir:   catDir,
-			WorkspaceID:  wsID,
-			Project:      cat.Projects()[projID],
-			Target:       resolved,
-			IdentityID:   identID,
-			Observation:  TargetObservation{RootExists: true, RootIsDir: true, RootPerm: 0o700, WorkspaceExists: true},
-			SSHConfigDir: "/tmp/ssh-1",
-			HomeDir:      "/home/ana",
+			CatalogDir:  catDir,
+			WorkspaceID: wsID,
+			Project:     cat.Projects()[projID],
+			Target:      resolved,
+			IdentityID:  identID,
+			Observation: TargetObservation{RootExists: true, RootIsDir: true, RootPerm: 0o700, WorkspaceExists: true},
 		})
 		if !errors.Is(err, ErrWorkspaceDirExists) {
 			t.Fatalf("esperaba ErrWorkspaceDirExists, obtuvo: %v", err)
@@ -254,14 +248,12 @@ func TestPlanCreateRejectsInsecureRootAndExistingDir(t *testing.T) {
 			RootDir: longRoot,
 		}
 		_, err := PlanCreate(CreatePlanInput{
-			CatalogDir:   catDir,
-			WorkspaceID:  wsID,
-			Project:      cat.Projects()[projID],
-			Target:       resolvedLong,
-			IdentityID:   identID,
-			Observation:  TargetObservation{},
-			SSHConfigDir: "/tmp/ssh-1",
-			HomeDir:      "/home/ana",
+			CatalogDir:  catDir,
+			WorkspaceID: wsID,
+			Project:     cat.Projects()[projID],
+			Target:      resolvedLong,
+			IdentityID:  identID,
+			Observation: TargetObservation{},
 		})
 		if !errors.Is(err, identity.ErrSocketPathTooLong) {
 			t.Fatalf("esperaba ErrSocketPathTooLong, obtuvo: %v", err)
@@ -280,14 +272,11 @@ func TestPlanCreateUserDirs(t *testing.T) {
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
 	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
 	res, err := PlanCreate(CreatePlanInput{
-		CatalogDir:   catDir,
-		WorkspaceID:  wsID,
-		Project:      cat.Projects()[projID],
-		Target:       resolved,
-		IdentityID:   identID,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		CatalogDir:  catDir,
+		WorkspaceID: wsID,
+		Project:     cat.Projects()[projID],
+		Target:      resolved,
+		IdentityID:  identID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -373,15 +362,12 @@ func TestPlanCreateOrigins(t *testing.T) {
 	identID, _ := catalog.ParseID("cliente")
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
 	in := CreatePlanInput{
-		CatalogDir:   catDir,
-		WorkspaceID:  wsID,
-		Project:      cat.Projects()[projID],
-		Target:       resolved,
-		IdentityID:   identID,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/ssh-1",
-		HomeDir:      "/home/ana",
-		CloneNonce:   "n0nce",
+		CatalogDir:  catDir,
+		WorkspaceID: wsID,
+		Project:     cat.Projects()[projID],
+		Target:      resolved,
+		IdentityID:  identID,
+		CloneNonce:  "n0nce",
 	}
 	clones := func(res CreatePlanResult) map[string]string {
 		out := map[string]string{}
@@ -436,14 +422,11 @@ func TestPlanCreateDeclaresRootFormat(t *testing.T) {
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
 	resolved.RootDir = filepath.Join(t.TempDir(), "yb")
 	res, err := PlanCreate(CreatePlanInput{
-		CatalogDir:   catDir,
-		WorkspaceID:  wsID,
-		Project:      cat.Projects()[projID],
-		Target:       resolved,
-		IdentityID:   identID,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		CatalogDir:  catDir,
+		WorkspaceID: wsID,
+		Project:     cat.Projects()[projID],
+		Target:      resolved,
+		IdentityID:  identID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -480,17 +463,16 @@ func TestPlanCreatePhases(t *testing.T) {
 	remote.RootDir = "/srv/" + strings.Repeat("r", 100)
 	cloneEnv := map[string]string{"SSH_AUTH_SOCK": "/tmp/yoby-1001/fwd/ab/agent.sock", "GIT_SSH_COMMAND": "ssh -F '/tmp/yoby-1001/fwd/ab/config'"}
 	for name, in := range map[string]CreatePlanInput{
-		"máquina actual": {Target: local, IdentityKeys: []string{"/home/ana/.ssh/cliente"}, SSHConfigDir: "/tmp/yoby-ssh-test"},
+		"máquina actual": {Target: local, CloneEnv: cloneEnv},
 		"remoto":         {Target: remote, CloneEnv: cloneEnv},
 	} {
 		t.Run(name, func(t *testing.T) {
-			in.CatalogDir, in.WorkspaceID, in.Project, in.IdentityID, in.HomeDir, in.CloneNonce = catDir, wsID, cat.Projects()[projID], identID, "/home/ana", "n0"
+			in.CatalogDir, in.WorkspaceID, in.Project, in.IdentityID, in.CloneNonce = catDir, wsID, cat.Projects()[projID], identID, "n0"
 			res, err := PlanCreate(in)
 			if err != nil {
 				t.Fatal(err)
 			}
 			root := in.Target.RootDir
-			agentDir := in.Target.SSHAgentDir(identID)
 			for _, s := range res.Shared.Steps {
 				switch st := s.(type) {
 				case plan.MkdirStep:
@@ -511,24 +493,18 @@ func TestPlanCreatePhases(t *testing.T) {
 			for _, s := range res.Target.Steps {
 				switch st := s.(type) {
 				case plan.MkdirStep:
-					// En la máquina actual, el agente arma su carpeta, que ya existe.
-					if st.Path == root || (strings.HasPrefix(st.Path, root+"/user/") && st.Path != agentDir) {
+					if st.Path == root || strings.HasPrefix(st.Path, root+"/user/") {
 						t.Errorf("el plan del target no debe volver a crear %s", st.Path)
-					}
-					if name == "remoto" && st.Path == agentDir {
-						t.Errorf("en remoto no se toca la carpeta del agente del target")
 					}
 				case plan.WriteFileStep:
 					if strings.HasPrefix(st.Path, catDir) || st.Path == target.RootFormatPath(root) {
 						t.Errorf("el plan del target no escribe %s", st.Path)
 					}
 				case plan.AgentStartStep, plan.AgentAddKeyStep:
-					if name == "remoto" {
-						t.Errorf("en remoto el agente vive en el host: %s", s.Describe())
-					}
+					t.Errorf("el agente va en su propia sesión: %s", s.Describe())
 				case plan.GitCloneStep:
-					if name == "remoto" && st.Env["SSH_AUTH_SOCK"] != cloneEnv["SSH_AUTH_SOCK"] {
-						t.Errorf("el clonado remoto debía usar el agente reenviado: %v", st.Env)
+					if st.Env["SSH_AUTH_SOCK"] != cloneEnv["SSH_AUTH_SOCK"] {
+						t.Errorf("el clonado debía usar el entorno que recibe: %v", st.Env)
 					}
 				case plan.GitCommitStep:
 					t.Error("el commit va en el plan del host")
@@ -548,8 +524,8 @@ func TestPlanCreatePhases(t *testing.T) {
 	}
 }
 
-// Spec workspaces, «Primera vez en la máquina»: el workspace tiene sus diez
-// carpetas, incluidas home/ y git/, y existen user/home/ y
+// Spec workspaces, «Primera vez en la máquina»: el workspace tiene sus once
+// carpetas, incluidas home/, git/ y ssh/, y existen user/home/ y
 // user/identity-home/<perfil>/.
 func TestPlanCreateEnvironmentDirs(t *testing.T) {
 	catDir, cat := loadTestCatalog(t)
@@ -559,24 +535,22 @@ func TestPlanCreateEnvironmentDirs(t *testing.T) {
 	identID, _ := catalog.ParseID("cliente")
 	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{Exists: true, ThisTarget: "laptop"}, "/home/ana")
 	res, err := PlanCreate(CreatePlanInput{
-		CatalogDir:   catDir,
-		WorkspaceID:  wsID,
-		Project:      cat.Projects()[projID],
-		Target:       resolved,
-		IdentityID:   identID,
-		IdentityKeys: []string{"/home/ana/.ssh/cliente"},
-		SSHConfigDir: "/tmp/yoby-ssh-test",
-		HomeDir:      "/home/ana",
+		CatalogDir:  catDir,
+		WorkspaceID: wsID,
+		Project:     cat.Projects()[projID],
+		Target:      resolved,
+		IdentityID:  identID,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(WorkspaceSubdirs) != 10 {
-		t.Errorf("WorkspaceSubdirs = %v, se esperaban diez carpetas", WorkspaceSubdirs)
+	if len(WorkspaceSubdirs) != 11 {
+		t.Errorf("WorkspaceSubdirs = %v, se esperaban once carpetas", WorkspaceSubdirs)
 	}
 	want := map[string]os.FileMode{
 		WorkspaceHomeDir(res.WorkspaceDir):         0o755,
 		GitIdentityDir(res.WorkspaceDir):           0o755,
+		SSHDir(res.WorkspaceDir):                   0o755,
 		UserHomeDir(resolved.RootDir):              0o700,
 		IdentityHomesDir(resolved.RootDir):         0o700,
 		IdentityHomeDir(resolved.RootDir, identID): 0o700,

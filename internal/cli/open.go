@@ -36,7 +36,7 @@ func (a *App) newOpenCmd() *cobra.Command {
 }
 
 func (a *App) newAttachCmd() *cobra.Command {
-	var lane string
+	var lane, agentHandoff string
 	cmd := &cobra.Command{
 		Use:   "attach <workspace>",
 		Short: "Conecta la terminal actual a la sesión de un workspace o lane en marcha",
@@ -48,12 +48,17 @@ func (a *App) newAttachCmd() *cobra.Command {
 						"yoby attach es interactivo y no admite --json")
 				}
 				return commands.Attach(cmd.Context(), commands.AttachOptions{
-					Workspace: args[0],
-					Lane:      lane,
+					Workspace:    args[0],
+					Lane:         lane,
+					AgentHandoff: agentHandoff,
+					Progress:     a.progress(),
 				})
 			})
 		},
 	}
 	cmd.Flags().StringVar(&lane, "lane", "", "Conectar a la sesión viva de la lane indicada")
+	// La pasa `yoby open` a la ventana que lanza; no es para personas.
+	cmd.Flags().StringVar(&agentHandoff, "agent-handoff", "", "Marca del open que lanzó la ventana")
+	_ = cmd.Flags().MarkHidden("agent-handoff")
 	return cmd
 }

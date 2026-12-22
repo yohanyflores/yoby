@@ -13,9 +13,11 @@ import (
 	"os/exec"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -72,6 +74,8 @@ type Proc interface {
 	Wait() (int, error)
 	// Stderr es lo que lleva escrito en su salida de errores (acotado).
 	Stderr() string
+	// Terminate pide terminar (SIGTERM); Kill lo termina sin más.
+	Terminate()
 	Kill()
 }
 
@@ -152,6 +156,7 @@ type execProc struct {
 func (p *execProc) Stdin() io.WriteCloser { return p.stdin }
 func (p *execProc) Stdout() io.Reader     { return p.stdout }
 func (p *execProc) Stderr() string        { return p.stderr.String() }
+func (p *execProc) Terminate()            { _ = p.cmd.Process.Signal(syscall.SIGTERM) }
 func (p *execProc) Kill()                 { _ = p.cmd.Process.Kill() }
 
 func (p *execProc) Wait() (int, error) {
@@ -288,6 +293,10 @@ type Options struct {
 	// conexión (`ssh -o ConnectTimeout`): una subida lenta no se corta.
 	ConnectTimeout time.Duration
 	Runner         Runner
+
+	// connArgs, si no es nil, reemplaza las opciones de la conexión
+	// (BaseArgs): la publicación del agente.
+	connArgs []string
 }
 
 // Conn es una conexión con el servidor de un target.
@@ -334,7 +343,10 @@ func BaseArgs(controlPath string) []string {
 }
 
 func (o Options) args(remoteCmd string) []string {
-	args := BaseArgs(o.ControlPath)
+	args := slices.Clone(o.connArgs)
+	if args == nil {
+		args = BaseArgs(o.ControlPath)
+	}
 	if o.ConnectTimeout > 0 {
 		args = append(args, "-o", "ConnectTimeout="+strconv.Itoa(int(o.ConnectTimeout/time.Second)))
 	}

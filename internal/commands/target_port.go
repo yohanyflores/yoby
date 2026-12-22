@@ -100,6 +100,15 @@ type targetPort interface {
 	// RemoveForward borra una carpeta de PrepareForward.
 	RemoveForward(dir string) error
 
+	// PublishAgent espera, con plazo, el socket name que otro proceso crea en
+	// la carpeta de publicación dir y lo deja como el agente vigente
+	// (ADR-0035). retire lo retira y borra el socket; en remoto, también corre
+	// si la conexión termina.
+	PublishAgent(ctx context.Context, dir, name string) (retire func(), err error)
+	// ObserveKnownHosts busca cada servidor en el known_hosts del usuario del
+	// target.
+	ObserveKnownHosts(ctx context.Context, patterns []string) ([]local.KnownHostMatch, error)
+
 	// SendFiles escribe en inbox/ del workspace los archivos de req, con los
 	// bytes de sources (uno por archivo), sin reemplazar ni seguir enlaces
 	// (ADR-0028). En remoto, por un `ssh` propio.

@@ -549,17 +549,14 @@ identity = "cliente"
 	projID, _ := catalog.ParseID("api")
 	tgtID, _ := catalog.ParseID("laptop")
 	res, err := workspace.PlanOpen(workspace.OpenPlanInput{
-		Workspace:    cat.Workspaces()[wsID],
-		Project:      cat.Projects()[projID],
-		Target:       target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, root),
-		Observation:  workspace.OpenObservation{ExistingRepos: map[string]bool{}},
-		OwnerUID:     os.Getuid(),
-		OwnerGID:     os.Getgid(),
-		AgentAlive:   true,
-		SSHConfigDir: filepath.Join(root, "ssh"),
-		HomeDir:      root,
-		Origins:      map[string]string{"api": sourceRepo(t), "shared": sourceRepo(t)},
-		CloneNonce:   "abc",
+		Workspace:   cat.Workspaces()[wsID],
+		Project:     cat.Projects()[projID],
+		Target:      target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, root),
+		Observation: workspace.OpenObservation{ExistingRepos: map[string]bool{}},
+		OwnerUID:    os.Getuid(),
+		OwnerGID:    os.Getgid(),
+		Origins:     map[string]string{"api": sourceRepo(t), "shared": sourceRepo(t)},
+		CloneNonce:  "abc",
 	})
 	if err != nil {
 		t.Fatalf("PlanOpen: %v", err)

@@ -19,10 +19,6 @@ exec yoby workspace create $IT_WS_OPEN --project $IT_PROJ
 # Poner un kitty falso en el PATH aislado.
 faketerm kitty $WORK/kitty.log
 
-# Escenario: Agente del perfil desde el contenedor (ADR-0022). Antes de abrir,
-# un agente de prueba con una llave conocida, publicado como lo hace yoby.
-testagent start $YOBY_TEST_ROOT/user/ssh-agents/cliente agente_key
-
 # Escenario: Imagen ausente -> experience.image_missing sugiriendo experience/build.sh.
 hideexperience
 exitcode 1 yoby open $IT_WS_OPEN --json
@@ -63,14 +59,19 @@ checkcid $IT_WS_OPEN cid1.txt
 exec git -C $XDG_CONFIG_HOME/yoby/catalog status --porcelain
 ! stdout .
 
-# Escenario: Montajes exactos y SSH_AUTH_SOCK, con los once montajes: los
-# seis del workspace, los tres de las capas de mise y los dos de los agentes.
+# Escenario: Montajes exactos y SSH_AUTH_SOCK, con los trece montajes: los
+# ocho del workspace, los tres de las capas de mise y los dos de los agentes.
 checkmounts $IT_WS_OPEN
 dexec $IT_WS_OPEN sh -c 'test "$SSH_AUTH_SOCK" = "/run/yoby/agent/agent.sock"'
 
-# Escenario: Agente del perfil desde el contenedor. Se ve la llave del agente
-# publicado, y /run/yoby/agent es de solo lectura: no se crea, enlaza ni borra
-# nada, y la carpeta del agente en el target no cambia.
+# Escenario: Agente del perfil desde el contenedor (ADR-0022). La terminal falsa
+# no es una ventana, así que open ya detuvo el suyo (ADR-0035); se publica uno de
+# prueba con una llave conocida, como lo haría una ventana. Se ve su llave, y
+# /run/yoby/agent es de solo lectura: no se crea, enlaza ni borra nada, y la
+# carpeta del agente en el target no cambia.
+! exists $YOBY_TEST_ROOT/user/ssh-agents/cliente/agent-local.sock
+! exists $YOBY_TEST_ROOT/user/ssh-agents/cliente/agent.sock
+testagent start $YOBY_TEST_ROOT/user/ssh-agents/cliente agente_key
 exec ssh-keygen -lf $WORK/agente_key.pub
 cp stdout huella-esperada.txt
 dexec $IT_WS_OPEN ssh-add -l

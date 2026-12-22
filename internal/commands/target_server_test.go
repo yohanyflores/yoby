@@ -45,11 +45,17 @@ func (c *remoteConn) cut() {
 
 func connectRemote(t *testing.T, port targetPort) *remoteConn {
 	t.Helper()
+	return connectRemoteAs(t, port, "huella")
+}
+
+// connectRemoteAs es connectRemote con la huella que saluda el servidor.
+func connectRemoteAs(t *testing.T, port targetPort, fingerprint string) *remoteConn {
+	t.Helper()
 	cr, sw := io.Pipe()
 	sr, cw := io.Pipe()
 	c := &remoteConn{toSrv: cw, fromSrv: cr, srvOut: sw, done: make(chan struct{})}
 	go func() {
-		_ = serveTarget(context.Background(), sr, sw, port, "huella")
+		_ = serveTarget(context.Background(), sr, sw, port, fingerprint)
 		_ = sw.Close()
 		close(c.done)
 	}()
@@ -463,6 +469,12 @@ func TestMain(m *testing.M) {
 	if os.Getenv(forwardChildEnv) == "1" {
 		os.Exit(runForwardChild())
 	}
+	if os.Getenv(refChildEnv) == "1" {
+		os.Exit(runRefChild())
+	}
+	if os.Getenv(publishChildEnv) == "1" {
+		os.Exit(runPublishChild())
+	}
 	// Los candados de workspace create no van a /tmp/yoby-<uid>, que
 	// comparte el yoby real del usuario.
 	locks, err := os.MkdirTemp("", "yoby-locks-")
@@ -831,6 +843,42 @@ func runForwardChild() int {
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// ADR-0035: si la conexión de la ventana termina, el servidor retira su
+// publicación aunque el host ya no lo pida.
+func TestTargetServerRetiresPublication(t *testing.T) {
+	const name = "agent-1a2b3c.sock"
+	for how, end := range map[string]func(c *serverChild){
+		"entrada cerrada": func(c *serverChild) { _ = c.stdin.Close() },
+		"SIGHUP":          func(c *serverChild) { _ = c.cmd.Process.Signal(syscall.SIGHUP) },
+	} {
+		t.Run(how, func(t *testing.T) {
+			c := startServerChild(t)
+			dir, err := os.MkdirTemp("", "yb-pub-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			l, err := net.Listen("unix", filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.(*net.UnixListener).SetUnlinkOnClose(false)
+			t.Cleanup(func() { _ = l.Close() })
+			if _, err := c.rt.PublishAgent(context.Background(), dir, name); err != nil {
+				t.Fatal(err)
+			}
+			if got := linkOf(t, filepath.Join(dir, "agent.sock")); got != name {
+				t.Fatalf("agent.sock -> %q", got)
+			}
+			end(c)
+			c.waitExit(t)
+			if names := dirEntries(t, dir); len(names) != 0 {
+				t.Errorf("quedó %v", names)
+			}
+		})
 	}
 }
 
@@ -1221,6 +1269,7 @@ func (p *transferProc) cut(inR *io.PipeReader, outW *io.PipeWriter) {
 func (p *transferProc) Stdin() io.WriteCloser { return p.inW }
 func (p *transferProc) Stdout() io.Reader     { return p.outR }
 func (p *transferProc) Stderr() string        { return "Connection reset by peer" }
+func (p *transferProc) Terminate()            { p.Kill() }
 func (p *transferProc) Kill()                 { _ = p.outR.Close(); _ = p.inW.Close() }
 func (p *transferProc) Wait() (int, error) {
 	<-p.done

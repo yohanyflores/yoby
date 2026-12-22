@@ -74,6 +74,15 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/y$$HOME$${X}b/workspaces/api-fix/ssh",
+          "target": "/etc/ssh/ssh_config.d",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/y$$HOME$${X}b/user/mise",
           "target": "/home/yoby/.local/share/mise",
           "bind": {
@@ -117,7 +126,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "2749f18c5d25bb9f0e41d4c76b5ec85be0789778e0135a69ecb0dab1dd718f3f",
+        "yoby.config": "4c876ccc69106c7475b0b123b82c902e6be2b05b28d9d5af95ec3ce42d071e29",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

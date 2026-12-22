@@ -760,6 +760,8 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		"/persistent/identities/" + identity:  {filepath.Join(root, "user", "identities", identity), true},
 		// La identidad de git del workspace, en solo lectura (ADR-0027).
 		"/etc/yoby/git": {filepath.Join(wsDir, "git"), false},
+		// Las claves de los servidores Git, igual (ADR-0035).
+		"/etc/ssh/ssh_config.d": {filepath.Join(wsDir, "ssh"), false},
 	}
 	for _, p := range rest {
 		level, rel, _ := strings.Cut(p, "=")

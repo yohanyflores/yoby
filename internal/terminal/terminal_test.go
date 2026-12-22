@@ -98,7 +98,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 			t.Errorf("WindowTitle = %q, esperaba 'yoby · api-fix'", got)
 		}
 
-		pKitty := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/abs/yoby", nil)
+		pKitty := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/abs/yoby", nil, "")
 		if len(pKitty.Steps) != 1 {
 			t.Fatalf("esperaba 1 paso, obtuvo %d", len(pKitty.Steps))
 		}
@@ -114,12 +114,33 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 			t.Fatalf("paso kitty inesperado: %+v", stepK)
 		}
 
-		pGhostty := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby", nil)
+		pGhostty := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby", nil, "")
 		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
 		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix",
 			"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix"}
 		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso ghostty inesperado: %+v", stepG)
+		}
+	})
+
+	// ADR-0035: la ventana que lanza open recibe la marca del traspaso, y los
+	// demás argumentos no cambian.
+	t.Run("marca del traspaso del agente para kitty y ghostty", func(t *testing.T) {
+		wsID := mustID(t, "api-fix")
+		const mark = "0123456789abcdef"
+		for _, choice := range []Choice{
+			{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"},
+			{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"},
+		} {
+			plain := PlanLaunch(choice, wsID, "/abs/yoby", defaultPathKeys(), "").Steps[0].(plan.TerminalLaunchStep)
+			marked := PlanLaunch(choice, wsID, "/abs/yoby", defaultPathKeys(), mark).Steps[0].(plan.TerminalLaunchStep)
+			want := append(slices.Clone(plain.Args), "--agent-handoff", mark)
+			if !slices.Equal(marked.Args, want) {
+				t.Errorf("%s: argumentos = %q\nesperados %q", choice.Name, marked.Args, want)
+			}
+			if n := len(want); !slices.Equal(want[n-5:n-2], []string{"/abs/yoby", "attach", "api-fix"}) {
+				t.Errorf("%s: la marca debía ir en el comando attach: %q", choice.Name, want)
+			}
 		}
 	})
 
@@ -169,7 +190,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 
 func TestKittyShortcutQuotesThePath(t *testing.T) {
 	wsID := mustID(t, "api-fix")
-	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby", nil)
+	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby", nil, "")
 	step := p.Steps[0].(plan.TerminalLaunchStep)
 	want := `map ctrl+alt+v launch --type=background '/home/a b/it'"'"'s/yoby' send --notify`
 	if !slices.Contains(step.Args, want) {
@@ -294,7 +315,7 @@ func TestHintsRegex(t *testing.T) {
 func TestKittyPathKeys(t *testing.T) {
 	wsID := mustID(t, "api-fix")
 	launch := func(yoby string, keys map[config.KeyAction]config.KittyKey) []string {
-		p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, yoby, keys)
+		p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, yoby, keys, "")
 		return p.Steps[0].(plan.TerminalLaunchStep).Args
 	}
 
@@ -376,7 +397,7 @@ func TestKittyPathKeys(t *testing.T) {
 	})
 
 	t.Run("ghostty no recibe atajos de rutas", func(t *testing.T) {
-		p := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/usr/bin/yoby", defaultPathKeys())
+		p := PlanLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/usr/bin/yoby", defaultPathKeys(), "")
 		for _, a := range p.Steps[0].(plan.TerminalLaunchStep).Args {
 			if strings.Contains(a, "map ") || strings.Contains(a, "hints") {
 				t.Fatalf("ghostty con atajos: %q", a)

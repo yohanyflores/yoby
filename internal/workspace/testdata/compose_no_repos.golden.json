@@ -74,6 +74,15 @@
         },
         {
           "type": "bind",
+          "source": "/tmp/yb/workspaces/vacio-dev/ssh",
+          "target": "/etc/ssh/ssh_config.d",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
           "source": "/tmp/yb/user/mise",
           "target": "/home/yoby/.local/share/mise",
           "bind": {
@@ -117,7 +126,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "7b9cfb6b4ca9e752fcee4a164b94cebdb47dc3e82a95d2f20839f45e6e69a3f1",
+        "yoby.config": "5afbc11387d5f8f034ab0e6725d32e3da666354fe313e513eefc0c3df0c9abb1",
         "yoby.owner": "1000",
         "yoby.project": "vacio",
         "yoby.workspace": "vacio-dev"

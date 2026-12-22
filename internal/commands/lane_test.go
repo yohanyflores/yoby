@@ -823,7 +823,7 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 		// dummy. Al observarlo, el candado del agente del perfil ya debe
 		// estar tomado (otro open del mismo perfil podría detenerlo).
 		observedAgent, agentLockFree := false, false
-		deps.agentIsAlive = func(context.Context, string) bool {
+		deps.agentIsReady = func(context.Context, string) (bool, error) {
 			observedAgent = true
 			probe, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
@@ -831,7 +831,7 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 				releaseWorkspaceLock(f)
 				agentLockFree = true
 			}
-			return true
+			return true, nil
 		}
 
 		// Un origen local dentro de workspaces/ se rechaza antes de clonar.
@@ -867,7 +867,7 @@ func TestLaneCloseProtectionsAndPartialRecovery(t *testing.T) {
 			t.Fatal("no se aplicó el plan de preparación")
 		}
 		var seq []plan.StepKind
-		for _, s := range targetPlans[0].Steps {
+		for _, s := range planWith(t, targetPlans, plan.KindGitClone).Steps {
 			switch st := s.(type) {
 			case plan.PrepareClonesStep, plan.PublishRepoStep, plan.GitSwitchBranchStep:
 				seq = append(seq, s.Kind())
@@ -2645,6 +2645,20 @@ func TestLaneOpenStartupEnvironment(t *testing.T) {
 	requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
 	hash := publishedConfigHash(t, fx.wsDir)
 
+	// Spec workspaces, «Claves al abrir una lane»: el primer arranque creó
+	// ssh/ vacía, y otro no toca lo que publicó `open`.
+	if entries, err := os.ReadDir(workspace.SSHDir(fx.wsDir)); err != nil || len(entries) != 0 {
+		t.Errorf("ssh/ debía existir y estar vacía: %v, %v", entries, err)
+	}
+	const published = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n"
+	publishedKeys := filepath.Join(workspace.SSHDir(fx.wsDir), "known_hosts")
+	writeFixture(t, publishedKeys, published, 0o644)
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(publishedKeys); err != nil || string(data) != published {
+			t.Errorf("lane open cambió las claves publicadas: %q, %v", data, err)
+		}
+	})
+
 	t.Run("arranque sin clones faltantes", func(t *testing.T) {
 		clean()
 		stopped := container(false, hash)
@@ -2678,4 +2692,40 @@ func TestLaneOpenStartupEnvironment(t *testing.T) {
 		}
 		requireEnvironment(t, fx.rootDir, fx.wsDir, envGitConfig)
 	})
+}
+
+// Spec identidades, «Clonado temporal con la publicación de otro host» y
+// «Clonado temporal sin publicación», con `lane open`.
+func TestLaneOpenTemporaryAgent(t *testing.T) {
+	requireTestGitRelativeWorktrees(t)
+	for _, foreign := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicación ajena viva: %v", foreign), func(t *testing.T) {
+			key := generateSSHKey(t, t.TempDir(), "cliente")
+			base := setupOpenFixture(t, "this_target = \"laptop\"\nterminal = \"kitty\"\n\n[identities.cliente]\nkeys = [\""+key+"\"]\n", "", "")
+			fx, _, sharedDir, _, deps, _, _ := setupTwoRepoLaneFixtureFrom(t, base)
+			if err := os.RemoveAll(sharedDir); err != nil {
+				t.Fatal(err)
+			}
+			writeCatalog(t, fx, map[string]string{
+				"projects/api/project.toml": fmt.Sprintf("id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n\n[[repositories]]\nname = \"shared\"\nurl = %q\n", createBareRepo(t, t.TempDir(), "shared")),
+			})
+			want := ""
+			if foreign {
+				want, _ = foreignPublication(t, agentDirOf(fx))
+			}
+			spy := newCloneSpy(deps.targetApplier)
+			deps.targetApplier, deps.agentIsReady = spy, local.AgentIsReady
+			res, err := laneOpenAt(context.Background(), fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: "fix-1"}, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(res.ClonedRepos, []string{"shared"}) {
+				t.Errorf("ClonedRepos = %v", res.ClonedRepos)
+			}
+			requireTemporaryClone(t, spy, agentDirOf(fx))
+			if got := linkOf(t, filepath.Join(agentDirOf(fx), "agent.sock")); got != want {
+				t.Errorf("agent.sock -> %q, esperaba %q sin cambios", got, want)
+			}
+		})
+	}
 }

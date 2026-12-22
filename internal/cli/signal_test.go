@@ -111,7 +111,7 @@ func TestWorkspaceCreateSIGTERMRunsCleanupAndStopsAgent(t *testing.T) {
 	agentPID := 0
 	started := false
 	for time.Now().Before(deadline) {
-		if _, err1 := os.Lstat(agentSock); err1 == nil {
+		if _, err1 := os.Lstat(agentLocalSock); err1 == nil {
 			if _, err2 := os.Stat(wsDir); err2 == nil {
 				if pid := findPIDByCmdline(agentLocalSock); pid > 0 {
 					agentPID = pid
