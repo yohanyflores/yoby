@@ -1,6 +1,6 @@
 # ADR-0026: Carpetas del home persistentes
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0032](./0032-clientes-de-plataformas-y-sesion-por-identidad.md)
 - **Fecha:** 2026-12-19
 
 ## Contexto

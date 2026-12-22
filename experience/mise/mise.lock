@@ -257,40 +257,6 @@ checksum_source = "mise-versions"
 url = "https://github.com/junegunn/fzf/releases/download/v0.75.0/fzf-0.75.0-linux_amd64.tar.gz"
 url_api = "https://api.github.com/repos/junegunn/fzf/releases/assets/720590794"
 
-[[tools.gh]]
-version = "2.106.0"
-backend = "aqua:cli/cli"
-specifiers = ["2.106.0"]
-
-[tools.gh."platforms.linux-arm64"]
-checksum = "sha256:5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67"
-url = "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/cli/cli/releases/assets/793444867"
-provenance = "github-attestations"
-
-[tools.gh."platforms.linux-x64"]
-checksum = "sha256:a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033"
-url = "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/cli/cli/releases/assets/793444853"
-provenance = "github-attestations"
-
-[[tools.gh-dash]]
-version = "4.27.0"
-backend = "github:dlvhdr/gh-dash"
-specifiers = ["4.27.0"]
-
-[tools.gh-dash."platforms.linux-arm64"]
-checksum = "sha256:06628ac22ef30e9e94237b86fad59c4b04ca9154183e54bfc7b9eea105f2eb05"
-checksum_source = "mise-versions"
-url = "https://github.com/dlvhdr/gh-dash/releases/download/v4.27.0/gh-dash_v4.27.0_linux-arm64"
-url_api = "https://api.github.com/repos/dlvhdr/gh-dash/releases/assets/814302788"
-
-[tools.gh-dash."platforms.linux-x64"]
-checksum = "sha256:45f9765e1870e4b81c05b4ee7e87449a8222bf589b69f354484709377275ee5f"
-checksum_source = "mise-versions"
-url = "https://github.com/dlvhdr/gh-dash/releases/download/v4.27.0/gh-dash_v4.27.0_linux-amd64"
-url_api = "https://api.github.com/repos/dlvhdr/gh-dash/releases/assets/814302918"
-
 [[tools.gitleaks]]
 version = "8.30.1"
 backend = "aqua:gitleaks/gitleaks"
@@ -307,21 +273,6 @@ checksum = "sha256:551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f247
 checksum_source = "mise-versions"
 url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
 url_api = "https://api.github.com/repos/gitleaks/gitleaks/releases/assets/378332058"
-
-[[tools.glab]]
-version = "1.135.0"
-backend = "gitlab:gitlab-org/cli"
-specifiers = ["1.135.0"]
-
-[tools.glab."platforms.linux-arm64"]
-checksum = "sha256:00420e2354523f5e587e45ee3b396a545d4cca3ab9f1c04b35b2ef5117c271e9"
-url = "https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0/downloads/glab_1.135.0_linux_arm64.tar.gz"
-url_api = "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E135%2E0/glab_1%2E135%2E0_linux_arm64%2Etar%2Egz"
-
-[tools.glab."platforms.linux-x64"]
-checksum = "sha256:45d86ac243d76370c5c9e0bcd7766e4fe3096b842a871acf0736d94c8a9a6536"
-url = "https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0/downloads/glab_1.135.0_linux_amd64.tar.gz"
-url_api = "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E135%2E0/glab_1%2E135%2E0_linux_amd64%2Etar%2Egz"
 
 [[tools.glow]]
 version = "3.1.0"

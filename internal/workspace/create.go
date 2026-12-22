@@ -129,7 +129,6 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	rootDir := in.Target.RootDir
 	wsDir := in.Target.WorkspaceDir(in.WorkspaceID)
-	identityDir := in.Target.IdentityDir(in.IdentityID)
 	agentDir := in.Target.SSHAgentDir(in.IdentityID)
 
 	if in.Observation.RootExists {
@@ -160,11 +159,12 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 	}
 
 	// 1. Raíz compartida: raíz de yoby, su formato, carpetas del perfil y de
-	// su agente SSH, user/mise/, user/profile/ y user/agents/, con 0700. En
-	// remoto, la del agente queda vacía: es un punto de montaje.
+	// su agente SSH, user/mise/, user/profile/, user/agents/, user/home/ y
+	// user/identity-home/<perfil>/, con 0700. En remoto, la del agente queda
+	// vacía: es un punto de montaje.
 	var shared plan.Plan
 	shared.Add(plan.MkdirStep{Path: rootDir, Perm: 0o700}, target.RootFormatStep(rootDir))
-	addUserDirs(&shared, rootDir, identityDir, agentDir)
+	addUserDirs(&shared, in.Target, in.IdentityID)
 
 	var p plan.Plan
 

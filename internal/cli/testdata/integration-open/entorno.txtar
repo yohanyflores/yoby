@@ -1,8 +1,9 @@
-# Integración del entorno propio con Docker real (ADR-0026 y ADR-0027):
-# carpetas del home persistentes de los dos niveles e identidad de git del
+# Integración del entorno propio con Docker real (ADR-0026, ADR-0027 y
+# ADR-0032): carpetas del home persistentes de los tres niveles e identidad de git del
 # workspace, con el canal local.
 trackws $IT_WS_ENV
 trackws $IT_WS_ENV2
+trackws $IT_WS_ENV3
 
 exec mkdir -p $WORK/repos/api
 cp readme.txt $WORK/repos/api/README.md
@@ -10,35 +11,40 @@ exec git -C $WORK/repos/api init
 exec git -C $WORK/repos/api add .
 exec git -C $WORK/repos/api commit -m inicial
 exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec ssh-keygen -t ed25519 -N '' -f $WORK/personal_key
 
 exec yoby init
 exec yoby identity add cliente --key $WORK/cliente_key
-exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby identity add personal --key $WORK/personal_key
+exec yoby project create $IT_PROJ --identity cliente --identity personal --repo $WORK/repos/api
 exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
-exec yoby workspace create $IT_WS_ENV --project $IT_PROJ
-exec yoby workspace create $IT_WS_ENV2 --project $IT_PROJ
+exec yoby workspace create $IT_WS_ENV --project $IT_PROJ --identity cliente
+exec yoby workspace create $IT_WS_ENV2 --project $IT_PROJ --identity cliente
+exec yoby workspace create $IT_WS_ENV3 --project $IT_PROJ --identity personal
 
-cp yoby-dos.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+cp yoby-tres.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
 cp identidad-a.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
 exec yoby catalog validate
 
 faketerm kitty $WORK/kitty.log
 exec yoby open $IT_WS_ENV --json
 stdout '"state":"created"'
-checkmounts $IT_WS_ENV user=.local/share/prueba workspace=.local/state/prueba
+checkmounts $IT_WS_ENV user=.local/share/prueba identity=.config/gh workspace=.local/state/prueba
 
-# Escenario: Carpeta persistente sobrevive a recrear el contenedor, en los dos
+# Escenario: Carpeta persistente sobrevive a recrear el contenedor, en los tres
 # niveles.
-dexec $IT_WS_ENV sh -c 'echo de-usuario > /home/yoby/.local/share/prueba/u.txt && echo de-workspace > /home/yoby/.local/state/prueba/w.txt'
+dexec $IT_WS_ENV sh -c 'echo de-usuario > /home/yoby/.local/share/prueba/u.txt && echo de-workspace > /home/yoby/.local/state/prueba/w.txt && echo de-cliente > /home/yoby/.config/gh/i.txt'
 savecid $IT_WS_ENV cid1.txt
 exec yoby open $IT_WS_ENV --recreate --json
 stdout '"state":"created"'
 ! checkcid $IT_WS_ENV cid1.txt
-dexec $IT_WS_ENV cat /home/yoby/.local/share/prueba/u.txt /home/yoby/.local/state/prueba/w.txt
+dexec $IT_WS_ENV cat /home/yoby/.local/share/prueba/u.txt /home/yoby/.local/state/prueba/w.txt /home/yoby/.config/gh/i.txt
 stdout '^de-usuario$'
 stdout '^de-workspace$'
+stdout '^de-cliente$'
 exists $YOBY_TEST_ROOT/user/home/.local/share/prueba/u.txt
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_ENV/home/.local/state/prueba/w.txt
+exists $YOBY_TEST_ROOT/user/identity-home/cliente/.config/gh/i.txt
 
 # Escenario: la de nivel user se comparte entre workspaces; la de nivel
 # workspace, no.
@@ -47,6 +53,22 @@ stdout '"state":"created"'
 dexec $IT_WS_ENV2 cat /home/yoby/.local/share/prueba/u.txt
 stdout '^de-usuario$'
 ! dexec $IT_WS_ENV2 test -e /home/yoby/.local/state/prueba/w.txt
+
+# Escenario: Compartida entre workspaces del mismo perfil de identidad.
+dexec $IT_WS_ENV2 cat /home/yoby/.config/gh/i.txt
+stdout '^de-cliente$'
+
+# Escenario: Separada entre perfiles de identidad. El workspace de `personal`
+# comparte la de nivel user, y su carpeta identity es otra.
+exec yoby open $IT_WS_ENV3 --json
+stdout '"state":"created"'
+checkmounts $IT_WS_ENV3 personal user=.local/share/prueba identity=.config/gh workspace=.local/state/prueba
+dexec $IT_WS_ENV3 cat /home/yoby/.local/share/prueba/u.txt
+stdout '^de-usuario$'
+! dexec $IT_WS_ENV3 test -e /home/yoby/.config/gh/i.txt
+dexec $IT_WS_ENV3 sh -c 'echo de-personal > /home/yoby/.config/gh/i.txt'
+dexec $IT_WS_ENV cat /home/yoby/.config/gh/i.txt
+stdout '^de-cliente$'
 
 # Escenario: Identidad del perfil de identidad.
 dexec $IT_WS_ENV git config user.email
@@ -99,6 +121,8 @@ cp yoby-uno.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
 exec yoby open $IT_WS_ENV --recreate --json
 stdout '"state":"created"'
 checkmounts $IT_WS_ENV user=.local/share/prueba
+! dexec $IT_WS_ENV test -e /home/yoby/.config/gh/i.txt
+exists $YOBY_TEST_ROOT/user/identity-home/cliente/.config/gh/i.txt
 ! dexec $IT_WS_ENV test -e /home/yoby/.local/state/prueba/w.txt
 exists $YOBY_TEST_ROOT/workspaces/$IT_WS_ENV/home/.local/state/prueba/w.txt
 dexec $IT_WS_ENV cat /home/yoby/.local/share/prueba/u.txt
@@ -106,9 +130,10 @@ stdout '^de-usuario$'
 
 -- readme.txt --
 api
--- yoby-dos.toml --
+-- yoby-tres.toml --
 [persist]
 "~/.local/share/prueba" = "user"
+"~/.config/gh" = "identity"
 "~/.local/state/prueba" = "workspace"
 -- yoby-uno.toml --
 [persist]

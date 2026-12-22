@@ -2627,6 +2627,7 @@ func TestLaneOpenStartupEnvironment(t *testing.T) {
 	clean := func() {
 		for _, p := range []string{
 			filepath.Join(fx.rootDir, "user", "home", ".local"),
+			filepath.Join(fx.rootDir, "user", "identity-home", "cliente", ".config"),
 			filepath.Join(fx.wsDir, "home", ".local"),
 			workspace.GitIdentityPath(fx.wsDir),
 		} {

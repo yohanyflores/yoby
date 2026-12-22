@@ -269,6 +269,24 @@ func TestDockerfileToolsLabelMatchesConfig(t *testing.T) {
 	}
 }
 
+// Los clientes de plataformas no van en la experiencia: el perfil los declara
+// (ADR-0032).
+func TestExperienceHasNoPlatformClients(t *testing.T) {
+	cfg := readExperienceConfig(t)
+	label := Tools(map[string]string{ToolsLabel: dockerfileLabel(t, ToolsLabel)})
+	for _, client := range []string{"gh", "gh-dash", "glab"} {
+		if _, ok := cfg.Tools[client]; ok {
+			t.Errorf("[tools] de config.toml declara %s, un cliente de plataforma", client)
+		}
+		if _, ok := cfg.ToolAlias[client]; ok {
+			t.Errorf("[tool_alias] de config.toml declara %s, un cliente de plataforma", client)
+		}
+		if slices.Contains(label, client) {
+			t.Errorf("la etiqueta %s del Dockerfile lista %s, un cliente de plataforma", ToolsLabel, client)
+		}
+	}
+}
+
 // Cada aplicación de Python se instala en el Dockerfile y tiene su fuente.
 func TestDockerfileInstallsPythonApps(t *testing.T) {
 	data := readDockerfile(t)

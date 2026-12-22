@@ -549,7 +549,8 @@ func TestPlanCreatePhases(t *testing.T) {
 }
 
 // Spec workspaces, «Primera vez en la máquina»: el workspace tiene sus diez
-// carpetas, incluidas home/ y git/, y existe user/home/.
+// carpetas, incluidas home/ y git/, y existen user/home/ y
+// user/identity-home/<perfil>/.
 func TestPlanCreateEnvironmentDirs(t *testing.T) {
 	catDir, cat := loadTestCatalog(t)
 	wsID, _ := catalog.ParseID("api-fix")
@@ -574,9 +575,11 @@ func TestPlanCreateEnvironmentDirs(t *testing.T) {
 		t.Errorf("WorkspaceSubdirs = %v, se esperaban diez carpetas", WorkspaceSubdirs)
 	}
 	want := map[string]os.FileMode{
-		WorkspaceHomeDir(res.WorkspaceDir): 0o755,
-		GitIdentityDir(res.WorkspaceDir):   0o755,
-		UserHomeDir(resolved.RootDir):      0o700,
+		WorkspaceHomeDir(res.WorkspaceDir):         0o755,
+		GitIdentityDir(res.WorkspaceDir):           0o755,
+		UserHomeDir(resolved.RootDir):              0o700,
+		IdentityHomesDir(resolved.RootDir):         0o700,
+		IdentityHomeDir(resolved.RootDir, identID): 0o700,
 	}
 	got := map[string]os.FileMode{}
 	for _, s := range res.All().Steps {

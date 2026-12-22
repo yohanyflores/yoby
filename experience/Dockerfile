@@ -213,7 +213,7 @@ LABEL dev.yoby.experience.contract="3"
 # Herramientas que fija la experiencia, separadas por comas (ADR-0014 y
 # ADR-0016): las claves de [tools] de mise/config.toml, más git, mise, zellij y
 # las aplicaciones de Python. El perfil no puede redeclararlas.
-LABEL dev.yoby.experience.tools="ast-grep,atac,atuin,bat,btop,csvlens,delta,difftastic,direnv,dua,eza,fd,fish,fx,fzf,gh,gh-dash,git,gitleaks,glab,glow,gomplate,gum,harlequin,hurl,hyperfine,jnv,jq,just,lazygit,lazysql,lnav,micro,mise,neovim,posting,resvg,ripgrep,shellcheck,shfmt,slumber,starship,watchexec,xh,yazi,yq,zellij,zoxide"
+LABEL dev.yoby.experience.tools="ast-grep,atac,atuin,bat,btop,csvlens,delta,difftastic,direnv,dua,eza,fd,fish,fx,fzf,git,gitleaks,glow,gomplate,gum,harlequin,hurl,hyperfine,jnv,jq,just,lazygit,lazysql,lnav,micro,mise,neovim,posting,resvg,ripgrep,shellcheck,shfmt,slumber,starship,watchexec,xh,yazi,yq,zellij,zoxide"
 # Archivos del home a los que la experiencia aplica defaults, separados por
 # comas (ADR-0016). El perfil no puede reemplazarlos por completo.
 LABEL dev.yoby.experience.dotfiles="~/.config/atuin/config.toml,~/.config/lazygit/config.yml,~/.config/starship.toml"

@@ -16,17 +16,32 @@ import (
 // mise (ADR-0026). No es un archivo fuente de los dotfiles.
 const ProfileYobyFile = "yoby.toml"
 
-// PersistLevel es el nivel de una carpeta persistente del perfil (ADR-0026).
+// PersistLevel es el nivel de una carpeta persistente del perfil (ADR-0026 y
+// ADR-0032).
 type PersistLevel string
 
 const (
 	// PersistUser guarda la carpeta en <raíz>/user/home/, compartida entre los
 	// workspaces del usuario en el target.
 	PersistUser PersistLevel = "user"
+	// PersistIdentity la guarda en <raíz>/user/identity-home/<perfil>/,
+	// compartida entre los workspaces de un perfil de identidad en el target.
+	PersistIdentity PersistLevel = "identity"
 	// PersistWorkspace la guarda en <raíz>/workspaces/<id>/home/, propia del
 	// workspace.
 	PersistWorkspace PersistLevel = "workspace"
 )
+
+// persistLevels son los niveles admitidos, como los nombran los errores.
+var persistLevels = []PersistLevel{PersistUser, PersistIdentity, PersistWorkspace}
+
+func persistLevelNames() string {
+	names := make([]string, len(persistLevels))
+	for i, l := range persistLevels {
+		names[i] = string(l)
+	}
+	return strings.Join(names, ", ")
+}
 
 // PersistBases son las bases del home bajo las que el perfil puede declarar
 // carpetas persistentes, como rutas relativas al home (ADR-0026).
@@ -75,10 +90,8 @@ func ParsePersistDir(raw, level string) (PersistDir, error) {
 	if why, ok := reservedPersistDirs[base+"/"+name]; ok {
 		return PersistDir{}, fmt.Errorf("la carpeta %q no puede persistirse: %s", raw, why)
 	}
-	switch PersistLevel(level) {
-	case PersistUser, PersistWorkspace:
-	default:
-		return PersistDir{}, fmt.Errorf("nivel %q desconocido para la carpeta %q (niveles admitidos: %s, %s)", level, raw, PersistUser, PersistWorkspace)
+	if !slices.Contains(persistLevels, PersistLevel(level)) {
+		return PersistDir{}, fmt.Errorf("nivel %q desconocido para la carpeta %q (niveles admitidos: %s)", level, raw, persistLevelNames())
 	}
 	return PersistDir{base: base, name: name, level: PersistLevel(level)}, nil
 }
@@ -153,7 +166,7 @@ func loadProfileYoby(root string) ([]PersistDir, []Problem) {
 		level, ok := raw.Persist[key].(string)
 		if !ok {
 			problems = append(problems, Problem{File: rel, Field: "persist", Message: fmt.Sprintf(
-				"el nivel de la carpeta %q debe ser un texto (%s o %s)", key, PersistUser, PersistWorkspace)})
+				"el nivel de la carpeta %q debe ser un texto (niveles admitidos: %s)", key, persistLevelNames())})
 			continue
 		}
 		d, err := ParsePersistDir(key, level)

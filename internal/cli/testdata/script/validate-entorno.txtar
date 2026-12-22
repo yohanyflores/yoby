@@ -7,6 +7,18 @@ cp persist-valido.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
 exec yoby catalog validate
 stdout 'Catálogo válido'
 
+# Escenario: Carpeta de nivel identity.
+cp persist-identity.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Escenario: Nivel desconocido.
+cp persist-nivel-desconocido.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
+exitcode 3 yoby catalog validate
+stderr 'profile/yoby.toml'
+stderr '~/\.cache/nvim'
+stderr 'user, identity, workspace'
+
 # Escenario: Carpeta a dos niveles de la base.
 cp persist-dos-niveles.toml $XDG_CONFIG_HOME/yoby/catalog/profile/yoby.toml
 exitcode 3 yoby catalog validate
@@ -50,6 +62,12 @@ stdout 'debe ser un texto'
 [persist]
 "~/.local/share/nvim" = "user"
 "~/.local/state/nvim" = "workspace"
+-- persist-identity.toml --
+[persist]
+"~/.config/gh" = "identity"
+-- persist-nivel-desconocido.toml --
+[persist]
+"~/.cache/nvim" = "global"
 -- persist-dos-niveles.toml --
 [persist]
 "~/.local/share/nvim/lazy" = "user"

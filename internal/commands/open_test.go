@@ -4588,7 +4588,7 @@ func TestProfileZellijConfigAttach(t *testing.T) {
 }
 
 const (
-	envPersistTOML = "[persist]\n\"~/.local/share/prueba\" = \"user\"\n\"~/.local/state/prueba\" = \"workspace\"\n"
+	envPersistTOML = "[persist]\n\"~/.local/share/prueba\" = \"user\"\n\"~/.config/gh\" = \"identity\"\n\"~/.local/state/prueba\" = \"workspace\"\n"
 	envIdentityGit = "id = \"cliente\"\n[git]\nname = \"Ana Pérez\"\nemail = \"ana@cliente.com\"\n"
 	envGitConfig   = "[user]\n\tname = \"Ana Pérez\"\n\temail = \"ana@cliente.com\"\n"
 )
@@ -4627,15 +4627,24 @@ func publishedConfigHash(t *testing.T, wsDir string) string {
 	return hash
 }
 
-// requireEnvironment comprueba las carpetas persistentes y git/config.
+// requireEnvironment comprueba las carpetas persistentes de los tres niveles,
+// creadas y publicadas como fuente de un montaje, y git/config.
 func requireEnvironment(t *testing.T, rootDir, wsDir, gitConfig string) {
 	t.Helper()
+	compose, err := os.ReadFile(workspace.ComposeFilePath(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, dir := range []string{
 		filepath.Join(rootDir, "user", "home", ".local", "share", "prueba"),
+		filepath.Join(rootDir, "user", "identity-home", "cliente", ".config", "gh"),
 		filepath.Join(wsDir, "home", ".local", "state", "prueba"),
 	} {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			t.Errorf("falta la carpeta persistente %s: %v", dir, err)
+		}
+		if !strings.Contains(string(compose), `"source": "`+dir+`"`) {
+			t.Errorf("compose.json no monta la carpeta persistente %s", dir)
 		}
 	}
 	data, err := os.ReadFile(workspace.GitIdentityPath(wsDir))

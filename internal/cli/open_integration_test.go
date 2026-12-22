@@ -103,10 +103,11 @@ func TestIntegrationOpen(t *testing.T) {
 	wsZellij := runPrefix + "-zellij"
 	wsEnv := runPrefix + "-entorno"
 	wsEnv2 := runPrefix + "-entorno2"
+	wsEnv3 := runPrefix + "-entorno3"
 	wsSend := runPrefix + "-send"
 	wsView := runPrefix + "-view"
 	wsForward := runPrefix + "-fwd"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsSend, wsView, wsForward}
+	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -269,6 +270,7 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_LANES="+wsLanes,
 					"IT_WS_ENV="+wsEnv,
 					"IT_WS_ENV2="+wsEnv2,
+					"IT_WS_ENV3="+wsEnv3,
 					"IT_WS_SEND="+wsSend,
 					"IT_WS_FWD="+wsForward,
 				)
@@ -706,10 +708,11 @@ func cmdExperienceVariant(ts *testscript.TestScript, neg bool, args []string) {
 // del workspace, de las capas de mise, de los agentes y de la identidad de
 // git, cada uno con su origen y su modo (escribible o de solo lectura). La
 // identidad es `cliente` salvo que se indique. Cada `<nivel>=<ruta>` agrega
-// una carpeta persistente del perfil, relativa al home (ADR-0026).
+// una carpeta persistente del perfil, relativa al home (ADR-0026 y
+// ADR-0032).
 func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) < 1 {
-		ts.Fatalf("uso: checkmounts <ws> [identidad] [user=<ruta>|workspace=<ruta> ...]")
+		ts.Fatalf("uso: checkmounts <ws> [identidad] [user=<ruta>|identity=<ruta>|workspace=<ruta> ...]")
 	}
 	ws := args[0]
 	identity := "cliente"
@@ -761,10 +764,12 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 		switch level {
 		case "user":
 			want["/home/yoby/"+rel] = mount{filepath.Join(root, "user", "home", rel), true}
+		case "identity":
+			want["/home/yoby/"+rel] = mount{filepath.Join(root, "user", "identity-home", identity, rel), true}
 		case "workspace":
 			want["/home/yoby/"+rel] = mount{filepath.Join(wsDir, "home", rel), true}
 		default:
-			ts.Fatalf("checkmounts: carpeta persistente %q sin nivel user o workspace", p)
+			ts.Fatalf("checkmounts: carpeta persistente %q sin nivel user, identity o workspace", p)
 		}
 	}
 	if len(mounts) != len(want) {

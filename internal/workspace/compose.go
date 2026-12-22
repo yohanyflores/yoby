@@ -207,7 +207,7 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 	// Las carpetas persistentes, ordenadas por ruta para que el hash no
 	// dependa del orden de la declaración (ADR-0026).
 	for _, d := range sortedPersist(in.Persist) {
-		svc.Volumes = append(svc.Volumes, bind(PersistSource(in.RootDir, in.WorkspaceDir, d), d.ContainerPath()))
+		svc.Volumes = append(svc.Volumes, bind(PersistSource(in.RootDir, in.WorkspaceDir, in.Identity, d), d.ContainerPath()))
 	}
 
 	hashConfig := svc
@@ -375,7 +375,7 @@ func PlanOpen(in OpenPlanInput) (OpenPlanResult, error) {
 	}
 
 	var p plan.Plan
-	addWorkspaceStructure(&p, rootDir, identityDir, agentDir, wsDir, wsID, in.Persist)
+	addWorkspaceStructure(&p, in.Target, in.Workspace.Identity(), wsID, in.Persist)
 	structureSteps := len(p.Steps)
 	cloned, err := addMissingClones(&p, cloneInput{
 		Workspace:    in.Workspace,

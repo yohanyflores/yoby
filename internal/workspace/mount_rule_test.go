@@ -273,8 +273,8 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 				SSHConfigDir: "/tmp/yoby-ssh-test",
 				HomeDir:      "/home/ana",
 				CloneNonce:   "n0",
-				// Carpetas persistentes de los dos niveles (ADR-0026).
-				Persist: persistOfBothLevels(t),
+				// Carpetas persistentes de los tres niveles (ADR-0026 y ADR-0032).
+				Persist: persistOfAllLevels(t),
 			}
 			variant := fmt.Sprintf("(agente vivo %v, faltan repos %v)", alive, missing)
 			res, err := PlanOpen(in)
@@ -396,6 +396,33 @@ func TestMountRuleCoversCreatePhases(t *testing.T) {
 	}
 }
 
+// Las carpetas de nivel identity van fuera de user/identities/<perfil>/, que se
+// monta entera con escritura (ADR-0032): dentro de ella, la regla falla.
+func TestMountRuleIdentityHome(t *testing.T) {
+	cat := loadOpenTestCatalog(t)
+	tgtID, _ := catalog.ParseID("laptop")
+	laneID, _ := catalog.ParseID("fix-login")
+	wsID, _ := catalog.ParseID("api-fix")
+	ws := cat.Workspaces()[wsID]
+	proj := cat.Projects()[ws.Project()]
+	resolved := target.Resolve(cat.Targets()[tgtID], config.LocalConfig{ThisTarget: "laptop"}, "/home/ana")
+	resolved.RootDir = "/tmp/yb"
+	plans, composes := mountRulePlans(t, ws, proj, resolved, laneID)
+	compose := composes["open (agente vivo false, faltan repos false)"]
+	source := filepath.Join(IdentityHomeDir(resolved.RootDir, ws.Identity()), ".config", "gh")
+	if !strings.Contains(compose, strconv.Quote(source)) {
+		t.Fatalf("compose.json no monta la carpeta identity %s:\n%s", source, compose)
+	}
+	if err := checkMountRule(compose, plans); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(resolved.IdentityDir(ws.Identity()), "home", ".config", "gh")
+	bad := strings.Replace(compose, strconv.Quote(source), strconv.Quote(moved), 1)
+	if err := checkMountRule(bad, plans); err == nil || !strings.Contains(err.Error(), moved) {
+		t.Errorf("una carpeta identity dentro de user/identities/ debía detectarse: %v", err)
+	}
+}
+
 // checkMountRule aplica las dos reglas del ADR-0022 a la configuración de
 // compose (con los valores escapados por composeLiteral) y a los planes.
 func checkMountRule(compose string, plans map[string]plan.Plan) error {
@@ -492,14 +519,15 @@ func stepWriteProblems(planName string, s plan.Step, writable []string) []string
 	return []string{fmt.Sprintf("%s: el tipo de paso %s no está clasificado", planName, s.Kind())}
 }
 
-// persistOfBothLevels son carpetas persistentes de los dos niveles y de las
+// persistOfAllLevels son carpetas persistentes de los tres niveles y de las
 // cuatro bases.
-func persistOfBothLevels(t *testing.T) []catalog.PersistDir {
+func persistOfAllLevels(t *testing.T) []catalog.PersistDir {
 	t.Helper()
 	var out []catalog.PersistDir
 	for dir, level := range map[string]string{
 		"~/.config/git-ai-commit": "user",
 		"~/.local/share/nvim":     "user",
+		"~/.config/gh":            "identity",
 		"~/.local/state/nvim":     "workspace",
 		"~/.cache/zoxide":         "workspace",
 	} {

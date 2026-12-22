@@ -388,8 +388,9 @@ func TestLayersPlan(t *testing.T) {
 }
 
 // applyUserDirs aplica, sobre la raíz temporal de resolved, los MkdirStep de
-// user/ del plan y comprueba que user/mise/, user/profile/, user/agents/, la
-// carpeta del perfil y la de su agente SSH quedan con 0700 (ADR-0022).
+// user/ del plan y comprueba que user/mise/, user/profile/, user/agents/,
+// user/home/, user/identity-home/, y las carpetas del perfil y de su agente
+// SSH quedan con 0700 (ADR-0022 y ADR-0032).
 func applyUserDirs(t *testing.T, p plan.Plan, resolved target.Resolved, identityID catalog.ID) {
 	t.Helper()
 	rootDir := resolved.RootDir
@@ -400,6 +401,8 @@ func applyUserDirs(t *testing.T, p plan.Plan, resolved target.Resolved, identity
 		resolved.IdentityDir(identityID),
 		resolved.SSHAgentDir(identityID),
 		UserHomeDir(rootDir),
+		IdentityHomesDir(rootDir),
+		IdentityHomeDir(rootDir, identityID),
 	}
 	var mk plan.Plan
 	found := map[string]bool{}

@@ -1,6 +1,8 @@
 # Integración de la imagen completa de la experiencia con Docker real (spec
-# experiencia, ADR-0016 y ADR-0025): herramientas, básicos, previsualizaciones
-# de yazi, shell, defaults y el historial de atuin. No necesita red: las herramientas vienen en la imagen.
+# experiencia, ADR-0016, ADR-0025 y ADR-0032): herramientas, básicos,
+# previsualizaciones de yazi, shell, defaults, el historial de atuin y los
+# clientes de plataformas que declara el perfil. Solo el escenario de gh
+# necesita red: `yoby profile lock` consulta GitHub y `open` descarga gh.
 trackws $IT_WS_EXP
 
 exec mkdir -p $WORK/repos/api
@@ -28,8 +30,14 @@ exec yoby open $IT_WS_EXP --json
 stdout '"state":"created"'
 
 # Escenario: Herramientas en el PATH, en una shell interactiva como la de un panel.
-dexec $IT_WS_EXP bash -ic 'for c in nvim micro fish rg fd fzf bat eza jq yq delta difft yazi lazygit starship zoxide atuin direnv just shfmt shellcheck xh gum glow gomplate resvg ast-grep gitleaks watchexec btop hyperfine gh glab hurl slumber atac lazysql gh-dash csvlens jnv fx lnav dua posting harlequin; do command -v "$c" >/dev/null || { echo "falta $c"; exit 1; }; done; echo todas'
+dexec $IT_WS_EXP bash -ic 'for c in nvim micro fish rg fd fzf bat eza jq yq delta difft yazi lazygit starship zoxide atuin direnv just shfmt shellcheck xh gum glow gomplate resvg ast-grep gitleaks watchexec btop hyperfine hurl slumber atac lazysql csvlens jnv fx lnav dua posting harlequin; do command -v "$c" >/dev/null || { echo "falta $c"; exit 1; }; done; echo todas'
 stdout '^todas$'
+
+# Escenario: Perfil sin clientes de plataformas.
+dexec $IT_WS_EXP bash -ic 'for c in gh gh-dash glab; do if command -v "$c" >/dev/null; then echo "sobra $c"; exit 1; fi; done; echo ninguno'
+stdout '^ninguno$'
+exec docker image inspect --format '{{index .Config.Labels "dev.yoby.experience.tools"}}' localhost/yoby/experience:dev
+! stdout '(^|,)(gh|gh-dash|glab)(,|$)'
 
 # Escenario: Básicos disponibles.
 dexec $IT_WS_EXP python3 -c 'print(1)'
@@ -110,6 +118,16 @@ stdout '"state":"created"'
 dexec $IT_WS_EXP bash -ic 'atuin search --cmd-only MARCA_ATUIN_42'
 stdout 'echo MARCA_ATUIN_42'
 
+# Escenario: Perfil que declara gh. La versión es la que fija su lockfile.
+cp profile-config-gh.toml $XDG_CONFIG_HOME/yoby/catalog/profile/config.toml
+exec yoby profile lock --json
+stdout '"status":"created"'
+exec yoby open $IT_WS_EXP --json
+! stdout 'capas de mise no se aplicaron'
+dexec $IT_WS_EXP bash -ic 'gh --version'
+cp stdout gh-version.txt
+exec sh -c 'v=$(sed -n "/^\[\[tools\.gh\]\]/,/^version/s/^version = \"\(.*\)\"/\1/p" "$XDG_CONFIG_HOME/yoby/catalog/profile/mise.lock"); test -n "$v" && grep -F "gh version $v " gh-version.txt'
+
 # Un contenedor anterior al registro se adopta sin aviso de desactualización.
 legacyworkspace $IT_WS_EXP
 savecid $IT_WS_EXP legacy.txt
@@ -142,6 +160,16 @@ stdout 'name: perfil'
 -- readme.txt --
 api
 -- profile-config.toml --
+[dotfiles."~/.bashrc"]
+source = "bashrc"
+
+[dotfiles."~/.config/lazygit/config.yml/perfil"]
+source = "lazygit.yml"
+merge = true
+-- profile-config-gh.toml --
+[tools]
+gh = "latest"
+
 [dotfiles."~/.bashrc"]
 source = "bashrc"
 

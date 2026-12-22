@@ -10,7 +10,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 )
 
-// Carpetas del home persistentes (ADR-0026) e identidad de git (ADR-0027).
+// Carpetas del home persistentes (ADR-0026 y ADR-0032) e identidad de git (ADR-0027).
 const (
 	// ContainerGitIdentityDir es donde el contenedor monta git/ del
 	// workspace, en solo lectura; el /etc/gitconfig de la imagen incluye su
@@ -23,6 +23,18 @@ const (
 // UserHomeDir devuelve <raíz>/user/home/, donde se guardan las carpetas
 // persistentes de nivel user.
 func UserHomeDir(rootDir string) string { return filepath.Join(rootDir, "user", "home") }
+
+// IdentityHomesDir devuelve <raíz>/user/identity-home/, con una carpeta por
+// perfil de identidad. No se monta (ADR-0032).
+func IdentityHomesDir(rootDir string) string { return filepath.Join(rootDir, "user", "identity-home") }
+
+// IdentityHomeDir devuelve <raíz>/user/identity-home/<perfil>/, donde se
+// guardan las carpetas persistentes de nivel identity. Está fuera de
+// user/identities/<perfil>/, que el contenedor monta entera con escritura
+// (ADR-0022 y ADR-0032).
+func IdentityHomeDir(rootDir string, identityID catalog.ID) string {
+	return filepath.Join(IdentityHomesDir(rootDir), identityID.String())
+}
 
 // WorkspaceHomeDir devuelve <workspace>/home/, donde se guardan las carpetas
 // persistentes de nivel workspace.
@@ -38,12 +50,17 @@ func GitIdentityPath(workspaceDir string) string {
 }
 
 // PersistSource devuelve la carpeta del target donde se guarda una carpeta
-// persistente: bajo user/home/ si es de nivel user y bajo home/ del workspace
-// si es de nivel workspace, con la misma ruta relativa al home.
-func PersistSource(rootDir, workspaceDir string, d catalog.PersistDir) string {
+// persistente, con la misma ruta relativa al home: bajo user/home/ si es de
+// nivel user, bajo user/identity-home/<perfil>/ si es de nivel identity y bajo
+// home/ del workspace si es de nivel workspace. identityID es el perfil de
+// identidad del workspace.
+func PersistSource(rootDir, workspaceDir string, identityID catalog.ID, d catalog.PersistDir) string {
 	base := WorkspaceHomeDir(workspaceDir)
-	if d.Level() == catalog.PersistUser {
+	switch d.Level() {
+	case catalog.PersistUser:
 		base = UserHomeDir(rootDir)
+	case catalog.PersistIdentity:
+		base = IdentityHomeDir(rootDir, identityID)
 	}
 	return filepath.Join(base, filepath.FromSlash(d.HomeRel()))
 }

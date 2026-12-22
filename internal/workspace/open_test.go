@@ -1027,7 +1027,8 @@ func TestLaneSessionPlansAndParser(t *testing.T) {
 }
 
 // Spec workspaces, «Workspace creado antes de las carpetas persistentes»: la
-// estructura de open crea home/, git/ y user/home/ sin tocar el resto.
+// estructura de open crea home/, git/, user/home/ y user/identity-home/<perfil>/ sin
+// tocar el resto.
 func TestPlanOpenCreatesEnvironmentDirsKeepingContent(t *testing.T) {
 	ws, proj, resolved := composeOpenFixture(t)
 	// Una raíz corta: la ruta del socket del agente tiene un tope.
@@ -1069,7 +1070,7 @@ func TestPlanOpenCreatesEnvironmentDirsKeepingContent(t *testing.T) {
 	if err := local.NewExecutor().Apply(context.Background(), structure); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{WorkspaceHomeDir(wsDir), GitIdentityDir(wsDir), UserHomeDir(resolved.RootDir)} {
+	for _, dir := range []string{WorkspaceHomeDir(wsDir), GitIdentityDir(wsDir), UserHomeDir(resolved.RootDir), IdentityHomeDir(resolved.RootDir, ws.Identity())} {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			t.Errorf("open debía crear %s: %v", dir, err)
 		}
@@ -1109,6 +1110,7 @@ func TestRenderComposeJSONPersistMounts(t *testing.T) {
 	}
 	share := mustPersist(t, "~/.local/share/nvim", "user")
 	state := mustPersist(t, "~/.local/state/nvim", "workspace")
+	gh := mustPersist(t, "~/.config/gh", "identity")
 	type volume struct {
 		Source   string `json:"source"`
 		Target   string `json:"target"`
@@ -1133,13 +1135,14 @@ func TestRenderComposeJSONPersistMounts(t *testing.T) {
 
 	without, hashWithout := volumes(t, base)
 	with := base
-	with.Persist = []catalog.PersistDir{state, share}
+	with.Persist = []catalog.PersistDir{state, share, gh}
 	got, hash := volumes(t, with)
-	if len(got) != len(without)+2 {
-		t.Fatalf("montajes = %d, se esperaban %d más dos", len(got), len(without))
+	if len(got) != len(without)+3 {
+		t.Fatalf("montajes = %d, se esperaban %d más tres", len(got), len(without))
 	}
 	extra := got[len(without):]
 	want := []volume{
+		{Source: "/tmp/yb/user/identity-home/cliente/.config/gh", Target: "/home/yoby/.config/gh"},
 		{Source: "/tmp/yb/user/home/.local/share/nvim", Target: "/home/yoby/.local/share/nvim"},
 		{Source: "/tmp/yb/workspaces/api-fix/home/.local/state/nvim", Target: "/home/yoby/.local/state/nvim"},
 	}
@@ -1148,12 +1151,26 @@ func TestRenderComposeJSONPersistMounts(t *testing.T) {
 	}
 
 	reordered := base
-	reordered.Persist = []catalog.PersistDir{share, state}
+	reordered.Persist = []catalog.PersistDir{gh, share, state}
 	if _, again := volumes(t, reordered); again != hash {
 		t.Errorf("el hash no debe depender del orden de la declaración: %s vs %s", hash, again)
 	}
-	if hash == hashWithout {
-		t.Error("agregar una carpeta persistente debe cambiar el hash")
+	for _, d := range []catalog.PersistDir{share, state, gh} {
+		one := base
+		one.Persist = []catalog.PersistDir{d}
+		if _, h := volumes(t, one); h == hashWithout {
+			t.Errorf("agregar solo %s (%s) debe cambiar el hash", d.Path(), d.Level())
+		}
+	}
+
+	// Otro perfil de identidad guarda la misma carpeta aparte (ADR-0032).
+	personal, _ := catalog.ParseID("personal")
+	other := base
+	other.Identity = personal
+	other.Persist = []catalog.PersistDir{gh}
+	gotOther, _ := volumes(t, other)
+	if last := gotOther[len(gotOther)-1]; last.Source != "/tmp/yb/user/identity-home/personal/.config/gh" {
+		t.Errorf("fuente identity de otro perfil = %q", last.Source)
 	}
 
 	var mounts []BindMount
@@ -1191,6 +1208,7 @@ func TestPlanOpenPersistDirs(t *testing.T) {
 		Persist: []catalog.PersistDir{
 			mustPersist(t, "~/.local/state/nvim", "workspace"),
 			mustPersist(t, "~/.local/share/nvim", "user"),
+			mustPersist(t, "~/.config/gh", "identity"),
 		},
 	}
 	res, err := PlanOpen(in)
@@ -1200,11 +1218,12 @@ func TestPlanOpenPersistDirs(t *testing.T) {
 	wsDir := resolved.WorkspaceDir(ws.ID())
 	var mkdirs []string
 	for _, s := range res.Plan.Steps[:res.StructureSteps] {
-		if mk, ok := s.(plan.MkdirStep); ok && strings.Contains(mk.Path, "/home/.local/") {
+		if mk, ok := s.(plan.MkdirStep); ok && (strings.Contains(mk.Path, "/home/.local/") || strings.Contains(mk.Path, "/identity-home/cliente/")) {
 			mkdirs = append(mkdirs, mk.Path)
 		}
 	}
 	want := []string{
+		resolved.RootDir + "/user/identity-home/cliente/.config/gh",
 		resolved.RootDir + "/user/home/.local/share/nvim",
 		wsDir + "/home/.local/state/nvim",
 	}

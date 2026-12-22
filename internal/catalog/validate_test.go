@@ -1306,12 +1306,13 @@ func TestValidateProfilePersist(t *testing.T) {
 		return p
 	}
 
-	t.Run("carpetas válidas en las cuatro bases y los dos niveles", func(t *testing.T) {
+	t.Run("carpetas válidas en las cuatro bases y los tres niveles", func(t *testing.T) {
 		cat, err := load(t, `[persist]
 "~/.local/state/nvim" = "workspace"
 "~/.local/share/nvim" = "user"
 "~/.config/git-ai-commit" = "user"
 "~/.cache/zoxide" = "workspace"
+"~/.config/gh" = "identity"
 `)
 		if err != nil {
 			t.Fatalf("Load falló: %v", err)
@@ -1322,6 +1323,7 @@ func TestValidateProfilePersist(t *testing.T) {
 		}
 		want := []string{
 			"~/.cache/zoxide=workspace",
+			"~/.config/gh=identity",
 			"~/.config/git-ai-commit=user",
 			"~/.local/share/nvim=user",
 			"~/.local/state/nvim=workspace",
@@ -1329,7 +1331,7 @@ func TestValidateProfilePersist(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("Persist() = %v, se esperaba %v", got, want)
 		}
-		d := cat.Profile().Persist()[2]
+		d := cat.Profile().Persist()[3]
 		if d.HomeRel() != ".local/share/nvim" || d.Base() != ".local/share" || d.ContainerPath() != "/home/yoby/.local/share/nvim" {
 			t.Errorf("HomeRel/Base/ContainerPath = %q, %q, %q", d.HomeRel(), d.Base(), d.ContainerPath())
 		}
@@ -1353,7 +1355,7 @@ func TestValidateProfilePersist(t *testing.T) {
 
 	t.Run("nivel desconocido", func(t *testing.T) {
 		_, err := load(t, "[persist]\n\"~/.cache/nvim\" = \"global\"\n")
-		wantProblem(t, err, "persist", `"~/.cache/nvim"`, `"global"`, "user", "workspace")
+		wantProblem(t, err, "persist", `"~/.cache/nvim"`, `"global"`, "user, identity, workspace")
 	})
 
 	for _, dir := range []string{"~/.config/mise", "~/.local/share/mise", "~/.local/share/yoby", "~/.local/state/yoby"} {
@@ -1381,7 +1383,7 @@ func TestValidateProfilePersist(t *testing.T) {
 
 	t.Run("nivel que no es texto", func(t *testing.T) {
 		_, err := load(t, "[persist]\n\"~/.cache/nvim\" = true\n")
-		wantProblem(t, err, "persist", `"~/.cache/nvim"`, "debe ser un texto")
+		wantProblem(t, err, "persist", `"~/.cache/nvim"`, "debe ser un texto", "user, identity, workspace")
 	})
 
 	// Un yoby.toml que no es un archivo regular no se lee: un enlace lo
