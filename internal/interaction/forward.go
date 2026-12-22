@@ -199,14 +199,17 @@ func parseProcAddr(s string) (Listener, error) {
 var dockerDNS = netip.AddrFrom4([4]byte{127, 0, 0, 11})
 
 // Bridge es un puente de yoby que corre en el contenedor: un `socat` líder de
-// su grupo de procesos, que escucha en Bind:Port y reenvía a Target:Port.
-// Target no es válido si su destino no se pudo leer.
+// su grupo de procesos, con la línea de comandos exacta de SocatArgs, que
+// escucha en Bind:Port (no loopback) y reenvía a Target:Port (loopback).
 type Bridge struct {
 	PID    int
 	Port   uint16
 	Bind   netip.Addr
 	Target netip.Addr
 }
+
+// Args son los argumentos del puente, como los genera SocatArgs.
+func (b Bridge) Args() []string { return SocatArgs(b.Port, b.Bind, b.Target) }
 
 // SocatArgs son los argumentos del puente que escucha en bind:port y reenvía
 // a target:port, como lista.
@@ -224,10 +227,11 @@ func SocatArgs(port uint16, bind, target netip.Addr) []string {
 }
 
 // parseBridge reconoce la línea de comandos de un puente (sus argumentos
-// separados por espacios): `socat TCP-LISTEN:<puerto>,bind=<ip>,…` o la
-// variante TCP6.
+// separados por espacios): solo la firma exacta que genera SocatArgs, con el
+// bind fuera de loopback y el destino en loopback y en el mismo puerto. Un
+// `socat` del usuario con otras opciones u otro destino no es un puente.
 func parseBridge(pid int, args []string) (Bridge, bool) {
-	if len(args) < 2 || args[0] != "socat" {
+	if len(args) != 3 || args[0] != "socat" {
 		return Bridge{}, false
 	}
 	var rest string
@@ -253,11 +257,15 @@ func parseBridge(pid int, args []string) (Bridge, bool) {
 			}
 		}
 	}
-	if !b.Bind.IsValid() {
+	if !b.Bind.IsValid() || b.Bind.IsLoopback() || b.Bind.IsUnspecified() {
 		return Bridge{}, false
 	}
-	if len(args) == 3 {
-		b.Target = parseBridgeTarget(args[2], port)
+	b.Target = parseBridgeTarget(args[2], port)
+	if b.Target != loopback4 && b.Target != loopback6 {
+		return Bridge{}, false
+	}
+	if !slices.Equal(args, b.Args()) {
+		return Bridge{}, false
 	}
 	return b, true
 }
@@ -501,8 +509,8 @@ func Scopes(obs PortObservation, containerIP netip.Addr) []PortScope {
 
 // BridgePlan es lo que hay que hacer con los puentes de un puerto.
 type BridgePlan struct {
-	// Stop son los PID (líderes de grupo) de los puentes a detener.
-	Stop []int
+	// Stop son los puentes (líderes de grupo) a detener.
+	Stop []Bridge
 	// Keep es el PID del puente propio que sigue sirviendo, o 0.
 	Keep int
 	// Start dice si hay que arrancar un puente hacia Target.
@@ -527,7 +535,7 @@ func PlanBridge(ps PortScope, bridges []Bridge, own int, containerIP netip.Addr)
 			plan.Keep = b.PID
 			continue
 		}
-		plan.Stop = append(plan.Stop, b.PID)
+		plan.Stop = append(plan.Stop, b)
 	}
 	if need && plan.Keep == 0 {
 		plan.Start, plan.Target = true, ps.Target
@@ -535,19 +543,12 @@ func PlanBridge(ps PortScope, bridges []Bridge, own int, containerIP netip.Addr)
 	return plan
 }
 
-// BridgeListening dice si el puente de port escucha en la IP del contenedor
-// hacia target, y devuelve su PID: es la confirmación después de arrancarlo.
-func BridgeListening(obs PortObservation, port uint16, containerIP, target netip.Addr) (int, bool) {
-	listening := slices.ContainsFunc(obs.Listeners, func(l Listener) bool { return l.Port == port && l.Addr == containerIP })
-	if !listening {
-		return 0, false
-	}
-	for _, b := range obs.Bridges {
-		if b.Port == port && b.Bind == containerIP && b.Target == target {
-			return b.PID, true
-		}
-	}
-	return 0, false
+// BridgeListening dice si el puente want (el que se acaba de arrancar, con
+// su PID) sigue vivo y escucha en su Bind:Port: es la confirmación después
+// de arrancarlo. Otro puente del mismo puerto no confirma.
+func BridgeListening(obs PortObservation, want Bridge) bool {
+	listening := slices.ContainsFunc(obs.Listeners, func(l Listener) bool { return l.Port == want.Port && l.Addr == want.Bind })
+	return listening && slices.Contains(obs.Bridges, want)
 }
 
 // ExitNoSocat es el código con el que la orden de arranque dice que falta
@@ -567,22 +568,42 @@ func StartBridgeArgs(port uint16, bind, target netip.Addr) []string {
 	return append([]string{"sh", "-c", startScript, "sh"}, SocatArgs(port, bind, target)...)
 }
 
-// stopScript detiene el grupo de cada PID, también las conexiones abiertas
-// por `fork`, solo si su línea de comandos sigue siendo la de un puente. En
-// `dash`, `kill -TERM -<pgid>` funciona y `kill -TERM -- -<pgid>` no.
-const stopScript = `for p; do
-  c=$(tr '\000' ' ' 2>/dev/null </proc/"$p"/cmdline) || continue
-  case $c in
-    'socat TCP-LISTEN:'*|'socat TCP6-LISTEN:'*) kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null;;
-  esac
+// stopScript recibe pares <PID> <línea de comandos esperada> y detiene el
+// grupo de cada PID, también las conexiones abiertas por `fork`, solo si su
+// línea de comandos sigue siendo exactamente la del puente (si no, ya no es
+// ese puente y se deja). Lo continúa por si estaba suspendido y espera unos
+// dos segundos a que termine; si no se puede señalar o no termina, lo dice y
+// termina con 1, para que no se arranque otro encima. En `dash`, `kill -TERM
+// -<pgid>` funciona y `kill -TERM -- -<pgid>` no.
+const stopScript = `rc=0
+same() { [ "$(tr '\000' ' ' 2>/dev/null </proc/"$1"/cmdline)" = "$2 " ]; }
+while [ $# -ge 2 ]; do
+  p=$1; want=$2; shift 2
+  same "$p" "$want" || continue
+  if ! kill -TERM -"$p" 2>/dev/null && ! kill -TERM "$p" 2>/dev/null; then
+    echo "no se pudo detener el puente $p" >&2
+    rc=1
+    continue
+  fi
+  kill -CONT -"$p" 2>/dev/null || kill -CONT "$p" 2>/dev/null
+  i=0
+  while same "$p" "$want"; do
+    i=$((i+1))
+    if [ "$i" -gt 20 ]; then
+      echo "el puente $p no terminó" >&2
+      rc=1
+      break
+    fi
+    sleep 0.1
+  done
 done
-exit 0`
+exit $rc`
 
-// StopBridgesArgs es la orden que detiene los puentes pids.
-func StopBridgesArgs(pids []int) []string {
+// StopBridgesArgs es la orden que detiene los puentes bridges.
+func StopBridgesArgs(bridges []Bridge) []string {
 	args := []string{"sh", "-c", stopScript, "sh"}
-	for _, p := range pids {
-		args = append(args, strconv.Itoa(p))
+	for _, b := range bridges {
+		args = append(args, strconv.Itoa(b.PID), strings.Join(b.Args(), " "))
 	}
 	return args
 }

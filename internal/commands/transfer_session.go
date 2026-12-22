@@ -37,6 +37,31 @@ func (s *transferSession) Release() {
 	}
 }
 
+// killer es un puerto cuya conexión se puede matar sin esperar (el remoto:
+// el proceso de ssh del protocolo).
+type killer interface{ Kill() }
+
+// killPort mata la conexión de port, si se puede; un puerto local no tiene
+// conexión que matar. Se puede llamar desde otra goroutine mientras una
+// llamada espera: esa llamada vuelve con un corte.
+func killPort(port targetPort) {
+	if k, ok := port.(killer); ok {
+		k.Kill()
+	}
+}
+
+// kill mata la conexión sin tocar el resto del estado (`forward`, cuando una
+// vuelta no contesta dentro del plazo).
+func (s *transferSession) kill() { killPort(s.port) }
+
+// Discard cierra una conexión que puede no estar contestando: la mata antes de
+// cerrarla, para no esperar el drenaje. El servidor, al cortarse la conexión,
+// suelta sus candados; la exclusión local, si la hay, se suelta igual.
+func (s *transferSession) Discard() {
+	s.kill()
+	s.Close()
+}
+
 // Close suelta la exclusión y cierra la conexión con el target. Se puede
 // llamar más de una vez.
 func (s *transferSession) Close() {
@@ -111,37 +136,52 @@ func resolveTransferTargetLocal(catalogDir, localFile, name string) (catalog.Cat
 // listo como `attach`: uno de otra raíz con las mismas etiquetas, o ninguno
 // listo, falla sin efectos. Con checkInbox, además comprueba que el montaje
 // de /workspace/inbox venga de inbox/ del workspace.
-func openTransferSession(ctx context.Context, deps openDeps, cat catalog.Catalog, wsID catalog.ID, resolved target.Resolved, checkInbox bool) (_ *transferSession, err error) {
+func openTransferSession(ctx context.Context, deps openDeps, cat catalog.Catalog, wsID catalog.ID, resolved target.Resolved, checkInbox bool) (*transferSession, error) {
+	s, err := connectTransferSession(ctx, deps, cat, wsID, resolved)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepare(ctx, deps, checkInbox); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// connectTransferSession solo se conecta con el target: ctx es la vida de la
+// conexión. Falta prepare para poder usar la sesión.
+func connectTransferSession(ctx context.Context, deps openDeps, cat catalog.Catalog, wsID catalog.ID, resolved target.Resolved) (*transferSession, error) {
 	port, resolved, err := connectAnyTarget(ctx, resolved, deps.localTarget())
 	if err != nil {
 		return nil, err
 	}
-	s := &transferSession{port: port, wsID: wsID, rootDir: resolved.RootDir, wsDir: resolved.WorkspaceDir(wsID),
-		ownZellijConfig: cat.Profile().DeploysZellijConfig()}
-	defer func() {
-		if err != nil {
-			s.Close()
-		}
-	}()
+	return &transferSession{port: port, wsID: wsID, rootDir: resolved.RootDir, wsDir: resolved.WorkspaceDir(wsID),
+		ownZellijConfig: cat.Profile().DeploysZellijConfig()}, nil
+}
+
+// prepare toma la exclusión del workspace y elige el contenedor listo. Si
+// falla, quien llama cierra la sesión, que puede tener ya la exclusión.
+func (s *transferSession) prepare(ctx context.Context, deps openDeps, checkInbox bool) error {
+	port, wsID := s.port, s.wsID
 	deps.target = port
 
 	if err := port.DockerCheck(ctx); err != nil {
-		return nil, mapContainerLookupError(err)
+		return mapContainerLookupError(err)
 	}
 	project := workspace.ComposeProjectName(port.Info().UID, wsID)
 	release, err := port.LockWorkspace(project)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.release = release
 
 	containers, err := observeWorkspaceContainers(ctx, deps, project, s.wsDir, wsID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ready, ok := workspace.ReadyContainer(toWorkspaceContainers(containers), project)
 	if !ok {
-		return nil, NewError(CategoryGeneral, "workspace.not_running",
+		return NewError(CategoryGeneral, "workspace.not_running",
 			fmt.Sprintf("el contenedor de %s no está en marcha y listo; ejecuta `yoby open %s` primero", wsID, wsID))
 	}
 	for _, c := range containers {
@@ -151,10 +191,10 @@ func openTransferSession(ctx context.Context, deps openDeps, cat catalog.Catalog
 	}
 	if checkInbox {
 		if err := checkInboxMount(port, s.container, filepath.Join(s.wsDir, "inbox")); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return s, nil
+	return nil
 }
 
 // checkInboxMount comprueba que /workspace/inbox del contenedor sea un bind

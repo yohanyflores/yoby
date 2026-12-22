@@ -118,6 +118,16 @@ func TestForwardCLIPuertoInvalido(t *testing.T) {
 			t.Fatalf("%s: código = %d, stderr = %q", p, code, stderr.String())
 		}
 	}
+	// Un negativo es un puerto inválido; un flag desconocido, un error de uso.
+	for arg, code := range map[string]string{"-1": "forward.invalid_port", "-1:3000": "forward.invalid_port", "--nope": "cli.usage", "-x": "cli.usage", "-1x": "cli.usage"} {
+		app, stdout, _ := forwardApp(t, defaultForwardHandlers())
+		if got := app.Execute([]string{"forward", "--json", "--workspace", "api-fix", arg}); got != ExitUsage {
+			t.Fatalf("%s: código = %d", arg, got)
+		}
+		if !strings.Contains(stdout.String(), `"code":"`+code+`"`) {
+			t.Fatalf("%s: salida = %s", arg, stdout.String())
+		}
+	}
 }
 
 func TestForwardCLIList(t *testing.T) {

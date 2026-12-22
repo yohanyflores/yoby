@@ -203,7 +203,15 @@ func TestParsePortObservation(t *testing.T) {
 			"50 50 socat TCP-LISTEN:5174,bind=172.23.0.2,fork,reuseaddr TCP6:[::1]:5174 \n" +
 			"60 60 socat TCP-LISTEN:7,bind=172.23.0.2,fork STDIO \n" +
 			"61 61 socat TCP-LISTEN:7,fork TCP:127.0.0.1:7 \n" +
-			"70 70 socat TCP6-LISTEN:8,bind=[fd00::2],fork,reuseaddr TCP6:[::1]:8 \n")
+			"70 70 socat TCP6-LISTEN:8,bind=[fd00::2],fork,reuseaddr TCP6:[::1]:8 \n" +
+			// socat del usuario, líderes de su grupo, que no son la firma de
+			// yoby: bind en loopback, otro destino, otro puerto, otras
+			// opciones o un destino que no es loopback.
+			"80 80 socat TCP-LISTEN:5173,bind=127.0.0.1,fork,reuseaddr TCP:127.0.0.1:3000 \n" +
+			"81 81 socat TCP-LISTEN:5175,bind=172.23.0.2,fork,reuseaddr TCP:127.0.0.1:3000 \n" +
+			"82 82 socat TCP-LISTEN:5176,bind=172.23.0.2,fork TCP:127.0.0.1:5176 \n" +
+			"83 83 socat TCP-LISTEN:5177,bind=172.23.0.2,fork,reuseaddr TCP:10.0.0.5:5177 \n" +
+			"84 84 socat TCP-LISTEN:5178,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:5178 \n")
 	obs, err := ParsePortObservation(out)
 	if err != nil {
 		t.Fatal(err)
@@ -214,9 +222,6 @@ func TestParsePortObservation(t *testing.T) {
 	want := []Bridge{
 		{PID: 45, Port: 5173, Bind: addr(containerIP), Target: addr("127.0.0.1")},
 		{PID: 50, Port: 5174, Bind: addr(containerIP), Target: addr("::1")},
-		// Un socat de puente con un destino que no es el de yoby: se lista
-		// para detenerlo, con un destino inválido.
-		{PID: 60, Port: 7, Bind: addr(containerIP)},
 		{PID: 70, Port: 8, Bind: addr("fd00::2"), Target: addr("::1")},
 	}
 	if !reflect.DeepEqual(obs.Bridges, want) {
@@ -304,16 +309,16 @@ func TestPlanBridge(t *testing.T) {
 		{"arrancar", obsOf([]Listener{{v4, 5173}}), 0, BridgePlan{Start: true, Target: v4}},
 		{"arrancar hacia ::1", obsOf([]Listener{{v6, 5173}}), 0, BridgePlan{Start: true, Target: v6}},
 		{"conservar el propio", obsOf([]Listener{{v4, 5173}, listenBridge}, bridgeTo(45, v4)), 45, BridgePlan{Keep: 45}},
-		{"cambiar de 127.0.0.1 a [::1]", obsOf([]Listener{{v6, 5173}, listenBridge}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []int{45}, Start: true, Target: v6}},
-		{"quitar si la app ya no escucha", obsOf([]Listener{listenBridge}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []int{45}}},
-		{"quitar si la app pasa a todas las interfaces", obsOf([]Listener{{addr("0.0.0.0"), 5173}}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []int{45}}},
+		{"cambiar de 127.0.0.1 a [::1]", obsOf([]Listener{{v6, 5173}, listenBridge}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []Bridge{bridgeTo(45, v4)}, Start: true, Target: v6}},
+		{"quitar si la app ya no escucha", obsOf([]Listener{listenBridge}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []Bridge{bridgeTo(45, v4)}}},
+		{"quitar si la app pasa a todas las interfaces", obsOf([]Listener{{addr("0.0.0.0"), 5173}}, bridgeTo(45, v4)), 45, BridgePlan{Stop: []Bridge{bridgeTo(45, v4)}}},
 		{"sin puente si escucha en todas", obsOf([]Listener{{addr("::"), 5173}}), 0, BridgePlan{}},
 		{"no escucha", obsOf(nil), 0, BridgePlan{}},
 		{"otra dirección", obsOf([]Listener{{addr("127.0.0.2"), 5173}}), 0, BridgePlan{}},
 		{"el propio murió", obsOf([]Listener{{v4, 5173}}), 45, BridgePlan{Start: true, Target: v4}},
-		{"ajeno con el mismo destino no se reutiliza", obsOf([]Listener{{v4, 5173}, listenBridge}, bridgeTo(45, v4)), 0, BridgePlan{Stop: []int{45}, Start: true, Target: v4}},
+		{"ajeno con el mismo destino no se reutiliza", obsOf([]Listener{{v4, 5173}, listenBridge}, bridgeTo(45, v4)), 0, BridgePlan{Stop: []Bridge{bridgeTo(45, v4)}, Start: true, Target: v4}},
 		{"otro puerto no se toca", obsOf([]Listener{{v4, 5173}}, Bridge{PID: 9, Port: 8000, Bind: ip, Target: v4}), 0, BridgePlan{Start: true, Target: v4}},
-		{"propio con un bind viejo", obsOf([]Listener{{v4, 5173}}, Bridge{PID: 45, Port: 5173, Bind: addr("172.23.0.9"), Target: v4}), 45, BridgePlan{Stop: []int{45}, Start: true, Target: v4}},
+		{"propio con un bind viejo", obsOf([]Listener{{v4, 5173}}, Bridge{PID: 45, Port: 5173, Bind: addr("172.23.0.9"), Target: v4}), 45, BridgePlan{Stop: []Bridge{{PID: 45, Port: 5173, Bind: addr("172.23.0.9"), Target: v4}}, Start: true, Target: v4}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -334,7 +339,7 @@ func TestPlanBridge(t *testing.T) {
 		if ps.Scope != ScopeLocalhost || ps.Target != v6 {
 			t.Fatalf("alcance = %+v; quería solo localhost hacia ::1", ps)
 		}
-		want := BridgePlan{Stop: []int{77}, Start: true, Target: v6}
+		want := BridgePlan{Stop: []Bridge{bridgeTo(77, v4)}, Start: true, Target: v6}
 		if got := PlanBridge(ps, obs.Bridges, 0, ip); !reflect.DeepEqual(got, want) {
 			t.Fatalf("= %+v; quería %+v", got, want)
 		}
@@ -345,17 +350,23 @@ func TestBridgeListening(t *testing.T) {
 	ip := addr(containerIP)
 	v4 := addr("127.0.0.1")
 	b := Bridge{PID: 45, Port: 5173, Bind: ip, Target: v4}
-	if pid, ok := BridgeListening(obsOf([]Listener{{ip, 5173}}, b), 5173, ip, v4); !ok || pid != 45 {
-		t.Fatalf("= %d, %v", pid, ok)
+	if !BridgeListening(obsOf([]Listener{{ip, 5173}}, b), b) {
+		t.Fatal("el puente arrancado escucha")
 	}
-	if _, ok := BridgeListening(obsOf(nil, b), 5173, ip, v4); ok {
+	if BridgeListening(obsOf(nil, b), b) {
 		t.Fatal("sin escucha no está listo")
 	}
-	if _, ok := BridgeListening(obsOf([]Listener{{ip, 5173}}, b), 5173, ip, addr("::1")); ok {
+	if BridgeListening(obsOf([]Listener{{ip, 5173}}, Bridge{PID: 45, Port: 5173, Bind: ip, Target: addr("::1")}), b) {
 		t.Fatal("otro destino no está listo")
 	}
-	if _, ok := BridgeListening(obsOf([]Listener{{ip, 5173}}), 5173, ip, v4); ok {
+	if BridgeListening(obsOf([]Listener{{ip, 5173}}), b) {
 		t.Fatal("una escucha sin puente (otro proceso) no está lista")
+	}
+	// Un puente anterior que no murió sigue escuchando: no confirma el
+	// arrancado (otro PID).
+	old := Bridge{PID: 101, Port: 5173, Bind: ip, Target: v4}
+	if BridgeListening(obsOf([]Listener{{ip, 5173}}, old), Bridge{PID: 999, Port: 5173, Bind: ip, Target: v4}) {
+		t.Fatal("el puente viejo no confirma el arrancado")
 	}
 }
 
@@ -386,8 +397,10 @@ func TestSocatArgs(t *testing.T) {
 	if !strings.Contains(start[2], `setsid "$@"`) || strings.Contains(start[2], "5173") {
 		t.Fatalf("el guion de arranque debe recibir los datos como posicionales: %q", start[2])
 	}
-	stop := StopBridgesArgs([]int{45, 50})
-	if !reflect.DeepEqual(stop[3:], []string{"sh", "45", "50"}) {
+	stop := StopBridgesArgs([]Bridge{{PID: 45, Port: 5173, Bind: ip, Target: addr("127.0.0.1")}, {PID: 50, Port: 5174, Bind: ip, Target: addr("::1")}})
+	if !reflect.DeepEqual(stop[3:], []string{"sh",
+		"45", "socat TCP-LISTEN:5173,bind=172.23.0.2,fork,reuseaddr TCP:127.0.0.1:5173",
+		"50", "socat TCP-LISTEN:5174,bind=172.23.0.2,fork,reuseaddr TCP6:[::1]:5174"}) {
 		t.Fatalf("StopBridgesArgs = %q", stop)
 	}
 	if !strings.Contains(stop[2], `kill -TERM -"$p"`) || strings.Contains(stop[2], "-- -") {

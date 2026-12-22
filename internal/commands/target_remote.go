@@ -33,6 +33,8 @@ type remoteTarget struct {
 	diagnostic func() string
 	// closeConn cierra la conexión del protocolo; puede ser nil.
 	closeConn func() error
+	// killConn mata el ssh de la conexión sin esperar; puede ser nil.
+	killConn func()
 	// runner ejecuta el ssh del reenvío del agente.
 	runner remote.Runner
 	// copyPath es la copia de yoby en el target; attachRun ejecuta el
@@ -89,6 +91,15 @@ func (t *remoteTarget) Close() error {
 	return t.closeConn()
 }
 
+// Kill mata el ssh de la conexión sin esperar a que el servidor conteste
+// (`forward`, ante una conexión que no responde). Después hay que llamar a
+// Close, que ya no espera el drenaje.
+func (t *remoteTarget) Kill() {
+	if t.killConn != nil {
+		t.killConn()
+	}
+}
+
 // remoteDial conecta con un target remoto. Los tests lo reemplazan.
 var remoteDial = dialRemoteTarget
 
@@ -136,7 +147,7 @@ func dialRemoteTarget(ctx context.Context, resolved target.Resolved) (*remoteTar
 		return nil, mapBootstrapError(err)
 	}
 	rt := newRemoteTarget(resolved.SSH, conn.Client, conn.Diagnostic)
-	rt.closeConn, rt.runner, rt.copyPath = conn.Close, runner, conn.Copy
+	rt.closeConn, rt.killConn, rt.runner, rt.copyPath = conn.Close, conn.Kill, runner, conn.Copy
 	return rt, nil
 }
 

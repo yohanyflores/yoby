@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,10 @@ type portsFixture struct {
 
 	mu        sync.Mutex
 	container local.ContainerInfo
+	// hangFind hace que la búsqueda del contenedor no conteste hasta que se
+	// cancele su contexto; finding avisa que llegó ahí.
+	hangFind bool
+	finding  chan struct{}
 	// gone hace que el contenedor no aparezca.
 	gone    bool
 	apps    []interaction.Listener
@@ -88,6 +93,16 @@ type portsFixture struct {
 	stopCuts int
 	execs    [][]string
 	stops    [][]int
+	// stopFails cuenta, por PID, cuántas detenciones más fallan.
+	stopFails map[int]int
+	// silent hace que las órdenes en el contenedor no contesten hasta que
+	// se cancele su contexto, como una conexión sin EOF.
+	silent bool
+	// onStart corre (sin el candado) después de cada arranque de un puente.
+	onStart func()
+	// observeCut hace que solo la observación falle como un corte.
+	observeCut bool
+	cancelRun  context.CancelFunc
 
 	busyLocal map[uint16]bool
 	taken     []uint16
@@ -107,8 +122,15 @@ func newPortsFixture(t *testing.T) *portsFixture {
 		transport: &fakeTransport{}, waiting: make(chan time.Duration), tick: make(chan time.Time)}
 	f.container = inboxContainer(sf.fx.wsDir)
 	f.container.Networks = map[string]string{testProject + "_default": fwdIP, "otra": "10.9.0.4"}
-	sf.deps.open.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
+	f.finding = make(chan struct{}, 10)
+	sf.deps.open.dockerFindContainers = func(ctx context.Context, _ map[string]string) ([]local.ContainerInfo, error) {
 		f.mu.Lock()
+		if f.hangFind {
+			f.mu.Unlock()
+			f.finding <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		defer f.mu.Unlock()
 		if f.gone {
 			return nil, nil
@@ -132,6 +154,7 @@ func newPortsFixture(t *testing.T) *portsFixture {
 		newTransport: func(targetPort, []uint16, []uint16, []net.Listener) (forwardTransport, error) {
 			return f.transport, nil
 		},
+		tickTimeout: forwardTickTimeout,
 		after: func(d time.Duration) <-chan time.Time {
 			if d < time.Second {
 				ch := make(chan time.Time, 1)
@@ -192,9 +215,23 @@ var (
 	stopScriptArg    = interaction.StopBridgesArgs(nil)[2]
 )
 
-func (f *portsFixture) exec(_ context.Context, container, user, _ string, _ map[string]string, args ...string) (string, error) {
+func (f *portsFixture) exec(ctx context.Context, container, user, _ string, _ map[string]string, args ...string) (string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	if f.silent {
+		f.mu.Unlock()
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	out, err := f.execLocked(container, user, args...)
+	hook := f.onStart
+	f.mu.Unlock()
+	if hook != nil && len(args) > 2 && args[2] == startScriptArg && err == nil {
+		hook()
+	}
+	return out, err
+}
+
+func (f *portsFixture) execLocked(container, user string, args ...string) (string, error) {
 	f.execs = append(f.execs, append([]string{container, user}, args...))
 	if user != workspace.ContainerRemoteUser || container != f.container.ID {
 		return "", fmt.Errorf("orden en %s como %s", container, user)
@@ -205,7 +242,7 @@ func (f *portsFixture) exec(_ context.Context, container, user, _ string, _ map[
 	}
 	switch args[2] {
 	case observeScriptArg:
-		if f.cut {
+		if f.cut || f.observeCut {
 			return "", cut
 		}
 		return f.observeOutput(), nil
@@ -229,13 +266,28 @@ func (f *portsFixture) exec(_ context.Context, container, user, _ string, _ map[
 			f.stopCuts--
 			return "", cut
 		}
+		// Pares <PID> <línea de comandos>: como el guion, solo detiene si la
+		// línea coincide, y falla si alguno no muere.
 		var pids []int
-		for _, a := range args[4:] {
-			p, _ := strconv.Atoi(a)
+		failed := false
+		for i := 4; i+1 < len(args); i += 2 {
+			p, _ := strconv.Atoi(args[i])
 			pids = append(pids, p)
+			k := slices.IndexFunc(f.bridges, func(b *fakeBridge) bool { return b.pid == p })
+			if k < 0 || strings.Join(f.bridges[k].args, " ") != args[i+1] {
+				continue
+			}
+			if f.stopFails[p] > 0 {
+				f.stopFails[p]--
+				failed = true
+				continue
+			}
+			f.bridges = slices.Delete(f.bridges, k, k+1)
 		}
 		f.stops = append(f.stops, pids)
-		f.bridges = slices.DeleteFunc(f.bridges, func(b *fakeBridge) bool { return slices.Contains(pids, b.pid) })
+		if failed {
+			return "", &local.CommandError{Op: "docker exec", ExitCode: 1, Output: "no se pudo detener el puente"}
+		}
 		return "", nil
 	}
 	return "", fmt.Errorf("guion inesperado %q", args[2])
@@ -292,6 +344,9 @@ type running struct {
 func (f *portsFixture) start(t *testing.T, opts ForwardOptions) (*running, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	f.mu.Lock()
+	f.cancelRun = cancel
+	f.mu.Unlock()
 	r := &running{f: f, cancel: cancel, done: make(chan error, 1)}
 	go func() {
 		r.done <- forwardAt(ctx, f.sf.fx.catalogDir, f.sf.fx.localFile, opts, f.deps,
@@ -969,6 +1024,97 @@ func listenLoopback(t *testing.T, port uint16) net.Listener {
 	return ln
 }
 
+// listenSSH es un ssh falso que abre cada -L en 127.0.0.1, como el real, y
+// los suelta al terminar. Con only, abre solo esos puertos y sigue vivo.
+type listenSSH struct {
+	mu     sync.Mutex
+	starts [][]string
+	procs  []*listenProc
+	only   map[uint16]bool
+}
+
+type listenProc struct {
+	r      *io.PipeReader
+	w      *io.PipeWriter
+	lns    []net.Listener
+	code   int
+	stderr string
+	once   sync.Once
+	killed atomic.Bool
+}
+
+func (s *listenSSH) Run(context.Context, []string, io.Reader) (remote.Result, error) {
+	return remote.Result{}, errors.New("no se usa")
+}
+
+func (s *listenSSH) Start(_ context.Context, args []string) (remote.Proc, error) {
+	s.mu.Lock()
+	s.starts = append(s.starts, slices.Clone(args))
+	s.mu.Unlock()
+	pr, pw := io.Pipe()
+	p := &listenProc{r: pr, w: pw}
+	s.mu.Lock()
+	s.procs = append(s.procs, p)
+	s.mu.Unlock()
+	for i, a := range args {
+		if a != "-L" {
+			continue
+		}
+		parts := strings.SplitN(args[i+1], ":", 3)
+		l, _ := strconv.Atoi(parts[1])
+		if s.only != nil && !s.only[uint16(l)] {
+			continue
+		}
+		ln, err := net.Listen("tcp4", "127.0.0.1:"+parts[1])
+		if err != nil {
+			p.code, p.stderr = 255, "bind [127.0.0.1]:"+parts[1]+": Address already in use"
+			p.Kill()
+			return p, nil
+		}
+		p.lns = append(p.lns, ln)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+	}
+	return p, nil
+}
+
+func (s *listenSSH) count() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.starts) }
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+func (p *listenProc) Stdin() io.WriteCloser { return nopWriteCloser{io.Discard} }
+func (p *listenProc) Stdout() io.Reader     { return p.r }
+func (p *listenProc) Wait() (int, error)    { return p.code, nil }
+func (p *listenProc) Stderr() string        { return p.stderr }
+func (p *listenProc) Kill() {
+	p.killed.Store(true)
+	p.once.Do(func() {
+		for _, ln := range p.lns {
+			_ = ln.Close()
+		}
+		_ = p.w.Close()
+	})
+}
+
+// accepts dice si 127.0.0.1:port acepta conexiones.
+func accepts(port uint16) bool {
+	c, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(int(port)), time.Second)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
 func TestForwardSSHTransport(t *testing.T) {
 	ip := netip.MustParseAddr(fwdIP)
 	shortAfter := func(d time.Duration) <-chan time.Time {
@@ -979,18 +1125,18 @@ func TestForwardSSHTransport(t *testing.T) {
 	}
 	t.Run("listo cuando escuchan los dos", func(t *testing.T) {
 		a, b := freeLoopbackPort(t), freeLoopbackPort(t)
-		listenLoopback(t, a)
-		listenLoopback(t, b)
-		tr := &sshTransport{runner: shRunner{"sleep 30"}, alias: "srv", ports: []uint16{5173, 8000}, locals: []uint16{a, b}, after: shortAfter}
+		tr := &sshTransport{runner: &listenSSH{}, alias: "srv", ports: []uint16{5173, 8000}, locals: []uint16{a, b}, after: shortAfter}
 		defer tr.Stop()
 		if err := tr.Start(context.Background(), ip); err != nil {
 			t.Fatal(err)
 		}
+		if !accepts(a) || !accepts(b) {
+			t.Fatal("los puertos locales no aceptan")
+		}
 	})
 	t.Run("el segundo no confirma: sin listo", func(t *testing.T) {
 		a, b := freeLoopbackPort(t), freeLoopbackPort(t)
-		listenLoopback(t, a)
-		tr := &sshTransport{runner: shRunner{"sleep 30"}, alias: "srv", ports: []uint16{5173, 8000}, locals: []uint16{a, b}, after: shortAfter}
+		tr := &sshTransport{runner: &listenSSH{only: map[uint16]bool{a: true}}, alias: "srv", ports: []uint16{5173, 8000}, locals: []uint16{a, b}, after: shortAfter}
 		defer tr.Stop()
 		err := tr.Start(context.Background(), ip)
 		e := requireCode(t, err, "target.ssh_failed", CategoryGeneral)
@@ -1007,6 +1153,80 @@ func TestForwardSSHTransport(t *testing.T) {
 		e := requireCode(t, err, "target.ssh_failed", CategoryGeneral)
 		if !strings.Contains(e.Message, "Permission denied") || !strings.Contains(e.Message, "255") {
 			t.Fatalf("mensaje = %q", e.Message)
+		}
+	})
+	t.Run("la pausa suelta los puertos y Start los retoma", func(t *testing.T) {
+		// Sin destino observado (contenedor ausente, corte), el ssh termina:
+		// ninguna conexión va a una IP que Docker puede haber reasignado.
+		a := freeLoopbackPort(t)
+		ssh := &listenSSH{}
+		tr := &sshTransport{runner: ssh, alias: "srv", ports: []uint16{5173}, locals: []uint16{a}, after: shortAfter}
+		defer tr.Stop()
+		if err := tr.Start(context.Background(), ip); err != nil {
+			t.Fatal(err)
+		}
+		tr.Pause()
+		if accepts(a) {
+			t.Fatal("en pausa, el puerto local sigue aceptando hacia la IP anterior")
+		}
+		if tr.Done() != nil {
+			t.Fatal("en pausa no hay reenvío que esperar")
+		}
+		other := netip.MustParseAddr("172.23.0.9")
+		if err := tr.Start(context.Background(), other); err != nil {
+			t.Fatal(err)
+		}
+		if !accepts(a) || ssh.count() != 2 || !slices.Contains(ssh.starts[1], "127.0.0.1:"+strconv.Itoa(int(a))+":172.23.0.9:5173") {
+			t.Fatalf("relanzado: %v", ssh.starts)
+		}
+	})
+	t.Run("un Start que no confirma termina su ssh", func(t *testing.T) {
+		// Si no, el ssh seguiría vivo hacia una IP que se deja de observar y
+		// un puerto que escucha tarde abriría el reenvío a esa IP.
+		a := freeLoopbackPort(t)
+		ssh := &listenSSH{only: map[uint16]bool{}}
+		tr := &sshTransport{runner: ssh, alias: "srv", ports: []uint16{5173}, locals: []uint16{a}, after: shortAfter}
+		defer tr.Stop()
+		requireCode(t, tr.Start(context.Background(), ip), "target.ssh_failed", CategoryGeneral)
+		if !ssh.procs[0].killed.Load() || tr.fwd != nil {
+			t.Fatal("el ssh que no confirmó sigue vivo")
+		}
+	})
+	t.Run("Start atiende la señal", func(t *testing.T) {
+		a := freeLoopbackPort(t)
+		ssh := &listenSSH{only: map[uint16]bool{}}
+		tr := &sshTransport{runner: ssh, alias: "srv", ports: []uint16{5173}, locals: []uint16{a},
+			after: func(d time.Duration) <-chan time.Time {
+				if d == forwardReadyTimeout {
+					return make(chan time.Time)
+				}
+				return time.After(5 * time.Millisecond)
+			}}
+		defer tr.Stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		if err := tr.Start(ctx, ip); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v", err)
+		}
+		if !ssh.procs[0].killed.Load() {
+			t.Fatal("el ssh sigue vivo")
+		}
+	})
+	t.Run("puerto tomado durante la pausa", func(t *testing.T) {
+		// Otro proceso escucha en el puerto liberado: no se lanza ssh ni se
+		// da por bueno a ese proceso.
+		a := freeLoopbackPort(t)
+		ssh := &listenSSH{}
+		tr := &sshTransport{runner: ssh, alias: "srv", ports: []uint16{5173}, locals: []uint16{a}, after: shortAfter}
+		defer tr.Stop()
+		if err := tr.Start(context.Background(), ip); err != nil {
+			t.Fatal(err)
+		}
+		tr.Pause()
+		listenLoopback(t, a)
+		requireCode(t, tr.Start(context.Background(), ip), "forward.port_busy", CategoryGeneral)
+		if ssh.count() != 1 {
+			t.Fatalf("se lanzó ssh con el puerto ocupado: %v", ssh.starts)
 		}
 	})
 	t.Run("otro proceso tomó el puerto local", func(t *testing.T) {
@@ -1036,6 +1256,331 @@ func TestForwardLocalIndicadoNoCambia(t *testing.T) {
 	}
 	if slices.Contains(f.eventCodes(), "forward.port_changed") {
 		t.Fatalf("avisos = %v", f.eventCodes())
+	}
+	_ = r.stop(t)
+}
+
+func TestForwardSilencio(t *testing.T) {
+	t.Run("una vuelta sin respuesta cuenta como corte", func(t *testing.T) {
+		// La conexión no contesta ni da EOF: al plazo de la vuelta, corte,
+		// pausa y reconexión con espera.
+		f := newPortsFixture(t)
+		f.deps.tickTimeout = 100 * time.Millisecond
+		f.setApps("0.0.0.0:8000")
+		r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.silent = true
+		f.mu.Unlock()
+		if d := r.step(t); d != time.Second {
+			t.Fatalf("espera %v; quería la de reconexión", d)
+		}
+		if !slices.Contains(f.eventCodes(), "forward.disconnected") || f.transport.paused == 0 {
+			t.Fatalf("avisos = %v, pausas = %d", f.eventCodes(), f.transport.paused)
+		}
+		f.mu.Lock()
+		f.silent = false
+		f.mu.Unlock()
+		if d := r.step(t); d != forwardInterval {
+			t.Fatalf("espera %v después de reconectar", d)
+		}
+		_ = r.stop(t)
+	})
+	t.Run("Ctrl+C con una reconexión sin respuesta", func(t *testing.T) {
+		f := newPortsFixture(t)
+		f.setApps("0.0.0.0:8000")
+		r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.cut = true
+		f.mu.Unlock()
+		if d := r.step(t); d != time.Second {
+			t.Fatalf("espera %v", d)
+		}
+		// El siguiente intento abre la sesión y no recibe respuesta.
+		f.mu.Lock()
+		f.cut, f.silent = false, true
+		f.mu.Unlock()
+		r.f.tick <- time.Time{}
+		time.Sleep(50 * time.Millisecond)
+		begin := time.Now()
+		if err := r.stop(t); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(begin) > 5*time.Second {
+			t.Fatal("la señal esperó a la reconexión colgada")
+		}
+		if slices.Contains(f.eventCodes(), "forward.reconnected") {
+			t.Fatalf("avisos = %v", f.eventCodes())
+		}
+	})
+	t.Run("Ctrl+C con una vuelta sin respuesta", func(t *testing.T) {
+		f := newPortsFixture(t)
+		f.setApps("0.0.0.0:8000")
+		r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.silent = true
+		f.mu.Unlock()
+		r.f.tick <- time.Time{}
+		time.Sleep(50 * time.Millisecond)
+		begin := time.Now()
+		if err := r.stop(t); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(begin) > 5*time.Second {
+			t.Fatal("la señal esperó a la vuelta colgada")
+		}
+		if slices.Contains(f.eventCodes(), "forward.disconnected") {
+			t.Fatalf("la señal no es un corte: %v", f.eventCodes())
+		}
+	})
+}
+
+func TestForwardPuentePendiente(t *testing.T) {
+	// La conexión se corta (también por Ctrl+C) después de que la orden de
+	// arranque devolvió el PID y antes de confirmar el puente: la limpieza lo
+	// detiene por una conexión nueva, y no se anuncia listo.
+	t.Run("Ctrl+C sin corte", func(t *testing.T) {
+		// La señal llega al recibir el PID y la conexión sigue bien: el
+		// arranque termina, pero no se anuncia listo y el puente se detiene.
+		f := newPortsFixture(t)
+		f.setApps("127.0.0.1:5173")
+		f.onStart = func() {
+			f.mu.Lock()
+			cancel := f.cancelRun
+			f.mu.Unlock()
+			cancel()
+		}
+		r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+		if r != nil || err != nil {
+			t.Fatalf("quedó listo o falló: %v", err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.ready != nil || len(f.bridges) != 0 {
+			t.Fatalf("listo = %v, puentes = %v", f.ready, f.bridges)
+		}
+	})
+	for _, signal := range []bool{true, false} {
+		name := "corte"
+		if signal {
+			name = "Ctrl+C"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newPortsFixture(t)
+			f.setApps("127.0.0.1:5173")
+			f.onStart = func() {
+				f.mu.Lock()
+				f.observeCut, f.stopCuts = true, 1
+				cancel := f.cancelRun
+				f.mu.Unlock()
+				if signal {
+					cancel()
+				}
+			}
+			r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+			if r != nil {
+				t.Fatal("quedó listo")
+			}
+			if signal {
+				if err != nil {
+					t.Fatalf("con Ctrl+C termina sin error: %v", err)
+				}
+			} else {
+				requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.ready != nil || len(f.bridges) != 0 || len(f.stops) == 0 {
+				t.Fatalf("listo = %v, puentes = %v, detenciones = %v", f.ready, f.bridges, f.stops)
+			}
+		})
+	}
+}
+
+func TestForwardPuenteAnteriorNoMuere(t *testing.T) {
+	// Un puente anterior que la detención no logra terminar: no se arranca
+	// otro encima ni se toma el viejo como propio.
+	f := newPortsFixture(t)
+	f.setApps("127.0.0.1:5173")
+	old := f.addOrphan(5173, "127.0.0.1")
+	f.stopFails = map[int]int{old: 99}
+	_, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+	e := requireCode(t, err, "forward.bridge_unavailable", CategoryGeneral)
+	if !strings.Contains(e.Message, "no se pudo detener el puente anterior") {
+		t.Fatalf("mensaje = %q", e.Message)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.bridges) != 1 || f.bridges[0].pid != old {
+		t.Fatalf("puentes = %v", f.bridges)
+	}
+}
+
+func TestForwardSocatDelUsuario(t *testing.T) {
+	// Un socat del usuario, líder de su grupo, que escucha en localhost con
+	// otro destino: es una app como cualquiera, no un puente de yoby.
+	f := newPortsFixture(t)
+	f.mu.Lock()
+	f.nextPID++
+	user := f.nextPID
+	f.bridges = append(f.bridges, &fakeBridge{pid: user, port: 5173, bind: "127.0.0.1", listening: true,
+		args: []string{"socat", "TCP-LISTEN:5173,bind=127.0.0.1,fork,reuseaddr", "TCP:127.0.0.1:3000"}})
+	f.mu.Unlock()
+
+	res, err := forwardListAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, "api-fix", f.deps)
+	if err != nil || !slices.Equal(res.Ports, []ListenedPort{{Port: 5173, Scope: "localhost", Reachable: true}}) {
+		t.Fatalf("listado = %+v, %v", res, err)
+	}
+	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.ready.Ports[0].Bridge {
+		t.Fatalf("listo = %+v", f.ready)
+	}
+	_ = r.stop(t)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.bridges) != 1 || f.bridges[0].pid != user {
+		t.Fatalf("puentes al terminar = %v", f.bridges)
+	}
+	for _, s := range f.stops {
+		if slices.Contains(s, user) {
+			t.Fatalf("se intentó detener el socat del usuario: %v", f.stops)
+		}
+	}
+}
+
+func TestForwardPuenteSinConfirmarSeReintenta(t *testing.T) {
+	// Un puente que no quedó escuchando y que tampoco se pudo detener en ese
+	// momento se vuelve a detener al terminar.
+	f := newPortsFixture(t)
+	f.setApps("127.0.0.1:5173")
+	f.bindFails = true
+	f.stopFails = map[int]int{f.nextPID + 1: 1}
+	_, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+	e := requireCode(t, err, "forward.bridge_unavailable", CategoryGeneral)
+	if !strings.Contains(e.Message, "tampoco se pudo detener") {
+		t.Fatalf("mensaje = %q", e.Message)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.bridges) != 0 || len(f.stops) != 2 {
+		t.Fatalf("puentes = %v, detenciones = %v", f.bridges, f.stops)
+	}
+}
+
+// TestForwardReconexionConDockerColgado: al reconectar, Docker deja de
+// contestar cuando ya se tomó la exclusión. El intento vence, la suelta y se
+// vuelve a reintentar; con Ctrl+C, termina.
+func TestForwardReconexionConDockerColgado(t *testing.T) {
+	for _, remoto := range []bool{false, true} {
+		for _, signal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("remoto=%v señal=%v", remoto, signal), func(t *testing.T) {
+				f := newPortsFixture(t)
+				ws, project := "api-fix", testProject
+				if remoto {
+					f.remote(t)
+					ws, project = "api-remoto", "yoby-1000-api-remoto"
+				}
+				if !signal {
+					f.deps.tickTimeout = 300 * time.Millisecond
+				}
+				f.setApps("0.0.0.0:8000")
+				r, err := f.start(t, ForwardOptions{Workspace: ws, Ports: []string{"8000"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				set := func(cut, hang bool) {
+					f.mu.Lock()
+					f.cut, f.hangFind = cut, hang
+					f.mu.Unlock()
+				}
+				set(true, false)
+				if d := r.step(t); d != time.Second {
+					t.Fatalf("espera %v", d)
+				}
+				set(false, true)
+				if signal {
+					f.tick <- time.Time{}
+					<-f.finding
+					begin := time.Now()
+					if err := r.stop(t); err != nil {
+						t.Fatal(err)
+					}
+					if time.Since(begin) > 5*time.Second {
+						t.Fatal("la señal esperó a Docker")
+					}
+				} else if d := r.step(t); d != 2*time.Second {
+					t.Fatalf("espera %v; quería un nuevo intento", d)
+				}
+				release, err := f.deps.open.localTarget().LockWorkspace(project)
+				if err != nil {
+					t.Fatalf("la exclusión quedó tomada: %v", err)
+				}
+				release()
+				if signal {
+					return
+				}
+				set(false, false)
+				if d := r.step(t); d != forwardInterval {
+					t.Fatalf("espera %v después de reconectar", d)
+				}
+				_ = r.stop(t)
+			})
+		}
+	}
+}
+
+// TestForwardRecreacionRepiteElEstado: si la recreación se nota como un corte
+// (el contenedor falta en una vuelta) y vuelve otro contenedor, el estado de
+// cada puerto se avisa de nuevo aunque sea el mismo: «reconectado» a secas
+// hace creer que la app responde.
+func TestForwardRecreacionRepiteElEstado(t *testing.T) {
+	f := newPortsFixture(t)
+	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() (n int) {
+		for _, c := range f.eventCodes() {
+			if c == "forward.not_listening" {
+				n++
+			}
+		}
+		return n
+	}
+	if count() != 1 {
+		t.Fatalf("avisos al empezar = %v", f.eventCodes())
+	}
+	f.mu.Lock()
+	f.gone = true
+	f.mu.Unlock()
+	if d := r.step(t); d != time.Second {
+		t.Fatalf("espera %v", d)
+	}
+	f.mu.Lock()
+	f.gone = false
+	f.container.ID = strings.Repeat("e", 64)
+	f.mu.Unlock()
+	if d := r.step(t); d != forwardInterval {
+		t.Fatalf("espera %v después de reconectar", d)
+	}
+	if count() != 2 {
+		t.Fatalf("avisos tras recrear = %v", f.eventCodes())
+	}
+	// Con el mismo contenedor no se repite.
+	r.step(t)
+	if count() != 2 {
+		t.Fatalf("aviso repetido: %v", f.eventCodes())
 	}
 	_ = r.stop(t)
 }

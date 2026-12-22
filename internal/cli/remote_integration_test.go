@@ -386,8 +386,9 @@ for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp &
 			t.Fatalf("respuesta de 18080: %q", body)
 		}
 		var held net.Conn
+		var localB string
 		if hasSocat {
-			localB := strings.TrimPrefix(ports[1], "15173:")
+			localB = strings.TrimPrefix(ports[1], "15173:")
 			if body := httpGetUntil(t, localB, 30*time.Second); body != "app-local\n" {
 				t.Fatalf("respuesta de 15173: %q", body)
 			}
@@ -414,8 +415,15 @@ for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp &
 				t.Skip("la imagen publicada todavía no trae socat (llega con experience-v4): el puente remoto se prueba después de publicarla")
 			}
 			_ = held.SetReadDeadline(time.Now().Add(10 * time.Second))
-			if _, err := held.Read(make([]byte, 1)); err == nil {
-				t.Fatal("la conexión a través del puente sigue abierta")
+			_, err := held.Read(make([]byte, 1))
+			var ne net.Error
+			if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+				t.Fatalf("la conexión a través del puente sigue abierta (%v)", err)
+			}
+			// Y el puerto local quedó libre.
+			if c, err := net.DialTimeout("tcp4", "127.0.0.1:"+localB, 2*time.Second); err == nil {
+				_ = c.Close()
+				t.Fatalf("el puerto local %s sigue aceptando después de terminar forward", localB)
 			}
 			if n := sshMust("docker exec -u yoby " + c + " sh -c 'pgrep -c -x socat || true'"); n != "0" {
 				t.Fatalf("quedaron %s procesos socat en el contenedor del servidor", n)

@@ -302,6 +302,11 @@ type Conn struct {
 // Diagnostic devuelve lo que SSH lleva escrito en su salida de errores.
 func (c *Conn) Diagnostic() string { return c.proc.Stderr() }
 
+// Kill mata el proceso de ssh de la conexión sin esperar: una llamada en
+// curso vuelve con un corte. Se puede llamar desde otra goroutine; después
+// hay que llamar a Close.
+func (c *Conn) Kill() { c.proc.Kill() }
+
 // Close cierra la entrada del servidor y espera a que termine.
 func (c *Conn) Close() error {
 	c.once.Do(func() {
@@ -315,7 +320,10 @@ func (c *Conn) Close() error {
 // BaseArgs son las opciones de toda conexión del protocolo: sin reenviar el
 // agente del usuario, sin terminal y, si hay, con la conexión maestra.
 func BaseArgs(controlPath string) []string {
-	args := []string{"-a", "-T"}
+	// Con keepalives, una conexión muerta (también la maestra, que las toma
+	// al crearse) termina en menos de un minuto en vez de quedar sin
+	// responder.
+	args := []string{"-a", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"}
 	if controlPath != "" {
 		args = append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist="+controlPersist, "-o", "ControlPath="+controlPath)
 	}

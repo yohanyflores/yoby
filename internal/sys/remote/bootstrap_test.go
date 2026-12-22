@@ -201,7 +201,7 @@ func TestConnectArgs(t *testing.T) {
 	fx.opts.Alias = "-oProxyCommand=algo"
 	fx.opts.ControlPath = "/tmp/yoby-1000/ssh/%C"
 	connectOK(t, fx)
-	want := []string{"-a", "-T", "-o", "ControlMaster=auto", "-o", "ControlPersist=30", "-o", "ControlPath=/tmp/yoby-1000/ssh/%C", "--", "-oProxyCommand=algo"}
+	want := []string{"-a", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto", "-o", "ControlPersist=30", "-o", "ControlPath=/tmp/yoby-1000/ssh/%C", "--", "-oProxyCommand=algo"}
 	probe, _ := RemoteCommand(probeScript, fx.fp)
 	upload, _ := RemoteCommand(uploadScript, fx.copyPath(), sizeOf(t, fx.binary))
 	server, _ := RemoteCommand(serverScript, fx.copyPath(), testServeSubcommand)
@@ -216,7 +216,7 @@ func TestConnectArgs(t *testing.T) {
 		}
 	}
 	// Sin ControlPath no hay conexión maestra.
-	if got := BaseArgs(""); strings.Join(got, " ") != "-a -T" {
+	if got := BaseArgs(""); strings.Join(got, " ") != "-a -T -o ServerAliveInterval=15 -o ServerAliveCountMax=3" {
 		t.Errorf("BaseArgs sin maestra = %q", got)
 	}
 }

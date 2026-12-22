@@ -7,7 +7,7 @@
 ## 1. Imagen y comprobaciones en vivo
 
 - [x] 1.1 `socat` en `experience/Dockerfile` (diseño, decisión 9). Comprobar con `experience/build.sh` que la imagen local lo trae.
-- [ ] 1.2 Hacer las comprobaciones de la decisión 1 del diseño, con la imagen de la 1.1, y anotar cada resultado en el handoff:
+- [x] 1.2 Hacer las comprobaciones de la decisión 1 del diseño, con la imagen de la 1.1, y anotar cada resultado en el handoff:
   - `ssh -L` hacia la IP de Docker contra el servidor del usuario (`YOBY_SSH_TARGET`, fuera del sandbox), con la imagen local cargada allí si hace falta (`docker save | ssh … docker load`);
   - el puente `setsid socat` lanzado con `docker exec` en segundo plano, con un Vite en `localhost`, y su detención por grupo con una conexión abierta;
   - `/proc/net/tcp*` como el usuario del contenedor, con `::` con y sin `IPV6_V6ONLY`;
@@ -29,6 +29,7 @@
 
   Si se agrega un paquete en `internal/sys`, registrarlo con sus importadores en `internal/archtest/archtest_test.go`, y extender `targetPortRule` (en `internal/archtest/target_access_test.go`) al comando nuevo.
 - [x] Tests: internal/interaction/forward_test.go
+- [x] Tests: internal/interaction/forward_stop_test.go
 - [x] Tests: internal/archtest/archtest_test.go
 - [x] Tests: internal/archtest/target_access_test.go
 
@@ -39,6 +40,7 @@
 - [x] Tests: internal/commands/target_server_test.go
 - [x] 3.2 `remote.PortForwardArgs` (diseño, decisión 7): `ControlPath=none`, `ExitOnForwardFailure`, `ServerAlive*`, un `-L` por puerto en `127.0.0.1` y el alias al final después de `--`.
 - [x] Tests: internal/sys/remote/portforward_test.go
+- [x] Tests: internal/sys/remote/bootstrap_test.go
 - [x] 3.3 En `internal/sys/local` (diseño, decisiones 5 y 7): la prueba de un puerto libre y el proxy TCP. Probar con servidores en `127.0.0.1`: los bytes en los dos sentidos, el cierre de cada mitad, el cambio de destino sin cerrar el listener (las conexiones nuevas van al destino nuevo), y que no escucha en otras interfaces.
 - [x] Tests: internal/sys/local/portproxy_test.go
 
@@ -74,13 +76,13 @@
 ## 6. Verificación
 
 - [x] 6.1 `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, `gofmt` según AGENTS.md §1, las integraciones de las tareas 5.1 y 5.2, y `mise exec -- openspec validate puertos --strict`. Anotar los resultados en el handoff.
-- [ ] 6.2 El usuario publica `experience-v4` (ADR-0016) y actualiza sus workspaces con `yoby experience upgrade`.
-- [ ] 6.3 Validación en vivo con el usuario, con `experience-v4`: un Vite en `localhost` en su workspace remoto y en uno local, abierto en el navegador de la laptop; un puerto ocupado en la laptop; una recreación del contenedor y un corte de red con `forward` activo. Anotar el resultado en el handoff. Si `experience-v4` todavía no está publicada, validar sin puente en remoto y dejar el resto anotado en el roadmap como pendiente del usuario.
+- [x] 6.2 El usuario publica `experience-v4` (ADR-0016) y actualiza sus workspaces con `yoby experience upgrade`.
+- [x] 6.3 Validación en vivo con el usuario, con `experience-v4`: un Vite en `localhost` en su workspace remoto y en uno local, abierto en el navegador de la laptop; un puerto ocupado en la laptop; una recreación del contenedor y un corte de red con `forward` activo. Anotar el resultado en el handoff. Si `experience-v4` todavía no está publicada, validar sin puente en remoto y dejar el resto anotado en el roadmap como pendiente del usuario.
 
 ## 7. Documentación y cierre
 
-- [ ] 7.1 ADR-0030 → Aceptado. En el `Estado` del ADR-0006, agregar ADR-0030 a «Reemplazado en parte por». En `docs/ROADMAP.md`, cerrar «H6 · Interacción».
-- [ ] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] 7.1 ADR-0030 → Aceptado. En el `Estado` del ADR-0006, agregar ADR-0030 a «Reemplazado en parte por». En `docs/ROADMAP.md`, cerrar «H6 · Interacción».
+- [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí

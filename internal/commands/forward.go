@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -41,6 +42,9 @@ const (
 	// forwardReadyTimeout es el plazo para que cada puerto local acepte
 	// conexiones después de arrancar el transporte.
 	forwardReadyTimeout = 15 * time.Second
+	// forwardTickTimeout es el plazo de cada vuelta de observación: una
+	// conexión que no contesta (sin EOF) cuenta como un corte.
+	forwardTickTimeout = 30 * time.Second
 )
 
 // ForwardOptions agrupa los parámetros de
@@ -161,14 +165,17 @@ type forwardDeps struct {
 	// after es el reloj: las esperas de la observación, de la reconexión y de
 	// las comprobaciones.
 	after func(d time.Duration) <-chan time.Time
+	// tickTimeout es el plazo de cada vuelta de observación.
+	tickTimeout time.Duration
 }
 
 func defaultForwardDeps() forwardDeps {
 	d := forwardDeps{
-		open:   defaultOpenDeps(),
-		getenv: os.Getenv,
-		listen: local.ListenLoopback,
-		after:  time.After,
+		open:        defaultOpenDeps(),
+		getenv:      os.Getenv,
+		listen:      local.ListenLoopback,
+		after:       time.After,
+		tickTimeout: forwardTickTimeout,
 	}
 	d.newTransport = func(port targetPort, ports, locals []uint16, listeners []net.Listener) (forwardTransport, error) {
 		return newForwardTransport(port, ports, locals, listeners, d.after)
@@ -257,13 +264,25 @@ func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOp
 	defer cancel()
 	f := &forwarder{
 		deps: deps, cat: cat, wsID: wsID, resolved: resolved, specs: specs, locals: locals,
-		onEvent: onEvent, own: map[uint16]int{}, status: map[uint16]string{},
+		onEvent: onEvent, own: map[uint16]interaction.Bridge{}, status: map[uint16]string{},
+		fctx: fctx,
 	}
 	res, err := f.start(fctx, listeners)
 	if err != nil {
 		f.shutdown(fctx)
 		closeTaken()
+		if ctx.Err() != nil {
+			// Ctrl+C antes de quedar listo (también si cortó la conexión):
+			// termina sin anunciar listo y sin error.
+			return nil
+		}
 		return preferTransport(err)
+	}
+	if ctx.Err() != nil {
+		// Ctrl+C mientras arrancaba, aunque el arranque terminó bien: no se
+		// anuncia listo.
+		f.shutdown(fctx)
+		return nil
 	}
 	if onReady != nil {
 		onReady(res)
@@ -289,10 +308,20 @@ type forwarder struct {
 	container string
 	ip        netip.Addr
 	transport forwardTransport
-	// own es el PID del puente que este forward arrancó, por puerto.
-	own map[uint16]int
+	// own es el puente que este forward arrancó, por puerto: desde que la
+	// orden de arranque devuelve su PID, aunque todavía no esté confirmado,
+	// para que la limpieza lo detenga si se corta antes.
+	own map[uint16]interaction.Bridge
 	// status es el último estado avisado de cada puerto, para no repetir.
 	status map[uint16]string
+	// leftover son puentes propios sin confirmar que no se pudieron detener:
+	// se reintentan al terminar.
+	leftover []interaction.Bridge
+	// fctx es el contexto largo, con el que vive la conexión con el target
+	// (su ssh es exec.CommandContext): un plazo por operación la mataría.
+	fctx context.Context
+	// live es la sesión abierta, para matarla desde la vigilancia de un plazo.
+	live atomic.Pointer[transferSession]
 }
 
 func (f *forwarder) event(code string, port uint16, format string, args ...any) {
@@ -322,7 +351,8 @@ func (f *forwarder) start(ctx context.Context, listeners []net.Listener) (Forwar
 	res := ForwardResult{Workspace: f.wsID.String()}
 	for i, s := range f.specs {
 		// Cambiado: yoby eligió otro puerto local; uno indicado no cambió.
-		p := ForwardedPort{Port: s.Port, Local: f.locals[i], Changed: !s.LocalGiven && f.locals[i] != s.Port, Bridge: f.own[s.Port] != 0}
+		_, bridged := f.own[s.Port]
+		p := ForwardedPort{Port: s.Port, Local: f.locals[i], Changed: !s.LocalGiven && f.locals[i] != s.Port, Bridge: bridged}
 		res.Ports = append(res.Ports, p)
 		if p.Changed {
 			f.event("forward.port_changed", s.Port,
@@ -342,22 +372,37 @@ func (f *forwarder) ports() []uint16 {
 
 // openSession se conecta con el target, toma la exclusión y observa el
 // contenedor listo y su IP. Un contenedor distinto del anterior descarta
-// los puentes propios, que murieron con él.
+// los puentes propios, que murieron con él, y el estado ya avisado de cada
+// puerto, que se vuelve a avisar.
 func (f *forwarder) openSession(ctx context.Context) error {
-	s, err := openTransferSession(ctx, f.deps.open, f.cat, f.wsID, f.resolved, false)
+	// La conexión vive con fctx; lo demás, con el plazo de ctx. Queda en live
+	// antes de preparar la sesión para que la vigilancia pueda matarla también
+	// mientras Docker no contesta y la exclusión ya está tomada.
+	s, err := connectTransferSession(f.fctx, f.deps.open, f.cat, f.wsID, f.resolved)
 	if err != nil {
+		return err
+	}
+	f.live.Store(s)
+	if err := ctx.Err(); err != nil {
+		// Venció mientras se conectaba: la vigilancia ya pasó.
+		s.Discard()
+		return err
+	}
+	if err := s.prepare(ctx, f.deps.open, false); err != nil {
+		s.Discard()
 		return err
 	}
 	project := workspace.ComposeProjectName(s.port.Info().UID, f.wsID)
 	ip, ok := containerIP(s.container, project)
 	if !ok {
-		s.Close()
+		s.Discard()
 		return NewError(CategoryGeneral, "workspace.not_running",
 			fmt.Sprintf("el contenedor de %s no tiene una IP en su red de Docker; ejecuta `yoby open %s` primero", f.wsID, f.wsID))
 	}
 	f.sess, f.project = s, project
 	if s.container.ID != f.container {
-		f.own = map[uint16]int{}
+		f.own, f.leftover = map[uint16]interaction.Bridge{}, nil
+		f.status = map[uint16]string{}
 	}
 	f.container, f.ip = s.container.ID, ip
 	return nil
@@ -433,7 +478,7 @@ func (f *forwarder) bridgePlans(obs interaction.PortObservation) ([]interaction.
 		seen[s.Port] = true
 		ps := interaction.ScopeOf(obs, f.ip, s.Port)
 		scopes = append(scopes, ps)
-		plans = append(plans, interaction.PlanBridge(ps, obs.Bridges, f.own[s.Port], f.ip))
+		plans = append(plans, interaction.PlanBridge(ps, obs.Bridges, f.own[s.Port].PID, f.ip))
 	}
 	return scopes, plans
 }
@@ -444,9 +489,18 @@ func (f *forwarder) applyBridges(ctx context.Context, obs interaction.PortObserv
 		plan := plans[i]
 		if len(plan.Stop) > 0 {
 			if err := f.stopBridges(ctx, plan.Stop); err != nil {
-				return err
+				if t := findTransport(err); t != nil {
+					return t
+				}
+				// Un puente que sigue vivo: no se arranca otro encima.
+				msg := fmt.Sprintf("no se pudo detener el puente anterior del puerto %d: %v", ps.Port, err)
+				if initial {
+					return WrapError(CategoryGeneral, "forward.bridge_unavailable", msg, err)
+				}
+				f.setStatus(ps.Port, "stopfail", "forward.bridge_unavailable", "%s", msg)
+				continue
 			}
-			if slices.Contains(plan.Stop, f.own[ps.Port]) {
+			if own, ok := f.own[ps.Port]; ok && slices.Contains(plan.Stop, own) {
 				delete(f.own, ps.Port)
 			}
 		}
@@ -460,9 +514,7 @@ func (f *forwarder) applyBridges(ctx context.Context, obs interaction.PortObserv
 			f.setStatus(ps.Port, "nosocat", "forward.bridge_unavailable",
 				"el puerto %d escucha solo en localhost y no se puede tender el puente: %s", ps.Port, f.upgradeHint())
 		case plan.Start:
-			pid, err := f.startBridge(ctx, ps)
-			if err != nil {
-				delete(f.own, ps.Port)
+			if err := f.startBridge(ctx, ps); err != nil {
 				if t := findTransport(err); t != nil {
 					return t
 				}
@@ -472,7 +524,6 @@ func (f *forwarder) applyBridges(ctx context.Context, obs interaction.PortObserv
 				f.setStatus(ps.Port, "bridgefail", "forward.bridge_unavailable", "%s", err.Error())
 				continue
 			}
-			f.own[ps.Port] = pid
 			f.setStatus(ps.Port, "bridge:"+ps.Target.String(), "forward.bridge",
 				"el puerto %d escucha solo en %s dentro del contenedor: reenviado con un puente", ps.Port, ps.Target)
 		default:
@@ -512,47 +563,58 @@ func (f *forwarder) setStatus(port uint16, status, code, format string, args ...
 	}
 }
 
-// startBridge arranca el puente y espera a que escuche en la IP del
-// contenedor; devuelve su PID.
-func (f *forwarder) startBridge(ctx context.Context, ps interaction.PortScope) (int, error) {
+// startBridge arranca el puente y espera a que ese mismo proceso (su PID)
+// escuche en la IP del contenedor. Desde que se conoce el PID, el puente
+// queda en own como pendiente: si la conexión se corta antes de confirmarlo,
+// la limpieza lo detiene. Si no queda escuchando, se detiene y se olvida.
+func (f *forwarder) startBridge(ctx context.Context, ps interaction.PortScope) error {
 	out, err := f.sess.port.DockerExec(ctx, f.container, workspace.ContainerRemoteUser, "", nil,
 		interaction.StartBridgeArgs(ps.Port, f.ip, ps.Target)...)
 	if err != nil {
 		if t := findTransport(err); t != nil {
-			return 0, t
+			return t
 		}
 		var ce *local.CommandError
 		if errors.As(err, &ce) && ce.ExitCode == interaction.ExitNoSocat {
-			return 0, NewError(CategoryGeneral, "forward.bridge_unavailable",
+			return NewError(CategoryGeneral, "forward.bridge_unavailable",
 				fmt.Sprintf("el puerto %d necesita un puente: %s", ps.Port, f.upgradeHint()))
 		}
-		return 0, WrapError(CategoryGeneral, "forward.bridge_unavailable",
+		return WrapError(CategoryGeneral, "forward.bridge_unavailable",
 			fmt.Sprintf("no se pudo arrancar el puente del puerto %d: %v", ps.Port, err), err)
 	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 0 {
+		return NewError(CategoryGeneral, "forward.bridge_unavailable",
+			fmt.Sprintf("la orden de arranque del puente del puerto %d no devolvió un PID: %q", ps.Port, strings.TrimSpace(out)))
+	}
+	b := interaction.Bridge{PID: pid, Port: ps.Port, Bind: f.ip, Target: ps.Target}
+	f.own[ps.Port] = b
 	for i := 0; i < forwardBridgeTries; i++ {
 		<-f.deps.after(forwardPoll)
 		obs, err := f.observePorts(ctx)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		if pid, ok := interaction.BridgeListening(obs, ps.Port, f.ip, ps.Target); ok {
-			return pid, nil
-		}
-	}
-	// Si el puente sigue vivo sin escuchar, se detiene: no queda nada propio.
-	if pid, err := strconv.Atoi(strings.TrimSpace(out)); err == nil && pid > 0 {
-		if err := f.stopBridges(ctx, []int{pid}); err != nil {
-			if t := findTransport(err); t != nil {
-				return 0, t
-			}
+		if interaction.BridgeListening(obs, b) {
+			return nil
 		}
 	}
-	return 0, NewError(CategoryGeneral, "forward.bridge_unavailable",
-		fmt.Sprintf("el puente del puerto %d no quedó escuchando en %s (¿otro proceso ocupa esa dirección?)", ps.Port, f.ip))
+	msg := fmt.Sprintf("el puente del puerto %d no quedó escuchando en %s (¿otro proceso ocupa esa dirección?)", ps.Port, f.ip)
+	if err := f.stopBridges(ctx, []interaction.Bridge{b}); err != nil {
+		if t := findTransport(err); t != nil {
+			return t
+		}
+		msg += fmt.Sprintf("; tampoco se pudo detener: %v", err)
+		f.leftover = append(f.leftover, b)
+	}
+	delete(f.own, ps.Port)
+	return NewError(CategoryGeneral, "forward.bridge_unavailable", msg)
 }
 
-func (f *forwarder) stopBridges(ctx context.Context, pids []int) error {
-	_, err := f.sess.port.DockerExec(ctx, f.container, workspace.ContainerRemoteUser, "", nil, interaction.StopBridgesArgs(pids)...)
+// stopBridges detiene los puentes por la conexión abierta. La orden vuelve a
+// comprobar la línea de comandos de cada uno y falla si alguno sigue vivo.
+func (f *forwarder) stopBridges(ctx context.Context, bridges []interaction.Bridge) error {
+	_, err := f.sess.port.DockerExec(ctx, f.container, workspace.ContainerRemoteUser, "", nil, interaction.StopBridgesArgs(bridges)...)
 	return err
 }
 
@@ -570,13 +632,47 @@ func (f *forwarder) run(ctx, fctx context.Context) {
 			continue
 		case <-f.deps.after(forwardInterval):
 		}
-		if err := f.tick(fctx); err != nil {
+		if err := f.bounded(ctx, fctx, f.tick); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			f.event("forward.disconnected", 0, "se cortó la conexión con el target (%v); reconectando", err)
 			if !f.reconnect(ctx, fctx) {
 				return
 			}
 		}
 	}
+}
+
+// bounded corre op con el plazo de una vuelta, y la corta si llega la señal
+// (ctx). Al cortarse, mata el proceso de la conexión abierta: así vuelven
+// también las llamadas que no reciben contexto (la exclusión y su
+// liberación). La conexión, entonces, ya no sirve y op devuelve un corte. La
+// conexión se abre siempre con fctx, que este plazo no acorta.
+func (f *forwarder) bounded(ctx, fctx context.Context, op func(context.Context) error) error {
+	octx, cancel := context.WithTimeout(fctx, f.deps.tickTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	finished := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-finished:
+		case <-octx.Done():
+			if s := f.live.Load(); s != nil {
+				s.kill()
+			}
+		}
+	}()
+	err := op(octx)
+	close(finished)
+	<-watched
+	if err == nil && octx.Err() != nil {
+		err = octx.Err()
+	}
+	return err
 }
 
 // tick observa el contenedor y sus puertos, sin la exclusión. Un cambio de
@@ -606,7 +702,7 @@ func (f *forwarder) tick(ctx context.Context) error {
 	if info.ID != f.container || ip != f.ip {
 		f.event("forward.container_changed", 0, "el contenedor de %s cambió (%s); reenviando a %s", f.wsID, shortID(info.ID), ip)
 		if info.ID != f.container {
-			f.own = map[uint16]int{}
+			f.own, f.leftover = map[uint16]interaction.Bridge{}, nil
 			f.status = map[uint16]string{}
 		}
 		f.container, f.ip = info.ID, ip
@@ -653,7 +749,9 @@ func shortID(id string) string {
 func (f *forwarder) reconnect(ctx, fctx context.Context) bool {
 	f.transport.Pause()
 	if f.sess != nil {
-		f.sess.Close()
+		// Se descarta sin esperar: una conexión que no contesta no termina de
+		// drenarse.
+		f.sess.Discard()
 		f.sess = nil
 	}
 	wait := forwardBackoffMin
@@ -664,14 +762,20 @@ func (f *forwarder) reconnect(ctx, fctx context.Context) bool {
 		case <-f.deps.after(wait):
 		}
 		wait = min(wait*2, forwardBackoffMax)
-		err := f.resume(fctx)
+		err := f.bounded(ctx, fctx, f.resume)
 		if err == nil {
+			if ctx.Err() != nil {
+				return false
+			}
 			f.event("forward.reconnected", 0, "reconectado con %s", f.wsID)
 			return true
 		}
 		if f.sess != nil {
-			f.sess.Close()
+			f.sess.Discard()
 			f.sess = nil
+		}
+		if ctx.Err() != nil {
+			return false
 		}
 		f.event("forward.retry_failed", 0, "no se pudo reconectar (%v); se reintenta en %s", err, wait)
 	}
@@ -696,36 +800,43 @@ func (f *forwarder) shutdown(fctx context.Context) {
 	if f.transport != nil {
 		f.transport.Stop()
 	}
-	var pids []int
-	for _, p := range f.own {
-		pids = append(pids, p)
+	own := slices.Clone(f.leftover)
+	for _, b := range f.own {
+		own = append(own, b)
 	}
-	slices.Sort(pids)
-	if len(pids) > 0 {
-		f.cleanBridges(fctx, pids)
+	slices.SortFunc(own, func(a, b interaction.Bridge) int { return a.PID - b.PID })
+	if len(own) > 0 {
+		f.cleanBridges(fctx, own)
 	}
 	if f.sess != nil {
-		f.sess.Close()
+		// Al terminar no queda nada pendiente en el servidor: se mata la
+		// conexión sin esperar el drenaje de una que quizá no contesta.
+		f.sess.Discard()
 		f.sess = nil
 	}
 }
 
-func (f *forwarder) cleanBridges(fctx context.Context, pids []int) {
+func (f *forwarder) cleanBridges(fctx context.Context, own []interaction.Bridge) {
 	if f.sess != nil {
 		ctx, cancel := context.WithTimeout(fctx, forwardCleanupTimeout)
-		err := f.stopBridges(ctx, pids)
+		err := f.stopBridges(ctx, own)
 		cancel()
 		if err == nil {
 			return
 		}
-		f.sess.Close()
+		f.sess.Discard()
 		f.sess = nil
 	}
 	ctx, cancel := context.WithTimeout(fctx, forwardCleanupTimeout)
 	defer cancel()
 	port, _, err := connectAnyTarget(ctx, f.resolved, f.deps.open.localTarget())
 	if err == nil {
-		defer func() { _ = port.Close() }()
+		defer func() {
+			// Sin esperar el drenaje: la sesión de respaldo ya terminó su orden
+			// o venció su plazo.
+			killPort(port)
+			_ = port.Close()
+		}()
 		var infos []local.ContainerInfo
 		infos, err = port.DockerFindContainers(ctx, map[string]string{
 			workspace.LabelComposeProject: f.project,
@@ -736,7 +847,7 @@ func (f *forwarder) cleanBridges(fctx context.Context, pids []int) {
 				// El contenedor ya no está: sus puentes murieron con él.
 				return
 			}
-			_, err = port.DockerExec(ctx, f.container, workspace.ContainerRemoteUser, "", nil, interaction.StopBridgesArgs(pids)...)
+			_, err = port.DockerExec(ctx, f.container, workspace.ContainerRemoteUser, "", nil, interaction.StopBridgesArgs(own)...)
 		}
 	}
 	if err != nil {
@@ -877,6 +988,17 @@ func (t *sshTransport) Start(ctx context.Context, ip netip.Addr) error {
 		t.fwd.Close()
 		t.fwd = nil
 	}
+	// Los puertos locales tienen que estar libres para este ssh: si otro
+	// proceso tomó uno (por ejemplo, durante una pausa), confirmar con la
+	// prueba de conexión daría por bueno a ese proceso.
+	for _, l := range t.locals {
+		ln, err := local.ListenLoopback(l)
+		if err != nil {
+			return WrapError(CategoryGeneral, "forward.port_busy",
+				fmt.Sprintf("el puerto %d de 127.0.0.1 lo tomó otro proceso; termina ese proceso o vuelve a lanzar forward con otro puerto local", l), err)
+		}
+		_ = ln.Close()
+	}
 	forwards := make([]remote.PortForward, len(t.ports))
 	for i := range t.ports {
 		forwards[i] = remote.PortForward{Local: t.locals[i], Host: ip, Port: t.ports[i]}
@@ -886,6 +1008,13 @@ func (t *sshTransport) Start(ctx context.Context, ip netip.Addr) error {
 		return WrapError(CategoryGeneral, "target.ssh_failed", err.Error(), err)
 	}
 	t.fwd = fwd
+	// Un Start que no confirma termina su ssh: no queda un reenvío hacia una
+	// IP que se dejará de observar.
+	fail := func(err error) error {
+		fwd.Close()
+		t.fwd = nil
+		return err
+	}
 	pending := slices.Clone(t.locals)
 	deadline := t.after(forwardReadyTimeout)
 	for len(pending) > 0 {
@@ -895,12 +1024,19 @@ func (t *sshTransport) Start(ctx context.Context, ip netip.Addr) error {
 		}
 		select {
 		case <-fwd.Done():
-			return t.failure(fwd)
+			return fail(t.failure(fwd))
+		case <-ctx.Done():
+			return fail(ctx.Err())
 		case <-deadline:
-			return NewError(CategoryGeneral, "target.ssh_failed",
-				fmt.Sprintf("el reenvío con %s no quedó escuchando en 127.0.0.1:%d", t.alias, pending[0]))
+			return fail(NewError(CategoryGeneral, "target.ssh_failed",
+				fmt.Sprintf("el reenvío con %s no quedó escuchando en 127.0.0.1:%d", t.alias, pending[0])))
 		case <-t.after(forwardPoll):
 		}
+	}
+	select {
+	case <-fwd.Done():
+		return fail(t.failure(fwd))
+	default:
 	}
 	return nil
 }
@@ -928,10 +1064,16 @@ func (t *sshTransport) failure(fwd *remote.Forward) error {
 	return WrapError(CategoryGeneral, "target.ssh_failed", msg, err)
 }
 
-// Pause no hace nada en remoto: relanzar `ssh` sin destino soltaría los
-// puertos locales. Si el `ssh` sigue vivo, las conexiones nuevas van a la IP
-// anterior hasta el siguiente Start.
-func (t *sshTransport) Pause() {}
+// Pause termina el `ssh` mientras no hay un destino observado, para no mandar
+// conexiones a una IP que Docker puede haber reasignado: los puertos locales
+// quedan libres hasta el siguiente Start, que los vuelve a tomar con los
+// mismos números.
+func (t *sshTransport) Pause() {
+	if t.fwd != nil {
+		t.fwd.Close()
+		t.fwd = nil
+	}
+}
 
 func (t *sshTransport) Done() <-chan struct{} {
 	if t.fwd == nil {

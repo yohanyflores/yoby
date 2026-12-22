@@ -1,6 +1,6 @@
 # ADR-0006: Interacción entre el host personal y el workspace
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0022](./0022-carpetas-que-el-contenedor-puede-escribir.md) y [ADR-0028](./0028-envio-y-recepcion-de-archivos.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0022](./0022-carpetas-que-el-contenedor-puede-escribir.md), [ADR-0028](./0028-envio-y-recepcion-de-archivos.md) y [ADR-0030](./0030-reenvio-de-puertos.md)
 - **Fecha:** 2026-11-28
 
 ## Contexto

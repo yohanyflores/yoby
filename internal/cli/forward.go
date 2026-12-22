@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"io"
+	"regexp"
 
 	"github.com/spf13/cobra"
 
@@ -61,7 +62,22 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 			return writeErr
 		},
 	}
+	// Un número negativo (`forward -1`) llega como un flag corto desconocido:
+	// es un puerto inválido, no un error de uso genérico. Un flag con letras
+	// sigue siendo cli.usage.
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		if m := negativePortFlag.FindStringSubmatch(err.Error()); m != nil {
+			if _, perr := commands.ParseForwardPorts([]string{m[1]}); perr != nil {
+				return perr
+			}
+		}
+		return err
+	})
 	cmd.Flags().StringVar(&workspace, "workspace", "", "Workspace de origen (por defecto, YOBY_WORKSPACE)")
 	cmd.Flags().BoolVar(&list, "list", false, "Mostrar los puertos que escuchan en el contenedor y su alcance")
 	return cmd
 }
+
+// negativePortFlag reconoce el error de pflag para un argumento como `-1` o
+// `-1:3000`.
+var negativePortFlag = regexp.MustCompile(`^unknown shorthand flag: '[0-9]' in (-[0-9]+(?::[0-9]+)?)$`)
