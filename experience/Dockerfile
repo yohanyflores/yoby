@@ -184,6 +184,7 @@ RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
 
 COPY --chmod=0644 zellij/config.kdl /etc/yoby/zellij/config.kdl
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/yoby-entrypoint
+COPY --chmod=0755 yoby-editor.sh /usr/local/bin/yoby-editor
 COPY --chmod=0644 shell/init.bash /etc/yoby/shell/init.bash
 COPY --chmod=0644 shell/yoby.fish /etc/fish/conf.d/yoby.fish
 # Fuentes de los defaults de la experiencia: /etc/mise/config.toml los aplica
@@ -191,6 +192,10 @@ COPY --chmod=0644 shell/yoby.fish /etc/fish/conf.d/yoby.fish
 COPY --chmod=0644 mise/dotfiles/ /etc/mise/dotfiles/
 
 ENV ZELLIJ_CONFIG_FILE=/etc/yoby/zellij/config.kdl
+
+# Editor por defecto (ADR-0034), para lo que corre sin mise activado. Un EDITOR
+# de las capas de mise lo reemplaza en las shells.
+ENV EDITOR=yoby-editor
 
 # Envoltorios de los agentes (ADR-0015), parte del contrato: user/agents/ se
 # monta en ~/.local/share/yoby/agents.

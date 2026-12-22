@@ -600,6 +600,20 @@ func TestIncludesGitIdentity(t *testing.T) {
 	}
 }
 
+// ADR-0034: el editor por defecto de la imagen es yoby-editor, que está en el
+// PATH del sistema, sin depender de mise.
+func TestDockerfileDefaultEditor(t *testing.T) {
+	content := string(readDockerfile(t))
+	for _, want := range []string{
+		"\nCOPY --chmod=0755 yoby-editor.sh /usr/local/bin/yoby-editor\n",
+		"\nENV EDITOR=yoby-editor\n",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("el Dockerfile no contiene %q", want)
+		}
+	}
+}
+
 // ADR-0026 y ADR-0027: el Dockerfile declara las cuatro bases persistibles y
 // la identidad de git, crea sus carpetas, incluye la identidad desde
 // /etc/gitconfig e instala el compilador de C.

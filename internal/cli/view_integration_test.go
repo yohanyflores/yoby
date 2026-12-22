@@ -30,12 +30,13 @@ type zellijPaneInfo struct {
 func (p zellijPaneInfo) name() string { return fmt.Sprintf("terminal_%d", p.ID) }
 
 // runIntegrationViewPTY prueba `yoby view` y `yoby receive --from-pane` contra
-// zellij real (ADR-0031), en la imagen por defecto y sin perfil, con la
+// zellij real (ADR-0031), en la imagen local y sin perfil, con la
 // ventana del workspace conectada bajo un PTY y una sesión de dos paneles:
 // cada lugar abre nvim en el archivo y la línea, partiendo el panel con foco;
 // un editor que no existe o que termina enseguida falla con view.failed sin
 // dejar paneles; EDITOR de mise elige el editor y la carpeta es la del
-// archivo; y una ruta relativa de receive se resuelve en la carpeta del panel.
+// archivo; el historial de un panel se abre con ese mismo editor (ADR-0034); y
+// una ruta relativa de receive se resuelve en la carpeta del panel.
 func runIntegrationViewPTY(t *testing.T, binPath, wsName, projName string) {
 	t.Helper()
 
@@ -49,6 +50,9 @@ func runIntegrationViewPTY(t *testing.T, binPath, wsName, projName string) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := writeLocalExperienceChannel(xdgDir); err != nil {
+		t.Fatal(err)
 	}
 	shortBase, err := os.MkdirTemp("", "yb-view-*")
 	if err != nil {
@@ -249,10 +253,10 @@ printf 'informe\n' > /tmp/informe.txt`)
 			if !strings.Contains(args, "nvim +42 /workspace/repositories/notas.txt") {
 				t.Fatalf("view --in %s: nvim con otros argumentos: %q", in, args)
 			}
-			dumped := inContainer(`zellij --session "$1" action dump-screen --pane-id "$2"`, wsName, created.name())
-			if !strings.Contains(dumped, "linea-42") {
-				t.Fatalf("view --in %s: el panel no muestra la línea 42:\n%s", in, dumped)
-			}
+			// nvim puede estar en marcha y no haber dibujado todavía.
+			waitFor("la línea 42 en el panel de view --in "+in, func() bool {
+				return strings.Contains(inContainer(`zellij --session "$1" action dump-screen --pane-id "$2"`, wsName, created.name()), "linea-42")
+			})
 			// El título del panel es el nombre del archivo, no el comando.
 			if in != "tab" && created.Title != "notas.txt" {
 				t.Fatalf("view --in %s: título del panel %q", in, created.Title)
@@ -280,6 +284,51 @@ printf 'informe\n' > /tmp/informe.txt`)
 				}
 			}
 			closePane(created.name(), "nvim")
+		}
+
+		// El historial del panel (`Ctrl s` y `e`) se abre con el editor del
+		// workspace, aunque el servidor de zellij corra sin mise activado
+		// (ADR-0034). Al salir, vuelve el panel original.
+		editScrollback := func(proc string) {
+			t.Helper()
+			for _, key := range []string{"\x13", "e"} {
+				if _, err := master.Write([]byte(key)); err != nil {
+					t.Fatalf("escribir en el panel: %v", err)
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			waitFor("el historial del panel en "+proc, func() bool { return strings.Contains(procArgs(proc), ".dump") })
+			inContainer(`pkill -x "$1"`, proc)
+			waitFor("el panel original tras cerrar "+proc, func() bool {
+				p, ok := paneByName(orig)
+				return ok && p.IsFocused && strings.TrimSpace(procArgs(proc)) == ""
+			})
+		}
+		editScrollback("nvim")
+
+		// Sin editor en las capas, git usa el de la imagen, con y sin mise.
+		for _, script := range []string{`git var GIT_EDITOR`, `mise --cd /workspace exec -- git var GIT_EDITOR`} {
+			if got := strings.TrimSpace(inContainer(script)); got != "yoby-editor" {
+				t.Fatalf("editor de git con %q: %q", script, got)
+			}
+		}
+
+		setEditor("micro")
+		editScrollback("micro")
+
+		// Una capa que declara el propio yoby-editor no lo hace llamarse sin
+		// fin: abre nvim.
+		for _, self := range []string{"yoby-editor", "/usr/local/bin/yoby-editor"} {
+			setEditor(self)
+			if got := inContainer(`timeout 15 yoby-editor --version`); !strings.HasPrefix(got, "NVIM ") {
+				t.Fatalf("yoby-editor con EDITOR=%s: %q", self, got)
+			}
+		}
+
+		// Una ruta relativa se abre desde la carpeta de origen.
+		setEditor("cat")
+		if got := inContainer(`cd /tmp/fuera && yoby-editor dato.txt`); got != "solo-fuera\n" {
+			t.Fatalf("yoby-editor con ruta relativa: %q", got)
 		}
 
 		// Un editor que no existe: view.failed antes de crear un panel.
