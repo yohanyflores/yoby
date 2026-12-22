@@ -10,15 +10,15 @@
 ## 2. Verificación y publicación
 
 - [x] 2.1 `CGO_ENABLED=0 go build ./...`, `go test ./...`, `go vet ./...`, `gofmt` según AGENTS.md §1, la integración de 1.2 y `mise exec -- openspec validate editor-del-workspace --strict`. Anotar los resultados en el handoff.
-- [ ] 2.2 El usuario publica `experience-v6` e integra el PR que fija su digest en `internal/experience/published.go`.
-- [ ] 2.3 Validación en vivo con el usuario: `yoby experience upgrade` en un workspace, quitar `scrollback_editor` de su perfil, `yoby open <ws>`, y comprobar que `Ctrl g`, `Ctrl s`, `e` abre micro. Anotar el resultado en el handoff.
+- [x] 2.2 El usuario publica `experience-v6` e integra el PR que fija su digest en `internal/experience/published.go`.
+- [x] 2.3 Validación en vivo con el usuario: `yoby experience upgrade` en un workspace, quitar `scrollback_editor` de su perfil, `yoby open <ws>`, y comprobar que `Ctrl g`, `Ctrl s`, `e` abre micro. Anotar el resultado en el handoff.
 
 ## 3. Cierre
 
 - [x] Arquitectura: ¿este cambio altera módulos, límites o flujos? Si sí, actualizar docs/ARCHITECTURE.md antes de archivar
-- [ ] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
-- [ ] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
-- [ ] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
+- [x] Handoff: hallazgos durables de handoff.md promovidos a AGENTS.md §4, a un ADR o a docs/ARCHITECTURE.md antes de archivar
+- [x] Roadmap: si este cambio cierra o altera un hito, actualizar su estado en docs/ROADMAP.md
+- [x] Revisión independiente: hecha por el revisor asignado en handoff.md (no por el implementador), con su resultado registrado allí
 
 ## Workflow follow-up
 

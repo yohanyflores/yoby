@@ -1,7 +1,7 @@
 # Handoff: editor-del-workspace
 
 ## Estado
-- **Tarea:** 1.1, 1.2 y 2.1 hechas, commiteadas en `main` a pedido del usuario. Los dos hallazgos de la ronda 1 están corregidos. El usuario informó que la ronda 2 terminó, pero su resultado no está registrado aquí. Falta registrarlo, publicar la imagen y validar en vivo.
+- **Tarea:** 1.1, 1.2 y 2.1 hechas, commiteadas en `main` a pedido del usuario. Los dos hallazgos de la ronda 1 están corregidos. Ronda 2 aprobada; su hallazgo bajo (precondición sin `VISUAL` en la spec) quedó corregido. `experience-v6` publicada y fijada por digest (PR #6, `725ac75`). Validado en vivo por el usuario en `mig` con `experience-v6` y sin `scrollback_editor` en su perfil: `e` abre micro. No informó sobre cerrar con `Ctrl q`.
 - **Agente y fecha:** Claude Code/Opus 5.6:implementador, 2026-12-22
 
 ## Roles
@@ -10,7 +10,7 @@
 - **Revisor:** OpenCode/GPT-6.3 Astra
 
 ## Próximo paso
-Registrar el resultado de la ronda 2 en **Revisión**. Después, el usuario publica `experience-v6` (tarea 2.2).
+Ninguno: cambio archivado el 2026-12-22 con autorización del usuario, con la spec sincronizada.
 
 ## Hallazgos
 - zellij busca el editor en `scrollback_editor`, `EDITOR`, `VISUAL` y `vi`, en ese orden, con el entorno del servidor. Si no lo encuentra, solo lo dice en `/tmp/zellij-<uid>/zellij-log/zellij.log`. → ADR-0034
@@ -37,3 +37,8 @@ Registrar el resultado de la ronda 2 en **Revisión**. Después, el usuario publ
   - Baja, corregida: la comprobación de Git va antes de `setEditor("micro")`, con y sin `mise exec`.
   - Además: `view --in right` falló una vez porque el test leía la pantalla una sola vez, antes de que nvim dibujara (sin editor configurado, `view` pasa ahora por `yoby-editor` y nvim arranca algo más tarde). El test ahora espera la línea 42.
   - Verificado tras las correcciones: `go build`, `go vet`, `gofmt`, `go test ./...`, `shellcheck`, `openspec validate --strict` y `pty_view_and_receive_from_pane` cuatro veces seguidas, en verde.
+- **Ronda 2 — APROBADO.** OpenCode/GPT-6.3 Astra:revisor, 2026-12-22, `main` en `b6530b0`.
+  - **Media resuelta — `experience/yoby-editor.sh:11-21`.** En la imagen local, tanto `VISUAL` como `EDITOR` omiten la autorreferencia por nombre o ruta. Se conserva el orden `VISUAL`, `EDITOR`, `nvim`, incluso cuando ambas variables nombran al propio comando. Coincide con `docs/adr/0034-editor-por-defecto-de-la-experiencia.md:20-21`.
+  - **Baja resuelta — `internal/cli/view_integration_test.go:309-326`.** Git devuelve `yoby-editor` con y sin mise antes de configurar `micro`. La prueba de autorreferencia exige nvim con un plazo de 15 s. `view` espera `linea-42` en el panel creado en las cuatro ubicaciones (`internal/cli/view_integration_test.go:230-259`).
+  - **Baja, no bloqueante — `openspec/changes/editor-del-workspace/specs/experiencia/spec.md:18-20`.** El escenario da por implícito que no hay un `VISUAL` válido. Con `VISUAL=micro` y `EDITOR=yoby-editor` comprobé que abre micro, como corresponde por prioridad. Conviene explicitar esa precondición para el resultado `nvim`.
+  - **Verificación:** pasaron `go test ./...`, `pty_view_and_receive_from_pane` con zellij real, ShellCheck y `openspec validate editor-del-workspace --strict`.

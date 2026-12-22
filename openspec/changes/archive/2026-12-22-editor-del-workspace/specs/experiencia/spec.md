@@ -16,7 +16,7 @@ La imagen SHALL fijar un editor por defecto que funcione también en los program
 - **THEN** el historial se abre con `micro`, sin recrear la sesión
 
 #### Scenario: Capa que declara el editor por defecto
-- **WHEN** la configuración de mise del workspace define `EDITOR=yoby-editor` y el usuario edita el historial del panel
+- **WHEN** la configuración de mise del workspace define `EDITOR=yoby-editor`, no define `VISUAL`, y el usuario edita el historial del panel
 - **THEN** el historial se abre con `nvim`
 
 #### Scenario: Editor de git

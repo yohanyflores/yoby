@@ -1,6 +1,6 @@
 # ADR-0034: Editor por defecto de la experiencia
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-22
 
 ## Contexto

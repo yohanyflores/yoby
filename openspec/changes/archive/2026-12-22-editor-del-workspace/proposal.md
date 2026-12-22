@@ -29,4 +29,4 @@ Ninguna.
 ## Impact
 
 - `experience/Dockerfile` y un script nuevo; hace falta publicar una versión nueva de la experiencia. El código de yoby no cambia, salvo el digest fijado.
-- Un ADR nuevo: [ADR-0034](../../../docs/adr/0034-editor-por-defecto-de-la-experiencia.md).
+- Un ADR nuevo: [ADR-0034](../../../../docs/adr/0034-editor-por-defecto-de-la-experiencia.md).
