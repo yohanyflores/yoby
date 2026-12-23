@@ -311,6 +311,52 @@ func TestProjectCreate(t *testing.T) {
 	if !ok || primary.Name() != "api" {
 		t.Errorf("PrimaryRepository = (%+v, %v), esperaba api", primary, ok)
 	}
+	// Sin labels ni ícono, el archivo no los menciona.
+	const plain = "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n\n[[repositories]]\nurl = \"git@github.com:org/shared.git\"\n"
+	if got := readProject(t, catDir, "api"); got != plain {
+		t.Errorf("project.toml =\n%s", got)
+	}
+
+	// Con labels (una repetida) e ícono.
+	res, err = ProjectCreate(ctx, ProjectCreateOptions{ID: "pagos", Identities: []string{"cliente"}, Labels: []string{"acme", "interno", "acme"}, SetIcon: true, Icon: "rings:pagos"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Labels, " ") != "acme interno" || res.Icon != "rings:pagos" {
+		t.Errorf("resultado = %+v", res)
+	}
+	if got := readProject(t, catDir, "pagos"); got != "id = \"pagos\"\nidentities = [\"cliente\"]\nlabels = [\"acme\", \"interno\"]\nicon = \"rings:pagos\"\n" {
+		t.Errorf("project.toml =\n%s", got)
+	}
+	if _, err := catalog.Load(catDir); err != nil {
+		t.Error(err)
+	}
+
+	for code, opts := range map[string]ProjectCreateOptions{
+		"project.invalid_label": {ID: "malo", Labels: []string{"Acme SA"}},
+		"project.invalid_icon":  {ID: "malo", SetIcon: true},
+		"project.exists":        {ID: "pagos", Labels: []string{"otra"}},
+	} {
+		commits := runGit(t, catDir, "rev-list", "--count", "HEAD")
+		if _, err := ProjectCreate(ctx, opts); !isCode(err, code) || !IsCategory(err, CategoryGeneral) {
+			t.Errorf("%s: error = %v", code, err)
+		}
+		if !strings.Contains(readProject(t, catDir, "pagos"), "acme") {
+			t.Errorf("%s: cambió un proyecto que ya existía", code)
+		}
+		if _, err := os.Stat(filepath.Join(catDir, "projects", "malo")); !os.IsNotExist(err) || runGit(t, catDir, "rev-list", "--count", "HEAD") != commits {
+			t.Errorf("%s: no debía crear nada", code)
+		}
+	}
+}
+
+func readProject(t *testing.T, catDir, id string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(catDir, "projects", id, "project.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 func TestEntityCommandsRejectControlCharsWithoutCorruptingCatalog(t *testing.T) {

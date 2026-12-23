@@ -85,9 +85,12 @@ func PlanWriteEntityAndLocal(catalogDir string, file FileWrite, localFile, local
 	if parent != filepath.Clean(catalogDir) {
 		p.Add(plan.MkdirStep{Path: parent})
 	}
+	// Atómico: puede reemplazar un archivo del usuario, y un fallo a mitad (disco
+	// lleno) no debe dejarlo cortado.
 	p.Add(plan.WriteFileStep{
 		Path:    fullPath,
 		Content: file.Content,
+		Atomic:  true,
 	})
 
 	if localFile != "" {

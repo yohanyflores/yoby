@@ -38,15 +38,18 @@ func FormatIdentityTOML(id ID) string {
 }
 
 // FormatProjectTOML genera el contenido TOML de projects/<id>/project.toml.
-func FormatProjectTOML(id ID, identities []ID, repos []Repository) string {
+// Las labels y el ícono se escriben solo si se indican; icon es nil si no.
+func FormatProjectTOML(id ID, identities []ID, repos []Repository, labels []Label, icon *Icon) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "id = %s\n", config.QuoteTOMLString(id.String()))
 	if len(identities) > 0 {
-		quoted := make([]string, len(identities))
-		for i, ident := range identities {
-			quoted[i] = config.QuoteTOMLString(ident.String())
-		}
-		fmt.Fprintf(&b, "identities = [%s]\n", strings.Join(quoted, ", "))
+		fmt.Fprintf(&b, "identities = %s\n", tomlStringArray(texts(identities)))
+	}
+	if len(labels) > 0 {
+		fmt.Fprintf(&b, "labels = %s\n", tomlStringArray(texts(labels)))
+	}
+	if icon != nil {
+		fmt.Fprintf(&b, "icon = %s\n", config.QuoteTOMLString(icon.String()))
 	}
 	for _, repo := range repos {
 		b.WriteString("\n[[repositories]]\n")

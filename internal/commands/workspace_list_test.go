@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 
 func (f *lifecycleFixture) list(t *testing.T, ctx context.Context) (WorkspaceListResult, map[string]string) {
 	t.Helper()
-	res, err := workspaceListAt(ctx, f.fx.catalogDir, f.fx.localFile, f.deps)
+	res, err := workspaceListAt(ctx, f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{}, f.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestWorkspaceListDockerDownAndEmpty(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := workspaceListAt(cancelled, f.fx.catalogDir, f.fx.localFile, f.deps); !isCode(err, "workspace.list_cancelled") {
+	if _, err := workspaceListAt(cancelled, f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{}, f.deps); !isCode(err, "workspace.list_cancelled") {
 		t.Fatalf("cancelado = %v", err)
 	}
 
@@ -136,5 +137,100 @@ func TestWorkspaceListDockerDownAndEmpty(t *testing.T) {
 	res, _ = f.list(t, context.Background())
 	if len(res.Workspaces) != 0 || !strings.Contains(res.Text(), "No hay workspaces") {
 		t.Fatalf("vacío = %+v", res)
+	}
+}
+
+// Con un filtro, lo que queda fuera no se consulta ni se nombra.
+func TestWorkspaceListByLabel(t *testing.T) {
+	f := newLifecycleFixture(t, false)
+	writeCatalog(t, f.fx, map[string]string{
+		"projects/api/project.toml":   "id = \"api\"\nidentities = [\"cliente\"]\nlabels = [\"acme\", \"interno\"]\n",
+		"projects/infra/project.toml": "id = \"infra\"\nidentities = [\"cliente\"]\nlabels = [\"globex\"]\n",
+		"projects/notas/project.toml": "id = \"notas\"\nidentities = [\"cliente\"]\n",
+		"workspaces/api-remoto.toml":  "id = \"api-remoto\"\nproject = \"infra\"\ntarget = \"remoto\"\nidentity = \"cliente\"\n",
+		"workspaces/notas.toml":       "id = \"notas\"\nproject = \"notas\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+	})
+	f.docker.add("api-fix", f.wsDir, true)
+	dials := 0
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		dials++
+		return nil, NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target srv-remoto")
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	list := func(labels ...string) (WorkspaceListResult, string) {
+		t.Helper()
+		res, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{Labels: labels}, f.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, w := range res.Workspaces {
+			got = append(got, w.Workspace+"="+strings.Join(w.Labels, "+"))
+		}
+		return res, strings.Join(got, " ")
+	}
+
+	res, got := list("acme")
+	if got != "api-fix=acme" || res.Workspaces[0].State != WorkspaceRunning {
+		t.Errorf("acme = %q, %+v", got, res)
+	}
+	out, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"interno", "globex", "infra", "remoto", "notas"} {
+		if strings.Contains(res.Text()+string(out), secret) {
+			t.Errorf("con acme se nombra %q:\n%s\n%s", secret, res.Text(), out)
+		}
+	}
+	if dials != 0 || len(res.Warnings) != 0 {
+		t.Errorf("se consultó un target de otra label: %d, %q", dials, res.Warnings)
+	}
+
+	if _, got := list("acme", "globex"); got != "api-fix=acme api-remoto=globex" || dials != 1 {
+		t.Errorf("dos labels = %q, %d conexiones", got, dials)
+	}
+	if res, got := list("otra"); got != "" || res.Text() != "Ningún workspace tiene la label otra." {
+		t.Errorf("sin resultados = %q, %q", got, res.Text())
+	}
+	res, got = list()
+	if got != "api-fix=acme+interno api-remoto=globex notas=" {
+		t.Errorf("todos = %q", got)
+	}
+	if out, _ := json.Marshal(res); !strings.Contains(string(out), `"labels":[]`) {
+		t.Errorf("sin labels debía ser una lista vacía: %s", out)
+	}
+}
+
+// El aviso de un target inalcanzable no nombra esta máquina, que puede ser el
+// target de otra label.
+func TestWorkspaceListByLabelWarning(t *testing.T) {
+	f := newLifecycleFixture(t, false)
+	if err := os.Remove(filepath.Join(f.fx.catalogDir, "workspaces", "api-remoto.toml")); err != nil {
+		t.Fatal(err)
+	}
+	writeCatalog(t, f.fx, map[string]string{
+		"targets/otra.toml":          "id = \"otra\"\n",
+		"projects/acme/project.toml": "id = \"acme\"\nidentities = [\"cliente\"]\nlabels = [\"acme\"]\n",
+		"workspaces/lejos.toml":      "id = \"lejos\"\nproject = \"acme\"\ntarget = \"otra\"\nidentity = \"cliente\"\n",
+	})
+	res, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{Labels: []string{"acme"}}, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "target otra: es otra máquina") || strings.Contains(res.Warnings[0], "laptop") {
+		t.Errorf("avisos = %q", res.Warnings)
+	}
+	if !strings.Contains(res.Text(), "lejos") || !strings.Contains(res.Text(), "acme") {
+		t.Errorf("la tabla debía decir la label:\n%s", res.Text())
+	}
+
+	// Sin this_target no se sabe si es otra máquina: el motivo lo explica.
+	if err := os.WriteFile(f.fx.localFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{Labels: []string{"acme"}}, f.deps)
+	if err != nil || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "this_target") {
+		t.Errorf("avisos sin this_target = %q, %v", res.Warnings, err)
 	}
 }

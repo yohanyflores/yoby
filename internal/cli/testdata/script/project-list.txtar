@@ -1,0 +1,48 @@
+# yoby project list, sin Docker ni conexiones: el target no se puede alcanzar.
+exec yoby init
+exec yoby project list
+stdout 'No hay proyectos'
+exec yoby project list --json
+stdout '"projects":\[\]'
+
+exec yoby identity add cliente
+exec yoby target add vps --ssh vps.invalid
+exec yoby project create pagos --identity cliente --label acme --repo git@github.com:org/api.git
+exec yoby project create facturas --label acme
+exec yoby project create infra --identity cliente --label globex
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/servidor.toml
+
+exec yoby project list
+stdout 'PROYECTO +LABELS +PERFILES +REPOSITORIOS +WORKSPACES'
+stdout 'pagos +acme +cliente +api +-'
+stdout 'infra +globex +cliente +- +servidor'
+! stderr .
+
+exec yoby project list --label acme
+stdout 'facturas'
+stdout 'pagos'
+! stdout 'infra|globex'
+exec yoby project list --label acme --label globex --json
+stdout '"id":"facturas".*"id":"infra".*"id":"pagos"'
+exec yoby project list --label otra
+stdout 'Ningún proyecto tiene la label otra'
+! exists $WORK/ssh.log
+
+# workspace list --label tampoco consulta ni nombra lo que queda fuera.
+exec yoby workspace list --label acme
+stdout 'Ningún workspace tiene la label acme'
+! exists $WORK/ssh.log
+! stdout 'vps|servidor'
+
+# Dos labels: cualquiera de ellas. El target sale en el aviso, porque está a la vista.
+exec yoby workspace list --label acme --label globex
+stdout 'servidor +infra +globex +vps +cliente +desconocido'
+exists $WORK/ssh.log
+exitcode 1 yoby workspace list --label 'Acme SA'
+stderr 'Acme SA'
+
+-- ws.toml --
+id = "servidor"
+project = "infra"
+target = "vps"
+identity = "cliente"

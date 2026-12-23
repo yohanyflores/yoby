@@ -26,10 +26,10 @@ stdout 'nombre del'
 
 # Un target que no se puede consultar no hace fallar a list.
 exec yoby workspace list
-stdout 'api-fix +api +laptop +cliente +desconocido'
+stdout 'api-fix +api +- +laptop +cliente +desconocido'
 stdout 'Aviso: .*laptop'
 exec yoby workspace list --json
-stdout '"workspace":"api-fix","project":"api","target":"laptop","identity":"cliente","state":"unknown"'
+stdout '"workspace":"api-fix","project":"api","labels":\[\],"target":"laptop","identity":"cliente","state":"unknown"'
 stdout '"warnings":\['
 
 # stop y delete sí fallan, sin cambiar nada.

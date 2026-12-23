@@ -361,6 +361,24 @@ func FileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bool, err
 	return []byte(out), true, nil
 }
 
+// FileDiffersFromHead dice si el archivo rel, relativo a dir, no está en el
+// último commit o su contenido en el árbol es otro según Git, que tiene en
+// cuenta la conversión de saltos de línea. No toca el índice.
+func FileDiffersFromHead(ctx context.Context, dir, rel string) (bool, error) {
+	if _, ok, err := FileAtHead(ctx, dir, rel); err != nil || !ok {
+		return true, err
+	}
+	_, err := runGit(ctx, dir, "diff", "--quiet", "--no-ext-diff", "HEAD", "--", rel)
+	var exit *ExitError
+	if errors.As(err, &exit) && exit.Code == 1 {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("git diff HEAD: %w", err)
+	}
+	return false, nil
+}
+
 // restoreIndex devuelve el índice de files a las entradas que dio
 // `git ls-files -s -z --full-name` antes de prepararlos: primero los quita y
 // después vuelve a cargar las que había.

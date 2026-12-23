@@ -1,0 +1,35 @@
+# yoby project edit: labels e ícono de un proyecto (ADR-0037).
+exec yoby init
+exec yoby project create pagos --label acme
+
+exec yoby project edit pagos --label globex --label urgente --icon glass:pagos
+stdout 'Labels: globex, urgente'
+stdout 'Ícono: glass:pagos'
+cmp $XDG_CONFIG_HOME/yoby/catalog/projects/pagos/project.toml editado.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format:%s --name-only HEAD
+stdout '^feat\(catalog\): editar proyecto pagos$'
+stdout '^projects/pagos/project.toml$'
+
+exec yoby project edit pagos --icon glass:pagos --json
+stdout '"labels":\["globex","urgente"\]'
+stdout '"changed":false'
+
+exec yoby project edit pagos --no-labels
+! grep labels $XDG_CONFIG_HOME/yoby/catalog/projects/pagos/project.toml
+exec yoby catalog validate
+
+# Errores de uso: nombran las opciones.
+exitcode 2 yoby project edit pagos
+stderr '--label'
+stderr '--no-labels'
+stderr '--icon'
+exitcode 2 yoby project edit pagos --label a --no-labels
+exitcode 2 yoby project edit
+exitcode 1 yoby project edit nada --no-labels
+stderr 'nada'
+exitcode 1 yoby project edit pagos --icon ''
+
+-- editado.toml --
+id = "pagos"
+labels = ["globex", "urgente"]
+icon = "glass:pagos"

@@ -1520,3 +1520,70 @@ func TestValidateIdentityGit(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateProjectLabelsAndIcon(t *testing.T) {
+	load := func(t *testing.T, project string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		writeCatalogFiles(t, root, map[string]string{
+			"yoby.toml":                   "format = 1\n",
+			"projects/pagos/project.toml": "id = \"pagos\"\n" + project,
+		})
+		return Load(root)
+	}
+
+	t.Run("declarados", func(t *testing.T) {
+		cat, err := load(t, "labels = [\"acme\", \"interno-2\"]\nicon = \"rings:pagos-2\"\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := cat.Projects()[mustID(t, "pagos")]
+		if got := p.Labels(); len(got) != 2 || got[0].String() != "acme" || got[1].String() != "interno-2" {
+			t.Errorf("Labels() = %v", got)
+		}
+		if p.Icon().String() != "rings:pagos-2" || p.Icon().Style() != "rings" || p.Icon().Seed() != "pagos-2" {
+			t.Errorf("Icon() = %v", p.Icon())
+		}
+	})
+
+	t.Run("sin declarar", func(t *testing.T) {
+		cat, err := load(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := cat.Projects()[mustID(t, "pagos")]
+		if len(p.Labels()) != 0 || p.Icon().String() != "shapes:pagos" {
+			t.Errorf("labels %v, ícono %v", p.Labels(), p.Icon())
+		}
+	})
+
+	t.Run("semilla de 64 caracteres", func(t *testing.T) {
+		if _, err := load(t, "icon = \"shapes:"+strings.Repeat("a", 64)+"\"\n"); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for name, c := range map[string]struct{ project, field, want string }{
+		"label que no es kebab-case": {`labels = ["Acme SA"]`, "labels", `"Acme SA"`},
+		"label vacía":                {`labels = [""]`, "labels", `""`},
+		"label repetida":             {`labels = ["acme", "acme"]`, "labels", `repetida "acme"`},
+		"estilo no admitido":         {`icon = "acuarela:api"`, "icon", "shapes, "},
+		"sin semilla":                {`icon = "shapes"`, "icon", "<estilo>:<semilla>"},
+		"ícono vacío":                {`icon = ""`, "icon", "<estilo>:<semilla>"},
+		"semilla vacía":              {`icon = "shapes:"`, "icon", `""`},
+		"semilla inválida":           {`icon = "shapes:Mi Proyecto"`, "icon", `"Mi Proyecto"`},
+		"semilla de 65 caracteres":   {`icon = "shapes:` + strings.Repeat("a", 65) + `"`, "icon", "64"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, c.project+"\n")
+			ve := requireValidationError(t, err)
+			if len(ve.Problems) != 1 {
+				t.Fatalf("problemas = %+v", ve.Problems)
+			}
+			p := ve.Problems[0]
+			if p.File != "projects/pagos/project.toml" || p.Field != c.field || !strings.Contains(p.Message, c.want) {
+				t.Errorf("problema = %+v, esperaba el campo %s y %q", p, c.field, c.want)
+			}
+		})
+	}
+}

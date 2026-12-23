@@ -75,6 +75,8 @@ func (a *App) newProjectCmd() *cobra.Command {
 	var (
 		identities []string
 		repos      []string
+		labels     []string
+		icon       string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create <id>",
@@ -86,12 +88,17 @@ func (a *App) newProjectCmd() *cobra.Command {
 					ID:         args[0],
 					Identities: identities,
 					Repos:      repos,
+					Labels:     labels,
+					SetIcon:    cmd.Flags().Changed("icon"),
+					Icon:       icon,
 				})
 			})
 		},
 	}
 	createCmd.Flags().StringArrayVar(&identities, "identity", nil, "Identidad permitida por el proyecto (repetible)")
 	createCmd.Flags().StringArrayVar(&repos, "repo", nil, "URL de repositorio del proyecto (repetible; el primero es el principal)")
+	createCmd.Flags().StringArrayVar(&labels, "label", nil, "Label del proyecto en kebab-case, por ejemplo su cliente (repetible); la heredan sus workspaces")
+	createCmd.Flags().StringVar(&icon, "icon", "", iconFlagHelp)
 
 	lockCmd := &cobra.Command{
 		Use:   "lock <id>",
@@ -138,8 +145,45 @@ func (a *App) newProjectCmd() *cobra.Command {
 	importCmd.Flags().BoolVar(&importClear, "clear", false, "Revisar el retiro de la importación aprobada")
 	importCmd.Flags().BoolVar(&importYes, "yes", false, "Aplicar lo revisado y registrarlo en un commit local")
 
-	projectCmd.AddCommand(createCmd, lockCmd, importCmd)
+	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), lockCmd, importCmd)
 	return projectCmd
+}
+
+const iconFlagHelp = "Ícono del proyecto, como <estilo>:<semilla>: un estilo de DiceBear y hasta 64 caracteres en kebab-case (por defecto, shapes:<id>)"
+
+func (a *App) newProjectListCmd() *cobra.Command {
+	var opts commands.ProjectListOptions
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "Lista los proyectos del catálogo, también los que no tienen workspaces",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return a.runResult(func() (commands.Result, error) { return commands.ProjectList(opts) })
+		},
+	}
+	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Mostrar solo los proyectos con esta label (repetible: cualquiera de ellas)")
+	return cmd
+}
+
+func (a *App) newProjectEditCmd() *cobra.Command {
+	var opts commands.ProjectEditOptions
+	cmd := &cobra.Command{
+		Use:   "edit <id>",
+		Short: "Cambia las labels o el ícono de un proyecto",
+		Long: "Cambia las labels o el ícono de un proyecto sin tocar el resto de su project.toml, y lo registra en\n" +
+			"un commit local. --label reemplaza todas las que tenía.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.ID, opts.SetIcon = args[0], cmd.Flags().Changed("icon")
+				return commands.ProjectEdit(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Label del proyecto en kebab-case (repetible); reemplaza todas las que tenía")
+	cmd.Flags().BoolVar(&opts.NoLabels, "no-labels", false, "Quitar todas las labels")
+	cmd.Flags().StringVar(&opts.Icon, "icon", "", iconFlagHelp)
+	return cmd
 }
 
 func (a *App) newProfileCmd() *cobra.Command {

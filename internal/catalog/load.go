@@ -38,6 +38,8 @@ type rawRepository struct {
 type rawProject struct {
 	ID           string          `toml:"id"`
 	Identities   []string        `toml:"identities"`
+	Labels       []string        `toml:"labels"`
+	Icon         *string         `toml:"icon"`
 	Repositories []rawRepository `toml:"repositories"`
 }
 
@@ -60,6 +62,8 @@ type parsedProject struct {
 	id            ID
 	identities    []string
 	repositories  []rawRepository
+	labels        []string
+	icon          *string
 	mise          MiseLayer
 	miseImport    MiseImport
 	syntaxInvalid bool
@@ -211,8 +215,20 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 			repos = append(repos, repo)
 		}
 
+		labels, labelErrs := parseLabels(rp.labels)
+		for _, err := range labelErrs {
+			problems = append(problems, Problem{File: rp.file, Field: "labels", Message: err.Error()})
+		}
+		var icon Icon
+		if rp.icon != nil {
+			var err error
+			if icon, err = ParseIcon(*rp.icon); err != nil {
+				problems = append(problems, Problem{File: rp.file, Field: "icon", Message: err.Error()})
+			}
+		}
+
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, mise: rp.mise, miseImport: rp.miseImport}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, labels: labels, icon: icon, mise: rp.mise, miseImport: rp.miseImport}
 		}
 	}
 
@@ -561,6 +577,8 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 				id:            id,
 				identities:    raw.Identities,
 				repositories:  raw.Repositories,
+				labels:        raw.Labels,
+				icon:          raw.Icon,
 				mise:          miseLayer,
 				miseImport:    miseImport,
 				syntaxInvalid: hasTOMLSyntaxError(probs),

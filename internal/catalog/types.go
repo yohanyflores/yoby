@@ -132,6 +132,8 @@ type Project struct {
 	id           ID
 	identities   []ID
 	repositories []Repository
+	labels       []Label
+	icon         Icon // vacío si no lo declara
 	mise         MiseLayer
 	miseImport   MiseImport
 }

@@ -27,3 +27,9 @@ func runGitCommitStep(ctx context.Context, s plan.GitCommitStep) error {
 func CatalogFileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bool, err error) {
 	return git.FileAtHead(git.AllowTargetExecution(ctx), dir, rel)
 }
+
+// CatalogFileUncommitted dice si el archivo rel del catálogo tiene algo que no
+// está en el último commit.
+func CatalogFileUncommitted(ctx context.Context, dir, rel string) (bool, error) {
+	return git.FileDiffersFromHead(git.AllowTargetExecution(ctx), dir, rel)
+}

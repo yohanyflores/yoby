@@ -18,3 +18,13 @@ stdout '^projects/api/project.toml$'
 
 exec yoby catalog validate
 stdout 'Catálogo válido'
+
+# Label e ícono, y una label inválida.
+exec yoby project create pagos --identity cliente --label acme --icon rings:pagos
+grep '^labels = \["acme"\]$' $XDG_CONFIG_HOME/yoby/catalog/projects/pagos/project.toml
+grep '^icon = "rings:pagos"$' $XDG_CONFIG_HOME/yoby/catalog/projects/pagos/project.toml
+exitcode 1 yoby project create otro --label 'Acme SA'
+stderr 'Acme SA'
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/otro
+exitcode 1 yoby project create otro --icon=
+! exists $XDG_CONFIG_HOME/yoby/catalog/projects/otro

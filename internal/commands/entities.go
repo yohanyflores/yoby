@@ -71,6 +71,11 @@ type ProjectCreateOptions struct {
 	ID         string
 	Identities []string
 	Repos      []string
+	Labels     []string
+	// SetIcon dice si se pidió Icon; sin él, el proyecto lleva el ícono por
+	// defecto.
+	SetIcon bool
+	Icon    string
 }
 
 // ProjectCreateResult describe el resultado de yoby project create.
@@ -79,6 +84,8 @@ type ProjectCreateResult struct {
 	Path         string               `json:"path"`
 	Identities   []string             `json:"identities,omitempty"`
 	Repositories []ProjectRepoSummary `json:"repositories,omitempty"`
+	Labels       []string             `json:"labels,omitempty"`
+	Icon         string               `json:"icon"`
 }
 
 // Text devuelve la representación legible de ProjectCreateResult.
@@ -356,8 +363,21 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 		})
 	}
 
-	relPath := fmt.Sprintf("projects/%s/project.toml", id)
-	content := catalog.FormatProjectTOML(id, identIDs, repos)
+	labels, err := parseProjectLabels(opts.Labels)
+	if err != nil {
+		return ProjectCreateResult{}, err
+	}
+	var icon *catalog.Icon
+	if opts.SetIcon {
+		parsed, err := parseProjectIcon(opts.Icon)
+		if err != nil {
+			return ProjectCreateResult{}, err
+		}
+		icon = &parsed
+	}
+
+	relPath := projectFile(id)
+	content := catalog.FormatProjectTOML(id, identIDs, repos, labels, icon)
 	commitMsg := fmt.Sprintf("feat(catalog): crear proyecto %s", id)
 
 	if err := applyEntityAndLocal(ctx, catalogDir, relPath, content, commitMsg, nil, applier); err != nil {
@@ -369,6 +389,8 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 		Path:         filepath.Join(catalogDir, filepath.FromSlash(relPath)),
 		Identities:   identStrs,
 		Repositories: repoSummaries,
+		Labels:       idStrings(labels),
+		Icon:         effectiveIcon(id, icon).String(),
 	}, nil
 }
 

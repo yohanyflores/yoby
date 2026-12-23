@@ -45,17 +45,21 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 }
 
 func (a *App) newWorkspaceListCmd() *cobra.Command {
-	return &cobra.Command{
+	var opts commands.WorkspaceListOptions
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "Lista los workspaces y el estado de su contenedor",
-		Long: "Lista los workspaces del catálogo con su proyecto, su target, su perfil de identidad y el estado de\n" +
-			"su contenedor. Un target que no responde no lo hace fallar: sus workspaces salen como desconocidos,\n" +
-			"con un aviso.",
+		Long: "Lista los workspaces del catálogo con su proyecto y sus labels, su target, su perfil de identidad y\n" +
+			"el estado de su contenedor. Un target que no responde no lo hace fallar: sus workspaces salen como\n" +
+			"desconocidos, con un aviso.\n\n" +
+			"Con --label solo se consultan los targets de los workspaces que quedan.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return a.runResult(func() (commands.Result, error) { return commands.WorkspaceList(cmd.Context()) })
+			return a.runResult(func() (commands.Result, error) { return commands.WorkspaceList(cmd.Context(), opts) })
 		},
 	}
+	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Mostrar solo los workspaces de proyectos con esta label (repetible: cualquiera de ellas)")
+	return cmd
 }
 
 func (a *App) newWorkspaceStopCmd() *cobra.Command {
