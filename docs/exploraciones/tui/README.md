@@ -64,6 +64,43 @@ Más capturas: [proyecto elegido](capturas/v3-proyecto.png), [servidor elegido](
 
 Un segundo agente revisó esta prueba: [hallazgos y respuesta](revision.md).
 
+### Prueba 4: retomar un workspace (por comparar)
+
+![Manager centrado en workspaces a 80×24](capturas/v4-80x24.png)
+
+La pregunta es **¿sueles volver a un workspace conocido o explorar primero un proyecto?** La v3 deja los proyectos siempre a la vista. La v4 reserva la columna izquierda para workspaces y muestra los filtros arriba. `1` y `2` despliegan la cascada de la v3; `Enter` vuelve a la lista. `f` aplica las labels con `Enter` y vuelve directamente a workspaces. En ambas vistas `/` busca por nombre, proyecto y servidor dentro de las labels elegidas.
+
+A 80×24, con los seis proyectos de la muestra, la v3 deja 8 filas útiles para workspaces y la v4 deja 20. La v4 usa dos líneas por workspace si caben y una si no. A la derecha separa el contenedor en el servidor de las ventanas en este host. El último uso, las ventanas y la revisión de Git son datos simulados.
+
+**Para comparar:** ejecuta `go run . v4` desde `docs/exploraciones/tui/prototipos/v3` y alterna con `v` sin cambiar de selección. Con los filtros en «todos»:
+
+- Elige `api-pagos`. ¿Se entiende qué hará `Enter` y por qué es distinto en `yoby-main`? Prueba a abrirlo y pulsa `Enter` de nuevo.
+- Pulsa `f`, elige `acme` y busca `/pag`. ¿Distingues el remoto del local? ¿Desapareció el aviso de `vps-1`?
+- Pulsa `Esc` y busca `facturas` con `1`, `/fac`, `Enter`. ¿Encontrarías ese proyecto sin workspaces si no supieras de antemano que existe? Esta es la principal ventaja de tener los proyectos siempre visibles.
+
+Capturas: [v3 a 80×24](capturas/v3-80x24.png), [v4 a 120×30](capturas/v4-pendiente.png) y [búsqueda con una label](capturas/v4-buscar.png).
+
+### Prueba 5: la lista se queda, el detalle cambia
+
+![Workspaces y detalle a 80×24](capturas/v5-workspaces.png)
+
+El manager abre en **workspaces**. La lista de la izquierda mantiene el lugar. A la derecha se ve el detalle de lo seleccionado o se trabaja sobre él. Abajo aparecen las acciones del panel con foco. No hay selectores arriba ni cambio de vista con `v`.
+
+- **`/` busca** entre los workspaces visibles. `Enter` va a la ventana existente o abre una. `n` empieza un workspace.
+- **[`f` filtra](capturas/v5-filtros.png)** por label, proyecto y servidor. Flechas para elegir, `Tab` para saltar de grupo, `Enter` para aplicar directamente. Para combinar, marca con `Espacio`, mira la lista y confirma con `Enter`. `Esc` descarta la prueba. Con una label activa, `l` muestra las otras solo si quieres cambiarla.
+- **[`p` abre proyectos](capturas/v5-proyectos.png)** en el del workspace elegido. Moverse por el catálogo no filtra la lista. `e` edita, `n` crea un proyecto y `Enter` muestra sus workspaces. Si [aún no tiene ninguno](capturas/v5-proyecto-vacio.png), `Enter` propone crear el primero. Solo en ese caso se ofrece `d` para borrar el proyecto escribiendo su nombre.
+- **`Esc` retrocede un paso.** Del formulario al proyecto, del proyecto al workspace. Desde la lista quita proyecto y servidor, conservando las labels.
+
+Para probar la fluidez, parte de `api-pagos`, pulsa `p`, baja a `facturas` y pulsa `Enter`. Cancela dos veces: deberías seguir en `api-pagos`. Ahora prueba a crear un proyecto con `p`, `n`, un nombre y `Ctrl+S`. ¿Resulta evidente cómo crear su primer workspace?
+
+La prueba usa el mismo módulo y los mismos datos simulados de las anteriores. Incluye la gestión de proyectos para evaluar el recorrido; no define las operaciones que admite el CLI.
+
+### El elegido
+
+![Día a día del prototipo elegido](capturas/elegido-dia.png)
+
+El 2026-12-23 el usuario eligió el diseño, con partes de varias pruebas: [`prototipos/elegido/`](prototipos/elegido/README.md). Las otras quedan como referencia: las pruebas 3 a 5, las [mezclas](prototipos/mezclas/README.md) y los tres modelos de [`prototipos/modelos/`](prototipos/modelos/).
+
 ## Principios candidatos
 
 - **Cada panel y cada barra se gana su lugar:** te dice algo que te importa con solo mirarlo, o te deja hacer algo desde ahí. Si no hace ninguna de las dos cosas, es adorno.
@@ -155,7 +192,10 @@ go run ./v2          # manager
 go run ./v2 panel    # panel de yoby-main
 go run ./v2 vacio    # manager sin workspaces
 go run ./v1          # la prueba rechazada
-cd v3 && go run .    # prueba 3, un módulo aparte (Bubble Tea v2)
+cd v3                # módulo aparte (Bubble Tea v2)
+go run .             # prueba 3
+go run . v4          # prueba 4; v alterna entre las dos
+go run . v5          # prueba 5; f filtra, p gestiona proyectos
 ```
 
 Para regenerar una captura: `go run ./v2 dump panel 120 34 | python3 capturar.py > panel.svg` y luego `rsvg-convert panel.svg -o panel.png`. Las pantallas disponibles son `manager`, `crear`, `borrar`, `caido`, `panel`, `panel-prod` y `vacio`.

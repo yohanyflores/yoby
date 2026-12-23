@@ -2,8 +2,10 @@
 // 2026-12-23 y el ícono del proyecto. Usa Bubble Tea v2. Datos falsos, ninguna
 // llamada real. Ver docs/exploraciones/tui/README.md.
 //
-//	go run ./v3                          el manager
-//	go run ./v3 dump <pantalla> [an al]  imprime una pantalla, sin terminal
+//	go run .                             el manager
+//	go run . v4                          variante centrada en workspaces
+//	go run . v5                          manager con panel lateral
+//	go run . dump <pantalla> [an al]     imprime una pantalla, sin terminal
 package main
 
 import (
@@ -349,6 +351,9 @@ func sample() []workspace {
 type model struct {
 	w, h     int
 	gfx      bool
+	v4       bool // comparar las dos vistas con los mismos datos y selección
+	v5       bool
+	drawer   drawer
 	wss      []workspace
 	projects []project
 	known    []string // las labels que hay
@@ -363,6 +368,7 @@ type model struct {
 	help     bool
 	focus    int  // panel activo
 	labels   bool // el panel de proyectos muestra las labels para elegirlas
+	from     int  // panel al que volver si se cancela la elección de labels
 	atLabel  int
 	on       uint   // labels elegidas, un bit por cada una; 0 son todas
 	project  string // proyecto elegido; vacío son todos
@@ -617,6 +623,8 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.help:
 			m.help = false
 			return m, nil
+		case m.v5 && !m.stop && !m.confirm && !m.typing:
+			return m.deskKey(msg)
 		case m.form != nil:
 			return m.keyForm(msg)
 		case m.stop:
@@ -692,6 +700,10 @@ func step(ids []string, cur string, d int) string {
 
 func (m model) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch s := k.String(); s {
+	case "v":
+		m.v4 = !m.v4
+		m.focus = panWorkspaces
+		return m, nil
 	case "q":
 		return m, m.quit()
 	case "1", "2", "3":
@@ -707,6 +719,7 @@ func (m model) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.help = true
 		return m, nil
 	case "f":
+		m.from = m.focus
 		m.focus, m.labels, m.atLabel, m.draft, m.touched = panProjects, true, 0, m.on, false
 		return m, nil
 	case "/":
@@ -839,6 +852,9 @@ func (m model) keyLabels(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.atLabel = max(m.atLabel-1, 0)
 	case "f", "esc":
 		m.labels = false
+		if m.v4 {
+			m.focus = m.from
+		}
 	case "space":
 		m.touched = true
 		if m.atLabel == 0 {
@@ -849,6 +865,9 @@ func (m model) keyLabels(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		m.on, m.labels, m.lost = m.toApply(), false, false
 		m.project, m.server, m.cursor = "", "", 0
+		if m.v4 {
+			m.focus = panWorkspaces
+		}
 		m.save()
 	}
 	return m, nil
@@ -974,6 +993,9 @@ func (m model) render() string {
 	if m.w == 0 {
 		return ""
 	}
+	if m.v5 {
+		return m.deskView()
+	}
 	var right []seg
 	for _, id := range m.serverIDs() {
 		if targetErr(id) != "" && (m.server == "" || m.server == id) {
@@ -994,6 +1016,9 @@ func (m model) render() string {
 	h := m.h - 2
 	lw := max(42, m.w/2)
 	rw := m.w - lw
+	if m.v4 && m.focus == panWorkspaces {
+		return m.workspaceView(lw, rw, h, right)
+	}
 	return bar(m.w, left, right) + "\n" +
 		lipgloss.JoinHorizontal(lipgloss.Top, m.column(lw, h), m.right(rw, h)) + "\n" + m.status()
 }
@@ -1083,7 +1108,11 @@ func (m model) right(w, h int) string {
 		return box("servidor", "", m.serverDetail(w-2), w, h, cBorder, cSub)
 	case sel >= 0:
 		c := m.projectOf(m.wss[sel].project).color()
-		return box("workspace", "", m.detail(m.wss[sel], w-2), w, h, c, c)
+		title := "workspace"
+		if m.v5 {
+			title = "detalle"
+		}
+		return box(title, "", m.detail(m.wss[sel], w-2), w, h, c, c)
 	case m.pfilter != "" && m.project == "":
 		return box("proyecto", "", []string{"", "  " + sMuted.Render("ningún proyecto coincide")}, w, h, cBorder, cSub)
 	case m.lost:
@@ -1228,6 +1257,9 @@ func (m model) projectRows(ids []string) (lines []string) {
 func (m model) projectDetail(p project, iw int) []string {
 	text := []string{fg(p.color()).Bold(true).Render(p.id), sMuted.Render("label ") + sText.Render(p.label),
 		sMuted.Render("identidad ") + sText.Render(strings.Join(p.idents, ", ")), ""}
+	if m.v5 && len(p.idents) > 1 {
+		text[2], text[3] = sSub.Render("perfiles"), sText.Render(strings.Join(p.idents, ", "))
+	}
 	lines := []string{""}
 	for y := range iconH {
 		lines = append(lines, "  "+iconRow(p, y, m.gfx)+"  "+fit(text[y], iw-iconW-4))
@@ -1318,6 +1350,9 @@ func stepLines(w workspace, iw int) (lines []string) {
 
 func (m model) detail(w workspace, iw int) []string {
 	lines := m.header(w, iw)
+	if (m.v4 || m.v5) && m.focus == panWorkspaces && len(w.steps) == 0 && !w.asking {
+		lines = m.sessionHeader(w, iw)
+	}
 	if len(w.steps) > 0 {
 		return append(lines, stepLines(w, iw)...)
 	}
@@ -1476,10 +1511,36 @@ func (m model) status() string {
 		}
 		hints = append(append(hints, [2]string{"n", "nuevo"}), common...)
 	}
+	if mode == "NORMAL" && m.v4 && m.focus == panWorkspaces {
+		// Las labels ya tienen su tecla arriba. Dar prioridad a buscar
+		// frente al mantenimiento, incluso en 80 columnas.
+		var primary, secondary [][2]string
+		for _, hint := range hints {
+			switch hint[0] {
+			case "⏎", "o", "r", "e":
+				primary = append(primary, hint)
+			case "/", "f":
+			default:
+				secondary = append(secondary, hint)
+			}
+		}
+		primary = append(primary, [2]string{"/", "buscar"}, [2]string{"v", "vista"})
+		hints = append(primary, secondary...)
+	}
+	return m.keyBar(mode, c, hints)
+}
+
+func (m model) keyBar(mode string, c color.Color, hints [][2]string) string {
 	hinted := func(h [2]string) []seg {
+		if m.v5 && m.w < 100 {
+			return []seg{S(" "+h[0]+" ", sBrand.Bold(true)), S(h[1]+" ", sSub)}
+		}
 		return []seg{P(lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true).Render(" " + h[0] + " ")), S(" "+h[1]+"  ", sSub)}
 	}
-	left := []seg{P(pill(mode, c)), S(" ", sText)}
+	left := []seg{P(pill(mode, c))}
+	if !m.v5 || m.w >= 100 {
+		left = append(left, S(" ", sText))
+	}
 	var right, help []seg
 	if m.flash != "" && (m.flashOf == "" || m.labelOn(m.projectOf(m.flashOf).label)) {
 		right = []seg{S(m.flash+" ", sOK)}
@@ -1508,7 +1569,7 @@ func helpLines(roomy bool) (lines []string) {
 			lines = append(lines, "    "+sBold.Render(fit(k[0], 14))+sSub.Render(k[1]))
 		}
 	}
-	add("moverse", [2]string{"1 2 3", "ir a un panel"}, [2]string{"h l, tab", "panel anterior o siguiente"}, [2]string{"j k", "bajar y subir"},
+	add("moverse", [2]string{"1 2 3", "ir a un panel; h l o tab para cambiar"}, [2]string{"v", "alternar vistas de workspaces (v3 / v4)"}, [2]string{"j k", "bajar y subir"},
 		[2]string{"/", "buscar en proyectos o en workspaces"}, [2]string{"f", "elegir qué labels mostrar"})
 	add("en un workspace", [2]string{"enter", "ir a su ventana, o abrirla"}, [2]string{"o", "abrir otra ventana"}, [2]string{"s  d", "apagar, borrar"}, [2]string{"r", "revisar sus repositorios"})
 	add("crear", [2]string{"n", "un proyecto o un workspace, según el panel"}, [2]string{"e", "editar el proyecto"})
@@ -1518,16 +1579,23 @@ func helpLines(roomy bool) (lines []string) {
 
 func main() {
 	m := model{wss: sample(), projects: sampleProjects(), known: sampleLabels(), gfx: graphics(), focus: panWorkspaces}
-	if len(os.Args) > 2 && os.Args[1] == "dump" {
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "v4" || args[0] == "v5") {
+		m.v4, m.v5, args = args[0] == "v4", args[0] == "v5", args[1:]
+	}
+	if len(args) > 1 && args[0] == "dump" {
 		m.w, m.h, m.gfx = 120, 30, true
-		if len(os.Args) > 4 {
-			m.w, _ = strconv.Atoi(os.Args[3])
-			m.h, _ = strconv.Atoi(os.Args[4])
+		if len(args) > 3 {
+			m.w, _ = strconv.Atoi(args[2])
+			m.h, _ = strconv.Atoi(args[3])
 		}
 		on := func(name string) int {
 			return slices.IndexFunc(m.visible(), func(i int) bool { return m.wss[i].name == name })
 		}
-		switch os.Args[2] {
+		switch args[1] {
+		case "filtros", "proyectos", "proyecto-vacio", "filtrado":
+			m.cursor = on("api-pagos")
+			m = m.deskSample(args[1])
 		case "pendiente":
 			m.cursor = on("api-pagos")
 		case "caido":
@@ -1545,7 +1613,7 @@ func main() {
 		case "abriendo", "fallo":
 			nm, _ := m.begin(m.find("web-landing"), false)
 			m = nm.(model)
-			for range map[string]int{"abriendo": 1, "fallo": 2}[os.Args[2]] {
+			for range map[string]int{"abriendo": 1, "fallo": 2}[args[1]] {
 				nm, _ = m.advance("web-landing")
 				m = nm.(model)
 			}
