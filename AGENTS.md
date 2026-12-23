@@ -24,6 +24,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 | `openspec/changes/` | **Trabajo activo** (`proposal.md`, `design.md`, `specs/`, `tasks.md`) e historial en `archive/`. | Efímero mientras está activo; inmutable en `archive/`. |
 | `docs/ARCHITECTURE.md` | **Mapa global del sistema** (módulos, fronteras y flujos; máx. 1–2 páginas). | Vivo; se revisa antes de archivar cada cambio. |
 | `docs/ROADMAP.md` | **Backlog:** hitos, orden, estado y fases futuras. | Vivo; se actualiza al archivar cada cambio. |
+| `docs/exploraciones/` | **Lluvias de ideas y pruebas desechables** sobre un tema (texto, capturas y código en un módulo aparte). No deciden nada. | Libre; lo que se decide pasa a un ADR, al ROADMAP o a un cambio. |
 | `docs/adr/NNNN-*.md` | **Decisiones duraderas de arquitectura** y sus *trade-offs*. | Editable mientras no exista implementación, es decir, hasta que se archive el primer cambio de OpenSpec con código. Desde entonces es inmutable: para cambiar una decisión se crea un ADR nuevo, y en el anterior solo se edita `Estado` → `Reemplazado por ADR-XXXX`, o `Reemplazado en parte por ADR-XXXX` si el nuevo cambia solo una parte y el resto sigue vigente. |
 
 ## 3. Flujo de Trabajo y Reglas Innegociables
