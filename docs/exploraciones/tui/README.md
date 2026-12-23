@@ -46,6 +46,24 @@ Más capturas: [crear](capturas/v2-crear.png), [borrar con trabajo en riesgo](ca
 
 **Ojo:** se aprobó el aspecto, no el contenido. En la prueba 2, varios paneles están porque llenan la pantalla, no porque sirvan. El siguiente paso es buscarle utilidad a cada espacio.
 
+### Prueba 3: el manager con contenido útil (por revisar)
+
+![Manager de la prueba 3](capturas/v3-pendiente.png)
+
+Solo el manager, con Bubble Tea v2. A la izquierda hay tres paneles en cascada, como en lazygit: **proyectos → servidores → workspaces**. Cada uno acota al siguiente y empieza en "todos", así que elegir proyecto o servidor es opcional. El de servidores ocupa una línea y se abre al entrar en él. Un workspace siempre tiene proyecto; un proyecto puede no tener workspaces.
+
+Las labels (por ejemplo, un cliente) son del proyecto y se eligen con `f`, en el panel de proyectos. Con una elegida no aparece nada de los demás, ni sus servidores ni sus avisos: **un cliente no debe ver el nombre de otro**. Las elegidas se ven en la barra superior. El manager recuerda el último filtro. `/` busca mientras se escribe, en proyectos o en workspaces, según el panel activo.
+
+A la derecha, lo elegido: del workspace, el ícono de su proyecto, el contenedor y la ventana por separado, y los repositorios con lo que falta subir. Salen CPU, memoria, ruta y experiencia. Los íconos son de DiceBear, elegidos a mano para la prueba.
+
+Para el uso diario: los workspaces van por último uso, `!` marca los que tienen trabajo sin subir, apagar pregunta antes, abrir y crear van por pasos sin bloquear lo demás y muestran el error si fallan, y `?` abre la ayuda. `n` crea un proyecto o un workspace, según el panel, en un formulario a la derecha con lo elegido ya puesto.
+
+Datos que hoy no da ningún comando: labels e ícono del proyecto, último uso, repositorios con lo que falta subir (solo los revisa `workspace delete`), si hay una ventana abierta y los pasos de `open` y `create`.
+
+Más capturas: [proyecto elegido](capturas/v3-proyecto.png), [servidor elegido](capturas/v3-servidor.png), [elegir labels](capturas/v3-labels.png), [con una label](capturas/v3-label.png), [buscar un proyecto](capturas/v3-buscar-proyecto.png), [buscar un workspace](capturas/v3-buscar.png), [borrar](capturas/v3-borrar-limpio.png), [borrar con trabajo en riesgo](capturas/v3-borrar.png), [servidor caído](capturas/v3-caido.png), [proyecto nuevo](capturas/v3-crear-proyecto.png), [workspace nuevo](capturas/v3-crear-workspace.png), [abriendo](capturas/v3-abriendo.png), [no se pudo abrir](capturas/v3-fallo.png), [apagar](capturas/v3-apagar.png), [ayuda](capturas/v3-ayuda.png), [80×24](capturas/v3-80x24.png).
+
+Un segundo agente revisó esta prueba: [hallazgos y respuesta](revision.md).
+
 ## Principios candidatos
 
 - **Cada panel y cada barra se gana su lugar:** te dice algo que te importa con solo mirarlo, o te deja hacer algo desde ahí. Si no hace ninguna de las dos cosas, es adorno.
@@ -137,6 +155,7 @@ go run ./v2          # manager
 go run ./v2 panel    # panel de yoby-main
 go run ./v2 vacio    # manager sin workspaces
 go run ./v1          # la prueba rechazada
+cd v3 && go run .    # prueba 3, un módulo aparte (Bubble Tea v2)
 ```
 
 Para regenerar una captura: `go run ./v2 dump panel 120 34 | python3 capturar.py > panel.svg` y luego `rsvg-convert panel.svg -o panel.png`. Las pantallas disponibles son `manager`, `crear`, `borrar`, `caido`, `panel`, `panel-prod` y `vacio`.
