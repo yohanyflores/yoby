@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -43,11 +44,17 @@ func key(s string) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: []rune(s)[0], Text: s}
 }
 
-// press aplica teclas separadas por espacios; «+texto» se escribe letra a letra.
+// press aplica teclas separadas por espacios; «+texto» se escribe letra a letra y
+// «@proyectos» va a esa entidad.
 func press(m model, keys string) model {
 	for _, k := range strings.Fields(keys) {
+		if to, ok := strings.CutPrefix(k, "@"); ok && slices.Contains(plural, to) {
+			m, _ = m.do("go" + strconv.Itoa(slices.Index(plural, to)))
+			m = m.settled()
+			continue
+		}
 		one := []string{k}
-		if t, ok := strings.CutPrefix(k, "+"); ok {
+		if t, ok := strings.CutPrefix(k, "+"); ok && t != "" {
 			one = strings.Split(t, "")
 		}
 		for _, s := range one {

@@ -26,8 +26,11 @@ func (m model) common(s string) (model, tea.Cmd) {
 	switch s {
 	case "space", ":":
 		m.ov, m.mq, m.row = ovMenu, "", 0
+		if rows := m.menu(); len(rows) > 0 {
+			m.pick = rows[0].id + rows[0].name
+		}
 	case "/":
-		m.typing, m.q, m.peek = true, "", false
+		m.typing, m.q, m.peek, m.undo = true, "", false, m.cur
 	case "tab":
 		m.admin, m.q, m.hist, m.col, m.tab, m.sub, m.peek = !m.admin, "", nil, 1, 0, 0, false
 	case "f":
@@ -68,7 +71,7 @@ func (m model) keySearch(k tea.KeyPressMsg) (model, tea.Cmd) {
 	ids := m.list()
 	switch k.String() {
 	case "esc":
-		m.typing, m.q = false, ""
+		m.typing, m.q, m.cur = false, "", m.undo
 	case "enter":
 		if len(ids) == 0 {
 			return m, nil
@@ -78,9 +81,14 @@ func (m model) keySearch(k tea.KeyPressMsg) (model, tea.Cmd) {
 			return m.do("open")
 		}
 		m.col = 1
-	case "up":
+	case "right":
+		// Mirar sin abrir.
+		if len(ids) > 0 && !m.admin {
+			m.typing, m.q, m.peek, m.tab, m.sub = false, "", true, 0, 0
+		}
+	case "up", "ctrl+p", "ctrl+k":
 		m = m.move(ids, m.active(), -1)
-	case "down":
+	case "down", "ctrl+n", "ctrl+j":
 		m = m.move(ids, m.active(), 1)
 	case "backspace":
 		if r := []rune(m.q); len(r) > 0 {
@@ -145,6 +153,11 @@ func (m model) keyFicha(s string) (model, tea.Cmd, bool) {
 		m.sub = max(0, min(m.sub+1, len(links)-1))
 	case "k", "up":
 		m.sub = max(0, m.sub-1)
+	case "]", "[":
+		if n := len(secs); n > 0 {
+			m.tab, m.sub = (tab+map[string]int{"]": 1, "[": n - 1}[s])%n, 0
+			m = m.spare()
+		}
 	case "h", "left":
 		if tab == 0 {
 			return leave(m), nil, true
@@ -153,7 +166,14 @@ func (m model) keyFicha(s string) (model, tea.Cmd, bool) {
 	case "l", "right":
 		if tab < len(secs)-1 {
 			m.tab, m.sub = tab+1, 0
+			m = m.spare()
 		}
+	case "s", "+":
+		if len(secs) > 0 && secs[tab].title == "cuentas" {
+			m, cmd := m.accountForm(s == "+")
+			return m, cmd, true
+		}
+		return m, nil, false
 	case "esc":
 		if !m.admin {
 			return leave(m), nil, true
@@ -164,12 +184,11 @@ func (m model) keyFicha(s string) (model, tea.Cmd, bool) {
 			m, cmd := m.follow(links[m.sub])
 			return m, cmd, true
 		}
-		if !m.admin {
-			m, cmd := m.do("open")
+		// Lo que se ve es lo que se usa: en una pestaña de solo lectura no pasa nada.
+		if _, id := m.uses(); id != "" {
+			m, cmd := m.do(id)
 			return m, cmd, true
 		}
-		m, cmd := m.enter()
-		return m, cmd, true
 	default:
 		return m, nil, false
 	}
@@ -246,7 +265,7 @@ var more = action{"espacio", "más", ""}
 
 func (m model) viewDay() string {
 	h := m.h - 2
-	lw := max(42, m.w*11/20)
+	lw := max(43, m.w*11/20)
 	rw := m.w - lw
 	rows, at := m.dayRows(lw - 2)
 	title := "workspaces"
@@ -265,11 +284,15 @@ func (m model) viewDay() string {
 	if len(enter) > 0 && m.w < 100 {
 		enter[0].name = "abrir"
 	}
-	st := m.status("DÍA", cBrand, append(enter, action{"f", "labels", ""}, action{"/", "buscar", ""}, action{"p", "proyecto", ""}, action{"c", "cuentas", ""}, action{"tab", "administrar", ""}), more)
+	if w := m.ws(m.cur[kWs]); w != nil && w.st == unknown {
+		enter = []action{{"r", "reintentar", ""}}
+	}
+	st := m.status("DÍA", cBrand, append(enter, action{"f", "labels", ""}, action{"/", "buscar", ""}, action{"p", "proyecto", ""}, action{"c", "cuentas", ""}, action{"→", "ficha", ""}), more)
 	listBorder := cBrand
 	if m.peek {
 		listBorder = cBorder
-		if what := m.uses(); what != "" {
+		enter = nil
+		if what, _ := m.uses(); what != "" {
 			enter = []action{{"enter", what, ""}}
 		}
 		st = m.status("FICHA", cBrand, append(enter, action{"← →", "pestañas", ""}, action{"p", "proyecto", ""}, action{"f", "labels", ""}, action{"esc", "lista", ""}), more)
@@ -283,7 +306,7 @@ func (m model) viewDay() string {
 // dayRows es la lista del día a día con sus dos grupos.
 func (m model) dayRows(iw int) (lines []string, at int) {
 	on, rest := m.dayGroups()
-	extra := max(0, min(10, iw-40))
+	extra := max(0, min(10, iw-41))
 	group := func(title string, ids []string) {
 		if len(ids) == 0 {
 			return
@@ -312,7 +335,7 @@ func (m model) dayRows(iw int) (lines []string, at int) {
 			d, dst := dot(w)
 			segs := []seg{S(" "+d+" ", dst), P(paint(12+extra/2, bgOf(cur && active), S(id, name(cur)))), risk, win, exp,
 				mini(m.proj(w.project), bgOf(cur && active), m.gfx), P(paint(9+extra/2, bgOf(cur && active), S(" "+w.project, sSub))), P(paint(8, bgOf(cur && active), m.srvSeg(w.server)))}
-			if iw >= 54 {
+			if iw >= 55 {
 				segs = append(segs, S("  "+ago(w.used), sMuted))
 			}
 			lines = append(lines, line(iw, cur, active, segs...))
@@ -362,10 +385,18 @@ func (m model) viewAdmin() string {
 		case kWs:
 			w := *m.ws(id)
 			d, st := dot(w)
-			mark = S(d+" ", st)
-			if w.exp != latest {
-				note = S(" ↑", sBrand)
+			mark = P(paint(2, bgOf(cur && m.col == 1), S(d+" ", st)) + mini(m.proj(w.project), bgOf(cur && m.col == 1), m.gfx).t + paint(1, bgOf(cur && m.col == 1), S(" ", sText)))
+			signs := ""
+			if w.atRisk() {
+				signs += " !"
 			}
+			if w.windows > 0 {
+				signs += " ▣"
+			}
+			if w.exp != latest {
+				signs += " ↑"
+			}
+			note = S(signs, sWarn)
 		case kProj:
 			bg := bgOf(cur && m.col == 1)
 			mark = P(mini(m.proj(id), bg, m.gfx).t + paint(1, bg, S(" ", sText)))
@@ -391,20 +422,45 @@ func (m model) viewAdmin() string {
 	if secs, _ := m.pane(dw - 2); len(secs) > 0 {
 		detail = box(singular[m.kind], "", m.ficha(dw-2, m.col == 2), dw, h, bc(2), cSub)
 	}
-	enter := only(m.here(), "enter")
-	if what := m.uses(); m.col == 2 && what != "" {
-		enter = []action{{"enter", what, ""}}
+	// La barra dice lo que harían las teclas en la columna donde se está.
+	enter, side := only(m.here(), "enter"), action{"→", "ficha", ""}
+	create := []action{{"n", "crear", ""}}
+	if m.kind == kPerf {
+		create = nil
 	}
-	side := action{"→", "ficha", ""}
-	if m.col == 2 {
-		side = action{"← →", "pestañas", ""}
+	switch m.col {
+	case 0:
+		enter, side = []action{{"enter", "su lista", ""}}, action{"↑↓", "entidad", ""}
+	case 1:
+		if len(rowsOf(m)) == 0 {
+			enter = nil
+		}
+	case 2:
+		enter, side = nil, action{"← →", "pestañas", ""}
+		if what, _ := m.uses(); what != "" {
+			enter = []action{{"enter", what, ""}}
+		}
 	}
-	hints := append(enter, side, action{"n", "crear", ""}, action{"f", "labels", ""}, action{"/", "buscar", ""}, action{"J K", "entidad", ""}, action{"esc", "volver", ""})
+	if m.col == 1 && m.kind == kWs && len(enter) > 0 && m.w < 100 {
+		enter[0].name = "abrir"
+	}
+	hints := append(append(enter, side, action{"esc", "volver", ""}, action{"f", "labels", ""}), create...)
+	hints = append(hints, action{"/", "buscar", ""}, action{"J K", "entidad", ""})
 	st := m.status("ADMIN", cBrand, hints, more)
 	if m.typing {
 		st = m.searching("listo")
 	}
 	return m.frame(lipgloss.JoinHorizontal(lipgloss.Top, box("", "", nav, nw, h, bc(0), cSub), box(title, tag, window(rows, at, h-2), lw, h, bc(1), cText), detail), st)
+}
+
+// spare deja el cursor en la primera cuenta que no está en uso: es a la que se
+// quiere pasar.
+func (m model) spare() model {
+	secs, tab := m.pane(40)
+	if len(secs) > 0 && secs[tab].title == "cuentas" {
+		m.sub = max(0, slices.IndexFunc(secs[tab].links, func(l link) bool { return !l.use.active }))
+	}
+	return m
 }
 
 // ficha es la cabecera de lo elegido y sus pestañas. Con el foco, marca la fila
@@ -415,17 +471,17 @@ func (m model) ficha(iw int, focus bool) []string {
 	var tabs []string
 	for i, s := range secs {
 		if i == tab {
-			tabs = append(tabs, sBrand.Bold(true).Underline(true).Render(s.title))
+			tabs = append(tabs, pill(s.title, cBrand))
 		} else {
 			tabs = append(tabs, sMuted.Render(s.title))
 		}
 	}
 	// Si no caben todas, se corren para que la elegida quede a la vista.
 	row := strings.Join(tabs, "  ")
-	for i := 0; i < tab && lipgloss.Width(row) > iw-4; i++ {
+	for i := 0; i < tab && lipgloss.Width(row) > iw-2; i++ {
 		row = sMuted.Render("‹ ") + strings.Join(tabs[i+1:], "  ")
 	}
-	if lipgloss.Width(row) > iw-3 {
+	if lipgloss.Width(row) > iw-2 {
 		row = ansi.Truncate(row, iw-4, "") + sMuted.Render(" ›")
 	}
 	lines := append(m.header(k, m.cur[k], iw), "  "+row, "")
@@ -450,20 +506,37 @@ func (m model) ficha(iw int, focus bool) []string {
 	return lines
 }
 
-// uses dice qué hace enter en la pestaña a la vista; vacío si no hay nada que
-// usar en ella.
-func (m model) uses() string {
+// uses dice qué hace enter en la pestaña a la vista y, si es una acción, cuál;
+// vacío si es de solo lectura.
+func (m model) uses() (what, id string) {
 	secs, tab := m.pane(40)
-	if len(secs) == 0 || len(secs[tab].links) == 0 {
-		return ""
+	if len(secs) == 0 {
+		return "", ""
 	}
-	switch l := secs[tab].links[0]; {
-	case l.use.name != "":
-		return "usar esta cuenta"
-	case l.port > 0:
-		return "reenviar o soltar"
-	case l.kind == kWs:
-		return "abrir"
+	if links := secs[tab].links; len(links) > 0 {
+		switch l := links[0]; {
+		case l.use.name != "":
+			return "usar esta cuenta", ""
+		case l.port > 0:
+			return "reenviar o soltar", ""
+		case l.kind == kWs:
+			return "abrir", ""
+		}
+		return "ver", ""
 	}
-	return "ver"
+	switch k := m.active(); {
+	case k == kWs && secs[tab].title == "ajustes":
+		return "editar", "edit"
+	case k == kWs && secs[tab].title == "experiencia":
+		if w := m.ws(m.cur[kWs]); w.exp != latest && w.st != unknown {
+			return "revisar " + latest, "upgrade"
+		}
+	case k == kWs && secs[tab].title == "inbox" && len(m.ws(m.cur[kWs]).inbox) > 0:
+		return "limpiar", "inbox-clean"
+	case (k == kProj || k == kSrv) && secs[tab].title == "workspaces":
+		return "crear el primero", "enter"
+	}
+	return "", ""
 }
+
+func rowsOf(m model) []string { return m.ids(m.kind, m.q) }

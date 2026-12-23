@@ -110,6 +110,9 @@ func (m model) use(a account) model {
 		}
 	}
 	m.flash = a.agent + " usa " + a.name + " en " + m.affected(a)
+	if a.agent == "codex" {
+		m.flash += "; si está abierto, sal y codex resume"
+	}
 	return m
 }
 
@@ -137,6 +140,26 @@ func bump(v string) string {
 	return fmt.Sprintf("%s.%d", v[:i], n+2)
 }
 
+// diff es lo que cambia al pasar de una experiencia a otra, en ese sentido.
+func diff(from, to string) (out []string) {
+	for _, c := range changes[max(from, to)] {
+		if to < from {
+			switch {
+			case strings.HasPrefix(c, "+ "):
+				c = "- " + c[2:]
+			case strings.HasPrefix(c, "- "):
+				c = "+ " + c[2:]
+			default:
+				f := strings.Fields(c) // ~ micro 2.0.14 → 2.0.15
+				f[2], f[4] = f[4], f[2]
+				c = strings.Join(f, " ")
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // outdated son los workspaces a la vista con una experiencia anterior.
 func (m model) outdated() []string {
 	return m.wsOf(func(w workspace) bool { return w.exp != latest && w.st != unknown && !w.busy() && !w.creating })
@@ -144,21 +167,4 @@ func (m model) outdated() []string {
 
 func (m model) lit() []string {
 	return m.wsOf(func(w workspace) bool { return w.st == running && !w.busy() })
-}
-
-// setExperience cambia la experiencia de los workspaces y elimina su contenedor,
-// que se crea de nuevo al abrir.
-func (m model) setExperience(ids []string, to string) model {
-	for _, id := range ids {
-		w := m.ws(id)
-		w.prev, w.exp = w.exp, to
-		if w.st == running {
-			w.st, w.windows = stopped, 0
-		}
-	}
-	m.flash = fmt.Sprintf("%s usa la experiencia %s al abrirlo", ids[0], to)
-	if len(ids) > 1 {
-		m.flash = fmt.Sprintf("%d workspaces usan la experiencia %s al abrirlos", len(ids), to)
-	}
-	return m
 }

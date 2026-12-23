@@ -22,6 +22,8 @@ const (
 	ovStop
 	ovAccounts
 	ovUpgrade
+	ovInbox
+	ovResult
 	ovDelete
 	ovForm
 	ovHelp
@@ -46,8 +48,12 @@ type model struct {
 	ov      overlay
 	draft   uint
 	touched bool
-	row     int      // en las listas de las ventanas
-	mq      string   // lo escrito en el menú de espacio
+	row     int           // en las listas de las ventanas
+	mq      string        // lo escrito en el menú de espacio
+	pick    string        // la acción elegida en el menú, por nombre y no por lugar
+	undo    [kinds]string // lo elegido antes de buscar: esc lo devuelve
+	results []result
+	redo    string   // qué se reintenta desde el balance
 	batch   []string // sobre qué workspaces se confirma
 	to      string   // experiencia a la que se pasa
 	input   string
@@ -57,17 +63,21 @@ type model struct {
 	flashOf string // proyecto del aviso: no se muestra si el filtro lo deja fuera
 }
 
+// result es cómo le fue a cada workspace en una acción de a varios.
+type result struct{ id, err string }
+
 type place struct {
 	admin         bool
 	kind          kind
 	cur           [kinds]string
 	col, tab, sub int
 	peek          bool
+	row           string // la fila elegida del detalle, por lo que es
 }
 
 // visit va a una entidad y recuerda de dónde vino.
 func (m model) visit(k kind, id string) model {
-	m.hist = append(slices.Clone(m.hist), place{m.admin, m.kind, m.cur, m.col, m.tab, m.sub, m.peek})
+	m.hist = append(slices.Clone(m.hist), place{m.admin, m.kind, m.cur, m.col, m.tab, m.sub, m.peek, m.rowKey()})
 	m.admin, m.kind, m.col, m.tab, m.sub, m.q, m.typing, m.peek = true, k, 1, 0, 0, "", false, false
 	if id != "" {
 		m.cur[k] = id
@@ -84,8 +94,35 @@ func (m model) back() model {
 		p := m.hist[len(m.hist)-1]
 		m.hist = m.hist[:len(m.hist)-1]
 		m.admin, m.kind, m.cur, m.col, m.tab, m.sub, m.peek = p.admin, p.kind, p.cur, p.col, p.tab, p.sub, p.peek
+		m = m.toRow(p.row)
 	default:
 		m.admin = false
+	}
+	return m
+}
+
+// rowKey es la fila elegida del detalle, y toRow la vuelve a encontrar aunque la
+// lista se haya reordenado.
+func (m model) rowKey() string {
+	if secs, tab := m.pane(40); len(secs) > 0 && m.sub < len(secs[tab].links) {
+		return secs[tab].links[max(0, m.sub)].key()
+	}
+	return ""
+}
+
+func (m model) toRow(key string) model {
+	if secs, tab := m.pane(40); len(secs) > 0 && key != "" {
+		m.sub = max(0, slices.IndexFunc(secs[tab].links, func(l link) bool { return l.key() == key }))
+	}
+	return m
+}
+
+// say deja un aviso solo si es de algo que el filtro deja ver: las respuestas
+// tardías pueden llegar cuando ya cambió.
+func (m model) say(visible bool, text string) model {
+	m.flash = ""
+	if visible {
+		m.flash = text
 	}
 	return m
 }
@@ -117,8 +154,26 @@ func (m model) View() tea.View {
 	return v
 }
 
-func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+// keepPick deja el menú sobre la misma acción aunque la lista cambie; si ya no
+// está, no queda ninguna elegida.
+func (m model) keepPick() model {
+	if m.ov == ovMenu && m.pick != "" {
+		m.row = slices.IndexFunc(m.menu(), func(a action) bool { return a.id+a.name == m.pick })
+	}
+	return m
+}
+
+func (m model) Update(msg tea.Msg) (out tea.Model, done tea.Cmd) {
 	var cmd tea.Cmd
+	if _, key := msg.(tea.KeyPressMsg); !key {
+		// Lo que termina en segundo plano reordena listas: lo elegido se conserva.
+		row := m.rowKey()
+		defer func() {
+			if n, ok := out.(model); ok {
+				out = n.toRow(row).keepPick()
+			}
+		}()
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
@@ -129,21 +184,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case askMsg:
 		if s := m.srv(msg.id); s != nil {
 			s.asking = false
-			m.flash = s.id + " responde"
-			if s.err != "" {
-				m.flash = s.id + " sigue sin responder"
-			}
+			m = m.say(m.srvOn(*s), s.id+map[bool]string{true: " responde", false: " sigue sin responder"}[s.err == ""])
 		}
 	case doneMsg:
 		m.flash = msg.text
 	case updatedMsg:
 		if a := m.agent(msg.id); a != nil {
 			a.updating, a.version = false, bump(a.version)
-			m.flash = a.name + " " + a.version + " en " + a.server
+			m = m.say(m.srvOn(*m.srv(a.server)), a.name+" "+a.version+" en "+a.server)
 		}
 	case loginMsg:
 		m.s.accounts = append(slices.Clone(m.s.accounts), msg.a)
 		m = m.use(msg.a)
+		m = m.say(m.identOn(*m.ident(msg.a.ident)), m.flash)
 	case tea.KeyPressMsg:
 		m.flash, m.flashOf = "", ""
 		if msg.String() == "ctrl+c" {
@@ -167,7 +220,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) settled() model {
 	for k := range kinds {
 		q := ""
-		if k == m.kind {
+		if k == m.active() {
 			q = m.q
 		}
 		if ids := m.ids(k, q); !slices.Contains(ids, m.cur[k]) {
@@ -218,6 +271,22 @@ func (m model) move(ids []string, k kind, d int) model {
 
 type action struct{ key, name, id string }
 
+// group dice de qué clase es una acción, para encontrarla en el menú sin leerlo
+// entero.
+func (a action) group(sel string) string {
+	switch {
+	case strings.HasSuffix(a.id, "-all"):
+		return "todos"
+	case strings.HasPrefix(a.id, "new"):
+		return "crear"
+	case strings.HasPrefix(a.id, "go"), strings.HasPrefix(a.id, "to"):
+		return "ir a"
+	case a.id == "labels", a.id == "help", a.id == "quit", a.id == "validate":
+		return "yoby"
+	}
+	return sel
+}
+
 // here son las acciones sobre lo elegido.
 func (m model) here() (out []action) {
 	add := func(key, name, id string) { out = append(out, action{key, name, id}) }
@@ -250,11 +319,13 @@ func (m model) here() (out []action) {
 		}
 		add("p", "ir a su proyecto", "project")
 		if !w.busy() && !w.creating {
-			add("c", "cuentas de sus agentes", "accounts")
-			add("", "puertos", "tab-puertos")
+			if w.st != unknown {
+				add("c", "cuentas de sus agentes", "accounts")
+			}
+			add("", "puertos", "tab-red")
 			add("", "inbox", "tab-inbox")
 			if len(w.inbox) > 0 {
-				add("", "limpiar su inbox", "inbox-clean")
+				add("", "limpiar su inbox…", "inbox-clean")
 			}
 			if w.st == running {
 				add("x", "apagar", "stop")
@@ -310,10 +381,10 @@ func (m model) menu() (out []action) {
 		}
 	}
 	if n := len(m.outdated()); n > 0 {
-		all = append(all, action{"", fmt.Sprintf("actualizar la experiencia de todos (%d)", n), "upgrade-all"})
+		all = append(all, action{"U", fmt.Sprintf("actualizar la experiencia de todos (%d)", n), "upgrade-all"})
 	}
 	if n := len(m.lit()); n > 1 {
-		all = append(all, action{"", fmt.Sprintf("apagar todos los encendidos (%d)", n), "stop-all"})
+		all = append(all, action{"X", fmt.Sprintf("apagar todos los encendidos (%d)", n), "stop-all"})
 	}
 	for _, i := range navOrder() {
 		all = append(all, action{"", "ir a " + plural[i], "go" + fmt.Sprint(int(i))})
@@ -390,8 +461,9 @@ func (m model) do(id string) (model, tea.Cmd) {
 	case "import-mise":
 		return long("leyendo el mise.toml de "+sel, sel+" ya tiene las herramientas de su repositorio")
 	case "inbox-clean":
-		w := m.ws(sel)
-		m.flash, m.flashOf, w.inbox = "inbox de "+sel+" vacío", w.project, nil
+		if w := m.ws(sel); w != nil && len(w.inbox) > 0 {
+			m.ov, m.row = ovInbox, 0
+		}
 	case "quit":
 		return m, m.quit()
 	case "help":
@@ -412,6 +484,10 @@ func (m model) do(id string) (model, tea.Cmd) {
 		}
 	case "accounts":
 		if w := m.ws(sel); w != nil {
+			if w.st == unknown {
+				m.flash = w.server + " no responde: r vuelve a consultar"
+				return m, nil
+			}
 			m.ov, m.row = ovAccounts, max(0, slices.IndexFunc(m.accountsOf(*w), func(a account) bool { return !a.active }))
 		}
 	case "acc-save", "acc-new":
@@ -424,12 +500,18 @@ func (m model) do(id string) (model, tea.Cmd) {
 			m.to = m.ws(sel).prev
 		} else if id == "upgrade-all" {
 			m.batch = m.outdated()
+			if len(m.batch) == 0 {
+				return m, nil
+			}
 		}
 		m.ov = ovUpgrade
 	case "stop", "stop-all":
 		m.batch = []string{sel}
 		if id == "stop-all" {
 			m.batch = m.lit()
+			if len(m.batch) == 0 {
+				return m, nil
+			}
 		} else if w := m.ws(sel); w == nil || w.st != running || w.busy() {
 			break
 		}
@@ -583,6 +665,75 @@ func (m model) advance(id string) (model, tea.Cmd) {
 	return m, nil
 }
 
+// runBatch apaga o actualiza de a varios. Si uno falla sigue con los demás, y al
+// final dice cómo le fue a cada uno. Los que no se pueden consultar no se tocan.
+func (m model) runBatch(what string) model {
+	m.results, m.redo, m.ov, m.flash = nil, what, ovNone, ""
+	for _, id := range m.batch {
+		w := m.ws(id)
+		if w == nil {
+			continue
+		}
+		if len(m.batch) > 1 && w.busyOnce {
+			w.busyOnce = false
+			m.results = append(m.results, result{id, "lo está usando otro comando"})
+			continue
+		}
+		if what == "stop" {
+			w.turnOff()
+		} else {
+			w.prev, w.exp = w.exp, m.to
+			if w.st == running {
+				w.turnOff()
+			}
+		}
+		m.results = append(m.results, result{id, ""})
+	}
+	if len(m.batch) > 1 {
+		m.ov = ovResult
+		return m
+	}
+	m.flash = m.batch[0] + " apagado"
+	if what != "stop" {
+		m.flash = m.batch[0] + " usa la experiencia " + m.to + " al abrirlo"
+	}
+	return m
+}
+
+func (m model) pending() (out []string) {
+	for _, r := range m.results {
+		if r.err != "" {
+			out = append(out, r.id)
+		}
+	}
+	return out
+}
+
+// lost son los workspaces a la vista que no se pueden consultar: una acción de a
+// varios no los incluye, y hay que decirlo.
+func (m model) lostWs() []string {
+	return m.wsOf(func(w workspace) bool { return w.st == unknown })
+}
+
+func inboxOld(files []file) (old, all int) {
+	for _, f := range files {
+		if f.days > 7 {
+			old++
+		}
+	}
+	return old, len(files)
+}
+
+// aliases son los de ~/.ssh/config, sin los de servidores que el filtro oculta.
+func (m model) aliases() (out []string) {
+	for _, a := range []string{"srv-casa", "vps-1", "vps-2", "nas"} {
+		if !slices.ContainsFunc(m.s.srv, func(s server) bool { return s.ssh == a && !m.srvOn(s) }) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func (m model) remove(k kind, id string) model {
 	switch k {
 	case kWs:
@@ -610,12 +761,12 @@ func (m model) keyOverlay(k tea.KeyPressMsg) (model, tea.Cmd) {
 		switch s {
 		case "esc":
 			m.ov = ovNone
-		case "down":
+		case "down", "ctrl+n", "ctrl+j":
 			m.row = max(0, min(m.row+1, len(rows)-1))
-		case "up":
+		case "up", "ctrl+p", "ctrl+k":
 			m.row = max(m.row-1, 0)
 		case "enter":
-			if m.row < len(rows) {
+			if m.row >= 0 && m.row < len(rows) {
 				return m.do(rows[m.row].id)
 			}
 		case "backspace":
@@ -628,6 +779,9 @@ func (m model) keyOverlay(k tea.KeyPressMsg) (model, tea.Cmd) {
 			if k.Text != "" {
 				m.mq, m.row = m.mq+k.Text, 0
 			}
+		}
+		if rows := m.menu(); m.row >= 0 && m.row < len(rows) {
+			m.pick = rows[m.row].id + rows[m.row].name
 		}
 	case ovAccounts:
 		accs := m.accountsOf(*m.ws(m.cur[kWs]))
@@ -646,11 +800,41 @@ func (m model) keyOverlay(k tea.KeyPressMsg) (model, tea.Cmd) {
 		case "s", "+", "n":
 			return m.accountForm(s != "s")
 		}
+	case ovInbox:
+		w := m.ws(m.cur[kWs])
+		old, all := inboxOld(w.inbox)
+		switch s {
+		case "esc":
+			m.ov = ovNone
+		case "j", "down", "k", "up", "tab":
+			m.row = 1 - m.row
+		case "enter":
+			m.ov = ovNone
+			n := all
+			if m.row == 0 {
+				n = old
+				w.inbox = slices.DeleteFunc(slices.Clone(w.inbox), func(f file) bool { return f.days > 7 })
+			} else {
+				w.inbox = nil
+			}
+			m.flash, m.flashOf = fmt.Sprintf("%d de %d archivos borrados del inbox de %s", n, all, w.id), w.project
+		}
+	case ovResult:
+		switch s {
+		case "enter":
+			if pending := m.pending(); len(pending) > 0 {
+				m.batch = pending
+				m = m.runBatch(m.redo)
+				break
+			}
+			m.ov = ovNone
+		case "esc":
+			m.ov = ovNone
+		}
 	case ovUpgrade:
 		switch s {
 		case "enter":
-			m.ov = ovNone
-			return m.setExperience(m.batch, m.to), nil
+			m = m.runBatch("upgrade")
 		case "esc", "n":
 			m.ov = ovNone
 		}
@@ -683,14 +867,7 @@ func (m model) keyOverlay(k tea.KeyPressMsg) (model, tea.Cmd) {
 	case ovStop:
 		switch s {
 		case "enter":
-			for _, id := range m.batch {
-				w := m.ws(id)
-				w.st, w.windows = stopped, 0
-			}
-			m.ov, m.flash = ovNone, m.batch[0]+" apagado"
-			if len(m.batch) > 1 {
-				m.flash = fmt.Sprintf("%d workspaces apagados", len(m.batch))
-			}
+			m = m.runBatch("stop")
 		case "esc", "n":
 			m.ov = ovNone
 		}
@@ -731,6 +908,7 @@ const (
 	text   fieldKind = iota
 	choice           // ← → cambia
 	list             // enter agrega otro
+	multi            // espacio marca; escribir agrega, si no está cerrada
 )
 
 type field struct {
@@ -740,6 +918,9 @@ type field struct {
 	opts             []string
 	items            []string
 	fixed            bool
+	closed           bool // multi: solo entre las opciones
+	sub              int  // multi: la opción a la vista
+	note             string
 }
 
 type form struct {
@@ -749,7 +930,8 @@ type form struct {
 	at     int
 	err    string
 	named  bool
-	what   string // en los agentes: «guardar» o «agregar» una cuenta
+	from   overlay // la ventana desde la que se abrió
+	what   string  // en los agentes: «guardar» o «agregar» una cuenta
 }
 
 func (f *form) field(key string) *field {
@@ -803,19 +985,30 @@ func (m model) newForm(k kind, edit string) (model, tea.Cmd) {
 	case kProj:
 		p := project{icon: 1 + len(m.s.proj)%len(iconFiles)}
 		for i, l := range m.s.labels {
-			if p.label == "" && m.on&(1<<i) != 0 {
-				p.label = l
+			if m.on&(1<<i) != 0 {
+				p.labels = append(p.labels, l)
 			}
 		}
 		if fixed {
 			p = m.proj(edit)
 		}
-		ident := ""
-		if len(p.idents) > 0 {
-			ident = p.idents[0]
+		labels, hiddenLabels := m.shownLabels(p)
+		var idents []string
+		for _, id := range p.idents {
+			if slices.Contains(m.ids(kID, ""), id) {
+				idents = append(idents, id)
+			}
 		}
-		f.fields = []field{{key: "nombre", label: "nombre", val: p.id, fixed: fixed}, {key: "label", label: "label", val: p.label, hint: "p. ej. el cliente"},
-			{key: "identidad", label: "identidad", kind: choice, val: ident, opts: m.ids(kID, "")},
+		labelOpts := m.s.labels
+		if m.on != 0 {
+			labelOpts = slices.DeleteFunc(slices.Clone(m.s.labels), func(l string) bool { return !m.labelOn(l) })
+		}
+		note := ""
+		if hiddenLabels > 0 {
+			note = fmt.Sprintf("y %d fuera del filtro, que se conservan", hiddenLabels)
+		}
+		f.fields = []field{{key: "nombre", label: "nombre", val: p.id, fixed: fixed}, {key: "labels", label: "labels", kind: multi, items: labels, opts: slices.Clone(labelOpts), hint: "escribe una nueva", note: note},
+			{key: "identidad", label: "identidades", kind: multi, items: idents, opts: m.ids(kID, ""), closed: true},
 			{key: "repos", label: "repositorios", kind: list, items: slices.Clone(p.repos), hint: "⏎ agrega otro"},
 			{key: "icono", label: "ícono", kind: choice, val: fmt.Sprint(p.icon), opts: []string{"1", "2", "3", "4", "5", "6"}}}
 	case kSrv:
@@ -825,7 +1018,7 @@ func (m model) newForm(k kind, edit string) (model, tea.Cmd) {
 		}
 		// Los alias salen de ~/.ssh/config: no hay que saberlos de memoria.
 		f.fields = []field{{key: "nombre", label: "nombre", val: s.id, fixed: fixed},
-			{key: "ssh", label: "alias ssh", kind: choice, val: s.ssh, opts: []string{"srv-casa", "vps-1", "vps-2", "nas"}, fixed: fixed && s.ssh == ""},
+			{key: "ssh", label: "alias ssh", kind: choice, val: s.ssh, opts: m.aliases(), fixed: fixed && s.ssh == ""},
 			{key: "raiz", label: "raíz", val: s.root}}
 	case kAgent:
 		srvs := m.ids(kSrv, "")
@@ -853,7 +1046,6 @@ func (m model) newForm(k kind, edit string) (model, tea.Cmd) {
 // sesión en un workspace de esa identidad.
 func (m model) accountForm(add bool) (model, tea.Cmd) {
 	srv, ident, agents, name := "", "", withAccounts, ""
-	idents := m.ids(kID, "")
 	if k := m.active(); k == kWs && m.cur[kWs] != "" {
 		w := m.ws(m.cur[kWs])
 		srv, ident, name = w.server, w.ident, "claude"
@@ -869,11 +1061,26 @@ func (m model) accountForm(add bool) (model, tea.Cmd) {
 	if srv == "" {
 		return m, nil
 	}
+	// Una cuenta se guarda y se cambia a través de un workspace: solo valen las
+	// identidades que tienen uno en ese servidor.
+	var idents []string
+	for _, id := range m.ids(kID, "") {
+		if slices.ContainsFunc(m.s.ws, func(w workspace) bool { return w.server == srv && w.ident == id && m.wsOn(w) }) {
+			idents = append(idents, id)
+		}
+	}
+	if len(idents) == 0 {
+		m.flash = "hace falta un workspace en " + srv
+		return m, nil
+	}
+	if !slices.Contains(idents, ident) {
+		ident = idents[0]
+	}
 	what := "guardar"
 	if add {
 		what = "agregar"
 	}
-	m.form = &form{kind: kAgent, what: what, at: 3, fields: []field{{key: "agente", label: "agente", kind: choice, val: name, opts: agents}, {key: "servidor", label: "servidor", val: srv, fixed: true},
+	m.form = &form{kind: kAgent, what: what, from: m.ov, at: 3, fields: []field{{key: "agente", label: "agente", kind: choice, val: name, opts: agents}, {key: "servidor", label: "servidor", val: srv, fixed: true},
 		{key: "identidad", label: "identidad", kind: choice, val: ident, opts: idents}, {key: "nombre", label: "cuenta", hint: "un nombre para reconocerla"}}}
 	m.ov = ovForm
 	return m, nil
@@ -924,7 +1131,11 @@ func (m model) keyForm(k tea.KeyPressMsg) (model, tea.Cmd) {
 	f.err = ""
 	switch s := k.String(); s {
 	case "esc":
-		m.form, m.ov = nil, ovNone
+		back := ovNone
+		if f.from == ovAccounts {
+			back = ovAccounts
+		}
+		m.form, m.ov = nil, back
 	case "ctrl+s":
 		return m.save()
 	case "tab", "down":
@@ -934,10 +1145,26 @@ func (m model) keyForm(k tea.KeyPressMsg) (model, tea.Cmd) {
 	case "enter":
 		if x.kind == list && strings.TrimSpace(x.val) != "" {
 			x.items, x.val = append(x.items, strings.TrimSpace(x.val)), ""
+		} else if x.kind == multi && strings.TrimSpace(x.val) != "" {
+			l := strings.TrimSpace(x.val)
+			if !slug.MatchString(l) {
+				f.err = "minúsculas, números y guiones"
+				return m, nil
+			}
+			if !slices.Contains(x.opts, l) {
+				x.opts = append(x.opts, l)
+			}
+			if !slices.Contains(x.items, l) {
+				x.items = append(x.items, l)
+			}
+			x.val = ""
 		} else if !f.step(1) {
 			return m.save()
 		}
 	case "left", "right":
+		if x.kind == multi && len(x.opts) > 0 {
+			x.sub = (x.sub + map[string]int{"left": len(x.opts) - 1, "right": 1}[s]) % len(x.opts)
+		}
 		if x.kind == choice && len(x.opts) > 0 {
 			i := slices.Index(x.opts, x.val) + 1
 			if s == "left" {
@@ -954,8 +1181,20 @@ func (m model) keyForm(k tea.KeyPressMsg) (model, tea.Cmd) {
 			f.named = f.named || x.key == "nombre"
 			m.suggest(f)
 		}
+	case "space":
+		switch {
+		case x.kind == multi && x.val == "" && len(x.opts) > 0:
+			o := x.opts[min(x.sub, len(x.opts)-1)]
+			if i := slices.Index(x.items, o); i >= 0 {
+				x.items = slices.Delete(slices.Clone(x.items), i, i+1)
+			} else {
+				x.items = append(slices.Clone(x.items), o)
+			}
+		case x.kind == text:
+			x.val += " "
+		}
 	default:
-		if x.kind != choice && k.Text != "" {
+		if x.kind != choice && !(x.kind == multi && x.closed) && k.Text != "" {
 			x.val += k.Text
 			f.named = f.named || x.key == "nombre"
 			m.suggest(f)
@@ -980,7 +1219,7 @@ func (m model) save() (model, tea.Cmd) {
 		return fail("nombre", "minúsculas, números y guiones")
 	case f.edit == "" && exists:
 		return fail("nombre", "ya existe "+id)
-	case (f.kind == kProj || f.kind == kWs && f.edit == "") && f.get("identidad") == "":
+	case f.kind == kProj && len(f.field("identidad").items) == 0 || f.kind == kWs && f.edit == "" && f.get("identidad") == "":
 		return fail("identidad", "elige una identidad")
 	case f.what != "" && f.get("identidad") == "":
 		return fail("identidad", "elige una identidad")
@@ -1003,7 +1242,7 @@ func (m model) save() (model, tea.Cmd) {
 			w.openIn, w.downloads = f.get("abrir"), f.get("descargas")
 			break
 		}
-		w := workspace{id: id, project: f.get("proyecto"), server: f.get("servidor"), ident: f.get("identidad"), st: stopped, openIn: "panel flotante", downloads: "~/Downloads/yoby/" + id}
+		w := workspace{id: id, project: f.get("proyecto"), server: f.get("servidor"), ident: f.get("identidad"), st: stopped, openIn: "panel flotante", downloads: "~/Downloads/yoby/" + id, exp: latest}
 		for i, r := range m.proj(w.project).repos {
 			b := "main"
 			if i == 0 {
@@ -1018,17 +1257,26 @@ func (m model) save() (model, tea.Cmd) {
 		}
 		return m.begin(id, true)
 	case kProj:
-		p := project{id: id, label: f.get("label"), repos: f.all("repos"), idents: []string{f.get("identidad")}}
+		p := project{id: id, labels: f.all("labels"), repos: f.all("repos"), idents: slices.Clone(f.field("identidad").items)}
 		fmt.Sscan(f.get("icono"), &p.icon)
 		if old := m.proj(id); f.edit != "" {
+			// Lo que el filtro no muestra se conserva: reemplazar el conjunto con lo
+			// que se ve lo borraría.
 			for _, x := range old.idents {
-				if !slices.Contains(p.idents, x) {
+				if !slices.Contains(m.ids(kID, ""), x) {
 					p.idents = append(p.idents, x)
 				}
 			}
+			for _, l := range old.labels {
+				if m.on != 0 && !m.labelOn(l) {
+					p.labels = append(p.labels, l)
+				}
+			}
 		}
-		if p.label != "" && !slices.Contains(m.s.labels, p.label) {
-			m.s.labels = append(slices.Clone(m.s.labels), p.label)
+		for _, l := range p.labels {
+			if !slices.Contains(m.s.labels, l) {
+				m.s.labels = append(slices.Clone(m.s.labels), l)
+			}
 		}
 		if f.edit != "" {
 			m.s.proj = slices.Clone(m.s.proj)
@@ -1070,8 +1318,18 @@ func (m model) save() (model, tea.Cmd) {
 		}
 		a := account{f.get("agente"), srv, f.get("identidad"), id, true}
 		if f.what == "guardar" {
-			m.s.accounts = append(slices.Clone(m.s.accounts), a)
-			return m.use(a), nil
+			// Guardar otra vez la misma sesión le cambia el nombre.
+			m.s.accounts = slices.Clone(m.s.accounts)
+			if i := slices.IndexFunc(m.s.accounts, func(x account) bool {
+				return x.active && x.agent == a.agent && x.server == a.server && x.ident == a.ident
+			}); i >= 0 {
+				m.flash = m.s.accounts[i].name + " ahora se llama " + a.name
+				m.s.accounts[i].name = a.name
+				return m, nil
+			}
+			m.s.accounts = append(m.s.accounts, a)
+			m.flash = "cuenta " + a.name + " guardada"
+			return m, nil
 		}
 		m.flash = "inicia sesión con " + id + " en " + m.affected(a) + "…"
 		return m, tea.Tick(2500*time.Millisecond, func(time.Time) tea.Msg { return loginMsg{a} })

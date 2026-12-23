@@ -51,12 +51,6 @@ func settle(m model) model {
 func do(t *testing.T, m model, keys string) model {
 	t.Helper()
 	for _, k := range strings.Fields(keys) {
-		// «@proyectos» va a una entidad, como desde el menú de espacio.
-		if to, ok := strings.CutPrefix(k, "@"); ok {
-			m, _ = m.do("go" + string(rune('0'+slices.Index(plural, to))))
-			m = m.settled()
-			continue
-		}
 		m = settle(press(m, k))
 		check(t, m, k)
 	}
@@ -289,8 +283,8 @@ func TestEntidadesCompletas(t *testing.T) {
 		if s := m.srv("nas"); s == nil || s.ssh != "nas" || s.asking {
 			t.Fatalf("servidor = %+v", m.s.srv)
 		}
-		m = do(t, m, "@proyectos n +tienda enter +acme enter left enter +git@h:acme/tienda.git ctrl+s")
-		if p := m.proj("tienda"); p.label != "acme" || !slices.Equal(p.idents, []string{"acme-dev"}) || m.cur[kProj] != "tienda" {
+		m = do(t, m, "@proyectos n +tienda enter +acme enter enter left space enter +git@h:acme/tienda.git ctrl+s")
+		if p := m.proj("tienda"); !slices.Equal(p.labels, []string{"acme"}) || !slices.Equal(p.idents, []string{"acme-dev"}) || m.cur[kProj] != "tienda" {
 			t.Fatalf("proyecto = %+v", p)
 		}
 		m = do(t, m, "enter left enter +fix/login ctrl+s")
@@ -454,7 +448,7 @@ func TestLlegarALasPestañas(t *testing.T) {
 			t.Error("desde la primera, izquierda vuelve a la lista")
 		}
 		// Lo de la ficha se usa ahí mismo.
-		if o := do(t, m, "right right j enter"); o.admin || !strings.Contains(o.flash, "acme-backup") {
+		if o := do(t, m, "right right enter"); o.admin || !strings.Contains(o.flash, "acme-backup") {
 			t.Errorf("cambiar la cuenta desde la ficha: %q", o.flash)
 		}
 		if o := do(t, m, "space +puertos enter"); o.admin || !o.peek {

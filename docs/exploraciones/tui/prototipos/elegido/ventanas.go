@@ -3,10 +3,13 @@ package main
 import (
 	"fmt"
 	"image/color"
+	"slices"
 	"strings"
+	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/kitty"
 )
 
 // Barras y ventanas encima.
@@ -18,7 +21,7 @@ func (m model) top() string {
 		}
 		return S(" "+t+" ", sMuted)
 	}
-	left := []seg{P(pill("yoby", cBrand)), S(" ", sText), seg1("día a día", !m.admin), seg1("administrar", m.admin), S(" ", sText)}
+	left := []seg{P(pill("yoby", cBrand)), S(" ", sText), seg1("día a día", !m.admin), seg1("administrar", m.admin), S(" tab ", sBrand), S(" ", sText)}
 	for i, l := range m.s.labels {
 		if m.on&(1<<i) != 0 {
 			left = append(left, P(chip(l)), S(" ", sText))
@@ -30,9 +33,10 @@ func (m model) top() string {
 			right = append(right, S("✗ "+id+" no responde ", sDanger.Bold(true)))
 		}
 	}
-	if width(left)+width(right) > m.w {
+	if width(left)+width(right)+3 > m.w {
 		right = []seg{S("✗ ", sDanger)}
 	}
+	right = append(right, S("? ", sBrand))
 	return bar(m.w, left, right)
 }
 
@@ -97,10 +101,19 @@ func (m model) overlayStatus() (string, bool) {
 		hints := []action{a("enter", "siguiente"), a("ctrl+s", "guardar"), a("esc", "cancelar")}
 		if m.form.fields[m.form.at].kind == choice {
 			hints = append([]action{a("←→", "elegir")}, hints...)
+		} else if m.form.fields[m.form.at].kind == multi {
+			hints = append([]action{a("←→", "mover"), a("espacio", "marcar")}, hints...)
 		}
 		return m.status(map[bool]string{true: "EDITAR", false: "NUEVO"}[m.form.edit != ""], cBrand, hints), true
 	case ovHelp:
 		return m.status("AYUDA", cInfo, []action{a("esc", "cerrar")}), true
+	case ovInbox:
+		return m.status("INBOX", cWarn, []action{a("↑↓", "elegir"), a("enter", "borrar"), a("esc", "cancelar")}), true
+	case ovResult:
+		if len(m.pending()) > 0 {
+			return m.status("BALANCE", cWarn, []action{a("enter", "reintentar lo pendiente"), a("esc", "cerrar")}), true
+		}
+		return m.status("BALANCE", cOK, []action{a("enter", "cerrar")}), true
 	}
 	return "", false
 }
@@ -111,6 +124,7 @@ func (m model) withOverlay(base string) string {
 		return base
 	}
 	bodyH := m.h - 2
+	base = dim(base, m.w)
 	center := func(title string, lines []string, at, w int, c color.Color) string {
 		w = min(w, m.w-2)
 		h := min(len(lines)+2, bodyH)
@@ -134,12 +148,30 @@ func (m model) withOverlay(base string) string {
 		for i, a := range rows {
 			cur := i == m.row
 			cap := strings.Replace(a.key, "enter", "⏎", 1)
-			list = append(list, line(in, cur, true, P(paint(in-8, bgOf(cur), S(" "+a.name, name(cur)))), S(fmt.Sprintf("%4s", cap), sBrand)))
+			segs := []seg{}
+			room := in - 8
+			if m.mq == "" {
+				// Sin escribir es una lista larga: la clase ayuda a recorrerla.
+				g := a.group(singular[k])
+				if i > 0 && rows[i-1].group(singular[k]) == g {
+					g = ""
+				}
+				segs, room = append(segs, S(fmt.Sprintf(" %-10s", g), sMuted)), room-11
+				if strings.HasPrefix(a.id, "go") {
+					a.name = strings.TrimPrefix(a.name, "ir a ") // la clase ya lo dice
+				}
+			}
+			list = append(list, line(in, cur, true, append(segs, P(paint(room, bgOf(cur), S(" "+a.name, name(cur)))), S(fmt.Sprintf("%4s", cap), sBrand))...))
 		}
 		if len(rows) == 0 {
 			list = []string{"  " + sMuted.Render("nada coincide")}
 		}
-		return over(base, box(or(id, "yoby"), "", append(lines, window(list, m.row, h-4)...), w, h, cInfo, cInfo), (m.w-w)/2, 2, m.w)
+		shown := window(list, max(0, m.row), h-4)
+		tag := ""
+		if below := len(shown) - (h - 4); below > 0 {
+			tag = fmt.Sprintf("↓ %d más", below)
+		}
+		return over(base, box(or(id, "yoby"), tag, append(lines, shown...), w, h, cInfo, cInfo), (m.w-w)/2, 2, m.w)
 	case ovAccounts:
 		w := *m.ws(id)
 		accs := m.accountsOf(w)
@@ -163,6 +195,38 @@ func (m model) withOverlay(base string) string {
 			}
 		}
 		return center("cuentas · "+w.ident+" en "+w.server, append(lines, ""), 0, iw+2, cInfo)
+	case ovInbox:
+		w := m.ws(id)
+		old, all := inboxOld(w.inbox)
+		lines := []string{""}
+		for i, o := range []string{fmt.Sprintf("los de más de 7 días  (%d)", old), fmt.Sprintf("todos  (%d)", all)} {
+			lines = append(lines, line(iw, i == m.row, true, S(" "+o, name(i == m.row))))
+		}
+		lines = append(lines, "")
+		for _, f := range w.inbox {
+			if m.row == 1 || f.days > 7 {
+				lines = append(lines, "  "+sWarn.Render("- "+f.name))
+			}
+		}
+		if m.row == 0 && old == 0 {
+			lines = append(lines, "  "+sMuted.Render("no hay ninguno: no se borra nada"))
+		}
+		return center("limpiar el inbox de "+id, append(lines, ""), 0, iw+2, cWarn)
+	case ovResult:
+		lines := []string{""}
+		for _, r := range m.results {
+			if r.err != "" {
+				lines = append(lines, "  "+sDanger.Render("✗ ")+sText.Render(fmt.Sprintf("%-16s", r.id))+sDanger.Render(r.err))
+			} else {
+				lines = append(lines, "  "+sOK.Render("✓ ")+sText.Render(r.id))
+			}
+		}
+		lines = append(lines, m.leftOut(iw)...)
+		title := "apagados"
+		if m.redo != "stop" {
+			title = "experiencia " + m.to
+		}
+		return center(title, append(lines, ""), 0, iw+2, cBrand)
 	case ovUpgrade:
 		lines := []string{""}
 		add := func(st lipgloss.Style, s string) {
@@ -178,10 +242,7 @@ func (m model) withOverlay(base string) string {
 			lines = append(lines, "")
 		}
 		lines = append(lines, "  "+sBold.Render(from+" → "+m.to), "")
-		for _, c := range changes[max(from, m.to)] {
-			if m.to < from {
-				c = strings.NewReplacer("+ ", "- ", "- ", "+ ").Replace(c[:2]) + c[2:]
-			}
+		for _, c := range diff(from, m.to) {
 			add(sSub, c)
 		}
 		lines = append(lines, "")
@@ -197,6 +258,7 @@ func (m model) withOverlay(base string) string {
 			add(sWarn, fmt.Sprintf("%d en marcha: se elimina su contenedor y se cierran sus sesiones y lo que esté corriendo.", lit))
 		}
 		add(sText, "Los archivos no cambian. El contenedor nuevo se crea al abrir.")
+		lines = append(lines, m.leftOut(iw)...)
 		return center(title, append(lines, "", "  "+keycap("⏎")+sSub.Render(" aplicar   ")+keycap("esc")+sSub.Render(" cancelar"), ""), 0, iw+2, cWarn)
 	case ovLabels:
 		lines := []string{""}
@@ -222,6 +284,7 @@ func (m model) withOverlay(base string) string {
 		for _, l := range wrap("Se cierran sus sesiones y todo lo que esté corriendo, también un agente a mitad de su trabajo. Los archivos no cambian.", iw-4) {
 			lines = append(lines, "  "+sText.Render(l))
 		}
+		lines = append(lines, m.leftOut(iw)...)
 		return center(title, append(lines, "", "  "+keycap("⏎")+sSub.Render(" apagar   ")+keycap("esc")+sSub.Render(" cancelar"), ""), 0, iw+2, cWarn)
 	case ovDelete:
 		return center("borrar "+singular[k], m.deleteLines(k, id, iw), 0, iw+2, cDanger)
@@ -238,6 +301,77 @@ func (m model) withOverlay(base string) string {
 		return center("ayuda", m.help(), 0, 64, cInfo)
 	}
 	return base
+}
+
+// dim apaga lo que queda detrás de una ventana, para que no compita con ella. Los
+// íconos se quitan: su color dice qué imagen son.
+func dim(base string, w int) string {
+	lines := strings.Split(base, "\n")
+	for i, l := range lines[:len(lines)-1] {
+		var b strings.Builder
+		for _, r := range ansi.Strip(l) {
+			switch {
+			case r == kitty.Placeholder:
+				b.WriteRune(' ')
+			case unicode.Is(unicode.Mn, r):
+			default:
+				b.WriteRune(r)
+			}
+		}
+		lines[i] = fit(fg(cBorder).Render(b.String()), w)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// leftOut dice qué no entra en una acción de a varios porque no se pudo
+// consultar.
+func (m model) leftOut(iw int) (lines []string) {
+	if lost := m.lostWs(); len(m.batch) > 1 && len(lost) > 0 {
+		lines = append(lines, "")
+		for _, l := range wrap("Sin tocar, porque su servidor no responde: "+strings.Join(lost, ", "), iw-4) {
+			lines = append(lines, "  "+sMuted.Render(l))
+		}
+	}
+	return lines
+}
+
+func (m model) inboxLoss(id string) []string {
+	if _, all := inboxOld(m.ws(id).inbox); all > 0 {
+		return []string{"  " + sText.Render(fmt.Sprintf("%-14s", "inbox")) + sWarn.Render(fmt.Sprintf("%d archivos", all))}
+	}
+	return nil
+}
+
+// multiLines dibuja un campo de varias opciones: con el foco, todas con su marca.
+func multiLines(x field, cur bool, label, blank string, vw int) (lines []string, at int) {
+	if !cur {
+		return []string{label + sText.Render(" "+tail(or(strings.Join(x.items, ", "), "–"), vw-2))}, 0
+	}
+	for i, o := range x.opts {
+		here := i == min(x.sub, len(x.opts)-1) && x.val == ""
+		mark := S(" ○ ", sMuted)
+		if slices.Contains(x.items, o) {
+			mark = S(" ● ", sBrand)
+		}
+		if here {
+			at = len(lines)
+		}
+		lines = append(lines, label+paint(vw, bgOf(here), mark, S(o, name(here))))
+		label = blank
+	}
+	if !x.closed {
+		hint := S("", sText)
+		if x.val == "" {
+			hint = S(" "+x.hint, sMuted)
+		} else {
+			at = len(lines)
+		}
+		lines = append(lines, label+paint(vw, bgOf(x.val != ""), S(" + "+tail(x.val, vw-5), sBold), S("█", sBrand), hint))
+	}
+	if x.note != "" {
+		lines = append(lines, blank+sMuted.Render(" "+x.note))
+	}
+	return lines, at
 }
 
 func (m model) deleteLines(k kind, id string, iw int) []string {
@@ -273,9 +407,11 @@ func (m model) deleteLines(k kind, id string, iw int) []string {
 					lines = append(lines, "  "+sText.Render(fmt.Sprintf("%-14s", r.name))+sWarn.Render(x))
 				}
 			}
+			lines = append(lines, m.inboxLoss(id)...)
 			return append(lines, "", "  "+sText.Render("Para borrarlo, escribe ")+sBold.Render(id), "  "+paint(iw-4, cSel, S(" "+tail(m.input, iw-7), sText), S("█", sBrand)), "")
 		}
 		lines = append(lines, "", "  "+sOK.Render("✓ no hay trabajo sin subir"))
+		lines = append(lines, m.inboxLoss(id)...)
 	} else {
 		para("Se borra del catálogo. Nadie lo usa.")
 	}
@@ -296,7 +432,7 @@ func (m model) formLines(iw int) (lines []string, at int) {
 		title, under := or(f.get("nombre"), "sin nombre"), ""
 		if f.kind == kProj {
 			fmt.Sscan(f.get("icono"), &icon)
-			under = f.get("label")
+			under = strings.Join(f.all("labels"), ", ")
 		} else {
 			icon = m.proj(f.get("proyecto")).icon
 			under = f.get("proyecto") + " en " + f.get("servidor")
@@ -316,6 +452,14 @@ func (m model) formLines(iw int) (lines []string, at int) {
 		}
 		label := "  " + st.Render(fit(x.label, 16))
 		blank := strings.Repeat(" ", 18)
+		if x.kind == multi {
+			ml, mat := multiLines(x, cur, label, blank, vw)
+			if cur {
+				at = len(lines) + mat
+			}
+			lines = append(lines, ml...)
+			continue
+		}
 		for _, it := range x.items {
 			lines = append(lines, label+sText.Render(" "+tail(it, vw-2)))
 			label = blank
@@ -360,7 +504,7 @@ func (m model) help() (lines []string) {
 	t := func(s string) { lines = append(lines, " "+sBrand.Bold(true).Render(s)) }
 	t("día a día")
 	k("enter", "ir a su ventana, o abrirla")
-	k("f  /", "labels y búsqueda")
+	k("f  /", "labels y búsqueda; esc la deshace")
 	k("→", "su ficha, con puertos, inbox y más")
 	k("p  c", "su proyecto y sus cuentas")
 	t("administrar, con tab")

@@ -88,12 +88,27 @@ type workspace struct {
 	err, failAt                string
 	exp, prev                  string // experiencia actual y anterior
 	ports                      []port // los que escuchan en el contenedor
-	inbox                      []string
+	inbox                      []file
+	busyOnce                   bool // para la prueba: lo tiene otro comando la primera vez
+}
+
+// turnOff apaga el workspace: con él se van sus ventanas y sus reenvíos.
+func (w *workspace) turnOff() {
+	w.st, w.windows = stopped, 0
+	w.ports = slices.Clone(w.ports)
+	for i := range w.ports {
+		w.ports[i].on = false
+	}
 }
 
 func (w workspace) busy() bool { return len(w.steps) > 0 && w.err == "" }
 func (w workspace) atRisk() bool {
 	return slices.ContainsFunc(w.repos, func(r repo) bool { return len(r.risks()) > 0 })
+}
+
+type file struct {
+	name string
+	days int
 }
 
 type port struct {
@@ -105,7 +120,7 @@ type port struct {
 type project struct {
 	id     string
 	icon   int
-	label  string
+	labels []string
 	idents []string
 	repos  []string
 }
@@ -145,12 +160,12 @@ func sample() store {
 	s := store{
 		labels: []string{"acme", "globex", "personal"},
 		proj: []project{
-			{"yoby", 1, "personal", []string{"personal"}, []string{"git@github.com:yohanyflores/yoby.git", "git@github.com:yohanyflores/yoby-docs.git"}},
-			{"pagos", 2, "acme", []string{"trabajo"}, []string{"git@github.com:acme/pagos-api.git", "git@github.com:acme/pagos-sdk.git"}},
-			{"facturas", 6, "acme", []string{"trabajo", "acme-ops"}, []string{"git@github.com:acme/facturas.git"}},
-			{"landing", 3, "acme", []string{"trabajo"}, []string{"git@github.com:acme/landing.git"}},
-			{"infra", 4, "globex", []string{"globex"}, []string{"git@gitlab.com:globex/infra.git"}},
-			{"notas", 5, "personal", []string{"personal"}, nil},
+			{"yoby", 1, []string{"personal"}, []string{"personal"}, []string{"git@github.com:yohanyflores/yoby.git", "git@github.com:yohanyflores/yoby-docs.git"}},
+			{"pagos", 2, []string{"acme"}, []string{"trabajo"}, []string{"git@github.com:acme/pagos-api.git", "git@github.com:acme/pagos-sdk.git"}},
+			{"facturas", 6, []string{"acme"}, []string{"trabajo", "acme-ops"}, []string{"git@github.com:acme/facturas.git"}},
+			{"landing", 3, []string{"acme"}, []string{"trabajo"}, []string{"git@github.com:acme/landing.git"}},
+			{"infra", 4, []string{"globex"}, []string{"globex"}, []string{"git@gitlab.com:globex/infra.git"}},
+			{"notas", 5, []string{"personal"}, []string{"personal"}, nil},
 		},
 		srv: []server{
 			{id: "laptop", root: "~/.local/share/yoby"},
@@ -179,7 +194,8 @@ func sample() store {
 	}
 	s.ws[0].ports = []port{{8080, "docs", true}}
 	s.ws[1].ports = []port{{5173, "vite", true}, {9229, "node inspector", false}}
-	s.ws[1].inbox = []string{"captura.png · 2 h", "query.sql · ayer"}
+	s.ws[1].inbox = []file{{"captura.png", 0}, {"query.sql", 1}, {"volcado.csv", 12}}
+	s.ws[5].busyOnce = true
 	s.agents = []agent{{"claude", "laptop", "2.1.4", false}, {"codex", "laptop", "0.99.1", false}, {"claude", "srv-casa", "2.1.2", false}, {"codex", "srv-casa", "0.98.0", false}, {"claude", "vps-1", "2.0.9", false}}
 	s.accounts = []account{
 		{"claude", "laptop", "personal", "yohany-max", true}, {"codex", "laptop", "personal", "personal-plus", true}, {"codex", "laptop", "personal", "personal-team", false},
@@ -246,8 +262,25 @@ func (m model) projOn(p project) bool {
 	if m.on == 0 {
 		return true
 	}
-	i := slices.Index(m.s.labels, p.label)
+	return slices.ContainsFunc(p.labels, m.labelOn)
+}
+
+func (m model) labelOn(l string) bool {
+	i := slices.Index(m.s.labels, l)
 	return i >= 0 && m.on&(1<<i) != 0
+}
+
+// shownLabels son las del proyecto que se pueden nombrar, y cuántas quedan fuera
+// del filtro.
+func (m model) shownLabels(p project) (shown []string, hidden int) {
+	for _, l := range p.labels {
+		if m.on == 0 || m.labelOn(l) {
+			shown = append(shown, l)
+		} else {
+			hidden++
+		}
+	}
+	return shown, hidden
 }
 
 func (m model) wsOn(w workspace) bool { return m.projOn(m.proj(w.project)) }
@@ -272,7 +305,7 @@ func (m model) ids(k kind, q string) (out []string) {
 		slices.SortStableFunc(out, func(a, b string) int { return m.ws(a).used - m.ws(b).used })
 	case kProj:
 		for _, p := range m.s.proj {
-			if m.projOn(p) && matches(p.id+" "+p.label, q) {
+			if m.projOn(p) && matches(p.id, q) {
 				out = append(out, p.id)
 			}
 		}
@@ -387,15 +420,24 @@ func (m model) header(k kind, id string, iw int) []string {
 		icon, c = p.icon, p.color()
 		win := ""
 		if w.windows == 1 {
-			win = sInfo.Render("  ▣ con ventana")
+			win = sInfo.Render("  ▣ ventana")
 		} else if w.windows > 1 {
 			win = sInfo.Render(fmt.Sprintf("  ▣ %d ventanas", w.windows))
 		}
-		text = []string{"", r(stateText(w)) + win, sText.Render(w.project) + sMuted.Render(" en ") + r(m.srvSeg(w.server)), sMuted.Render("identidad ") + sText.Render(w.ident)}
+		if w.windows == 0 && w.st == running && !w.busy() && iw >= 40 {
+			win = sMuted.Render("  sin ventana")
+		}
+		// La rama distingue a dos workspaces del mismo proyecto.
+		who := sMuted.Render("identidad ") + sText.Render(w.ident)
+		if len(w.repos) > 0 {
+			who = sText.Render(w.repos[0].branch) + sMuted.Render(" · ") + sText.Render(w.ident)
+		}
+		text = []string{"", r(stateText(w)) + win, sText.Render(w.project) + sMuted.Render(" en ") + r(m.srvSeg(w.server)), who}
 	case kProj:
 		p := m.proj(id)
 		icon, c = p.icon, p.color()
-		text = []string{"", sMuted.Render("label ") + sText.Render(or(p.label, "ninguna")), sMuted.Render("identidad ") + sText.Render(strings.Join(p.idents, ", ")), ""}
+		labels, _ := m.shownLabels(p)
+		text = []string{"", sMuted.Render("labels ") + sText.Render(or(strings.Join(labels, ", "), "ninguna")), sMuted.Render("identidad ") + sText.Render(strings.Join(p.idents, ", ")), ""}
 	case kSrv:
 		s := *m.srv(id)
 		text = []string{"", r(srvState(s)), sMuted.Render("ssh ") + sText.Render(or(s.ssh, "no hace falta: es esta máquina")), sMuted.Render("raíz ") + sText.Render(s.root)}
@@ -430,6 +472,11 @@ type section struct {
 	title string
 	lines []string
 	links []link
+}
+
+// key identifica una fila aunque cambie de lugar.
+func (l link) key() string {
+	return fmt.Sprint(l.kind, l.id, l.port, l.use.agent, l.use.ident, l.use.name)
 }
 
 // link lleva a una entidad, usa una cuenta o reenvía un puerto.
@@ -495,13 +542,13 @@ func (m model) sections(k kind, id string, iw int) (out []section) {
 			if len(lines) == 0 {
 				lines = append(lines, "  "+sMuted.Render("el proyecto no tiene"))
 			}
-			add("repositorios", lines...)
+			add("repos", lines...)
 		}
 		lines, links := m.accountLines(m.accountsOf(w), iw, true)
 		linked("cuentas", lines, links, "ninguna guardada")
 		exp := []string{kv("en uso", w.exp)}
 		if w.exp != latest {
-			exp = append(exp, "  "+sBrand.Render("↑ "+latest+" disponible")+sMuted.Render("  u la revisa"))
+			exp = []string{"  " + sText.Render(w.exp) + sBrand.Render("  ↑ "+latest+" disponible") + sMuted.Render("  u")}
 		} else if w.prev != "" {
 			exp = append(exp, kv("anterior", w.prev))
 		}
@@ -509,6 +556,9 @@ func (m model) sections(k kind, id string, iw int) (out []section) {
 		var ports []string
 		var plinks []link
 		for _, p := range w.ports {
+			if w.st != running {
+				break
+			}
 			mark, state := S("  ○ ", sMuted), S("", sText)
 			if p.on {
 				mark, state = S("  ● ", sOK), S("→ aquí", sInfo)
@@ -516,16 +566,18 @@ func (m model) sections(k kind, id string, iw int) (out []section) {
 			ports = append(ports, paint(iw, nil, mark, S(fmt.Sprintf("%-6d", p.n), sText), S(fmt.Sprintf("%-15s", p.what), sSub), state))
 			plinks = append(plinks, link{port: p.n})
 		}
-		linked("puertos", ports, plinks, "ninguno escucha")
+		linked("red", ports, plinks, map[bool]string{true: "ningún puerto escucha", false: "apagado: no hay puertos"}[w.st == running])
 		var files []string
 		for _, f := range w.inbox {
-			files = append(files, "  "+sText.Render(f))
+			files = append(files, paint(iw, nil, S(fmt.Sprintf("  %-16s", f.name), sText), S(map[bool]string{true: "hoy", false: fmt.Sprintf("hace %d d", f.days)}[f.days == 0], sMuted)))
 		}
 		if len(files) == 0 {
 			files = []string{"  " + sMuted.Render("vacío")}
+		} else {
+			files = append(files, "", "  "+sMuted.Render("⏎ para limpiarlo"))
 		}
 		add("inbox", files...)
-		add("ajustes", kv("último uso", ago(w.used)), kv("abrir rutas en", w.openIn), kv("descargas", w.downloads))
+		add("ajustes", kv("identidad", w.ident), kv("último uso", ago(w.used)), kv("abrir rutas en", w.openIn), kv("descargas", w.downloads))
 	case kProj:
 		p := m.proj(id)
 		var lines []string
@@ -540,7 +592,7 @@ func (m model) sections(k kind, id string, iw int) (out []section) {
 		if len(lines) == 0 {
 			lines = append(lines, "  "+sMuted.Render("ninguno"))
 		}
-		add("repositorios", lines...)
+		add("repos", lines...)
 		wsList(m.wsOf(func(w workspace) bool { return w.project == id }))
 		add("herramientas", kv("go", "1.27.4"), kv("node", "24.2.0"), "", "  "+sOK.Render("✓ fijadas"))
 	case kSrv:
@@ -564,7 +616,7 @@ func (m model) sections(k kind, id string, iw int) (out []section) {
 		}
 		for _, p := range m.s.proj {
 			if m.projOn(p) && slices.Contains(p.idents, id) {
-				projs = append(projs, "  "+fg(p.color()).Render("■ ")+sText.Render(p.id))
+				projs = append(projs, "  "+mini(p, nil, m.gfx).t+" "+sText.Render(p.id))
 				links = append(links, link{kind: kProj, id: p.id})
 			}
 		}
@@ -621,11 +673,15 @@ func rule(title string, iw int) string {
 // stacked es la cabecera y todas las secciones, una debajo de otra.
 func (m model) stacked(k kind, id string, iw int) []string {
 	lines := m.header(k, id, iw)
+	tight := m.h <= 26 // sin aire entre secciones, para que cada señal de la lista tenga su explicación
 	for _, s := range m.sections(k, id, iw) {
-		if s.title == "puertos" || s.title == "inbox" {
+		if s.title == "red" || s.title == "inbox" {
 			continue // en la vista previa no caben: están en su ficha
 		}
-		lines = append(append(append(lines, rule(s.title, iw)), s.lines...), "")
+		lines = append(append(lines, rule(s.title, iw)), s.lines...)
+		if !tight {
+			lines = append(lines, "")
+		}
 	}
 	return lines
 }
