@@ -1,7 +1,7 @@
 # Handoff: manager-dia-a-dia
 
 ## Estado
-- **Tarea:** revisión aprobada (ronda 3, confirmación). Specs sincronizadas con `openspec/specs/` (crea `manager`, y agrega y modifica en `interfaz-de-comandos` y `workspaces`) y todo commiteado en `main`, ambas cosas a pedido del usuario. Falta archivar, con su autorización, y que el usuario valide el mouse en vivo.
+- **Tarea:** revisión aprobada (ronda 3, confirmación). Specs sincronizadas con `openspec/specs/` (crea `manager`, y agrega y modifica en `interfaz-de-comandos` y `workspaces`) y todo commiteado en `main`, ambas cosas a pedido del usuario. El usuario validó el mouse en vivo. Archivado el 2026-12-23.
 - **Agente y fecha:** Claude Code/Opus 5.5:implementador, 2026-12-23
 
 ## Roles
@@ -10,7 +10,7 @@
 - **Revisor:** OpenCode/GPT-6.3 Astra (rondas 1 a 3)
 
 ## Próximo paso
-Usuario: validar en kitty el mouse (clic, doble clic, rueda en la lista y en la vista previa, clics en menú, filtro y barra, shift y arrastrar) y los textos de salir; autorizar el archivado. Las specs ya están sincronizadas: al archivar, no volver a aplicarlas.
+Ninguno: archivado. Lo que sigue va en un cambio aparte: el ícono de la ventana e ir a la ventana abierta (ROADMAP).
 
 ## Revisión, ronda 3 (confirmación)
 **OpenCode/GPT-6.3 Astra:revisor, 2026-12-23. Veredicto: listo para archivar.** Confirmados los cinco puntos. Revisé `git diff`, `git status` y los archivos nuevos pertinentes en `main`. Pasaron `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `gofmt -l $(git ls-files -co --exclude-standard '*.go')` sin salida, `go test ./internal/tui` y `mise exec -- openspec validate manager-dia-a-dia --strict`.
@@ -118,6 +118,7 @@ Claude Code/Opus 5.5:implementador, 2026-12-23. Tests en `internal/tui/review2_t
 - Borde derecho: en la captura de zellij la vista previa cierra bien a la derecha; lo de las capturas anteriores era la captura, no la pantalla.
 - Paso 8, salir con una apertura en curso (2026-12-23): el usuario confirmó que `q` muestra la pregunta con las tres opciones. Pulsó `c` esperando quedarse y el manager salió: es lo especificado (`c` cancela la apertura y sale), pero «c cancelar» se leía como cancelar la salida. Renombradas: «e esperar y salir», «c cancelar y salir», «esc no salir», y el texto dice «Para salir, esperar a que termine o cancelarla. esc vuelve sin salir.». Sin cambio de spec. Falta que el usuario lo vea.
 - Paso 9, ghostty (2026-12-23): el usuario confirmó que se ve bien. No confirmó aparte los textos nuevos del diálogo de salir.
+- Paso 10, mouse (2026-12-23): el usuario confirmó en kitty que el mouse funciona. No detalló cada gesto por separado.
 - No hay herramienta de captura de Wayland en el host (`grim` y similares): el agente no puede capturar kitty por su cuenta.
 
 ## Verificación (5.1, 2026-12-23; repetida después de la 4.8, todo en verde)
