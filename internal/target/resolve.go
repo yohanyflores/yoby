@@ -60,8 +60,8 @@ func Classify(t catalog.Target, local config.LocalConfig) Resolved {
 	var reason string
 	if local.ThisTarget == "" {
 		reason = fmt.Sprintf(
-			"el target %q no se puede alcanzar porque no declara alias SSH y esta máquina no tiene this_target en local.toml; si esta máquina es %q, declara `this_target = %q` en local.toml",
-			id, id, id,
+			"el target %q no se puede alcanzar porque no declara alias SSH y esta máquina no tiene this_target en local.toml; si esta máquina es %q, declara `this_target = %q` en local.toml con `yoby target edit %s --this-machine`",
+			id, id, id, id,
 		)
 	} else {
 		reason = fmt.Sprintf(

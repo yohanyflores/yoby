@@ -36,8 +36,61 @@ func (a *App) newTargetCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&root, "root", "", "Raíz de yoby en esta máquina (absoluta o ~/)")
 	addCmd.Flags().BoolVar(&thisMachine, "this-machine", false, "Declarar este target como la máquina actual en local.toml")
 
-	targetCmd.AddCommand(addCmd)
+	targetCmd.AddCommand(addCmd, a.newTargetListCmd(), a.newTargetEditCmd(), a.newTargetDeleteCmd())
 	return targetCmd
+}
+
+func (a *App) newTargetListCmd() *cobra.Command {
+	var opts commands.TargetListOptions
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "Lista los targets del catálogo con sus workspaces, sin conectarse a ninguno",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return a.runResult(func() (commands.Result, error) { return commands.TargetList(opts) })
+		},
+	}
+	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Mostrar solo los targets con workspaces de proyectos con esta label (repetible: cualquiera de ellas)")
+	return cmd
+}
+
+func (a *App) newTargetEditCmd() *cobra.Command {
+	var opts commands.TargetEditOptions
+	cmd := &cobra.Command{
+		Use:   "edit <id>",
+		Short: "Cambia el alias SSH o la raíz de un target, o lo declara como esta máquina",
+		Long: "Cambia el alias SSH o la raíz de un target sin tocar el resto de su archivo, y lo registra en un\n" +
+			"commit local. La raíz solo cambia si el target no tiene workspaces, y la anterior queda como estaba.\n" +
+			"--this-machine escribe this_target en local.toml, sin commit.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.ID = args[0]
+				opts.SetSSH, opts.SetRoot = cmd.Flags().Changed("ssh"), cmd.Flags().Changed("root")
+				return commands.TargetEdit(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&opts.SSH, "ssh", "", "Alias de ~/.ssh/config para llegar a esta máquina")
+	cmd.Flags().BoolVar(&opts.NoSSH, "no-ssh", false, "Quitar el alias SSH")
+	cmd.Flags().StringVar(&opts.Root, "root", "", "Raíz de yoby en esta máquina (absoluta o ~/); solo sin workspaces")
+	cmd.Flags().BoolVar(&opts.ThisMachine, "this-machine", false, "Declarar este target como la máquina actual en local.toml")
+	return cmd
+}
+
+func (a *App) newTargetDeleteCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "delete <id>",
+		Short: "Borra del catálogo un target sin workspaces, sin conectarse a él",
+		Long: "Quita targets/<id>.toml con un commit local y, si es esta máquina, this_target de local.toml.\n" +
+			"No se conecta al target: su raíz de yoby y la copia del binario quedan allí, y el resultado las nombra.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.TargetDelete(cmd.Context(), commands.TargetDeleteOptions{ID: args[0]})
+			})
+		},
+	}
 }
 
 func (a *App) newIdentityCmd() *cobra.Command {
@@ -47,23 +100,94 @@ func (a *App) newIdentityCmd() *cobra.Command {
 	}
 
 	var keys []string
+	var gitName, gitEmail string
 	addCmd := &cobra.Command{
 		Use:   "add <id>",
 		Short: "Registra una identidad en el catálogo",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
-				return commands.IdentityAdd(cmd.Context(), commands.IdentityAddOptions{
-					ID:   args[0],
-					Keys: keys,
-				})
+				opts := commands.IdentityAddOptions{ID: args[0], Keys: keys}
+				if cmd.Flags().Changed("git-name") {
+					opts.GitName = &gitName
+				}
+				if cmd.Flags().Changed("git-email") {
+					opts.GitEmail = &gitEmail
+				}
+				return commands.IdentityAdd(cmd.Context(), opts)
 			})
 		},
 	}
 	addCmd.Flags().StringArrayVar(&keys, "key", nil, "Ruta a una llave privada SSH en esta máquina (repetible)")
+	addCmd.Flags().StringVar(&gitName, "git-name", "", "Nombre de los commits hechos con esta identidad (va con --git-email)")
+	addCmd.Flags().StringVar(&gitEmail, "git-email", "", "Correo de los commits hechos con esta identidad (va con --git-name)")
 
-	identityCmd.AddCommand(addCmd)
+	identityCmd.AddCommand(addCmd, a.newIdentityListCmd(), a.newIdentityEditCmd(), a.newIdentityDeleteCmd())
 	return identityCmd
+}
+
+func (a *App) newIdentityEditCmd() *cobra.Command {
+	var opts commands.IdentityEditOptions
+	var gitName, gitEmail string
+	cmd := &cobra.Command{
+		Use:   "edit <id>",
+		Short: "Cambia la identidad de git de una identidad o sus llaves en esta máquina",
+		Long: "Cambia la tabla [git] de identities/<id>.toml, con un commit local, o las llaves de esta máquina\n" +
+			"en local.toml, sin commit. La identidad de git se aplica desde el próximo `yoby open`; las llaves,\n" +
+			"desde que el agente del perfil vuelve a arrancar.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.ID = args[0]
+				if cmd.Flags().Changed("git-name") {
+					opts.GitName = &gitName
+				}
+				if cmd.Flags().Changed("git-email") {
+					opts.GitEmail = &gitEmail
+				}
+				return commands.IdentityEdit(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&gitName, "git-name", "", "Nombre de los commits hechos con esta identidad (va con --git-email)")
+	cmd.Flags().StringVar(&gitEmail, "git-email", "", "Correo de los commits hechos con esta identidad (va con --git-name)")
+	cmd.Flags().BoolVar(&opts.NoGit, "no-git", false, "Quitar la identidad de git")
+	cmd.Flags().StringArrayVar(&opts.Keys, "key", nil, "Ruta a una llave privada SSH en esta máquina; reemplaza las de antes (repetible)")
+	cmd.Flags().BoolVar(&opts.NoKeys, "no-keys", false, "Quitar las llaves de esta máquina")
+	return cmd
+}
+
+func (a *App) newIdentityDeleteCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "delete <id>",
+		Short: "Borra del catálogo una identidad que nada usa, sin conectarse a ningún target",
+		Long: "Quita identities/<id>.toml con un commit local y sus llaves de local.toml. Los archivos de las llaves\n" +
+			"y sus carpetas en cada target quedan donde están, y el resultado los nombra.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.IdentityDelete(cmd.Context(), commands.IdentityDeleteOptions{ID: args[0]})
+			})
+		},
+	}
+}
+
+func (a *App) newIdentityListCmd() *cobra.Command {
+	var labels []string
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "Muestra las identidades del catálogo, sus llaves en esta máquina y dónde se usan",
+		Long: "Muestra cada identidad con su identidad de git, las llaves que local.toml declara en esta máquina\n" +
+			"(y si existen), los proyectos que la permiten y los workspaces que la usan. No se conecta a ningún target.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.IdentityList(commands.IdentityListOptions{Labels: labels})
+			})
+		},
+	}
+	cmd.Flags().StringArrayVar(&labels, "label", nil, "Mostrar solo las identidades que permite un proyecto con esta label (repetible: cualquiera de ellas)")
+	return cmd
 }
 
 func (a *App) newProjectCmd() *cobra.Command {

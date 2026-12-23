@@ -43,6 +43,9 @@ func (r TargetAddResult) Text() string {
 type IdentityAddOptions struct {
 	ID   string
 	Keys []string
+	// GitName y GitEmail, si se piden, van juntos: la tabla [git] del perfil.
+	GitName  *string
+	GitEmail *string
 }
 
 // IdentityAddResult describe el resultado de yoby identity add.
@@ -50,14 +53,26 @@ type IdentityAddResult struct {
 	ID   string   `json:"id"`
 	Path string   `json:"path"`
 	Keys []string `json:"keys,omitempty"`
+	// Git es la identidad de git del perfil, si se pidió.
+	Git *GitIdentitySummary `json:"git,omitempty"`
+}
+
+// GitIdentitySummary es la identidad de git de un perfil.
+type GitIdentitySummary struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 // Text devuelve la representación legible de IdentityAddResult.
 func (r IdentityAddResult) Text() string {
+	text := fmt.Sprintf("Identidad %s registrada en %s", r.ID, r.Path)
 	if len(r.Keys) > 0 {
-		return fmt.Sprintf("Identidad %s registrada en %s (%d llave(s) en local.toml)", r.ID, r.Path, len(r.Keys))
+		text += fmt.Sprintf(" (%d llave(s) en local.toml)", len(r.Keys))
 	}
-	return fmt.Sprintf("Identidad %s registrada en %s", r.ID, r.Path)
+	if r.Git != nil {
+		text += fmt.Sprintf("\n  Git: %s <%s>", r.Git.Name, r.Git.Email)
+	}
+	return text
 }
 
 // ProjectRepoSummary resume un repositorio creado en un proyecto.
@@ -178,7 +193,7 @@ func targetAddAt(ctx context.Context, catalogDir, localFile string, opts TargetA
 		if readErr != nil {
 			return TargetAddResult{}, WrapError(CategoryGeneral, "config.local_invalid", readErr.Error(), readErr)
 		}
-		updated, fmtErr := config.FormatSetThisTarget(prev, id.String())
+		updated, fmtErr := config.FormatDeclareThisTarget(prev, id.String(), orphanTarget(cat))
 		if fmtErr != nil {
 			var localErr *config.LocalConfigError
 			if errors.As(fmtErr, &localErr) {
@@ -229,6 +244,12 @@ func IdentityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 }
 
 func identityAddAt(ctx context.Context, catalogDir, localFile string, opts IdentityAddOptions, applier planApplier) (IdentityAddResult, error) {
+	switch {
+	case opts.GitName != nil && opts.GitEmail == nil:
+		return IdentityAddResult{}, NewError(CategoryUsage, "cli.usage", "--git-name va con --git-email: indica los dos")
+	case opts.GitEmail != nil && opts.GitName == nil:
+		return IdentityAddResult{}, NewError(CategoryUsage, "cli.usage", "--git-email va con --git-name: indica los dos")
+	}
 	cat, err := preflightCatalogMutation(ctx, catalogDir)
 	if err != nil {
 		return IdentityAddResult{}, err
@@ -241,27 +262,21 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 	if _, exists := cat.Identities()[id]; exists {
 		return IdentityAddResult{}, NewError(CategoryGeneral, "identity.exists", fmt.Sprintf("la identidad %q ya existe en el catálogo", id))
 	}
+	content := catalog.FormatIdentityTOML(id)
+	var gitSummary *GitIdentitySummary
+	if opts.GitName != nil {
+		git, err := catalog.ParseGitIdentity(*opts.GitName, *opts.GitEmail)
+		if err != nil {
+			return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err)
+		}
+		content += catalog.FormatIdentityGit(git)
+		gitSummary = &GitIdentitySummary{Name: git.Name(), Email: git.Email()}
+	}
 
 	var localUpdate *localFileUpdate
 	if len(opts.Keys) > 0 {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return IdentityAddResult{}, WrapError(CategoryGeneral, "config.paths_error", fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
-		}
-		for _, rawKey := range opts.Keys {
-			if err := config.ValidateAbsOrHome(rawKey); err != nil {
-				return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid_key", err.Error(), err)
-			}
-			expanded := config.ExpandHome(rawKey, home)
-			info, statErr := os.Stat(expanded)
-			if statErr != nil {
-				return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.key_not_found",
-					fmt.Sprintf("no existe la llave %q (%s)", rawKey, expanded), statErr)
-			}
-			if info.IsDir() {
-				return IdentityAddResult{}, NewError(CategoryGeneral, "identity.invalid_key",
-					fmt.Sprintf("la ruta de llave %q es un directorio, no un archivo", rawKey))
-			}
+		if err := validateIdentityKeys(opts.Keys); err != nil {
+			return IdentityAddResult{}, err
 		}
 
 		prev, readErr := readOptionalFile(localFile)
@@ -283,7 +298,6 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 	}
 
 	relPath := fmt.Sprintf("identities/%s.toml", id)
-	content := catalog.FormatIdentityTOML(id)
 	commitMsg := fmt.Sprintf("feat(catalog): agregar identidad %s", id)
 
 	if err := applyEntityAndLocal(ctx, catalogDir, relPath, content, commitMsg, localUpdate, applier); err != nil {
@@ -294,6 +308,7 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 		ID:   id.String(),
 		Path: filepath.Join(catalogDir, filepath.FromSlash(relPath)),
 		Keys: slices.Clone(opts.Keys),
+		Git:  gitSummary,
 	}, nil
 }
 
@@ -394,6 +409,20 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 	}, nil
 }
 
+// orphanTarget dice si un this_target nombra un target que no está en el
+// catálogo: pudo borrarse desde otro host y se reemplaza (ADR-0040). Uno que no
+// es un identificador no es huérfano: es un error de local.toml.
+func orphanTarget(cat catalog.Catalog) func(string) bool {
+	return func(raw string) bool {
+		id, err := catalog.ParseID(raw)
+		if err != nil {
+			return false
+		}
+		_, ok := cat.Targets()[id]
+		return !ok
+	}
+}
+
 type localFileUpdate struct {
 	path string
 	next []byte
@@ -408,6 +437,31 @@ func readOptionalFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+// validateIdentityKeys comprueba que cada llave sea una ruta absoluta o con
+// `~/` a un archivo que existe en esta máquina.
+func validateIdentityKeys(keys []string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return WrapError(CategoryGeneral, "config.paths_error", fmt.Sprintf("no se pudo determinar el directorio home: %v", err), err)
+	}
+	for _, rawKey := range keys {
+		if err := config.ValidateAbsOrHome(rawKey); err != nil {
+			return WrapError(CategoryGeneral, "identity.invalid_key", err.Error(), err)
+		}
+		expanded := config.ExpandHome(rawKey, home)
+		info, statErr := os.Stat(expanded)
+		if statErr != nil {
+			return WrapError(CategoryGeneral, "identity.key_not_found",
+				fmt.Sprintf("no existe la llave %q (%s)", rawKey, expanded), statErr)
+		}
+		if info.IsDir() {
+			return NewError(CategoryGeneral, "identity.invalid_key",
+				fmt.Sprintf("la ruta de llave %q es un directorio, no un archivo", rawKey))
+		}
+	}
+	return nil
 }
 
 // applyEntityAndLocal arma un único plan puro (entidad + local.toml atómico opcional + commit)
@@ -432,13 +486,7 @@ func applyEntityAndLocal(
 		return WrapError(CategoryGeneral, "catalog.write_plan_failed", err.Error(), err)
 	}
 
-	if err := applier.Apply(ctx, p); err != nil {
-		if errors.Is(err, local.ErrMissingGitIdentity) {
-			return WrapError(CategoryGeneral, "git.identity_missing", local.ErrMissingGitIdentity.Error(), err)
-		}
-		return WrapError(CategoryGeneral, "catalog.write_failed", formatWorkspaceApplyError(err), err)
-	}
-	return nil
+	return applyCatalogPlan(ctx, applier, p)
 }
 
 // loadCatalog es el validador común del catálogo (catalog validate, init al

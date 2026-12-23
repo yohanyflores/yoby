@@ -1,0 +1,55 @@
+# yoby identity delete: sin conectarse, rechaza una identidad en uso, quita sus
+# llaves de local.toml y nombra lo que queda en cada target.
+exec yoby init
+mkdir $HOME/.ssh
+cp key.txt $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+exec yoby identity add personal
+exec yoby project create pagos --identity personal
+exec yoby target add laptop --this-machine
+exec yoby target add vps-1 --ssh vps-1 --root /srv/yoby
+
+# En uso por un proyecto: identity.in_use con sus nombres en error.details.
+exitcode 1 yoby identity delete personal --json
+stdout '"code":"identity.in_use"'
+stdout '"details":\{"projects":\["pagos"\],"workspaces":\[\]\}'
+exists $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+
+# Cliente terminado, con el servidor sin responder: no se conecta.
+env YOBY_FAKESSH_FAIL=1
+exec yoby identity delete cliente
+stdout 'Identidad cliente borrada del catálogo'
+stdout '~/.ssh/cliente'
+stdout 'laptop: ~/.local/share/yoby/user/identities/cliente/, ~/.local/share/yoby/user/identity-home/cliente/, ~/.local/share/yoby/user/agent-accounts/cliente/, ~/.local/share/yoby/user/ssh-agents/cliente/'
+stdout 'vps-1: /srv/yoby/user/identities/cliente/'
+stdout 'volvería a usarlas'
+! exists $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+! grep 'identities.cliente' $XDG_CONFIG_HOME/yoby/local.toml
+grep 'this_target = "laptop"' $XDG_CONFIG_HOME/yoby/local.toml
+exists $HOME/.ssh/cliente
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^identities/cliente.toml$'
+
+# Una referencia quitada a mano sin commit: catalog.uncommitted, nada cambia.
+cp pagos-sin-personal.toml $XDG_CONFIG_HOME/yoby/catalog/projects/pagos/project.toml
+exitcode 1 yoby identity delete personal --json
+stdout '"code":"catalog.uncommitted"'
+stdout 'projects/'
+exists $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog checkout -q -- projects/pagos/project.toml
+
+# No existe.
+exitcode 1 yoby identity delete nada --json
+stdout '"code":"identity.not_found"'
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Nunca se intentó una conexión SSH.
+! exists $WORK/ssh.log
+
+-- key.txt --
+dummy-private-key
+-- pagos-sin-personal.toml --
+id = "pagos"
+identities = []

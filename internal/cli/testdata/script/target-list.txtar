@@ -1,0 +1,50 @@
+# yoby target list: todos los targets sin conectarse, y con --label solo los
+# que tienen workspaces de esa label, sin nombrar lo demás.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create pagos --identity cliente --label acme
+exec yoby project create infra --identity cliente --label globex
+exec yoby target add laptop --this-machine
+exec yoby target add vps-1 --ssh vps-1
+exec yoby target add acme-nuevo --ssh acme-nuevo
+cp ws-pagos.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-pagos.toml
+cp ws-infra.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/infra-ws.toml
+
+# Sin filtro: todos, también los que no tienen workspaces. El servidor no
+# responde, y no se intenta conectar.
+env YOBY_FAKESSH_FAIL=1
+exec yoby target list
+stdout 'laptop \(esta máquina\)'
+stdout 'vps-1 +vps-1 +~/.local/share/yoby +api-pagos, infra-ws'
+stdout 'acme-nuevo'
+
+exec yoby target list --json
+stdout '"id":"acme-nuevo","ssh":"acme-nuevo","root":"~/.local/share/yoby","this_machine":false,"workspaces":\[\]'
+stdout '"id":"laptop","ssh":"","root":"~/.local/share/yoby","this_machine":true'
+
+# Con --label acme: solo vps-1 con api-pagos.
+exec yoby target list --label acme --json
+stdout '"workspaces":\["api-pagos"\]'
+! stdout 'infra'
+! stdout 'globex'
+! stdout 'laptop'
+! stdout 'acme-nuevo'
+
+# Sin resultados y label inválida.
+exec yoby target list --label otra
+stdout 'Ningún target tiene workspaces con la label otra'
+exitcode 1 yoby target list --label 'Acme SA'
+
+# Nunca se intentó una conexión SSH.
+! exists $WORK/ssh.log
+
+-- ws-pagos.toml --
+id = "api-pagos"
+project = "pagos"
+target = "vps-1"
+identity = "cliente"
+-- ws-infra.toml --
+id = "infra-ws"
+project = "infra"
+target = "vps-1"
+identity = "cliente"

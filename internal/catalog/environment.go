@@ -198,6 +198,20 @@ func (g GitIdentity) Email() string { return g.email }
 // IsZero dice si no hay identidad.
 func (g GitIdentity) IsZero() bool { return g.name == "" && g.email == "" }
 
+// ParseGitIdentity valida un nombre y un correo de git: no vacíos y sin
+// caracteres de control.
+func ParseGitIdentity(name, email string) (GitIdentity, error) {
+	g, problems := parseIdentityGit("", &rawGitIdentity{Name: name, Email: email})
+	if len(problems) > 0 {
+		msgs := make([]string, len(problems))
+		for i, p := range problems {
+			msgs[i] = p.Message
+		}
+		return GitIdentity{}, errors.New(strings.Join(msgs, "; "))
+	}
+	return g, nil
+}
+
 // rawGitIdentity recibe los valores sin tipo, para que un valor que no es
 // texto se informe con su campo (git.name, git.email).
 type rawGitIdentity struct {

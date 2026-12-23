@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -167,11 +168,21 @@ keys = ["~/.ssh/trabajo"]
 			t.Fatalf("%q, %v", out, err)
 		}
 		for line, want := range map[string]string{
-			`open_in = "tab" # mi lugar`:   "# mi lugar",
-			`open_in = "t#b"`:              "",
-			`open_in = "a\"b # x" # fin`:   "# fin",
-			`open_in = 'a#b' #c`:           "#c",
-			`open_in = tab # sin comillas`: "",
+			`open_in = "tab" # mi lugar`:         "# mi lugar",
+			`open_in = "t#b"`:                    "",
+			`open_in = "a\"b # x" # fin`:         "# fin",
+			`open_in = 'a#b' #c`:                 "#c",
+			`keys = ["~/a#b"] # VPN`:             "# VPN",
+			`name = """Ana""" # Autora`:          "# Autora",
+			`keys = ["~/a", '~/b#c']`:            "",
+			"name = '''Ana O'Connor''' # Autora": "# Autora",
+			"keys = ['''~/O'Connor'''] # VPN":    "# VPN",
+			`name = """Ana "la" # no""" #c`:      "#c",
+			`name = """Ana "Sol"""" # Autora`:    "# Autora",
+			`keys = ["""~/llave "VPN""""] # VPN`: "# VPN",
+			`name = """a""""" #c`:                "#c",
+			`name = """a\""" # no""" #c`:         "#c",
+			"name = '''O'Connor'''' #c":          "#c",
 		} {
 			if got := trailingComment(line + "\n"); got != want {
 				t.Errorf("trailingComment(%q) = %q", line, got)
@@ -265,4 +276,202 @@ func downloads(t *testing.T, dir string) SettingChange {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// ADR-0040: un this_target huérfano se reemplaza en su línea, con su comentario.
+func TestFormatDeclareThisTarget(t *testing.T) {
+	orphan := func(id string) bool { return id == "vieja" }
+	input := "# Esta máquina\nthis_target = \"vieja\" # de antes\nterminal = \"kitty\"\n\n[identities.personal]\nkeys = [\"~/.ssh/id\"]"
+	got, err := FormatDeclareThisTarget([]byte(input), "laptop", orphan)
+	if err != nil {
+		t.Fatalf("FormatDeclareThisTarget = %v", err)
+	}
+	want := strings.Replace(input, `"vieja"`, `"laptop"`, 1)
+	if string(got) != want {
+		t.Errorf("resultado:\n%s\nesperaba:\n%s", got, want)
+	}
+
+	if _, err := FormatDeclareThisTarget([]byte("this_target = \"desktop\"\n"), "laptop", orphan); err == nil || !strings.Contains(err.Error(), "desktop") {
+		t.Errorf("un this_target que no es huérfano debe ser un conflicto, obtuvo %v", err)
+	}
+	if _, err := FormatDeclareThisTarget([]byte("this_target = \"desktop\"\n"), "laptop", nil); err == nil {
+		t.Error("sin orphan, todo this_target distinto es un conflicto")
+	}
+}
+
+func TestFormatRemoveThisTarget(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"con comentarios y tablas": {
+			in:   "# Comentario\nthis_target = \"vieja\"\nterminal = \"kitty\"\n\n[identities.personal]\nkeys = [\"~/.ssh/id\"]\n",
+			want: "# Comentario\nterminal = \"kitty\"\n\n[identities.personal]\nkeys = [\"~/.ssh/id\"]\n",
+		},
+		"sin salto final": {in: "terminal = \"kitty\"\nthis_target = \"vieja\"", want: "terminal = \"kitty\"\n"},
+		"sin this_target": {in: "# nada\nterminal = \"kitty\"", want: "# nada\nterminal = \"kitty\""},
+		"archivo vacío":   {in: "", want: ""},
+		"clave homónima en una tabla": {
+			in:   "[interaction]\nopen_in = \"tab\"\n",
+			want: "[interaction]\nopen_in = \"tab\"\n",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := FormatRemoveThisTarget([]byte(c.in))
+			if err != nil {
+				t.Fatalf("FormatRemoveThisTarget = %v", err)
+			}
+			if string(got) != c.want {
+				t.Errorf("resultado %q, esperaba %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFormatSetIdentityKeys(t *testing.T) {
+	t.Run("reemplaza la línea de keys sin tocar el resto", func(t *testing.T) {
+		in := "this_target = \"laptop\"\n\n# Cliente\n[identities.cliente]\n# su llave\nkeys = [\"~/.ssh/vieja\"]\n\n[identities.personal]\nkeys = [\"~/.ssh/id\"]\n"
+		got, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/.ssh/nueva", "/opt/otra"})
+		if err != nil {
+			t.Fatalf("FormatSetIdentityKeys = %v", err)
+		}
+		want := strings.Replace(in, `keys = ["~/.ssh/vieja"]`, `keys = ["~/.ssh/nueva", "/opt/otra"]`, 1)
+		if string(got) != want {
+			t.Errorf("resultado:\n%s\nesperaba:\n%s", got, want)
+		}
+	})
+
+	t.Run("agrega la tabla si falta", func(t *testing.T) {
+		got, err := FormatSetIdentityKeys([]byte("terminal = \"kitty\""), "cliente", []string{"~/.ssh/cliente"})
+		if err != nil {
+			t.Fatalf("FormatSetIdentityKeys = %v", err)
+		}
+		if want := "terminal = \"kitty\"\n\n[identities.cliente]\nkeys = [\"~/.ssh/cliente\"]\n"; string(got) != want {
+			t.Errorf("resultado %q, esperaba %q", got, want)
+		}
+	})
+
+	t.Run("CRLF conserva el salto de la línea", func(t *testing.T) {
+		in := "[identities.cliente]\r\nkeys = [\"~/.ssh/vieja\"]\r\n"
+		got, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/.ssh/nueva"})
+		if err != nil {
+			t.Fatalf("FormatSetIdentityKeys = %v", err)
+		}
+		if want := "[identities.cliente]\r\nkeys = [\"~/.ssh/nueva\"]\r\n"; string(got) != want {
+			t.Errorf("resultado %q, esperaba %q", got, want)
+		}
+	})
+
+	for name, in := range map[string]string{
+		"lista en varias líneas": "[identities.cliente]\nkeys = [\n  \"~/.ssh/vieja\",\n]\n",
+		"tabla en línea":         "[identities]\ncliente = { keys = [\"~/.ssh/vieja\"] }\n",
+	} {
+		t.Run(name+" no se sabe editar", func(t *testing.T) {
+			_, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/.ssh/nueva"})
+			if !errors.Is(err, ErrLocalEditUnsupported) {
+				t.Errorf("error = %v, esperaba ErrLocalEditUnsupported", err)
+			}
+		})
+	}
+
+	t.Run("un ] en el comentario de la tabla siguiente no la une a esta", func(t *testing.T) {
+		// Sin keys en cliente, la de personal sería la primera que se encuentra.
+		in := "[identities.cliente]\n[identities.personal] # [VPN] privada\nkeys = [\"~/.ssh/id\"]\n"
+		got, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/.ssh/nueva"})
+		want := "[identities.cliente]\nkeys = [\"~/.ssh/nueva\"]\n[identities.personal] # [VPN] privada\nkeys = [\"~/.ssh/id\"]\n"
+		if err != nil || string(got) != want {
+			t.Errorf("resultado %q, %v; esperaba %q", got, err, want)
+		}
+	})
+
+	t.Run("conserva el comentario de keys", func(t *testing.T) {
+		in := "[identities.cliente]\nkeys = [\"~/vieja\"] # VPN\n"
+		got, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/nueva#1"})
+		if want := "[identities.cliente]\nkeys = [\"~/nueva#1\"] # VPN\n"; err != nil || string(got) != want {
+			t.Errorf("resultado %q, %v; esperaba %q", got, err, want)
+		}
+	})
+
+	t.Run("las mismas llaves en otro formato no cambian nada", func(t *testing.T) {
+		in := "[identities.cliente]\nkeys=['~/nueva']\n"
+		got, err := FormatSetIdentityKeys([]byte(in), "cliente", []string{"~/nueva"})
+		if err != nil || string(got) != in {
+			t.Errorf("resultado %q, %v", got, err)
+		}
+	})
+
+	t.Run("tabla sin claves en la última línea sin salto", func(t *testing.T) {
+		got, err := FormatSetIdentityKeys([]byte("terminal = \"kitty\"\n[identities.cliente]"), "cliente", []string{"~/nueva"})
+		if want := "terminal = \"kitty\"\n[identities.cliente]\nkeys = [\"~/nueva\"]\n"; err != nil || string(got) != want {
+			t.Errorf("resultado %q, %v; esperaba %q", got, err, want)
+		}
+	})
+
+	t.Run("ruta relativa", func(t *testing.T) {
+		if _, err := FormatSetIdentityKeys(nil, "cliente", []string{".ssh/x"}); err == nil {
+			t.Error("esperaba error por ruta relativa")
+		}
+	})
+}
+
+func TestFormatRemoveIdentity(t *testing.T) {
+	t.Run("quita la tabla y conserva el comentario de la siguiente", func(t *testing.T) {
+		in := "this_target = \"laptop\"\n\n[identities.cliente]\n# su llave\nkeys = [\"~/.ssh/cliente\"]\n\n# Personal\n[identities.personal]\nkeys = [\"~/.ssh/id\"]\n"
+		got, err := FormatRemoveIdentity([]byte(in), "cliente")
+		if err != nil {
+			t.Fatalf("FormatRemoveIdentity = %v", err)
+		}
+		want := "this_target = \"laptop\"\n\n\n# Personal\n[identities.personal]\nkeys = [\"~/.ssh/id\"]\n"
+		if string(got) != want {
+			t.Errorf("resultado %q, esperaba %q", got, want)
+		}
+	})
+
+	t.Run("última tabla sin salto final", func(t *testing.T) {
+		got, err := FormatRemoveIdentity([]byte("terminal = \"kitty\"\n\n[identities.cliente]\nkeys = [\"~/.ssh/c\"]"), "cliente")
+		if err != nil {
+			t.Fatalf("FormatRemoveIdentity = %v", err)
+		}
+		if want := "terminal = \"kitty\"\n\n"; string(got) != want {
+			t.Errorf("resultado %q, esperaba %q", got, want)
+		}
+	})
+
+	t.Run("un ] en el comentario de la tabla siguiente no la borra", func(t *testing.T) {
+		in := "[identities.cliente]\nkeys = [\"~/.ssh/c\"]\n[identities.personal] # [VPN] privada\nkeys = [\"~/.ssh/id\"]\n"
+		got, err := FormatRemoveIdentity([]byte(in), "cliente")
+		if want := "[identities.personal] # [VPN] privada\nkeys = [\"~/.ssh/id\"]\n"; err != nil || string(got) != want {
+			t.Errorf("resultado %q, %v; esperaba %q", got, err, want)
+		}
+	})
+
+	t.Run("sin la tabla devuelve el archivo igual", func(t *testing.T) {
+		in := "# nada\n[identities.personal]\nkeys = [\"~/.ssh/id\"]"
+		got, err := FormatRemoveIdentity([]byte(in), "cliente")
+		if err != nil || string(got) != in {
+			t.Errorf("FormatRemoveIdentity = %q, %v", got, err)
+		}
+	})
+
+	t.Run("tabla en línea no se sabe editar", func(t *testing.T) {
+		_, err := FormatRemoveIdentity([]byte("[identities]\ncliente = { keys = [\"~/.ssh/c\"] }\n"), "cliente")
+		if !errors.Is(err, ErrLocalEditUnsupported) {
+			t.Errorf("error = %v, esperaba ErrLocalEditUnsupported", err)
+		}
+	})
+}
+
+func TestTableHeader(t *testing.T) {
+	for line, want := range map[string]string{
+		"[identities.cliente]":                 "identities.cliente",
+		"  [ identities.personal ] # [VPN] x":  "identities.personal",
+		`[identities."a]b"]`:                   `identities."a]b"`,
+		"[[repositories]] # [otro]":            "repositories",
+		"[identities.cliente] clave = 1":       "",
+		"[[repositories] # no cierra la doble": "",
+		"keys = [\"~/a\"]":                     "",
+	} {
+		got, ok := tableHeader(line + "\n")
+		if want == "" && ok || want != "" && got != want {
+			t.Errorf("tableHeader(%q) = %q, %v; esperaba %q", line, got, ok, want)
+		}
+	}
 }

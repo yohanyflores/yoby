@@ -1,0 +1,44 @@
+# Referencias huérfanas de local.toml (ADR-0040): un target o una identidad
+# borrados desde otro host no son un error; catalog validate los avisa.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop
+
+# this_target e [identities.viejo] huérfanos -> código 0 con un aviso de cada uno.
+cp local-huerfano.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby catalog validate
+stdout 'Catálogo válido'
+stdout 'Aviso: local.toml: this_target nombra "vieja"'
+stdout 'Aviso: local.toml: identities.viejo'
+
+exec yoby catalog validate --json
+stdout '"warnings":\['
+stdout 'vieja'
+
+# Sin --target, el this_target huérfano cuenta como no declarado.
+exitcode 1 yoby workspace create ws-1 --project api --json
+stdout '"code":"target.not_declared"'
+stdout 'yoby target edit'
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/ws-1.toml
+
+# Un target que existe, con el this_target huérfano, se trata como otra máquina sin alias.
+exitcode 1 yoby workspace create ws-1 --project api --target laptop --json
+stdout '"code":"target.unreachable"'
+! stdout 'vieja'
+
+# Una referencia que no es un identificador sigue siendo un error.
+cp local-invalido.toml $XDG_CONFIG_HOME/yoby/local.toml
+exitcode 1 yoby catalog validate --json
+stdout '"code":"config.local_invalid"'
+stdout 'Mi_Laptop'
+
+-- local-huerfano.toml --
+# Este host era "vieja", que se borró desde otro host.
+this_target = "vieja"
+
+[identities.viejo]
+keys = ["~/.ssh/viejo"]
+
+-- local-invalido.toml --
+this_target = "Mi_Laptop"

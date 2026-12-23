@@ -122,6 +122,14 @@ func TestLoadLocal(t *testing.T) {
 		}
 	})
 
+	t.Run("this_target vacío es inválido", func(t *testing.T) {
+		_, err := ParseLocal("local.toml", []byte("this_target = \"\"\n"))
+		var localErr *LocalConfigError
+		if !errors.As(err, &localErr) || localErr.Field != "this_target" {
+			t.Errorf("error = %v", err)
+		}
+	})
+
 	t.Run("local.toml inválido por sintaxis informa archivo y línea", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "local.toml")
 		content := "this_target = \"laptop\"\nclave = [sin cerrar\n"

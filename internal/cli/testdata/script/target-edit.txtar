@@ -1,0 +1,70 @@
+# yoby target edit: alias, raíz, --this-machine y sus rechazos.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add vps-1 --ssh vps-1
+exec yoby target add desktop
+cp ws-api.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -m ws
+cp vps-1-comentado.toml $XDG_CONFIG_HOME/yoby/catalog/targets/vps-1.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -am comentario
+
+# Nuevo alias: conserva el comentario y hace un commit solo con ese archivo.
+exec yoby target edit vps-1 --ssh vps-1-nuevo
+stdout 'Target vps-1 actualizado'
+grep '^ssh = "vps-1-nuevo" # alias$' $XDG_CONFIG_HOME/yoby/catalog/targets/vps-1.toml
+grep '^# Servidor de pruebas$' $XDG_CONFIG_HOME/yoby/catalog/targets/vps-1.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^targets/vps-1.toml$'
+
+# Sin cambios: código 0, sin commit.
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cp stdout head-antes
+exec yoby target edit vps-1 --ssh vps-1-nuevo --json
+stdout '"changed":false'
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cmp stdout head-antes
+
+# PC nueva con el catálogo clonado: declara desktop sin commit.
+exec yoby target edit desktop --this-machine --json
+stdout '"this_machine":true'
+grep '^this_target = "desktop"$' $XDG_CONFIG_HOME/yoby/local.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cmp stdout head-antes
+
+# Otra máquina ya declarada.
+exitcode 1 yoby target edit vps-1 --this-machine --json
+stdout '"code":"target.this_machine_conflict"'
+stdout 'desktop'
+
+# Raíz de un target con workspaces.
+exitcode 1 yoby target edit vps-1 --root /srv/yoby --json
+stdout '"code":"target.in_use"'
+stdout 'api-fix'
+
+# Raíz de un target sin workspaces: la anterior queda como estaba.
+exec yoby target edit desktop --root /srv/yoby
+stdout 'queda como estaba'
+grep '^root = "/srv/yoby"$' $XDG_CONFIG_HOME/yoby/catalog/targets/desktop.toml
+
+# Nada que editar: código 2 y las opciones.
+exitcode 2 yoby target edit vps-1
+stderr '--ssh'
+stderr '--no-ssh'
+stderr '--root'
+stderr '--this-machine'
+
+# Raíz relativa.
+exitcode 1 yoby target edit desktop --root yoby --json
+stdout '"code":"target.invalid"'
+
+-- ws-api.toml --
+id = "api-fix"
+project = "api"
+target = "vps-1"
+identity = "cliente"
+-- vps-1-comentado.toml --
+# Servidor de pruebas
+id = "vps-1"
+ssh = "vps-1" # alias

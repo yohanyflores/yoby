@@ -379,6 +379,21 @@ func FileDiffersFromHead(ctx context.Context, dir, rel string) (bool, error) {
 	return false, nil
 }
 
+// PathsDifferFromHead dice si algún archivo bajo rels, relativos a dir, tiene
+// cambios que no están en el último commit (modificado o borrado; los archivos
+// sin registrar no cuentan). No toca el índice.
+func PathsDifferFromHead(ctx context.Context, dir string, rels ...string) (bool, error) {
+	_, err := runGit(ctx, dir, append([]string{"diff", "--quiet", "--no-ext-diff", "HEAD", "--"}, rels...)...)
+	var exit *ExitError
+	if errors.As(err, &exit) && exit.Code == 1 {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("git diff HEAD: %w", err)
+	}
+	return false, nil
+}
+
 // restoreIndex devuelve el índice de files a las entradas que dio
 // `git ls-files -s -z --full-name` antes de prepararlos: primero los quita y
 // después vuelve a cargar las que había.

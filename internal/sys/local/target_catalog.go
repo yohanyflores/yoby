@@ -28,6 +28,12 @@ func CatalogFileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bo
 	return git.FileAtHead(git.AllowTargetExecution(ctx), dir, rel)
 }
 
+// CatalogPathsUncommitted dice si algún archivo bajo rels del catálogo tiene
+// cambios sin registrar en el último commit.
+func CatalogPathsUncommitted(ctx context.Context, dir string, rels ...string) (bool, error) {
+	return git.PathsDifferFromHead(git.AllowTargetExecution(ctx), dir, rels...)
+}
+
 // CatalogFileUncommitted dice si el archivo rel del catálogo tiene algo que no
 // está en el último commit.
 func CatalogFileUncommitted(ctx context.Context, dir, rel string) (bool, error) {

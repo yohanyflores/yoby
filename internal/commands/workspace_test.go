@@ -209,7 +209,7 @@ func TestWorkspaceCreateValidationsAndDefaults(t *testing.T) {
 		}
 
 		_, err := WorkspaceCreate(ctx, WorkspaceCreateOptions{ID: "api-1", Project: "api"})
-		if err == nil || !IsCategory(err, CategoryGeneral) || !strings.Contains(err.Error(), "yoby target add") || !strings.Contains(err.Error(), "--this-machine") {
+		if err == nil || !IsCategory(err, CategoryGeneral) || !strings.Contains(err.Error(), "yoby target add") || !strings.Contains(err.Error(), "yoby target edit") || !strings.Contains(err.Error(), "--this-machine") {
 			t.Fatalf("esperaba error sugiriendo yoby target add <id> --this-machine, obtuvo: %v", err)
 		}
 	})

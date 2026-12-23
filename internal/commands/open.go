@@ -174,7 +174,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 
@@ -772,7 +772,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	if err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return AttachResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 

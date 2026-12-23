@@ -669,6 +669,42 @@ func ParseWorkspaceFile(id ID, data []byte) (Workspace, error) {
 	return ws, nil
 }
 
+// ParseTargetFile lee la ficha de un target fuera de la carpeta del catálogo,
+// por ejemplo del último commit.
+func ParseTargetFile(id ID, data []byte) (Target, error) {
+	file := TargetFile(id)
+	var raw rawTarget
+	probs := decodeStrictTOML(file, data, &raw)
+	if len(probs) == 0 {
+		_, idProbs := resolveEntityID(file, id.String(), raw.ID, "archivo")
+		probs = append(probs, idProbs...)
+		if raw.SSH != "" {
+			if err := ValidateSSHAlias(raw.SSH); err != nil {
+				probs = append(probs, Problem{File: file, Field: "ssh", Message: err.Error()})
+			}
+		}
+		if raw.Root != nil {
+			if err := config.ValidateAbsOrHome(*raw.Root); err != nil {
+				probs = append(probs, Problem{File: file, Field: "root", Message: err.Error()})
+			}
+		}
+	}
+	if len(probs) > 0 {
+		return Target{}, &ValidationError{Problems: probs}
+	}
+	t := Target{id: id, ssh: raw.SSH}
+	if raw.Root != nil {
+		t.root = *raw.Root
+	}
+	return t, nil
+}
+
+// TargetFile es la ruta de la ficha de un target dentro del catálogo.
+func TargetFile(id ID) string { return "targets/" + id.String() + ".toml" }
+
+// IdentityFile es la ruta de la ficha de una identidad dentro del catálogo.
+func IdentityFile(id ID) string { return "identities/" + id.String() + ".toml" }
+
 // WorkspaceFile es la ruta de la ficha de un workspace dentro del catálogo.
 func WorkspaceFile(id ID) string { return "workspaces/" + id.String() + ".toml" }
 

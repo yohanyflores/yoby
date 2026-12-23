@@ -113,6 +113,30 @@ func PlanWriteEntityAndLocal(catalogDir string, file FileWrite, localFile, local
 	return p, nil
 }
 
+// PlanDeleteEntityAndLocal construye un único plan puro para quitar una
+// entidad del catálogo, actualizar opcionalmente local.toml de forma atómica y
+// registrar el borrado en un commit local como último paso, de modo que el
+// ejecutor restaure todo junto ante un fallo (ADR-0040).
+func PlanDeleteEntityAndLocal(catalogDir, relPath, localFile, localContent, message string) (plan.Plan, error) {
+	if strings.TrimSpace(catalogDir) == "" {
+		return plan.Plan{}, errors.New("el directorio del catálogo no puede estar vacío")
+	}
+	if strings.TrimSpace(message) == "" {
+		return plan.Plan{}, errors.New("el mensaje del commit no puede estar vacío")
+	}
+	rel, err := normalizeCatalogRelPath(relPath)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	var p plan.Plan
+	p.Add(plan.RemoveStep{Path: filepath.Join(catalogDir, filepath.FromSlash(rel))})
+	if localFile != "" {
+		p.Add(plan.WriteFileStep{Path: localFile, Content: localContent, Perm: 0o600, Atomic: true})
+	}
+	p.Add(plan.GitCommitStep{Dir: catalogDir, Files: []string{rel}, Message: message})
+	return p, nil
+}
+
 func normalizeCatalogRelPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

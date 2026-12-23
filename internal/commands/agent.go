@@ -195,7 +195,7 @@ func loadAgentContext(ctx context.Context, catalogDir, localFile, rawTarget stri
 	if err != nil {
 		return agentContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return agentContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 	tgtID, resolved, err := resolveTargetFlag(cat, localCfg, rawTarget)

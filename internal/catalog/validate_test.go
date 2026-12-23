@@ -577,8 +577,15 @@ func TestValidateLocalRefs(t *testing.T) {
 				"cliente": {Keys: []string{"~/.ssh/cliente"}},
 			},
 		}
-		if err := ValidateLocalRefs(cat, local); err != nil {
+		got, err := ValidateLocalRefs(cat, local)
+		if err != nil {
 			t.Fatalf("ValidateLocalRefs falló inesperadamente: %v", err)
+		}
+		if got.ThisTarget != "desktop" || len(got.Identities) != 1 {
+			t.Errorf("ValidateLocalRefs cambió referencias válidas: %+v", got)
+		}
+		if w := LocalOrphans(cat, local); len(w) != 0 {
+			t.Errorf("LocalOrphans = %q, esperaba ninguno", w)
 		}
 	})
 
@@ -586,45 +593,67 @@ func TestValidateLocalRefs(t *testing.T) {
 	t.Run("la tabla de un workspace inexistente se ignora", func(t *testing.T) {
 		local := config.LocalConfig{Path: "/tmp/local.toml", Exists: true, ThisTarget: "desktop"}
 		local.Interaction.Workspaces = map[string]config.WorkspaceInteraction{"viejo": {}, "No_Es_Un_ID": {}}
-		if err := ValidateLocalRefs(cat, local); err != nil {
+		if _, err := ValidateLocalRefs(cat, local); err != nil {
 			t.Fatalf("ValidateLocalRefs = %v", err)
 		}
 	})
 
-	t.Run("this_target inexistente falla indicando local.toml y el target", func(t *testing.T) {
+	// ADR-0040: el target o la identidad pudieron borrarse desde otro host.
+	t.Run("this_target huérfano queda como no declarado y se avisa", func(t *testing.T) {
 		local := config.LocalConfig{
 			Path:       "/tmp/local.toml",
 			Exists:     true,
 			ThisTarget: "laptop",
 			Identities: map[string]config.LocalIdentity{},
 		}
-		err := ValidateLocalRefs(cat, local)
-		if err == nil {
-			t.Fatal("esperaba error por this_target inexistente")
+		got, err := ValidateLocalRefs(cat, local)
+		if err != nil {
+			t.Fatalf("ValidateLocalRefs = %v", err)
 		}
-		var localErr *config.LocalConfigError
-		if !errors.As(err, &localErr) {
-			t.Fatalf("esperaba *config.LocalConfigError, obtuvo %T", err)
+		if got.ThisTarget != "" {
+			t.Errorf("ThisTarget = %q, esperaba vacío", got.ThisTarget)
 		}
-		if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), "laptop") {
-			t.Errorf("error %q debe indicar local.toml y laptop", err.Error())
+		w := LocalOrphans(cat, local)
+		if len(w) != 1 || !strings.Contains(w[0], "this_target") || !strings.Contains(w[0], "laptop") {
+			t.Errorf("LocalOrphans = %q, esperaba un aviso de this_target con laptop", w)
 		}
 	})
 
-	t.Run("identidad inexistente falla indicando local.toml y la identidad", func(t *testing.T) {
-		local := config.LocalConfig{
-			Path:   "/tmp/local.toml",
-			Exists: true,
-			Identities: map[string]config.LocalIdentity{
-				"fantasma": {Keys: []string{"~/.ssh/fantasma"}},
-			},
+	t.Run("identidad huérfana se quita sin tocar la del llamador", func(t *testing.T) {
+		identities := map[string]config.LocalIdentity{
+			"cliente":  {Keys: []string{"~/.ssh/cliente"}},
+			"fantasma": {Keys: []string{"~/.ssh/fantasma"}},
 		}
-		err := ValidateLocalRefs(cat, local)
-		if err == nil {
-			t.Fatal("esperaba error por identidad inexistente")
+		local := config.LocalConfig{Path: "/tmp/local.toml", Exists: true, Identities: identities}
+		got, err := ValidateLocalRefs(cat, local)
+		if err != nil {
+			t.Fatalf("ValidateLocalRefs = %v", err)
 		}
-		if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), "fantasma") {
-			t.Errorf("error %q debe indicar local.toml y fantasma", err.Error())
+		if _, ok := got.Identities["fantasma"]; ok || len(got.Identities) != 1 {
+			t.Errorf("Identities = %v, esperaba solo cliente", got.Identities)
+		}
+		if len(identities) != 2 {
+			t.Errorf("ValidateLocalRefs modificó el mapa del llamador: %v", identities)
+		}
+		w := LocalOrphans(cat, local)
+		if len(w) != 1 || !strings.Contains(w[0], "identities.fantasma") {
+			t.Errorf("LocalOrphans = %q, esperaba un aviso de identities.fantasma", w)
+		}
+	})
+
+	t.Run("referencias que no son identificadores fallan indicando local.toml", func(t *testing.T) {
+		for _, local := range []config.LocalConfig{
+			{Path: "/tmp/local.toml", Exists: true, ThisTarget: "Mi_Laptop"},
+			{Path: "/tmp/local.toml", Exists: true, Identities: map[string]config.LocalIdentity{"Mi_Laptop": {}}},
+		} {
+			_, err := ValidateLocalRefs(cat, local)
+			var localErr *config.LocalConfigError
+			if !errors.As(err, &localErr) {
+				t.Fatalf("esperaba *config.LocalConfigError, obtuvo %T (%v)", err, err)
+			}
+			if !strings.Contains(err.Error(), "local.toml") || !strings.Contains(err.Error(), "Mi_Laptop") {
+				t.Errorf("error %q debe indicar local.toml y Mi_Laptop", err.Error())
+			}
 		}
 	})
 }

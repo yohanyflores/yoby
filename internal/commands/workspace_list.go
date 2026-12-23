@@ -120,7 +120,7 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	if err != nil {
 		return WorkspaceListResult{}, hideFiltered(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err), filter)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return WorkspaceListResult{}, hideFiltered(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err), filter)
 	}
 

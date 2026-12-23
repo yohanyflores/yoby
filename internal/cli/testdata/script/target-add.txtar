@@ -25,6 +25,14 @@ exitcode 1 yoby target add desktop --this-machine
 stderr 'laptop'
 ! exists $XDG_CONFIG_HOME/yoby/catalog/targets/desktop.toml
 
+# Un this_target huérfano (borrado desde otro host) se reemplaza (ADR-0040).
+cp local-huerfano.toml $XDG_CONFIG_HOME/yoby/local.toml
+exec yoby target add desktop --this-machine
+grep '^this_target = "desktop" # de antes$' $XDG_CONFIG_HOME/yoby/local.toml
+! grep 'vieja' $XDG_CONFIG_HOME/yoby/local.toml
+
+-- local-huerfano.toml --
+this_target = "vieja" # de antes
 -- local-con-comentarios.toml --
 # Comentario que debe quedar
 [identities.personal]

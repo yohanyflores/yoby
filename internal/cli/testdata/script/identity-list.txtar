@@ -1,0 +1,52 @@
+# yoby identity list: git, llaves de esta máquina con su existencia, proyectos
+# y workspaces, sin conectarse; con --label, sin nombrar lo demás.
+exec yoby init
+mkdir $HOME/.ssh
+cp key.txt $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente --git-name 'Ana Pérez' --git-email ana@cliente.com
+exec yoby identity add personal
+exec yoby identity add globex-dev
+exec yoby project create pagos --identity cliente --identity personal --label acme
+exec yoby project create infra --identity personal --identity globex-dev --label globex
+exec yoby target add vps-1 --ssh vps-1
+cp ws-pagos.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-pagos.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add workspaces/api-pagos.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -m ws
+
+# Sin filtro, con el servidor sin responder: no se conecta.
+env YOBY_FAKESSH_FAIL=1
+exec yoby identity list
+stdout 'cliente +Ana Pérez <ana@cliente.com> +~/.ssh/cliente +pagos +api-pagos'
+
+exec yoby identity list --json
+stdout '"id":"cliente","git":\{"name":"Ana Pérez","email":"ana@cliente.com"\},"keys":\[\{"path":"~/.ssh/cliente","exists":true\}\]'
+stdout '"id":"globex-dev","keys":\[\],"projects":\["infra"\],"workspaces":\[\]'
+
+# Llave que falta: código 0 y se muestra.
+rm $HOME/.ssh/cliente
+exec yoby identity list
+stdout '~/.ssh/cliente \(falta\)'
+
+# Identidad compartida entre clientes: con acme, personal solo con pagos.
+exec yoby identity list --label acme
+stdout 'personal +- +- +pagos'
+! stdout 'infra'
+! stdout 'globex'
+
+# Sin resultados.
+exec yoby identity list --label nadie
+stdout 'nadie'
+
+# Label inválida.
+exitcode 1 yoby identity list --label 'Acme SA'
+
+# Nunca se intentó una conexión SSH.
+! exists $WORK/ssh.log
+
+-- key.txt --
+dummy-private-key
+-- ws-pagos.toml --
+id = "api-pagos"
+project = "pagos"
+target = "vps-1"
+identity = "cliente"

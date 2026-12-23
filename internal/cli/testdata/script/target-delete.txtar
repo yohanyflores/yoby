@@ -1,0 +1,48 @@
+# yoby target delete: sin conectarse, rechaza un target con workspaces y
+# quita this_target si es esta máquina.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine
+exec yoby target add vps-1 --ssh vps-1
+exec yoby target add vps-2 --ssh vps-2 --root /srv/yoby
+cp ws-api.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -m ws
+
+# Servidor retirado, que no responde: se borra sin conectarse.
+env YOBY_FAKESSH_FAIL=1
+exec yoby target delete vps-2
+stdout 'Target vps-2 borrado del catálogo'
+stdout '/srv/yoby'
+stdout '~/.cache/yoby/bin/'
+! exists $XDG_CONFIG_HOME/yoby/catalog/targets/vps-2.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^targets/vps-2.toml$'
+
+# Con workspaces: target.in_use con sus nombres en error.details.
+exitcode 1 yoby target delete vps-1 --json
+stdout '"code":"target.in_use"'
+stdout '"details":\{"workspaces":\["api-fix"\]\}'
+exists $XDG_CONFIG_HOME/yoby/catalog/targets/vps-1.toml
+
+# Esta máquina: quita this_target y conserva el resto de local.toml.
+exec yoby target delete laptop --json
+stdout '"this_machine_cleared":true'
+! grep 'this_target' $XDG_CONFIG_HOME/yoby/local.toml
+
+# No existe.
+exitcode 1 yoby target delete nada --json
+stdout '"code":"target.not_found"'
+
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Nunca se intentó una conexión SSH.
+! exists $WORK/ssh.log
+
+-- ws-api.toml --
+id = "api-fix"
+project = "api"
+target = "vps-1"
+identity = "cliente"

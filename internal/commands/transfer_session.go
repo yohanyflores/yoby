@@ -111,7 +111,7 @@ func resolveTransferTargetLocal(catalogDir, localFile, name string) (catalog.Cat
 	if err != nil {
 		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
 	wsID, err := catalog.ParseID(name)

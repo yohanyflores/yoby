@@ -277,7 +277,7 @@ func findWorkspaceToDelete(ctx context.Context, catalogDir, localFile, name stri
 	if err != nil {
 		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return fail(WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err))
 	}
 	id, err := catalog.ParseID(name)

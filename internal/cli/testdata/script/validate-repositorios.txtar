@@ -25,19 +25,19 @@ cp local-roto.toml $XDG_CONFIG_HOME/yoby/local.toml
 exitcode 3 yoby catalog validate --json
 stdout '"code":"catalog.invalid"'
 
-# 3. Al arreglar el catálogo pero dejar this_target inexistente en local.toml -> código 1 (config.local_invalid).
+# 3. Al arreglar el catálogo pero dejar un this_target que no es un identificador -> código 1 (config.local_invalid).
 cp proj-valido.toml $XDG_CONFIG_HOME/yoby/catalog/projects/api/project.toml
 cp target-valido.toml $XDG_CONFIG_HOME/yoby/catalog/targets/laptop.toml
 cp local-ref-rota.toml $XDG_CONFIG_HOME/yoby/local.toml
 
 exitcode 1 yoby catalog validate
 stderr 'local.toml'
-stderr 'desktop'
+stderr 'Desktop_1'
 
 exitcode 1 yoby catalog validate --json
 stdout '"code":"config.local_invalid"'
 stdout 'local.toml'
-stdout 'desktop'
+stdout 'Desktop_1'
 
 # 4. Con local.toml consistente pasa la validación.
 cp local-valido.toml $XDG_CONFIG_HOME/yoby/local.toml
@@ -66,6 +66,6 @@ url = "https://host/org/shared/"
 -- local-roto.toml --
 this_targt = "laptop"
 -- local-ref-rota.toml --
-this_target = "desktop"
+this_target = "Desktop_1"
 -- local-valido.toml --
 this_target = "laptop"

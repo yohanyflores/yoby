@@ -46,11 +46,18 @@ type ValidateResult struct {
 	Path   string         `json:"path"`
 	Format int            `json:"format"`
 	Counts ValidateCounts `json:"counts"`
+	// Warnings son las referencias huérfanas de local.toml, que se ignoran
+	// (ADR-0040).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Text devuelve la representación legible de una validación exitosa.
 func (r ValidateResult) Text() string {
-	return fmt.Sprintf("Catálogo válido en %s (formato %d)", r.Path, r.Format)
+	text := fmt.Sprintf("Catálogo válido en %s (formato %d)", r.Path, r.Format)
+	for _, w := range r.Warnings {
+		text += "\nAviso: local.toml: " + w
+	}
+	return text
 }
 
 // InitCatalog crea un catálogo nuevo en la ubicación XDG por defecto, o lo clona
@@ -198,14 +205,15 @@ func ValidateCatalogAt(catalogDir, localFile string) (ValidateResult, error) {
 	if err != nil {
 		return ValidateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if _, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return ValidateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 
 	return ValidateResult{
-		Valid:  true,
-		Path:   catalogDir,
-		Format: cat.Format(),
+		Warnings: catalog.LocalOrphans(cat, localCfg),
+		Valid:    true,
+		Path:     catalogDir,
+		Format:   cat.Format(),
 		Counts: ValidateCounts{
 			Identities: len(cat.Identities()),
 			Targets:    len(cat.Targets()),

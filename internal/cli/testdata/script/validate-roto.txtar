@@ -43,14 +43,11 @@ exec yoby catalog validate --json
 exec yoby workspace settings api-fix --json
 stdout '"open_in"'
 
-# Un this_target inexistente sigue fallando con config.local_invalid.
+# Un this_target inexistente es huérfano: se avisa sin fallar (ADR-0040).
+# validate-huerfanos.txtar cubre el resto.
 cp local-target-roto.toml $XDG_CONFIG_HOME/yoby/local.toml
-exitcode 1 yoby catalog validate
-stderr 'local.toml'
-stderr 'laptop'
-exitcode 1 yoby catalog validate --json
-stdout '"code":"config.local_invalid"'
-stdout 'local.toml'
+exec yoby catalog validate
+stdout 'Aviso: local.toml'
 stdout 'laptop'
 
 # Un lugar desconocido nombra el campo y los valores aceptados.

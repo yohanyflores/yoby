@@ -16,7 +16,7 @@ func resolveTargetFlag(cat catalog.Catalog, localCfg config.LocalConfig, raw str
 	if raw == "" {
 		if localCfg.ThisTarget == "" {
 			return catalog.ID{}, target.Resolved{}, NewError(CategoryGeneral, "target.not_declared",
-				"no se indicó --target y local.toml no declara this_target; ejecuta `yoby target add <id> --this-machine`")
+				"no se indicó --target y local.toml no declara this_target; ejecuta `yoby target edit <id> --this-machine`, o `yoby target add <id> --this-machine` si el target no existe")
 		}
 		raw = localCfg.ThisTarget
 	}

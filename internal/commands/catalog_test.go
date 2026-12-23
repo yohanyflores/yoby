@@ -365,7 +365,8 @@ func TestValidateCatalogLocalToml(t *testing.T) {
 		}
 	})
 
-	t.Run("this_target inexistente devuelve config.local_invalid (código 1)", func(t *testing.T) {
+	// ADR-0040: pudo borrarse desde otro host; se avisa sin fallar.
+	t.Run("this_target inexistente es un aviso con código 0", func(t *testing.T) {
 		xdg := setupIsolatedEnv(t)
 		ctx := context.Background()
 
@@ -378,16 +379,15 @@ func TestValidateCatalogLocalToml(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := ValidateCatalog()
-		if err == nil {
-			t.Fatal("esperaba error por this_target inexistente")
+		res, err := ValidateCatalog()
+		if err != nil {
+			t.Fatalf("ValidateCatalog = %v", err)
 		}
-		cmdErr, ok := AsError(err)
-		if !ok || cmdErr.Category != CategoryGeneral || cmdErr.Code != "config.local_invalid" {
-			t.Fatalf("error = %#v, esperaba CategoryGeneral y config.local_invalid", err)
+		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "laptop") {
+			t.Errorf("Warnings = %q, esperaba un aviso que nombre laptop", res.Warnings)
 		}
-		if !strings.Contains(cmdErr.Message, "local.toml") || !strings.Contains(cmdErr.Message, "laptop") {
-			t.Errorf("el error %q debe indicar local.toml y laptop", cmdErr.Message)
+		if !strings.Contains(res.Text(), "Aviso: local.toml") {
+			t.Errorf("Text() = %q, esperaba el aviso", res.Text())
 		}
 	})
 

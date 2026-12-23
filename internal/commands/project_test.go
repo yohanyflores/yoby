@@ -287,10 +287,10 @@ func TestListErrorsHideFiltered(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(localFile, []byte("this_target = \"pc-globex\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(localFile, []byte("this_target = \"PC_Globex\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check("local.toml", "config.local_invalid", CategoryGeneral, "pc-globex", workspaces)
+	check("local.toml", "config.local_invalid", CategoryGeneral, "PC_Globex", workspaces)
 
 	if err := os.WriteFile(filepath.Join(catDir, "projects", "infra", "project.toml"), []byte("id = \"infra\"\nlabels = [\"globex\", \"globex\"]\n"), 0o644); err != nil {
 		t.Fatal(err)

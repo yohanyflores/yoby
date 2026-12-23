@@ -75,7 +75,7 @@ type LocalConfig struct {
 }
 
 type rawLocalConfig struct {
-	ThisTarget  string                      `toml:"this_target"`
+	ThisTarget  *string                     `toml:"this_target"`
 	Terminal    *string                     `toml:"terminal"`
 	Experience  *string                     `toml:"experience"`
 	Identities  map[string]rawLocalIdentity `toml:"identities"`
@@ -211,6 +211,18 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 		experienceChannel = parsed
 	}
 
+	var thisTarget string
+	if raw.ThisTarget != nil {
+		if *raw.ThisTarget == "" {
+			return LocalConfig{}, &LocalConfigError{
+				File:    path,
+				Field:   "this_target",
+				Message: "campo this_target: no puede estar vacío; para no declarar esta máquina, quita la línea",
+			}
+		}
+		thisTarget = *raw.ThisTarget
+	}
+
 	identities := make(map[string]LocalIdentity, len(raw.Identities))
 	for _, id := range slices.Sorted(maps.Keys(raw.Identities)) {
 		rawID := raw.Identities[id]
@@ -237,7 +249,7 @@ func ParseLocal(path string, data []byte) (LocalConfig, error) {
 	return LocalConfig{
 		Path:        path,
 		Exists:      true,
-		ThisTarget:  raw.ThisTarget,
+		ThisTarget:  thisTarget,
 		Terminal:    terminalName,
 		Experience:  experienceChannel,
 		Identities:  identities,

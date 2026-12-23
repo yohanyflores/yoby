@@ -149,13 +149,15 @@ func ParseRepository(rawName, rawURL string) (Repository, error) {
 }
 
 // ValidateLocalRefs comprueba que las referencias de local.toml (this_target e
-// identities.<id>) correspondan a entidades existentes en el catálogo. Una tabla
-// interaction.workspaces.<ws> de un workspace que no existe se ignora: pudo
-// borrarse, también desde otro host (ADR-0033).
+// identities.<id>) sean identificadores válidos y devuelve la configuración sin
+// las huérfanas: las que nombran un target o una identidad que no están en el
+// catálogo, porque pudieron borrarse desde otro host (ADR-0040). Un this_target
+// huérfano queda como no declarado. Una tabla interaction.workspaces.<ws> de un
+// workspace que no existe también se ignora (ADR-0033).
 // Devuelve *config.LocalConfigError para que commands lo traduzca a config.local_invalid (código 1).
-func ValidateLocalRefs(cat Catalog, local config.LocalConfig) error {
+func ValidateLocalRefs(cat Catalog, local config.LocalConfig) (config.LocalConfig, error) {
 	if !local.Exists {
-		return nil
+		return local, nil
 	}
 
 	file := local.Path
@@ -165,30 +167,67 @@ func ValidateLocalRefs(cat Catalog, local config.LocalConfig) error {
 
 	var msgs []string
 	if local.ThisTarget != "" {
-		id, err := ParseID(local.ThisTarget)
-		if err != nil {
-			msgs = append(msgs, fmt.Sprintf("this_target referencia un target inexistente %q", local.ThisTarget))
-		} else if _, ok := cat.targets[id]; !ok {
-			msgs = append(msgs, fmt.Sprintf("this_target referencia un target inexistente %q", local.ThisTarget))
+		if _, err := ParseID(local.ThisTarget); err != nil {
+			msgs = append(msgs, fmt.Sprintf("this_target no es un identificador válido: %q", local.ThisTarget))
 		}
 	}
-
 	for _, rawID := range slices.Sorted(maps.Keys(local.Identities)) {
-		id, err := ParseID(rawID)
-		if err != nil {
-			msgs = append(msgs, fmt.Sprintf("identities.%s referencia una identidad inexistente %q", rawID, rawID))
-			continue
-		}
-		if _, ok := cat.identities[id]; !ok {
-			msgs = append(msgs, fmt.Sprintf("identities.%s referencia una identidad inexistente %q", rawID, rawID))
+		if _, err := ParseID(rawID); err != nil {
+			msgs = append(msgs, fmt.Sprintf("identities.%s no es un identificador válido: %q", rawID, rawID))
 		}
 	}
-
 	if len(msgs) > 0 {
-		return &config.LocalConfigError{
+		return config.LocalConfig{}, &config.LocalConfigError{
 			File:    file,
 			Message: strings.Join(msgs, "; "),
 		}
 	}
-	return nil
+
+	orphanTarget, orphanIdentities := localOrphans(cat, local)
+	if orphanTarget {
+		local.ThisTarget = ""
+	}
+	if len(orphanIdentities) > 0 {
+		identities := maps.Clone(local.Identities)
+		for _, id := range orphanIdentities {
+			delete(identities, id)
+		}
+		local.Identities = identities
+	}
+	return local, nil
+}
+
+// LocalOrphans describe las referencias huérfanas de local.toml que
+// ValidateLocalRefs ignora, para avisarlas en `yoby catalog validate`. Supone
+// referencias con identificadores válidos.
+func LocalOrphans(cat Catalog, local config.LocalConfig) []string {
+	if !local.Exists {
+		return nil
+	}
+	orphanTarget, orphanIdentities := localOrphans(cat, local)
+	var out []string
+	if orphanTarget {
+		out = append(out, fmt.Sprintf("this_target nombra %q, que no está en el catálogo: se ignora", local.ThisTarget))
+	}
+	for _, id := range orphanIdentities {
+		out = append(out, fmt.Sprintf("identities.%s nombra una identidad que no está en el catálogo: se ignora", id))
+	}
+	return out
+}
+
+func localOrphans(cat Catalog, local config.LocalConfig) (thisTarget bool, identities []string) {
+	if local.ThisTarget != "" {
+		if id, err := ParseID(local.ThisTarget); err == nil {
+			_, ok := cat.targets[id]
+			thisTarget = !ok
+		}
+	}
+	for _, rawID := range slices.Sorted(maps.Keys(local.Identities)) {
+		if id, err := ParseID(rawID); err == nil {
+			if _, ok := cat.identities[id]; !ok {
+				identities = append(identities, rawID)
+			}
+		}
+	}
+	return thisTarget, identities
 }

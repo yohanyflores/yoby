@@ -79,7 +79,7 @@ func loadExperienceContext(ctx context.Context, catalogDir, localFile, rawTarget
 	if err != nil {
 		return experienceContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, cfg); err != nil {
+	if cfg, err = catalog.ValidateLocalRefs(cat, cfg); err != nil {
 		return experienceContext{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 	targetID, resolvedTarget, err := resolveTargetFlag(cat, cfg, rawTarget)

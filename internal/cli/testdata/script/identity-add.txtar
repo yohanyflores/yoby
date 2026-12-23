@@ -1,4 +1,5 @@
-# Escenarios de yoby identity add: llave con ~/, ruta relativa, llave inexistente.
+# Escenarios de yoby identity add: llave con ~/, ruta relativa, llave
+# inexistente e identidad de git.
 exec yoby init
 
 mkdir $HOME/.ssh
@@ -24,6 +25,25 @@ grep 'keys = \["~/.ssh/cliente"\]' $XDG_CONFIG_HOME/yoby/local.toml
 exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
 stdout '^identities/cliente.toml$'
 
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Solo uno de --git-name y --git-email -> código 2 nombrando el que falta.
+exitcode 2 yoby identity add personal --git-name 'Ana Pérez'
+stderr '--git-email'
+! exists $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+
+# Un valor vacío -> código 1 sin crear nada.
+exitcode 1 yoby identity add personal --git-name '' --git-email ana@cliente.com --json
+stdout '"code":"identity.invalid"'
+! exists $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+
+# Con los dos -> la tabla [git] en la ficha, válida.
+exec yoby identity add personal --git-name 'Ana Pérez' --git-email ana@cliente.com
+stdout 'Ana Pérez <ana@cliente.com>'
+grep '^\[git\]$' $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+grep '^name = "Ana Pérez"$' $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
+grep '^email = "ana@cliente.com"$' $XDG_CONFIG_HOME/yoby/catalog/identities/personal.toml
 exec yoby catalog validate
 stdout 'Catálogo válido'
 

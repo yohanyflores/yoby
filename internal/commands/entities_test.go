@@ -257,6 +257,59 @@ func TestIdentityAdd(t *testing.T) {
 	})
 }
 
+func TestIdentityAddGit(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	str := func(s string) *string { return &s }
+	cliente := filepath.Join(catDir, "identities", "cliente.toml")
+
+	for name, c := range map[string]struct {
+		opts     IdentityAddOptions
+		category ErrorCategory
+		code     string
+		mention  string
+	}{
+		"solo el nombre":  {IdentityAddOptions{ID: "cliente", GitName: str("Ana")}, CategoryUsage, "cli.usage", "--git-email"},
+		"solo el correo":  {IdentityAddOptions{ID: "cliente", GitEmail: str("ana@x.com")}, CategoryUsage, "cli.usage", "--git-name"},
+		"nombre vacío":    {IdentityAddOptions{ID: "cliente", GitName: str(""), GitEmail: str("ana@x.com")}, CategoryGeneral, "identity.invalid", ""},
+		"control en mail": {IdentityAddOptions{ID: "cliente", GitName: str("Ana"), GitEmail: str("ana@x.com\n")}, CategoryGeneral, "identity.invalid", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := IdentityAdd(ctx, c.opts)
+			if !isCode(err, c.code) || !IsCategory(err, c.category) || !strings.Contains(err.Error(), c.mention) {
+				t.Fatalf("error = %v", err)
+			}
+			if _, statErr := os.Stat(cliente); !os.IsNotExist(statErr) {
+				t.Error("no debía crearse identities/cliente.toml")
+			}
+		})
+	}
+
+	res, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente", GitName: str("Ana Pérez"), GitEmail: str("ana@cliente.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Git == nil || *res.Git != (GitIdentitySummary{Name: "Ana Pérez", Email: "ana@cliente.com"}) || !strings.Contains(res.Text(), "Ana Pérez <ana@cliente.com>") {
+		t.Errorf("resultado = %+v\n%s", res, res.Text())
+	}
+	data, err := os.ReadFile(cliente)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.Load(catDir)
+	if err != nil {
+		t.Fatalf("el catálogo debía ser válido: %v\n%s", err, data)
+	}
+	id, _ := catalog.ParseID("cliente")
+	if g, ok := cat.Identities()[id].Git(); !ok || g.Name() != "Ana Pérez" || g.Email() != "ana@cliente.com" {
+		t.Errorf("[git] = %+v, %v\n%s", g, ok, data)
+	}
+}
+
 func TestProjectCreate(t *testing.T) {
 	xdg := setupIsolatedEnv(t)
 	ctx := context.Background()

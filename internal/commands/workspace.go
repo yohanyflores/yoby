@@ -86,7 +86,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	if err != nil {
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
-	if err := catalog.ValidateLocalRefs(cat, localCfg); err != nil {
+	if localCfg, err = catalog.ValidateLocalRefs(cat, localCfg); err != nil {
 		return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "config.local_invalid", err.Error(), err)
 	}
 
@@ -125,7 +125,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 	if rawTarget == "" {
 		if localCfg.ThisTarget == "" {
 			return WorkspaceCreateResult{}, NewError(CategoryGeneral, "target.not_declared",
-				"no se indicó --target y local.toml no declara this_target; ejecuta `yoby target add <id> --this-machine`")
+				"no se indicó --target y local.toml no declara this_target; ejecuta `yoby target edit <id> --this-machine`, o `yoby target add <id> --this-machine` si el target no existe")
 		}
 		rawTarget = localCfg.ThisTarget
 	}

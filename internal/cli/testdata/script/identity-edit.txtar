@@ -1,0 +1,68 @@
+# yoby identity edit: [git] con commit, llaves sin commit, y sus rechazos.
+exec yoby init
+mkdir $HOME/.ssh
+cp key.txt $HOME/.ssh/vieja
+cp key.txt $HOME/.ssh/nueva
+exec yoby identity add cliente --key ~/.ssh/vieja
+cp cliente.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -am comentario
+
+# Identidad de git: commit solo con la ficha, y el comentario sigue.
+exec yoby identity edit cliente --git-name 'Ana Pérez' --git-email ana@cliente.com
+stdout 'próximo `yoby open`'
+grep '^# Cuenta del cliente$' $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+grep '^name = "Ana Pérez"$' $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format: --name-only HEAD
+stdout '^identities/cliente.toml$'
+exec yoby catalog validate
+stdout 'Catálogo válido'
+
+# Cambiar la llave: local.toml cambia, sin commit.
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cp stdout head-antes
+exec yoby identity edit cliente --key ~/.ssh/nueva --json
+stdout '"keys":\["~/.ssh/nueva"\]'
+stdout '"keys_changed":true'
+grep 'keys = \["~/.ssh/nueva"\]' $XDG_CONFIG_HOME/yoby/local.toml
+! grep 'vieja' $XDG_CONFIG_HOME/yoby/local.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog rev-parse HEAD
+cmp stdout head-antes
+
+# Llave inexistente: código 1 con la ruta, local.toml igual.
+exitcode 1 yoby identity edit cliente --key ~/.ssh/nada
+stderr 'nada'
+grep 'keys = \["~/.ssh/nueva"\]' $XDG_CONFIG_HOME/yoby/local.toml
+
+# Quitar la identidad de git.
+exec yoby identity edit cliente --no-git
+! grep '\[git\]' $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+grep '^# Cuenta del cliente$' $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+
+# Nada que editar: código 2 y las opciones.
+exitcode 2 yoby identity edit cliente
+stderr '--git-name'
+stderr '--git-email'
+stderr '--no-git'
+stderr '--key'
+stderr '--no-keys'
+
+# Forma que yoby no sabe editar.
+cp inline.toml $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -q -am inline
+exitcode 1 yoby identity edit cliente --no-git --json
+stdout '"code":"identity.edit_unsupported"'
+stdout 'cliente.toml'
+cmp $XDG_CONFIG_HOME/yoby/catalog/identities/cliente.toml inline.toml
+
+# No existe.
+exitcode 1 yoby identity edit nada --no-git --json
+stdout '"code":"identity.not_found"'
+
+-- key.txt --
+dummy-private-key
+-- cliente.toml --
+# Cuenta del cliente
+id = "cliente"
+-- inline.toml --
+id = "cliente"
+git = { name = "Ana", email = "ana@x.com" }
