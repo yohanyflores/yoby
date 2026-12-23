@@ -1,0 +1,701 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/yohanyflores/yoby/internal/commands"
+)
+
+// Commands son los casos de uso que usa el manager: los mismos del CLI. Van
+// como funciones para probar la pantalla con respuestas demoradas o fallidas
+// (design.md, decisión 6).
+type Commands struct {
+	Projects   func(ctx context.Context) (commands.ProjectListResult, error)
+	Workspaces func(ctx context.Context, opts commands.WorkspaceListOptions) (commands.WorkspaceListResult, error)
+	Open       func(ctx context.Context, opts commands.OpenOptions) (commands.OpenResult, error)
+	Stop       func(ctx context.Context, opts commands.WorkspaceStopOptions) (commands.WorkspaceStopResult, error)
+	Icon       func(ctx context.Context, raw string, pixels int) commands.IconResult
+	Filter     func() []string
+	SaveFilter func(labels []string) error
+	Now        func() time.Time
+}
+
+// DefaultCommands son los casos de uso de internal/commands.
+func DefaultCommands() Commands {
+	return Commands{
+		Projects: func(context.Context) (commands.ProjectListResult, error) {
+			return commands.ProjectList(commands.ProjectListOptions{})
+		},
+		Workspaces: commands.WorkspaceList,
+		Open:       commands.Open,
+		Stop:       commands.WorkspaceStop,
+		Icon:       commands.ProjectIcon,
+		Filter:     commands.ManagerFilter,
+		SaveFilter: commands.SaveManagerFilter,
+		Now:        time.Now,
+	}
+}
+
+const (
+	// refreshEvery es cada cuánto se vuelven a consultar los targets: menos
+	// que los 30 s que dura la conexión maestra de SSH, que así se reutiliza.
+	refreshEvery = 20 * time.Second
+	// iconPixels es el lado del dibujo de un ícono; la pantalla lo achica.
+	iconPixels = 128
+	minWidth   = 80
+	minHeight  = 24
+)
+
+type mode int
+
+const (
+	modeList mode = iota
+	modeSearch
+	modeMenu
+	modeFilter
+	modeConfirmStop
+	modeQuit
+	modeHelp
+)
+
+// model es el estado del manager. Todo lo que cambia lo cambia Update, en la
+// goroutine de Bubble Tea; los comandos corren aparte y responden con
+// mensajes que dicen a qué workspace o target pertenecen, nunca una posición
+// de la lista.
+type model struct {
+	cmds Commands
+	// ctx no lo cancelan las señales del proceso (ADR-0038): lo cancela
+	// cancel, al cancelar todo lo que está en curso.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// send le hace llegar un mensaje desde otra goroutine; nil, se descarta.
+	send func(tea.Msg)
+	// ceding es lo que tiene la terminal cedida; inflight, lo que está en
+	// curso fuera de Update.
+	ceding   *ceding
+	inflight *inflight
+
+	width, height int
+
+	loaded  bool
+	loadErr *commands.Error
+	// empty dice si el catálogo no tiene ningún workspace.
+	empty    bool
+	projects map[string]*project
+	entries  map[string]*entry
+	targets  map[string]*targetState
+	// seq ordena consultas y acciones.
+	seq uint64
+	// every es cada cuánto se vuelve a consultar; cero, nunca solo.
+	every time.Duration
+
+	filter []string
+	// forgotten son las labels del último filtro, si ninguna existe ya.
+	forgotten []string
+	notice    string
+
+	mode mode
+	// selected es el workspace elegido; selectedAt, su fila. chosen dice si
+	// lo eligió el usuario: mientras no, se sigue al primero.
+	selected   string
+	selectedAt int
+	chosen     bool
+
+	search string
+	before struct {
+		selected string
+		chosen   bool
+	}
+	menuText string
+	menuSel  string
+	marked   map[string]bool
+	labelAt  int
+	confirm  string
+	// hideDetails dice que el detalle de un catálogo que no se pudo leer no
+	// se muestra: hay un filtro recordado y podría nombrar lo que oculta.
+	hideDetails bool
+
+	// hits son las zonas de la última pantalla que responden al mouse;
+	// footY, la fila de la barra de abajo.
+	hits  []hit
+	footY int
+	// listTop es la primera fila de la lista a la vista; previewTop, la de
+	// la vista previa de previewOf.
+	listTop    int
+	previewTop int
+	previewOf  string
+	lastClick  struct {
+		id string
+		at time.Time
+	}
+	// quitting dice que se sale apenas no quede nada en curso.
+	quitting bool
+
+	icons      map[string]*iconState
+	imageProto tea.ImageProtocol
+	imagesKnow bool
+}
+
+func newModel(ctx context.Context, cmds Commands) *model {
+	ctx, cancel := context.WithCancel(ctx)
+	return &model{
+		cmds: cmds, ctx: ctx, cancel: cancel, ceding: &ceding{}, inflight: &inflight{},
+		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
+		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
+	}
+}
+
+// Mensajes.
+type (
+	loadedMsg struct {
+		projects commands.ProjectListResult
+		list     commands.WorkspaceListResult
+		err      error
+	}
+	targetMsg struct {
+		target string
+		seq    uint64
+		// labels es el filtro con que se consultó.
+		labels []string
+		res    commands.WorkspaceListResult
+		err    error
+	}
+	progressMsg struct {
+		ws   string
+		act  *action
+		line string
+	}
+	// canceled dice, en los dos, que la acción se canceló mientras corría,
+	// aunque el error que devolvió no lo diga (ssh-add muere con una señal).
+	openedMsg struct {
+		ws       string
+		act      *action
+		res      commands.OpenResult
+		err      error
+		canceled bool
+	}
+	stoppedMsg struct {
+		ws       string
+		act      *action
+		res      commands.WorkspaceStopResult
+		err      error
+		canceled bool
+	}
+	// interruptedMsg dice que un Ctrl+C canceló act con la terminal cedida.
+	interruptedMsg struct{ act *action }
+	tickMsg        struct{}
+	shutdownMsg    struct{}
+)
+
+func (m *model) now() time.Time {
+	if m.cmds.Now != nil {
+		return m.cmds.Now()
+	}
+	return time.Now()
+}
+
+func (m *model) Init() tea.Cmd {
+	return tea.Batch(m.load(), tea.RequestImageSupport, m.tick())
+}
+
+func (m *model) tick() tea.Cmd {
+	if m.every == 0 {
+		return nil
+	}
+	return tea.Tick(m.every, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+// load lee el catálogo sin consultar ningún target: la primera pantalla.
+func (m *model) load() tea.Cmd {
+	ctx, cmds := m.ctx, m.cmds
+	return func() tea.Msg {
+		projects, err := cmds.Projects(ctx)
+		if err != nil {
+			return loadedMsg{err: err}
+		}
+		list, err := cmds.Workspaces(ctx, commands.WorkspaceListOptions{NoState: true})
+		return loadedMsg{projects: projects, list: list, err: err}
+	}
+}
+
+func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmd := m.update(msg)
+	// Otro elegido: su vista previa empieza arriba.
+	if m.selected != m.previewOf {
+		m.previewOf, m.previewTop = m.selected, 0
+	}
+	if m.quitting && !m.busy() {
+		return m, tea.Quit
+	}
+	return m, cmd
+}
+
+func (m *model) update(msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+	case tea.ImageSupportMsg:
+		m.imageProto, m.imagesKnow = msg.Protocol, true
+	case loadedMsg:
+		return m.applyLoaded(msg)
+	case targetMsg:
+		m.applyTarget(msg)
+	case progressMsg:
+		if e := m.entries[msg.ws]; e != nil && e.action == msg.act {
+			e.action.progress = append(e.action.progress, msg.line)
+		}
+	case openedMsg:
+		return m.opened(msg)
+	case stoppedMsg:
+		m.stopped(msg)
+	case iconMsg:
+		if st := m.icons[msg.project]; st != nil {
+			st.res, st.done = msg.res, true
+		}
+	case interruptedMsg:
+		// Llegue antes o después de su resultado.
+		msg.act.interrupted = true
+		for _, e := range m.entries {
+			if e.failure != nil && e.failure.act == msg.act {
+				e.failure.cancelled = true
+			}
+		}
+	case tickMsg:
+		return tea.Batch(m.queryAll(), m.tick())
+	case shutdownMsg:
+		m.cancelAll()
+		m.quitting = true
+	case tea.KeyPressMsg:
+		// Una tecla entre dos clics los separa.
+		m.lastClick.id = ""
+		return m.key(msg)
+	case tea.MouseClickMsg, tea.MouseWheelMsg:
+		return m.mouse(msg)
+	}
+	return nil
+}
+
+// busy dice si hay alguna acción en curso.
+func (m *model) busy() bool {
+	for _, e := range m.entries {
+		if e.action != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *model) opening() int {
+	n := 0
+	for _, e := range m.entries {
+		if e.action != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// cancelAll cancela todo lo que está en curso.
+func (m *model) cancelAll() {
+	for _, e := range m.entries {
+		if e.action != nil {
+			e.action.cancel()
+		}
+	}
+	m.cancel()
+}
+
+func (m *model) applyLoaded(msg loadedMsg) tea.Cmd {
+	m.loaded = true
+	if msg.err != nil {
+		e, ok := commands.AsError(msg.err)
+		if !ok {
+			e = &commands.Error{Code: "catalog.load_failed", Message: msg.err.Error()}
+		}
+		m.loadErr = e
+		m.hideDetails = len(m.cmds.Filter()) > 0
+		return nil
+	}
+	for _, p := range msg.projects.Projects {
+		m.projects[p.ID] = &project{id: p.ID, labels: p.Labels, icon: p.Icon, repos: p.Repositories}
+	}
+	for _, w := range msg.list.Workspaces {
+		e := &entry{id: w.Workspace, project: w.Project, target: w.Target, identity: w.Identity, state: w.State}
+		if w.LastOpened != nil {
+			e.lastOpened = *w.LastOpened
+		}
+		m.entries[e.id] = e
+	}
+	m.empty = len(m.entries) == 0
+	// El último filtro, con las labels que siguen existiendo.
+	if remembered := m.cmds.Filter(); len(remembered) > 0 {
+		labels := m.catalogLabels()
+		for _, l := range remembered {
+			if slices.Contains(labels, l) {
+				m.filter = append(m.filter, l)
+			}
+		}
+		if len(m.filter) == 0 {
+			m.forgotten = remembered
+		}
+	}
+	m.fixSelection()
+	return tea.Batch(m.queryAll(), m.loadIcons())
+}
+
+// background corre fn fuera de Update, anotado para esperarlo al salir.
+func (m *model) background(fn func() tea.Msg) tea.Cmd {
+	f := m.inflight
+	return func() tea.Msg {
+		if !f.start() {
+			return nil
+		}
+		defer f.end()
+		return fn()
+	}
+}
+
+// queryAll consulta los targets a la vista que no se están consultando.
+func (m *model) queryAll() tea.Cmd {
+	if !m.loaded || m.loadErr != nil || m.quitting || len(m.forgotten) > 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for _, t := range m.visibleTargets() {
+		if st := m.targets[t]; st == nil || !st.querying {
+			cmds = append(cmds, m.queryTarget(t, false))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// queryTarget consulta un target, sin preguntas o con la terminal cedida.
+func (m *model) queryTarget(t string, ceded bool) tea.Cmd {
+	st := m.targets[t]
+	if st == nil {
+		st = &targetState{}
+		m.targets[t] = st
+	}
+	m.seq++
+	st.querying, st.started = true, m.seq
+	seq, ctx, cmds := m.seq, m.ctx, m.cmds
+	opts := commands.WorkspaceListOptions{Target: t, Labels: slices.Clone(m.filter)}
+	labels := opts.Labels
+	if !ceded {
+		ctx = commands.WithoutPrompts(ctx)
+		return m.background(func() tea.Msg {
+			res, err := cmds.Workspaces(ctx, opts)
+			return targetMsg{target: t, seq: seq, labels: labels, res: res, err: err}
+		})
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	run := &cededRun{intro: fmt.Sprintf("yoby: conectando con %s en esta terminal; Ctrl+C lo cancela.\n", t), ceding: m.ceding, cancel: cancel}
+	var res commands.WorkspaceListResult
+	var err error
+	run.run = func(io.Writer) { res, err = cmds.Workspaces(ctx, opts) }
+	return tea.Exec(run, func(error) tea.Msg {
+		cancel()
+		return targetMsg{target: t, seq: seq, labels: labels, res: res, err: err}
+	})
+}
+
+func (m *model) applyTarget(msg targetMsg) {
+	st := m.targets[msg.target]
+	if st == nil {
+		return
+	}
+	// Una consulta más nueva ya salió (t después de un apagado que
+	// falló): la vieja no pisa lo que diga.
+	if msg.seq < st.started {
+		return
+	}
+	st.querying, st.answered = false, true
+	// Una acción que terminó bien después de que empezara esta consulta ya
+	// mostró que el target responde: su fallo no se anuncia.
+	fresh := slices.ContainsFunc(slices.Collect(maps.Values(m.entries)), func(e *entry) bool {
+		return e.target == msg.target && e.changed > msg.seq && e.failure == nil
+	})
+	failed := msg.err != nil || slices.ContainsFunc(msg.res.TargetErrors, func(te commands.WorkspaceListTargetError) bool { return te.Target == msg.target })
+	if failed && fresh {
+		// Y el target respondió: el diagnóstico de antes ya no vale.
+		st.err = nil
+		m.fixSelection()
+		return
+	}
+	st.err = nil
+	if msg.err != nil {
+		code, text := "target.error", msg.err.Error()
+		if e, ok := commands.AsError(msg.err); ok {
+			code, text = e.Code, e.Message
+		}
+		st.err = &commands.WorkspaceListTargetError{Target: msg.target, Code: code, Message: text}
+	}
+	for _, te := range msg.res.TargetErrors {
+		if te.Target == msg.target {
+			st.err = &te
+		}
+	}
+	returned := map[string]bool{}
+	for _, item := range msg.res.Workspaces {
+		e := m.entries[item.Workspace]
+		if e == nil && item.Target == msg.target && m.projects[item.Project] != nil {
+			// Creado fuera del manager.
+			e = &entry{id: item.Workspace, project: item.Project, target: item.Target, identity: item.Identity, state: commands.WorkspaceUnchecked}
+			m.entries[e.id] = e
+		}
+		if e == nil || e.target != msg.target {
+			continue
+		}
+		returned[e.id] = true
+		if e.changed <= msg.seq {
+			e.state = item.State
+		}
+		// La hora que anotó yoby reemplaza la estimada, si la consulta
+		// empezó después de la apertura.
+		if item.LastOpened != nil && (e.estimated && e.changed <= msg.seq || !e.estimated && item.LastOpened.After(e.lastOpened)) {
+			e.lastOpened, e.estimated = *item.LastOpened, false
+		}
+	}
+	// Lo que el target ya no devuelve se borró fuera del manager. Solo si
+	// respondió entero, con el mismo filtro, y nada lo tocó desde entonces.
+	if !failed {
+		for id, e := range m.entries {
+			p := m.projects[e.project]
+			if e.target == msg.target && !returned[id] && e.action == nil && e.changed <= msg.seq && inFilter(p, msg.labels) && inFilter(p, m.filter) {
+				delete(m.entries, id)
+			}
+		}
+		m.empty = len(m.entries) == 0
+	}
+	m.fixSelection()
+	// Cuando respondió el último de la primera vuelta, lo elegido deja de
+	// seguir al primero: ya no cambia solo.
+	if !m.chosen && !slices.ContainsFunc(m.visibleTargets(), func(t string) bool {
+		st := m.targets[t]
+		return st == nil || st.querying
+	}) {
+		m.chosen = true
+	}
+}
+
+// lineWriter manda el avance de una acción, línea por línea.
+type lineWriter struct {
+	send func(tea.Msg)
+	ws   string
+	act  *action
+	rest []byte
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.rest = append(w.rest, p...)
+	for {
+		i := slices.Index(w.rest, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		line := strings.TrimSpace(string(w.rest[:i]))
+		w.rest = w.rest[i+1:]
+		if line != "" && w.send != nil {
+			w.send(progressMsg{ws: w.ws, act: w.act, line: line})
+		}
+	}
+}
+
+// cededRun corre un comando con la terminal cedida: Bubble Tea sale de la
+// pantalla, borra las imágenes y vuelve cuando termina.
+type cededRun struct {
+	intro  string
+	run    func(out io.Writer)
+	stderr io.Writer
+	// ceding recibe cancel mientras corre: Ctrl+C cancela solo esto.
+	ceding *ceding
+	cancel context.CancelFunc
+	// act es la apertura que corre; nil en una consulta.
+	act *action
+}
+
+func (c *cededRun) Run() error {
+	out := c.stderr
+	if out == nil {
+		out = io.Discard
+	}
+	c.ceding.set(c.cancel, c.act)
+	defer c.ceding.set(nil, nil)
+	_, _ = io.WriteString(out, c.intro)
+	c.run(out)
+	return nil
+}
+func (c *cededRun) SetStdin(io.Reader)    {}
+func (c *cededRun) SetStdout(io.Writer)   {}
+func (c *cededRun) SetStderr(w io.Writer) { c.stderr = w }
+
+// startOpen abre e, sin preguntas o con la terminal cedida.
+func (m *model) startOpen(e *entry, ceded bool) tea.Cmd {
+	ctx, cancel := context.WithCancel(m.ctx)
+	act := &action{kind: actionOpen, cancel: cancel, ceded: ceded, started: m.now()}
+	if e.action != nil {
+		act.progress, act.started = e.action.progress, e.action.started
+	}
+	e.action, e.failure, e.warnings = act, nil, nil
+	id, cmds := e.id, m.cmds
+	if !ceded {
+		ctx = commands.WithoutPrompts(ctx)
+		progress := &lineWriter{send: m.send, ws: id, act: act}
+		return m.background(func() tea.Msg {
+			defer cancel()
+			res, err := cmds.Open(ctx, commands.OpenOptions{Workspace: id, Progress: progress})
+			return openedMsg{ws: id, act: act, res: res, err: err, canceled: ctx.Err() != nil}
+		})
+	}
+	run := &cededRun{intro: fmt.Sprintf("yoby: abrir %s necesita lo que se pide abajo; Ctrl+C lo cancela.\n", id), ceding: m.ceding, cancel: cancel, act: act}
+	var res commands.OpenResult
+	var err error
+	run.run = func(out io.Writer) {
+		res, err = cmds.Open(ctx, commands.OpenOptions{Workspace: id, Progress: out})
+	}
+	return tea.Exec(run, func(error) tea.Msg {
+		canceled := ctx.Err() != nil
+		cancel()
+		return openedMsg{ws: id, act: act, res: res, err: err, canceled: canceled}
+	})
+}
+
+func (m *model) opened(msg openedMsg) tea.Cmd {
+	e := m.entries[msg.ws]
+	if e == nil || e.action != msg.act {
+		return nil
+	}
+	// La llave pide su passphrase: el mismo comando, con la terminal. Aunque
+	// se esté saliendo y esperando, no si se canceló; y no para lo que el
+	// filtro oculta, que se nombraría en la terminal.
+	if msg.err != nil && !msg.act.ceded && !msg.canceled && m.ctx.Err() == nil &&
+		errorCode(msg.err) == "identity.passphrase_required" && inFilter(m.projects[e.project], m.filter) {
+		return m.startOpen(e, true)
+	}
+	e.action = nil
+	m.seq++
+	e.changed = m.seq
+	if msg.err != nil {
+		e.failure = newFailure(actionOpen, msg.err, msg.canceled || msg.act.interrupted, msg.act)
+		m.fixSelection()
+		return nil
+	}
+	e.state, e.warnings = commands.WorkspaceRunning, msg.res.Warnings
+	e.lastOpened, e.estimated = msg.act.started, true
+	m.fixSelection()
+	return nil
+}
+
+func (m *model) startStop(e *entry) tea.Cmd {
+	ctx, cancel := context.WithCancel(commands.WithoutPrompts(m.ctx))
+	act := &action{kind: actionStop, cancel: cancel}
+	e.action, e.failure = act, nil
+	id, cmds := e.id, m.cmds
+	return m.background(func() tea.Msg {
+		defer cancel()
+		res, err := cmds.Stop(ctx, commands.WorkspaceStopOptions{Workspace: id})
+		return stoppedMsg{ws: id, act: act, res: res, err: err, canceled: ctx.Err() != nil}
+	})
+}
+
+func (m *model) stopped(msg stoppedMsg) {
+	e := m.entries[msg.ws]
+	if e == nil || e.action != msg.act {
+		return
+	}
+	e.action = nil
+	m.seq++
+	e.changed = m.seq
+	if msg.err != nil {
+		e.failure = newFailure(actionStop, msg.err, msg.canceled, msg.act)
+	} else if msg.res.Previous == commands.WorkspaceNotCreated {
+		e.state = commands.WorkspaceNotCreated
+	} else {
+		e.state = commands.WorkspaceStopped
+	}
+	m.fixSelection()
+}
+
+func errorCode(err error) string {
+	if e, ok := commands.AsError(err); ok {
+		return e.Code
+	}
+	return ""
+}
+
+func newFailure(kind string, err error, canceled bool, act *action) *failure {
+	f := &failure{kind: kind, code: errorCode(err), message: err.Error(), act: act}
+	if e, ok := commands.AsError(err); ok {
+		f.message = e.Message
+		// La configuración local (local.toml) también nombra workspaces y
+		// proyectos, también de lo agregado después de leer la lista.
+		f.catalog = e.Category == commands.CategoryCatalogInvalid || strings.HasPrefix(e.Code, "config.")
+	}
+	f.cancelled = canceled || errors.Is(err, context.Canceled)
+	return f
+}
+
+// canRetryInTerminal dice si t sirve para e: lo último que falló fue la
+// conexión SSH, al abrir o al consultar su target.
+func (m *model) canRetryInTerminal(e *entry) bool {
+	if e == nil || e.action != nil {
+		return false
+	}
+	if e.failure != nil && e.failure.code == "target.ssh_failed" {
+		return true
+	}
+	st := m.targets[e.target]
+	return st != nil && !st.querying && st.err != nil && st.err.Code == "target.ssh_failed"
+}
+
+// retryInTerminal repite, con la terminal cedida, lo último que falló.
+func (m *model) retryInTerminal(e *entry) tea.Cmd {
+	if !m.canRetryInTerminal(e) {
+		return nil
+	}
+	// Solo una apertura se repite: después de un apagado que falló, t
+	// conecta con el target, nunca abre.
+	if e.failure != nil && e.failure.code == "target.ssh_failed" && e.failure.kind == actionOpen {
+		return m.startOpen(e, true)
+	}
+	return m.queryTarget(e.target, true)
+}
+
+func (m *model) canOpen(e *entry) bool { return e != nil && e.action == nil }
+func (m *model) canStop(e *entry) bool {
+	return e != nil && e.action == nil && e.state == commands.WorkspaceRunning
+}
+
+// canFilter: con labels en el catálogo, o con un filtro que quitar.
+func (m *model) canFilter() bool {
+	return len(m.catalogLabels()) > 0 || len(m.filter) > 0 || len(m.forgotten) > 0
+}
+func (m *model) canRefresh() bool { return len(m.visibleTargets()) > 0 && len(m.forgotten) == 0 }
+func (m *model) listReady() bool  { return m.loaded && m.loadErr == nil }
+func (m *model) tooSmall() bool   { return m.width < minWidth || m.height < minHeight }
+func (m *model) hasRows() bool    { return len(m.rows()) > 0 }
+func (m *model) openRetry(e *entry) bool {
+	return e != nil && e.failure != nil && e.failure.kind == actionOpen
+}
+
+// applyFilter pone el filtro y lo recuerda en este host.
+func (m *model) applyFilter(labels []string) tea.Cmd {
+	slices.Sort(labels)
+	m.filter, m.forgotten, m.notice = labels, nil, ""
+	// Lo buscado se escribió para la lista de antes.
+	m.search = ""
+	if err := m.cmds.SaveFilter(labels); err != nil {
+		m.notice = "no se pudo recordar el filtro: " + err.Error()
+	}
+	m.fixSelection()
+	return tea.Batch(m.queryAll(), m.loadIcons())
+}

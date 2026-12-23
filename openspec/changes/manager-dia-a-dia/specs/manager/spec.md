@@ -40,11 +40,15 @@ Una acción SHALL recaer siempre sobre el workspace que la pantalla muestra eleg
 - **THEN** sigue elegido «apagar»
 
 ### Requirement: Vista previa
-Junto a la lista, el manager SHALL mostrar del workspace elegido el ícono de su proyecto, su estado, su proyecto, su target, su identidad, sus repositorios declarados y su última apertura. Mientras se abre SHALL mostrar el avance, y si algo falló, el error completo y cómo reintentar.
+Junto a la lista, el manager SHALL mostrar del workspace elegido el ícono de su proyecto, su estado, su proyecto, su target, su identidad, sus repositorios declarados y su última apertura. Mientras se abre SHALL mostrar el avance, y si algo falló, el error completo y cómo reintentar. Si no entra en la pantalla, SHALL poder recorrerse con `avpág` y `repág` y con la rueda sobre ella.
 
 #### Scenario: Falló al abrir
 - **WHEN** `yoby` no pudo clonar un repositorio de `api`
 - **THEN** la vista previa de `api` muestra el mensaje del error, y `enter` reintenta
+
+#### Scenario: Un error que no entra
+- **WHEN** a 80×24 el error de `api` tiene más filas de las que entran en la vista previa
+- **THEN** la vista previa dice cuántas filas faltan, y `avpág` muestra el final del error sin cambiar lo elegido
 
 ### Requirement: Abrir sin bloquear
 `enter` SHALL abrir el workspace elegido en una ventana, como `yoby open`, sin cerrar el manager ni bloquearlo: mientras tanto se SHALL poder mover, buscar y abrir otros. Las ventanas abiertas MUST NOT depender del manager. Los avisos de la apertura SHALL quedar en la vista previa.
@@ -91,7 +95,7 @@ Con un filtro, el manager MUST NOT nombrar en ningún lugar, salvo en la lista q
 - **THEN** la pantalla no nombra `infra`
 
 ### Requirement: Buscar
-`/` SHALL reducir la lista mientras se escribe, por workspace, proyecto y target, dentro del filtro puesto. `enter` SHALL abrir el elegido, y `esc`, dejar la búsqueda y volver a lo que estaba elegido.
+`/` SHALL reducir la lista mientras se escribe, por workspace, proyecto y target, dentro del filtro puesto, y lo buscado SHALL verse en el título de la lista. Mientras se escribe, `enter` SHALL abrir el elegido, que es el primero que coincide, y `esc`, quitar la búsqueda y volver a lo que estaba elegido. `↑` o `↓` SHALL dejar de escribir: la lista sigue reducida, se mueve lo elegido y valen todas las teclas. Con la búsqueda puesta, `esc` SHALL quitarla, y `/`, seguir escribiendo.
 
 #### Scenario: Abrir por nombre
 - **WHEN** el usuario escribe `/pag` y pulsa `enter`
@@ -100,6 +104,10 @@ Con un filtro, el manager MUST NOT nombrar en ningún lugar, salvo en la lista q
 #### Scenario: Cancelar
 - **WHEN** `api` está elegido y el usuario escribe `/web` y pulsa `esc`
 - **THEN** la lista vuelve completa, con `api` elegido
+
+#### Scenario: Buscar y actuar
+- **WHEN** el usuario escribe `/mig`, pulsa `↓` y después `espacio`
+- **THEN** la lista sigue reducida a lo que coincide con `mig`, el menú es el del workspace elegido, y `esc`, ya fuera del menú, devuelve la lista completa
 
 ### Requirement: Menú de acciones
 `espacio` SHALL abrir un menú con las acciones posibles en ese momento, cada una con su tecla si la tiene. Escribir SHALL filtrarlo, también con el nombre de un workspace, para elegirlo; si lo escrito es la tecla de una acción, esa SHALL quedar primera. MUST NOT ofrecer una acción que no se puede hacer.
@@ -129,6 +137,24 @@ El manager SHALL mostrar el ícono de cada proyecto, grande en la vista previa y
 #### Scenario: Sin rsvg-convert
 - **WHEN** `rsvg-convert` no está instalado
 - **THEN** cada proyecto se ve con un cuadro de su color, y el manager abre sin errores
+
+### Requirement: Ayuda
+`?` SHALL mostrar las teclas del día a día, cada una con lo que hace, y `esc` o `?` la SHALL cerrar. La ayuda SHALL nombrar solo teclas: nunca workspaces, proyectos, targets ni labels.
+
+#### Scenario: Ver las teclas
+- **WHEN** el usuario pulsa `?`
+- **THEN** ve `enter`, `espacio`, `/`, `f`, `r` y `q` con lo que hace cada una, y `esc` vuelve a la lista
+
+### Requirement: Mouse
+El manager SHALL responder al mouse además de al teclado: un clic en una fila de la lista la elige, un doble clic la abre como `enter`, y la rueda mueve lo elegido en la lista, el menú y el filtro. En el menú, un clic SHALL hacer lo que hace `enter` sobre esa fila, y en el filtro, marcar o desmarcar la label. Un clic en una tecla de la barra de abajo SHALL hacer lo que hace esa tecla, y fuera de una ventana abierta, lo que hace `esc`. Apagar MUST NOT quedar a un solo clic.
+
+#### Scenario: Elegir y abrir con el mouse
+- **WHEN** el usuario hace clic en la fila de `web` y después doble clic en ella
+- **THEN** el primer clic elige `web` sin abrirlo, y el doble clic lo abre en una ventana
+
+#### Scenario: Apagar con el mouse
+- **WHEN** el usuario abre el menú con un clic en `espacio` de la barra y hace clic en «apagar api»
+- **THEN** el manager pregunta «¿Apagar api?» y no apaga nada hasta que se confirme
 
 ### Requirement: Salir
 `q` SHALL cerrar el manager y dejar la terminal como estaba. Si hay aperturas en curso, SHALL preguntar si esperarlas o cancelarlas, y MUST NOT salir hasta que terminen de una de las dos formas.

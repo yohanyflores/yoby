@@ -52,13 +52,17 @@ func (a *App) newWorkspaceListCmd() *cobra.Command {
 		Long: "Lista los workspaces del catálogo con su proyecto y sus labels, su target, su perfil de identidad y\n" +
 			"el estado de su contenedor. Un target que no responde no lo hace fallar: sus workspaces salen como\n" +
 			"desconocidos, con un aviso.\n\n" +
-			"Con --label solo se consultan los targets de los workspaces que quedan.",
+			"Con --label solo se consultan los targets de los workspaces que quedan. Con --target, solo ese\n" +
+			"target, y con --no-state, ninguno: el estado sale como sin consultar.\n\n" +
+			"La última apertura es la de este host: la anota `yoby open` cuando abre bien.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return a.runResult(func() (commands.Result, error) { return commands.WorkspaceList(cmd.Context(), opts) })
 		},
 	}
 	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Mostrar solo los workspaces de proyectos con esta label (repetible: cualquiera de ellas)")
+	cmd.Flags().StringVar(&opts.Target, "target", "", "Mostrar solo los workspaces de este target, y consultar solo ese")
+	cmd.Flags().BoolVar(&opts.NoState, "no-state", false, "No consultar ningún target: el estado sale como sin consultar")
 	return cmd
 }
 

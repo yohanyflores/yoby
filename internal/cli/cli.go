@@ -32,21 +32,39 @@ type App struct {
 	jsonOutput        bool
 	ranCommand        bool
 	confirmExperience bool
+	// manager es la pantalla interactiva que abre `yoby` sin argumentos en
+	// una terminal (ADR-0038); la arma cmd/yoby. Sin ella, `yoby` muestra la
+	// ayuda.
+	manager func(ctx context.Context) error
+	// interactive dice si la entrada y la salida son una terminal.
+	interactive func() bool
 }
 
 // NewApp construye una instancia del CLI lista para ejecutar argumentos.
 func NewApp(stdout, stderr io.Writer, version string) *App {
 	app := &App{
-		stdout:  stdout,
-		stderr:  stderr,
-		version: version,
+		stdout:      stdout,
+		stderr:      stderr,
+		version:     version,
+		interactive: commands.InteractiveTerminal,
 	}
 
 	root := &cobra.Command{
-		Use:           "yoby",
-		Short:         "Gestor terminal-first de workspaces",
+		Use:   "yoby",
+		Short: "Gestor terminal-first de workspaces",
+		Long: "Gestor terminal-first de workspaces.\n\n" +
+			"Sin argumentos, en una terminal, abre el manager: los workspaces encendidos y los últimos,\n" +
+			"para abrirlos y apagarlos sin recordar comandos.",
+		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if app.manager != nil && !app.jsonOutput && app.interactive() {
+				app.ranCommand = true
+				return app.manager(cmd.Context())
+			}
+			return cmd.Help()
+		},
 	}
 	root.SetOut(stdout)
 	root.SetErr(stderr)
@@ -145,6 +163,14 @@ func Run(args []string, stdout, stderr io.Writer, version string) int {
 // y devuelve el código de salida.
 func RunContext(ctx context.Context, args []string, stdout, stderr io.Writer, version string) int {
 	return NewApp(stdout, stderr, version).ExecuteContext(ctx, args)
+}
+
+// RunWithManager es RunContext con el manager que abre `yoby` sin argumentos
+// en una terminal.
+func RunWithManager(ctx context.Context, args []string, stdout, stderr io.Writer, version string, manager func(context.Context) error) int {
+	app := NewApp(stdout, stderr, version)
+	app.manager = manager
+	return app.ExecuteContext(ctx, args)
 }
 
 // Execute corre el comando raíz con args y devuelve el código de salida (0, 1, 2 o 3).

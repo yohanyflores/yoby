@@ -292,7 +292,11 @@ type Options struct {
 	// ConnectTimeout, si no es 0, acota solo el establecimiento de cada
 	// conexión (`ssh -o ConnectTimeout`): una subida lenta no se corta.
 	ConnectTimeout time.Duration
-	Runner         Runner
+	// BatchMode hace que ssh no pregunte nada (`-o BatchMode=yes`): una
+	// contraseña, una passphrase o una huella nueva son un fallo de la
+	// conexión (ADR-0038).
+	BatchMode bool
+	Runner    Runner
 
 	// connArgs, si no es nil, reemplaza las opciones de la conexión
 	// (BaseArgs): la publicación del agente.
@@ -349,6 +353,9 @@ func (o Options) args(remoteCmd string) []string {
 	}
 	if o.ConnectTimeout > 0 {
 		args = append(args, "-o", "ConnectTimeout="+strconv.Itoa(int(o.ConnectTimeout/time.Second)))
+	}
+	if o.BatchMode && !slices.Contains(args, "BatchMode=yes") {
+		args = append(args, "-o", "BatchMode=yes")
 	}
 	return append(args, "--", o.Alias, remoteCmd)
 }

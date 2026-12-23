@@ -112,6 +112,14 @@ func TestWorkspaceListUnreachable(t *testing.T) {
 	if len(res.Warnings) != 2 || !strings.Contains(joined, "target remoto") || !strings.Contains(joined, "target otra") {
 		t.Fatalf("avisos = %q", res.Warnings)
 	}
+	// Cada target con el código de su fallo.
+	codes := map[string]string{}
+	for _, e := range res.TargetErrors {
+		codes[e.Target] = e.Code
+	}
+	if codes["remoto"] != "target.ssh_failed" || codes["otra"] != "target.unreachable" || len(codes) != 2 {
+		t.Errorf("errores de los targets = %+v", res.TargetErrors)
+	}
 }
 
 func TestWorkspaceListDockerDownAndEmpty(t *testing.T) {
@@ -224,6 +232,10 @@ func TestWorkspaceListByLabelWarning(t *testing.T) {
 	if !strings.Contains(res.Text(), "lejos") || !strings.Contains(res.Text(), "acme") {
 		t.Errorf("la tabla debía decir la label:\n%s", res.Text())
 	}
+	// Ocultar el nombre de la máquina no pierde el código.
+	if len(res.TargetErrors) != 1 || res.TargetErrors[0].Code != "target.unreachable" || strings.Contains(res.TargetErrors[0].Message, "laptop") {
+		t.Errorf("errores de los targets = %+v", res.TargetErrors)
+	}
 
 	// Sin this_target no se sabe si es otra máquina: el motivo lo explica.
 	if err := os.WriteFile(f.fx.localFile, nil, 0o600); err != nil {
@@ -232,5 +244,92 @@ func TestWorkspaceListByLabelWarning(t *testing.T) {
 	res, err = workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{Labels: []string{"acme"}}, f.deps)
 	if err != nil || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "this_target") {
 		t.Errorf("avisos sin this_target = %q, %v", res.Warnings, err)
+	}
+}
+
+// Spec workspaces, «Listado parcial de workspaces» y «Última apertura».
+func TestWorkspaceListPartial(t *testing.T) {
+	f := newLifecycleFixture(t, false)
+	writeCatalog(t, f.fx, map[string]string{
+		"projects/api/project.toml":   "id = \"api\"\nidentities = [\"cliente\"]\nlabels = [\"acme\"]\n",
+		"projects/infra/project.toml": "id = \"infra\"\nidentities = [\"cliente\"]\nlabels = [\"globex\"]\n",
+		"targets/vps.toml":            "id = \"vps\"\nssh = \"vps\"\n",
+		"workspaces/infra.toml":       "id = \"infra\"\nproject = \"infra\"\ntarget = \"vps\"\nidentity = \"cliente\"\n",
+	})
+	f.docker.add("api-fix", f.wsDir, true)
+	dials := 0
+	remoteDial = func(context.Context, target.Resolved) (*remoteTarget, error) {
+		dials++
+		return nil, NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH")
+	}
+	t.Cleanup(func() { remoteDial = dialRemoteTarget })
+	finds := 0
+	find := f.deps.open.dockerFindContainers
+	f.deps.open.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+		finds++
+		return find(ctx, labels)
+	}
+	when := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	f.deps.open.hostState.now = func() time.Time { return when }
+	if _, err := f.deps.open.hostState.recordOpened(testWsID("api-fix")); err != nil {
+		t.Fatal(err)
+	}
+	list := func(opts WorkspaceListOptions) (WorkspaceListResult, string) {
+		t.Helper()
+		res, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, opts, f.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, w := range res.Workspaces {
+			got = append(got, w.Workspace+"="+w.State)
+		}
+		return res, strings.Join(got, " ")
+	}
+
+	// Un solo target: los otros no se contactan.
+	res, got := list(WorkspaceListOptions{Target: "laptop"})
+	if got != "api-fix=running" || dials != 0 || len(res.Warnings) != 0 {
+		t.Fatalf("--target laptop = %q, %d conexiones, %q", got, dials, res.Warnings)
+	}
+	if lo := res.Workspaces[0].LastOpened; lo == nil || !lo.Equal(when) {
+		t.Errorf("last_opened = %v", lo)
+	}
+	if !strings.Contains(res.Text(), "ÚLTIMA APERTURA") || !strings.Contains(res.Text(), when.Local().Format("2006-01-02 15:04")) {
+		t.Errorf("texto:\n%s", res.Text())
+	}
+	if _, got := list(WorkspaceListOptions{Target: "vps", Labels: []string{"acme"}}); got != "" || dials != 0 {
+		t.Errorf("--target vps --label acme = %q, %d conexiones", got, dials)
+	}
+
+	// Sin consultar: ninguna conexión, ni siquiera a la máquina actual.
+	finds = 0
+	res, got = list(WorkspaceListOptions{NoState: true})
+	if got != "api-fix=unchecked api-remoto=unchecked infra=unchecked" || dials != 0 || finds != 0 || len(res.Warnings) != 0 {
+		t.Fatalf("--no-state = %q, %d conexiones, %d consultas, %q", got, dials, finds, res.Warnings)
+	}
+	out, _ := json.Marshal(res)
+	if !strings.Contains(string(out), `"workspace":"infra","project":"infra","labels":["globex"],"target":"vps","identity":"cliente","state":"unchecked","last_opened":null`) {
+		t.Errorf("json:\n%s", out)
+	}
+	if !strings.Contains(res.Text(), "sin consultar") {
+		t.Errorf("texto:\n%s", res.Text())
+	}
+	if _, got := list(WorkspaceListOptions{NoState: true, Target: "vps", Labels: []string{"globex"}}); got != "infra=unchecked" || dials != 0 {
+		t.Errorf("combinadas = %q", got)
+	}
+
+	// Un target que no existe nombra solo lo escrito, también con un filtro.
+	for _, name := range []string{"nada", "No Válido"} {
+		_, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{Target: name, Labels: []string{"acme"}}, f.deps)
+		e, ok := AsError(err)
+		if !ok || e.Code != "target.not_found" || e.Category != CategoryGeneral {
+			t.Fatalf("%q = %v", name, err)
+		}
+		for _, other := range []string{"vps", "laptop", "globex", "infra", "api"} {
+			if strings.Contains(e.Message, other) {
+				t.Errorf("el error nombra %q: %s", other, e.Message)
+			}
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,6 +229,25 @@ func TestConnectArgs(t *testing.T) {
 		if n := len(call); n < 5 || strings.Join(call[n-5:n-2], " ") != "-o ConnectTimeout=10 --" {
 			t.Errorf("llamada %d sin el plazo: %q", i, call)
 		}
+	}
+	// Sin preguntas (ADR-0038): cada ssh lleva BatchMode, y nada más cambia.
+	fx = newFixture(t, filepath.Join(t.TempDir(), "home"))
+	fx.opts.ControlPath = "/tmp/yoby-1000/ssh/%C"
+	fx.opts.BatchMode = true
+	connectOK(t, fx)
+	batch := append(slices.Clone(want[:len(want)-2]), "-o", "BatchMode=yes", "--", fx.opts.Alias)
+	upload, _ = RemoteCommand(uploadScript, fx.copyPath(), sizeOf(t, fx.binary))
+	server, _ = RemoteCommand(serverScript, fx.copyPath(), testServeSubcommand)
+	for i, line := range []string{probe, upload, server} {
+		got := strings.Join(fx.ssh.calls[i], "\x00")
+		if exp := strings.Join(append(slices.Clone(batch), line), "\x00"); got != exp {
+			t.Errorf("llamada %d con la marca:\n got  %q\n want %q", i, fx.ssh.calls[i], append(batch, line))
+		}
+	}
+	// Con su propia línea de opciones (la publicación), no se repite.
+	o := Options{Alias: "srv", BatchMode: true, connArgs: []string{"-o", "BatchMode=yes"}}
+	if got := o.args("cmd"); strings.Join(got, " ") != "-o BatchMode=yes -- srv cmd" {
+		t.Errorf("publicación = %q", got)
 	}
 	// Sin ControlPath no hay conexión maestra.
 	if got := BaseArgs(""); strings.Join(got, " ") != "-a -T -o ServerAliveInterval=15 -o ServerAliveCountMax=3" {

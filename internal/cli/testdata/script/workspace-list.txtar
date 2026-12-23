@@ -1,0 +1,67 @@
+# yoby workspace list con --target, --no-state y la última apertura en este
+# host (ADR-0038). El PATH de la prueba no tiene docker.
+env XDG_STATE_HOME=$WORK/state
+exec yoby init
+exec yoby identity add cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby target add vps --ssh vps.invalid
+exec yoby project create api --identity cliente --label acme
+exec yoby project create infra --identity cliente --label globex
+cp api.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp infra.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/infra.toml
+
+exec yoby workspace list --help
+stdout '--target'
+stdout '--no-state'
+
+# Sin consultar: ninguna conexión, y nunca se abrió desde este host.
+exec yoby workspace list --no-state --json
+stdout '"workspace":"api-fix","project":"api","labels":\["acme"\],"target":"laptop","identity":"cliente","state":"unchecked","last_opened":null'
+stdout '"workspace":"infra".*"state":"unchecked","last_opened":null'
+! stdout 'warnings'
+! exists $WORK/ssh.log
+
+# Una apertura anotada en este host.
+mkdir $WORK/state/yoby/opened
+cp opened $WORK/state/yoby/opened/api-fix
+exec yoby workspace list --no-state
+stdout 'ESTADO +ÚLTIMA APERTURA'
+stdout 'api-fix +api +acme +laptop +cliente +sin consultar +20\d\d-\d\d-\d\d \d\d:\d\d'
+stdout 'infra +infra +globex +vps +cliente +sin consultar +-'
+exec yoby workspace list --no-state --json
+stdout '"workspace":"api-fix".*"last_opened":"2026-12-23T10:00:00Z"'
+
+# Un solo target: el otro no se contacta.
+exec yoby workspace list --target laptop --json
+stdout '"workspace":"api-fix".*"state":"unknown"'
+! stdout 'infra|vps'
+! exists $WORK/ssh.log
+
+# Combinadas con --label.
+exec yoby workspace list --target vps --label acme
+stdout 'Ningún workspace en el target vps tiene la label acme'
+! exists $WORK/ssh.log
+exec yoby workspace list --target vps --label globex --no-state
+stdout 'infra +infra +globex +vps'
+! stdout 'api'
+! exists $WORK/ssh.log
+
+# Un target que no existe: código 1, y solo nombra lo escrito.
+exitcode 1 yoby workspace list --target nada --label acme --json
+stdout '"code":"target.not_found"'
+! stdout 'laptop|vps|infra|globex'
+exitcode 1 yoby workspace list --target 'No Válido'
+stderr 'No Válido'
+
+-- api.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- infra.toml --
+id = "infra"
+project = "infra"
+target = "vps"
+identity = "cliente"
+-- opened --
+2026-12-23T10:00:00Z

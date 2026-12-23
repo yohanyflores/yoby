@@ -77,6 +77,34 @@ func ResolveDownloadsCacheDir(xdgCacheHome, homeDir string) (string, error) {
 	return filepath.Join(filepath.Clean(base), "yoby", "downloads"), nil
 }
 
+// DefaultStateDir devuelve la carpeta de estado de yoby en este host
+// ($XDG_STATE_HOME/yoby o ~/.local/state/yoby), ADR-0038.
+func DefaultStateDir() (string, error) {
+	xdg := os.Getenv("XDG_STATE_HOME")
+	if strings.TrimSpace(xdg) != "" {
+		return ResolveStateDir(xdg, "")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo determinar el directorio home: %w", err)
+	}
+	return ResolveStateDir("", home)
+}
+
+// ResolveStateDir calcula la carpeta de estado a partir de xdgStateHome y
+// homeDir.
+func ResolveStateDir(xdgStateHome, homeDir string) (string, error) {
+	base := strings.TrimSpace(xdgStateHome)
+	if base == "" {
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			return "", fmt.Errorf("no se pudo resolver la carpeta de estado: falta XDG_STATE_HOME y HOME")
+		}
+		base = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(filepath.Clean(base), "yoby"), nil
+}
+
 // HasControlChars informa si s contiene bytes UTF-8 inválidos o caracteres de control ASCII.
 func HasControlChars(s string) bool {
 	if !utf8.ValidString(s) {

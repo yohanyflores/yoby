@@ -45,7 +45,7 @@ func waitDone(t *testing.T, f *Forward) {
 
 func TestForwardArgs(t *testing.T) {
 	r := &scriptRunner{script: "sleep 30"}
-	f, err := StartForward(r, "-oProxyCommand=algo", "/tmp/yoby-1001/fwd/ab/agent.sock", "/run/user/1000/yoby/agents/cliente/agent.sock")
+	f, err := StartForward(r, "-oProxyCommand=algo", "/tmp/yoby-1001/fwd/ab/agent.sock", "/run/user/1000/yoby/agents/cliente/agent.sock", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,11 +55,17 @@ func TestForwardArgs(t *testing.T) {
 	if !slices.Equal(r.args, want) {
 		t.Fatalf("argumentos:\n got  %q\n want %q", r.args, want)
 	}
+	// Sin preguntas (ADR-0038): lo mismo, con BatchMode antes del destino.
+	batch := []string{"-N", "-a", "-o", "ControlPath=none", "-o", "StreamLocalBindUnlink=yes", "-o", "ExitOnForwardFailure=yes",
+		"-o", "BatchMode=yes", "-R", "/r:/l", "--", "srv"}
+	if got := ForwardArgs("srv", "/r", "/l", true); !slices.Equal(got, batch) {
+		t.Errorf("con la marca:\n got  %q\n want %q", got, batch)
+	}
 }
 
 func TestForwardCloseKillsAndWaits(t *testing.T) {
 	r := &scriptRunner{script: "sleep 30"}
-	f, err := StartForward(r, "srv", "/r", "/l")
+	f, err := StartForward(r, "srv", "/r", "/l", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +87,7 @@ func TestForwardCloseKillsAndWaits(t *testing.T) {
 
 func TestForwardRejected(t *testing.T) {
 	r := &scriptRunner{script: "echo 'Error: remote port forwarding failed for listen path /r' >&2; exit 255"}
-	f, err := StartForward(r, "srv", "/r", "/l")
+	f, err := StartForward(r, "srv", "/r", "/l", false)
 	if err != nil {
 		t.Fatal(err)
 	}

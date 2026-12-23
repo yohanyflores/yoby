@@ -12,16 +12,19 @@ import (
 // ForwardArgs son los argumentos de ssh que reenvían el socket del agente
 // del host (localSocket) al target (remoteSocket), en una conexión propia
 // (ADR-0006): sin conexión maestra, sin agente reenviado por la sesión y
-// fallando si el reenvío no se puede abrir.
-func ForwardArgs(alias, remoteSocket, localSocket string) []string {
-	return []string{
+// fallando si el reenvío no se puede abrir. Con batch, ssh no pregunta nada
+// (ADR-0038).
+func ForwardArgs(alias, remoteSocket, localSocket string, batch bool) []string {
+	args := []string{
 		"-N", "-a",
 		"-o", "ControlPath=none",
 		"-o", "StreamLocalBindUnlink=yes",
 		"-o", "ExitOnForwardFailure=yes",
-		"-R", remoteSocket + ":" + localSocket,
-		"--", alias,
 	}
+	if batch {
+		args = append(args, "-o", "BatchMode=yes")
+	}
+	return append(args, "-R", remoteSocket+":"+localSocket, "--", alias)
 }
 
 // PortForward es un puerto reenviado: 127.0.0.1:Local del host hacia
@@ -69,8 +72,8 @@ type Forward struct {
 
 // StartForward arranca el reenvío. No espera a que el socket exista en el
 // target: eso lo comprueba el servidor.
-func StartForward(r Runner, alias, remoteSocket, localSocket string) (*Forward, error) {
-	return startForward(r, ForwardArgs(alias, remoteSocket, localSocket), "el reenvío del agente")
+func StartForward(r Runner, alias, remoteSocket, localSocket string, batch bool) (*Forward, error) {
+	return startForward(r, ForwardArgs(alias, remoteSocket, localSocket, batch), "el reenvío del agente")
 }
 
 // StartPortForward arranca el reenvío de puertos. No espera a que los

@@ -146,6 +146,7 @@ func dialRemoteTarget(ctx context.Context, resolved target.Resolved) (*remoteTar
 		ExpandRoot:     func(home string) string { return resolved.Expand(home).RootDir },
 		ControlPath:    controlPath,
 		ConnectTimeout: connectTimeout(ctx),
+		BatchMode:      local.PromptsDisabled(ctx),
 		Runner:         runner,
 	})
 	if err != nil {

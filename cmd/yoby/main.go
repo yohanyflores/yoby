@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/yohanyflores/yoby/internal/cli"
+	"github.com/yohanyflores/yoby/internal/tui"
 )
 
 // version se inyecta al compilar con -ldflags "-X main.version=...".
@@ -25,5 +26,6 @@ func newSignalContext(parent context.Context) (context.Context, context.CancelFu
 func main() {
 	ctx, stop := newSignalContext(context.Background())
 	defer stop()
-	os.Exit(cli.RunContext(ctx, os.Args[1:], os.Stdout, os.Stderr, version))
+	// Los dos drivers: el CLI, y el manager que abre `yoby` sin argumentos.
+	os.Exit(cli.RunWithManager(ctx, os.Args[1:], os.Stdout, os.Stderr, version, tui.Run))
 }

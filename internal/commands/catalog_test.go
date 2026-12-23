@@ -27,6 +27,8 @@ func setupIsolatedEnv(t *testing.T) (xdgDir string) {
 
 	xdgDir = filepath.Join(cfgDir, "xdg")
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	// El estado del host (ADR-0038), también fuera del HOME del usuario.
+	t.Setenv("XDG_STATE_HOME", filepath.Join(cfgDir, "state"))
 	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("HOME", cfgDir)

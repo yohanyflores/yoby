@@ -1,6 +1,6 @@
 # ADR-0038: Manager de la TUI
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-23
 
 ## Contexto

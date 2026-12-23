@@ -1,0 +1,385 @@
+package tui
+
+import (
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+// menuItem es una fila del menú de espacio. id la identifica aunque el menú
+// cambie: «act:<acción>» o «ws:<workspace>».
+type menuItem struct {
+	id, key, name string
+}
+
+// actions son las acciones que se pueden hacer ahora, con su tecla.
+func (m *model) actions() []menuItem {
+	var out []menuItem
+	e := m.selectedEntry()
+	if m.canOpen(e) {
+		name := "abrir " + e.id
+		if m.openRetry(e) {
+			name = "reintentar abrir " + e.id
+		}
+		out = append(out, menuItem{id: "act:open", key: "enter", name: name})
+	}
+	if m.canRetryInTerminal(e) {
+		out = append(out, menuItem{id: "act:terminal", key: "t", name: "conectar en la terminal"})
+	}
+	if m.canStop(e) {
+		out = append(out, menuItem{id: "act:stop", key: "x", name: "apagar " + e.id})
+	}
+	if m.hasRows() || m.search != "" {
+		out = append(out, menuItem{id: "act:search", key: "/", name: "buscar"})
+	}
+	if m.canFilter() {
+		out = append(out, menuItem{id: "act:filter", key: "f", name: "filtrar por labels"})
+	}
+	if m.canRefresh() {
+		out = append(out, menuItem{id: "act:refresh", key: "r", name: "actualizar los estados"})
+	}
+	out = append(out, menuItem{id: "act:help", key: "?", name: "ayuda"})
+	return append(out, menuItem{id: "act:quit", key: "q", name: "salir"})
+}
+
+// menu son las filas del menú con lo escrito: primero la acción cuya tecla
+// es lo escrito, después las acciones y los workspaces que lo contienen.
+func (m *model) menu() []menuItem {
+	q := strings.ToLower(strings.TrimSpace(m.menuText))
+	acts := m.actions()
+	if q == "" {
+		return acts
+	}
+	// Una acción coincide por lo que hace, no por el workspace que nombra:
+	// escribir su nombre lleva a «ir a», que elige sin abrir.
+	sel := ""
+	if e := m.selectedEntry(); e != nil {
+		sel = e.id
+	}
+	var first, rest []menuItem
+	for _, a := range acts {
+		name := strings.ToLower(a.name)
+		if sel != "" {
+			name = strings.ReplaceAll(name, strings.ToLower(sel), "")
+		}
+		switch {
+		case a.key == q:
+			first = append(first, a)
+		case strings.Contains(name, q):
+			rest = append(rest, a)
+		}
+	}
+	for _, e := range m.rows() {
+		if matches(e, q) && !slices.ContainsFunc(acts, func(a menuItem) bool { return a.id == "ws:"+e.id }) {
+			rest = append(rest, menuItem{id: "ws:" + e.id, name: "ir a " + e.id})
+		}
+	}
+	return append(first, rest...)
+}
+
+// menuSelected es la fila elegida del menú, si sigue en él.
+func (m *model) menuSelected() (menuItem, bool) {
+	for _, it := range m.menu() {
+		if it.id == m.menuSel {
+			return it, true
+		}
+	}
+	return menuItem{}, false
+}
+
+func (m *model) menuMove(delta int) {
+	items := m.menu()
+	if len(items) == 0 {
+		return
+	}
+	i := slices.IndexFunc(items, func(it menuItem) bool { return it.id == m.menuSel })
+	if i < 0 {
+		i = 0
+		if delta < 0 {
+			i = len(items) - 1
+		}
+	} else {
+		i = min(max(i+delta, 0), len(items)-1)
+	}
+	m.menuSel = items[i].id
+}
+
+// menuReset elige la primera fila del menú: al abrirlo y al escribir.
+func (m *model) menuReset() {
+	m.menuSel = ""
+	if items := m.menu(); len(items) > 0 {
+		m.menuSel = items[0].id
+	}
+}
+
+func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
+	if !m.listReady() || m.tooSmall() || m.empty || len(m.forgotten) > 0 {
+		// Sin lista no hay nada elegido: solo salir y, si el filtro
+		// recordado ya no existe, elegir otro.
+		switch s := k.String(); {
+		case m.mode == modeQuit:
+			// También con la terminal chica: la pregunta se ve en el aviso.
+			return m.keyQuit(k)
+		case s == "q" || s == "ctrl+c":
+			return m.askQuit()
+		case s == "f" && m.mode == modeList && len(m.forgotten) > 0 && !m.tooSmall():
+			return m.do("act:filter")
+		case m.mode == modeFilter:
+			return m.keyFilter(k)
+		}
+		return nil
+	}
+	switch m.mode {
+	case modeSearch:
+		return m.keySearch(k)
+	case modeMenu:
+		return m.keyMenu(k)
+	case modeFilter:
+		return m.keyFilter(k)
+	case modeConfirmStop:
+		return m.keyConfirm(k)
+	case modeQuit:
+		return m.keyQuit(k)
+	case modeHelp:
+		if s := k.String(); s == "esc" || s == "?" || s == "q" {
+			m.mode = modeList
+		}
+		return nil
+	}
+	return m.keyList(k)
+}
+
+func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
+	m.notice = ""
+	switch k.String() {
+	case "esc":
+		// Quita la búsqueda puesta; lo elegido sigue elegido.
+		if m.search != "" {
+			m.search = ""
+			m.fixSelection()
+		}
+	case "j", "down":
+		m.move(1)
+	case "k", "up":
+		m.move(-1)
+	case "pgdown":
+		m.scrollPreview(m.height / 2)
+	case "pgup":
+		m.scrollPreview(-m.height / 2)
+	case "home", "g":
+		m.move(-len(m.entries))
+	case "end", "G":
+		m.move(len(m.entries))
+	case "space":
+		// Con el menú abierto lo elegido ya no sigue al primero.
+		m.chosen = true
+		m.mode, m.menuText = modeMenu, ""
+		m.menuReset()
+	case "enter":
+		return m.do("act:open")
+	case "t":
+		return m.do("act:terminal")
+	case "/":
+		return m.do("act:search")
+	case "f":
+		return m.do("act:filter")
+	case "r":
+		return m.do("act:refresh")
+	case "?":
+		return m.do("act:help")
+	case "x":
+		// Lo que corta no está a un toque.
+		if m.canStop(m.selectedEntry()) {
+			m.notice = "para apagar: espacio x enter"
+		}
+	case "q", "ctrl+c":
+		return m.askQuit()
+	}
+	return nil
+}
+
+// do hace la acción id sobre el workspace elegido, si se puede ahora.
+func (m *model) do(id string) tea.Cmd {
+	if !slices.ContainsFunc(m.actions(), func(a menuItem) bool { return a.id == id }) {
+		return nil
+	}
+	e := m.selectedEntry()
+	switch id {
+	case "act:open":
+		m.chosen = true
+		return m.startOpen(e, false)
+	case "act:terminal":
+		return m.retryInTerminal(e)
+	case "act:stop":
+		m.mode, m.confirm = modeConfirmStop, e.id
+	case "act:search":
+		// Con una búsqueda puesta, se sigue escribiendo en ella.
+		if m.search != "" {
+			m.mode = modeSearch
+			return nil
+		}
+		m.before.selected, m.before.chosen = m.selected, m.chosen
+		m.mode = modeSearch
+	case "act:filter":
+		m.mode, m.labelAt = modeFilter, 0
+		m.marked = map[string]bool{}
+		for _, l := range m.filter {
+			m.marked[l] = true
+		}
+	case "act:refresh":
+		return m.queryAll()
+	case "act:help":
+		m.mode = modeHelp
+	case "act:quit":
+		return m.askQuit()
+	}
+	return nil
+}
+
+func (m *model) keySearch(k tea.KeyPressMsg) tea.Cmd {
+	switch k.String() {
+	case "esc":
+		m.mode, m.search = modeList, ""
+		m.selected, m.chosen = m.before.selected, m.before.chosen
+		m.fixSelection()
+		return nil
+	case "enter":
+		if !m.hasRows() {
+			return nil
+		}
+		m.fixSelection()
+		cmd := m.do("act:open")
+		m.mode, m.search = modeList, ""
+		m.fixSelection()
+		return cmd
+	case "up", "ctrl+p", "down", "ctrl+n":
+		// Moverse deja de escribir: la lista sigue reducida y vuelven
+		// todas las teclas.
+		m.mode = modeList
+		if s := k.String(); s == "up" || s == "ctrl+p" {
+			m.move(-1)
+		} else {
+			m.move(1)
+		}
+		return nil
+	case "backspace":
+		if r := []rune(m.search); len(r) > 0 {
+			m.search = string(r[:len(r)-1])
+		}
+	default:
+		if k.Text == "" {
+			return nil
+		}
+		m.search += k.Text
+	}
+	// Lo que se escribe elige el primero que coincide.
+	if rows := m.rows(); len(rows) > 0 {
+		m.selected, m.selectedAt, m.chosen = rows[0].id, 0, true
+	}
+	return nil
+}
+
+func (m *model) keyMenu(k tea.KeyPressMsg) tea.Cmd {
+	switch k.String() {
+	case "esc":
+		m.mode = modeList
+	case "up", "ctrl+p":
+		m.menuMove(-1)
+	case "down", "ctrl+n":
+		m.menuMove(1)
+	case "enter":
+		it, ok := m.menuSelected()
+		if !ok {
+			return nil
+		}
+		m.mode = modeList
+		if id, found := strings.CutPrefix(it.id, "ws:"); found {
+			m.selected, m.chosen = id, true
+			m.fixSelection()
+			return nil
+		}
+		return m.do(it.id)
+	case "backspace":
+		if r := []rune(m.menuText); len(r) > 0 {
+			m.menuText = string(r[:len(r)-1])
+			m.menuReset()
+		}
+	default:
+		if k.Text != "" {
+			m.menuText += k.Text
+			m.menuReset()
+		}
+	}
+	return nil
+}
+
+func (m *model) keyFilter(k tea.KeyPressMsg) tea.Cmd {
+	labels := m.catalogLabels()
+	switch k.String() {
+	case "esc":
+		m.mode = modeList
+	case "j", "down":
+		m.labelAt = max(0, min(m.labelAt+1, len(labels)-1))
+	case "k", "up":
+		m.labelAt = max(m.labelAt-1, 0)
+	case "space":
+		if m.labelAt >= 0 && m.labelAt < len(labels) {
+			l := labels[m.labelAt]
+			m.marked[l] = !m.marked[l]
+		}
+	case "enter":
+		var chosen []string
+		for _, l := range labels {
+			if m.marked[l] {
+				chosen = append(chosen, l)
+			}
+		}
+		m.mode = modeList
+		return m.applyFilter(chosen)
+	}
+	return nil
+}
+
+func (m *model) keyConfirm(k tea.KeyPressMsg) tea.Cmd {
+	switch k.String() {
+	case "esc":
+		m.mode, m.confirm = modeList, ""
+	case "enter":
+		e := m.entries[m.confirm]
+		m.mode, m.confirm = modeList, ""
+		if m.canStop(e) && e.id == m.selected {
+			return m.startStop(e)
+		}
+	}
+	return nil
+}
+
+// askQuit sale, o pregunta qué hacer con lo que está en curso.
+func (m *model) askQuit() tea.Cmd {
+	if !m.busy() {
+		m.quitting = true
+		return nil
+	}
+	m.mode = modeQuit
+	return nil
+}
+
+func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
+	switch k.String() {
+	case "esc":
+		if !m.quitting {
+			m.mode = modeList
+		}
+	case "e", "enter":
+		m.quitting = true
+	case "c":
+		m.quitting = true
+		for _, e := range m.entries {
+			if e.action != nil {
+				e.action.cancel()
+			}
+		}
+	}
+	return nil
+}

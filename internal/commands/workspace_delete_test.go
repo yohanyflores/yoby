@@ -724,3 +724,40 @@ func TestWorkspaceDeleteReadOnlyFolders(t *testing.T) {
 	}
 	f.requireDeleted(t)
 }
+
+// Borrar quita la última apertura de este host; cancelar la deja, y no poder
+// quitarla es un aviso.
+func TestWorkspaceDeleteForgetsLastOpened(t *testing.T) {
+	bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+		id := mustID(t, f.ws)
+		state := f.deps.open.hostState
+		if _, err := state.recordOpened(id); err != nil {
+			t.Fatal(err)
+		}
+		f.deps.interactive = func() bool { return true }
+		f.answer = "n"
+		if _, err := f.delete(WorkspaceDeleteOptions{}); !isCode(err, "workspace.delete_cancelled") {
+			t.Fatalf("cancelado = %v", err)
+		}
+		if state.lastOpened(id).IsZero() {
+			t.Fatal("cancelar no debía quitar la última apertura")
+		}
+		f.answer = "s"
+		res, err := f.delete(WorkspaceDeleteOptions{})
+		if err != nil || !res.Deleted || len(res.Warnings) != 0 {
+			t.Fatalf("borrado = %+v, %v", res, err)
+		}
+		if !state.lastOpened(id).IsZero() {
+			t.Error("borrar debía quitar la última apertura")
+		}
+	})
+	t.Run("sin poder quitarla", func(t *testing.T) {
+		f := newDeleteFixture(t, false)
+		f.deps.open.hostState = hostState{err: errors.New("sin HOME")}
+		res, err := f.delete(WorkspaceDeleteOptions{Yes: true})
+		if err != nil || !res.Deleted || len(res.Warnings) != 1 || !strings.Contains(res.Text(), "Aviso: no se pudo quitar la última apertura de api-fix en este host: sin HOME") {
+			t.Fatalf("= %+v, %v\n%s", res, err, res.Text())
+		}
+		f.requireDeleted(t)
+	})
+}

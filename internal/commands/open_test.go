@@ -262,6 +262,8 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		ownerUID:          1000,
 		ownerGID:          1000,
 		workspaceLockBase: lockBase,
+		// El entorno ya está aislado (setupIsolatedEnv).
+		hostState: defaultHostState(),
 	}
 }
 
@@ -5165,6 +5167,148 @@ func TestOpenKnownHosts(t *testing.T) {
 		}
 		if slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "known_hosts") }) || file(fx) != "" {
 			t.Errorf("avisos = %q, known_hosts = %q", res.Warnings, file(fx))
+		}
+	})
+}
+
+// Spec workspaces, «Última apertura»: se anota solo al abrir bien, en una
+// ventana o con --here, y no poder anotarla es un aviso.
+func TestOpenRecordsLastOpened(t *testing.T) {
+	when := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	api := mustID(t, "api-fix")
+	t.Run("fallo al clonar", func(t *testing.T) {
+		fx := setupOpenFixture(t, "", "", "")
+		if err := os.MkdirAll(fx.rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		failing := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindGitClone) {
+				return errors.New("clonado roto")
+			}
+			return nil
+		}}
+		deps := makeTestDeps(fx, failing, &openRecordingApplier{})
+		if _, err := deps.hostState.recordOpened(api); err != nil {
+			t.Fatal(err)
+		}
+		before := deps.hostState.lastOpened(api)
+		deps.hostState.now = func() time.Time { return when }
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err == nil {
+			t.Fatal("el clonado debía fallar")
+		}
+		if got := deps.hostState.lastOpened(api); !got.Equal(before) {
+			t.Errorf("un fallo cambió la última apertura: %v → %v", before, got)
+		}
+	})
+	t.Run("ventana", func(t *testing.T) {
+		fx := readyFixture(t)
+		deps := makeTestDeps(fx, &openRecordingApplier{}, &openRecordingApplier{})
+		deps.hostState.now = func() time.Time { return when }
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := deps.hostState.lastOpened(api); !got.Equal(when) {
+			t.Errorf("última apertura = %v", got)
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "última apertura") {
+				t.Errorf("aviso de más: %q", w)
+			}
+		}
+		// Va al estado del host, no al catálogo.
+		if _, err := os.Stat(filepath.Join(os.Getenv("XDG_STATE_HOME"), "yoby", "opened", "api-fix")); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("--here, antes de la sesión", func(t *testing.T) {
+		fx, _, deps := openFormatFixture(t)
+		deps.hostState.now = func() time.Time { return when }
+		atAttach := time.Time{}
+		deps.hostApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindAttach) {
+				atAttach = deps.hostState.lastOpened(api)
+			}
+			return nil
+		}}
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+			t.Fatal(err)
+		}
+		if !atAttach.Equal(when) {
+			t.Errorf("al conectar, la última apertura era %v", atAttach)
+		}
+	})
+	t.Run("--here que no conecta", func(t *testing.T) {
+		for _, prev := range []bool{true, false} {
+			fx, _, deps := openFormatFixture(t)
+			var before time.Time
+			if prev {
+				deps.hostState.now = func() time.Time { return when.Add(-48 * time.Hour) }
+				if _, err := deps.hostState.recordOpened(api); err != nil {
+					t.Fatal(err)
+				}
+				before = deps.hostState.lastOpened(api)
+			}
+			deps.hostState.now = func() time.Time { return when }
+			deps.hostApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+				if hasStep(p, plan.KindAttach) {
+					return errors.New("docker exec no arrancó")
+				}
+				return nil
+			}}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+			if !isCode(err, "workspace.attach_failed") {
+				t.Fatalf("error = %v", err)
+			}
+			if got := deps.hostState.lastOpened(api); !got.Equal(before) {
+				t.Errorf("con apertura previa %v: la última apertura quedó en %v, y era %v", prev, got, before)
+			}
+		}
+	})
+	t.Run("--here que se corta después de otra apertura: queda la otra", func(t *testing.T) {
+		fx, _, deps := openFormatFixture(t)
+		later := when.Add(time.Hour)
+		deps.hostState.now = func() time.Time { return when }
+		deps.hostApplier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindAttach) {
+				// Mientras dura la sesión, otra apertura anota la suya.
+				other := deps.hostState
+				other.now = func() time.Time { return later }
+				if _, err := other.recordOpened(api); err != nil {
+					t.Fatal(err)
+				}
+				return errors.New("la sesión se cortó")
+			}
+			return nil
+		}}
+		_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps)
+		if !isCode(err, "workspace.attach_failed") {
+			t.Fatalf("error = %v", err)
+		}
+		if got := deps.hostState.lastOpened(api); !got.Equal(later) {
+			t.Errorf("la última apertura quedó en %v; la otra apertura anotó %v", got, later)
+		}
+	})
+	t.Run("sin poder anotarla", func(t *testing.T) {
+		fx := readyFixture(t)
+		deps := makeTestDeps(fx, &openRecordingApplier{}, &openRecordingApplier{})
+		deps.hostState = hostState{err: errors.New("sin HOME")}
+		res, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(res.Warnings, "no se pudo anotar la última apertura de api-fix en este host: sin HOME") {
+			t.Errorf("avisos = %q", res.Warnings)
+		}
+
+		fx2, _, here := openFormatFixture(t)
+		here.hostState = hostState{err: errors.New("sin HOME")}
+		var progress strings.Builder
+		if _, err := openAt(context.Background(), fx2.catalogDir, fx2.localFile, OpenOptions{Workspace: "api-fix", Here: true, Progress: &progress}, here); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(progress.String(), "no se pudo anotar la última apertura de api-fix") {
+			t.Errorf("--here no lo avisó:\n%s", progress.String())
 		}
 	})
 }

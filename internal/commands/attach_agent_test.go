@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -48,6 +49,21 @@ func (a *agentTarget) Apply(ctx context.Context, p plan.Plan) error {
 		}
 	}
 	return a.serverApplier.Apply(ctx, p)
+}
+
+// planKinds son los pasos de cada plan aplicado, uno por línea.
+func (a *serverApplier) planKinds() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var b strings.Builder
+	for _, p := range a.plans {
+		var kinds []string
+		for _, s := range p.Steps {
+			kinds = append(kinds, string(s.Kind()))
+		}
+		fmt.Fprintf(&b, "  %s\n", strings.Join(kinds, " "))
+	}
+	return b.String()
 }
 
 // loadedKeys cuenta los ssh-add de los planes aplicados: cada uno pediría la
@@ -119,6 +135,17 @@ func agentReady(socket string) bool {
 }
 
 // sockets son las publicaciones de una carpeta de agentes.
+// publishedOrder son las publicaciones que los servidores registraron en
+// agent.order.
+func publishedOrder(t *testing.T, dir string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "agent.order"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(data))
+}
+
 func sockets(t *testing.T, dir string) []string {
 	t.Helper()
 	return slices.DeleteFunc(dirEntries(t, dir), func(name string) bool { return !publishedSocket.MatchString(name) })
@@ -678,6 +705,25 @@ func TestOpenWithoutUsableKeys(t *testing.T) {
 		w.close(t)
 	})
 
+	t.Run("passphrase sin preguntas y sin clonar: falla antes de la ventana", func(t *testing.T) {
+		e := newAgentEnv(t, protected(t), "")
+		deps := e.deps
+		launched := false
+		deps.hostApplier = &launcher{onLaunch: func(string) { launched = true }}
+		_, err := openAt(WithoutPrompts(context.Background()), e.fx.catalogDir, e.fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		requireCode(t, err, "identity.passphrase_required", CategoryGeneral)
+		if launched {
+			t.Error("no debía abrir la ventana")
+		}
+		requireNoAgent(t, e, "después del fallo")
+		// Sin la marca, lo mismo abre la ventana sin el agente.
+		w, res := mustOpen(t, e, OpenOptions{})
+		if got := agentWarningsOf(res.Warnings); len(got) != 1 {
+			t.Errorf("sin la marca, avisos = %q", got)
+		}
+		w.close(t)
+	})
+
 	t.Run("passphrase sin terminal con un repositorio por clonar: falla", func(t *testing.T) {
 		e := newAgentEnv(t, protected(t), "id = \"api\"\nidentities = [\"cliente\"]\n\n[[repositories]]\nurl = \""+createBareRepo(t, t.TempDir(), "api")+"\"\n")
 		_, _, err := e.open(t, OpenOptions{})
@@ -1067,7 +1113,11 @@ func TestAgentInRemoteWindows(t *testing.T) {
 			_, err := openAt(ctx, e.fx.catalogDir, e.fx.localFile, OpenOptions{Workspace: "api-fix", Here: true, Progress: &second.progress}, e.deps)
 			return err
 		})
-		waitFor(t, "las dos ventanas publiquen", func() bool { return e.pub.count() == 2 && len(sockets(t, e.dir)) == 2 })
+		// Registradas en agent.order, no solo con el socket: uno que todavía
+		// conecta ya responde, y si la ventana cierra entonces nadie lo retira.
+		waitFor(t, "las dos ventanas publiquen", func() bool {
+			return e.pub.count() == 2 && len(sockets(t, e.dir)) == 2 && len(publishedOrder(t, e.dir)) == 2
+		})
 		second.close(t)
 		requireKeys(t, e.link, "en la primera, cerrada la segunda")
 		first.close(t)

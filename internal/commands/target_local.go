@@ -248,6 +248,7 @@ func defaultOpenDeps() openDeps {
 		readyPollInterval:   200 * time.Millisecond,
 		sessionStopTimeout:  5 * time.Second,
 		sessionPollInterval: 50 * time.Millisecond,
+		hostState:           defaultHostState(),
 	}
 }
 

@@ -26,6 +26,9 @@ const (
 	WorkspaceForeign = "foreign"
 	// WorkspaceUnknown: no se pudo consultar el target.
 	WorkspaceUnknown = "unknown"
+	// WorkspaceUnchecked: no se consultó el target (`workspace list
+	// --no-state`).
+	WorkspaceUnchecked = "unchecked"
 )
 
 var stateText = map[string]string{
@@ -34,6 +37,7 @@ var stateText = map[string]string{
 	WorkspaceNotCreated: "sin contenedor",
 	WorkspaceForeign:    "de otra raíz",
 	WorkspaceUnknown:    "desconocido",
+	WorkspaceUnchecked:  "sin consultar",
 }
 
 // lifecycleDeps son los bordes de los tres comandos, para probarlos sin

@@ -1,0 +1,9 @@
+# yoby sin argumentos y sin terminal muestra la ayuda, con código 0, sin
+# secuencias de control y sin consultar ningún target.
+exec yoby
+stdout 'Sin argumentos, en una terminal, abre el manager'
+stdout 'Available Commands:'
+! stdout '\x1b'
+! stderr .
+! exists $WORK/ssh.log
+

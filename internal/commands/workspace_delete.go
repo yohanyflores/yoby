@@ -39,13 +39,18 @@ type WorkspaceDeleteResult struct {
 	Container string `json:"container"`
 	workspace.WorkReview
 	// AtRisk dice si borrarlo pierde trabajo.
-	AtRisk  bool `json:"at_risk"`
-	Deleted bool `json:"deleted"`
+	AtRisk   bool     `json:"at_risk"`
+	Deleted  bool     `json:"deleted"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (r WorkspaceDeleteResult) Text() string {
 	if r.Deleted {
-		return fmt.Sprintf("Workspace %s borrado de %s: no quedan su contenedor, su carpeta ni su registro en el catálogo.", r.Workspace, r.Target)
+		text := fmt.Sprintf("Workspace %s borrado de %s: no quedan su contenedor, su carpeta ni su registro en el catálogo.", r.Workspace, r.Target)
+		for _, w := range r.Warnings {
+			text += "\nAviso: " + w
+		}
+		return text
 	}
 	flags := "--yes"
 	if r.AtRisk {
@@ -248,6 +253,11 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 		return none, err
 	}
 	res.Deleted = true
+	// La última apertura es de este host: la de otro queda hasta que se lo
+	// borre o se abra otro workspace con el mismo nombre.
+	if err := deps.open.hostState.forgetOpened(c.id); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("no se pudo quitar la última apertura de %s en este host: %v", c.id, err))
+	}
 	return res, nil
 }
 

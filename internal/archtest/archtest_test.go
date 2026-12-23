@@ -18,16 +18,18 @@ const modulePath = "github.com/yohanyflores/yoby"
 // allowedInternalImports refleja la tabla de paquetes de design.md y el ADR-0009.
 // Si aparece un paquete nuevo en el módulo, debe agregarse explícitamente aquí.
 var allowedInternalImports = map[string][]string{
-	"cmd/yoby":            {"internal/cli"},
+	"cmd/yoby":            {"internal/cli", "internal/tui"},
 	"internal/cli":        {"internal/commands"},
 	"internal/tui":        {"internal/commands"},
-	"internal/commands":   {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/interaction", "internal/plan", "internal/sys/clipboard", "internal/sys/desktop", "internal/sys/local", "internal/sys/remote", "internal/target", "internal/terminal", "internal/workspace"},
+	"internal/commands":   {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/icon", "internal/identity", "internal/interaction", "internal/plan", "internal/sys/clipboard", "internal/sys/desktop", "internal/sys/local", "internal/sys/remote", "internal/sys/svg", "internal/target", "internal/terminal", "internal/workspace"},
 	"internal/agent":      {"internal/catalog", "internal/config", "internal/plan", "internal/target"},
 	"internal/catalog":    {"internal/config", "internal/misetools", "internal/plan"},
 	"internal/config":     {},
 	"internal/experience": {"internal/misetools"},
 	"internal/misetools":  {},
-	"internal/identity":   {"internal/catalog", "internal/config", "internal/plan"},
+	// Íconos de DiceBear (ADR-0039): código puro, sin nada del módulo.
+	"internal/icon":     {},
+	"internal/identity": {"internal/catalog", "internal/config", "internal/plan"},
 	// Núcleo puro de send, receive (ADR-0028) y forward (ADR-0030): no importa
 	// nada del módulo.
 	"internal/interaction":  {},
@@ -44,6 +46,8 @@ var allowedInternalImports = map[string][]string{
 	"internal/sys/clipboard": {},
 	// Abrir archivos y carpetas en el escritorio del host (ADR-0031).
 	"internal/sys/desktop": {},
+	// De SVG a PNG con rsvg-convert (ADR-0039).
+	"internal/sys/svg": {},
 	// Transporte hacia el target remoto (ADR-0023): mensajes con nombre y
 	// JSON, sin tipos de dominio ni ejecución de planes.
 	"internal/sys/remote":   {},

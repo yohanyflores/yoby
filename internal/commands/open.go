@@ -141,6 +141,8 @@ type openDeps struct {
 	// target es el puerto del target que conectó el comando en curso; sin
 	// él, los ayudantes usan la versión local (las lanes).
 	target targetPort
+	// hostState guarda la última apertura de cada workspace (ADR-0038).
+	hostState hostState
 }
 
 // Open prepara el workspace, levanta su contenedor y abre su terminal (o se conecta con --here).
@@ -446,7 +448,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		printWarning(opts.Progress, stopAgentWarning(ws.Identity(), wsID, ref.release(context.Background(), agentStarted || !ref.alone)))
 	}()
 	// ensureAgent deja listo el agente. Sin nada que clonar, un problema no
-	// impide abrir: la ventana queda sin agente, con un aviso.
+	// impide abrir: la ventana queda sin agente, con un aviso. Con la marca
+	// de WithoutPrompts, una passphrase sí lo impide: quien la puso puede
+	// repetir el comando con la terminal (ADR-0038).
 	agentWarnings := []string{}
 	ensureAgent := func() error {
 		if isRemote && missingRepos == 0 {
@@ -458,6 +462,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		started, err := agent.ensure(ctx, expandedKeys, keysErr)
 		agentStarted, agentReady = started, err == nil
 		if err == nil || missingRepos > 0 || ctx.Err() != nil {
+			return err
+		}
+		if local.PromptsDisabled(ctx) && errors.Is(err, local.ErrPassphraseRequired) {
 			return err
 		}
 		if !needsNoAgent(ws.Identity(), localCfg, proj) {
@@ -671,12 +678,17 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 
 	// Plan del host: conectarse en la terminal actual (--here) o abrir ventana nueva.
 	if opts.Here {
+		// Abrió bien: queda la sesión, que puede durar horas. La apertura se
+		// anota ahora, y su aviso va con los demás.
+		prevOpened := deps.hostState.lastOpened(wsID)
+		ourOpened, openedWarnings := recordOpenedAt(deps.hostState, wsID)
+		warnings = append(warnings, openedWarnings...)
 		// Los avisos de la importación de mise y los de la identidad de git
 		// (lectura del host y experiencia que no la incluye), antes de la
 		// sesión interactiva.
 		// Los del agente y de los servidores Git también: después de la sesión
 		// ya no sirven.
-		for _, w := range slices.Concat(importWarnings, envWarnings, []string{gitWarning}, agentWarnings, hostWarnings) {
+		for _, w := range slices.Concat(importWarnings, envWarnings, []string{gitWarning}, agentWarnings, hostWarnings, openedWarnings) {
 			printWarning(opts.Progress, w)
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
@@ -691,6 +703,11 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			}
 		}
 		if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
+			// No se conectó bien: la última apertura vuelve a la de antes,
+			// salvo que otra apertura ya haya anotado la suya.
+			if len(openedWarnings) == 0 {
+				_ = deps.hostState.restoreOpened(wsID, prevOpened, ourOpened)
+			}
 			return OpenResult{}, err
 		}
 		return OpenResult{
@@ -716,6 +733,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
 	}
+	warnings = append(warnings, recordOpenedWarning(deps.hostState, wsID)...)
 	// Sostener el agente hasta que la ventana tome su referencia, ya sin la
 	// exclusión del workspace: otro comando puede usarlo entretanto.
 	if agentReady {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
 )
 
@@ -27,7 +28,7 @@ func openAgentForward(ctx context.Context, port targetPort, runner remote.Runner
 	if err != nil {
 		return nil, err
 	}
-	fwd, err := remote.StartForward(runner, alias, dir.Socket, hostSocket)
+	fwd, err := remote.StartForward(runner, alias, dir.Socket, hostSocket, local.PromptsDisabled(ctx))
 	if err != nil {
 		_ = port.RemoveForward(dir.Dir)
 		return nil, forwardFailed(alias, err)

@@ -237,14 +237,15 @@ func (e *Executor) Apply(ctx context.Context, p plan.Plan) error {
 	return nil
 }
 
-// newState prepara el estado de una ejecución.
-func (e *Executor) newState() *runState {
+// newState prepara el estado de una ejecución. Con la marca de
+// WithoutPrompts, no hay terminal aunque la haya.
+func (e *Executor) newState(ctx context.Context) *runState {
 	hasTTYFn := e.hasTerminal
 	if hasTTYFn == nil {
 		hasTTYFn = HasTerminal
 	}
 	return &runState{
-		hasTTY:        hasTTYFn(),
+		hasTTY:        !PromptsDisabled(ctx) && hasTTYFn(),
 		startedAgents: map[string]int{},
 	}
 }
@@ -253,7 +254,7 @@ func (e *Executor) newState() *runState {
 // revirtiendo y devuelve *StepError o *RollbackError; si no, devuelve el
 // estado abierto.
 func (e *Executor) run(ctx context.Context, p plan.Plan) (*runState, error) {
-	state := e.newState()
+	state := e.newState(ctx)
 	for i, step := range p.Steps {
 		err := ctx.Err()
 		if err == nil {
