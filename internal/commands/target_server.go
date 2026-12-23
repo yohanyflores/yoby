@@ -66,6 +66,7 @@ const (
 	opReviewWork           = "review_work"
 	opPublishAgent         = "publish_agent"
 	opObserveKnownHosts    = "observe_known_hosts"
+	opObserveAgentAccounts = "observe_agent_accounts"
 )
 
 // serverLogRel es el registro del servidor, relativo al home del target:
@@ -572,6 +573,12 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		return p.ReadVersionOutput(layout, a.ID, a.N)
 	case opReadNodeVersion:
 		return p.ReadNodeVersion(layout, a.N)
+	case opObserveAgentAccounts:
+		identity, err := catalog.ParseID(a.Name)
+		if err != nil {
+			return nil, err
+		}
+		return p.ObserveAgentAccounts(a.Root, identity, a.ID)
 	case opResolveCloneOrigins:
 		return p.ResolveCloneOrigins(a.Clones, a.Root)
 	case opReadRootFormat:

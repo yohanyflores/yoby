@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -134,6 +135,14 @@ func identityAt(dirfd int, name string) (exists bool, st syscall.Stat_t, err err
 // regular, lee su contenido. El tipo se comprueba también sobre el
 // descriptor que se lee, y debe ser el mismo inodo que se observó.
 func statAnchored(dirfd int, name string) (anchoredEntry, error) {
+	return statAnchoredMax(dirfd, name, math.MaxInt64-1)
+}
+
+// errAnchoredTooLarge indica que un archivo supera el tope de statAnchoredMax.
+var errAnchoredTooLarge = errors.New("el archivo supera el tamaño máximo")
+
+// statAnchoredMax es statAnchored con un tope para lo que se lee.
+func statAnchoredMax(dirfd int, name string, max int64) (anchoredEntry, error) {
 	exists, st, err := identityAt(dirfd, name)
 	if err != nil || !exists {
 		return anchoredEntry{}, err
@@ -158,9 +167,12 @@ func statAnchored(dirfd int, name string) (anchoredEntry, error) {
 	if rst.Mode&syscall.S_IFMT != syscall.S_IFREG || rst.Dev != st.Dev || rst.Ino != st.Ino {
 		return anchoredEntry{}, fmt.Errorf("%s cambió mientras se leía", name)
 	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
 	if err != nil {
 		return anchoredEntry{}, err
+	}
+	if int64(len(data)) > max {
+		return anchoredEntry{}, errAnchoredTooLarge
 	}
 	entry.regular = true
 	entry.data = data

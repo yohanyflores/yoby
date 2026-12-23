@@ -701,6 +701,21 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 	case plan.AnchoredMkdirStep, plan.AnchoredWriteStep, plan.AnchoredRemoveStep, plan.AnchoredRmdirStep:
 		return e.applyAnchored(step, state, recordUndo)
 
+	case plan.AgentAccountSaveStep:
+		return runAgentAccountSaveStep(s)
+
+	case plan.AgentAccountRenameStep:
+		return runAgentAccountRenameStep(s)
+
+	case plan.AgentAccountActivateStep:
+		return runAgentAccountActivateStep(s)
+
+	case plan.AgentAccountSignOutStep:
+		return runAgentAccountSignOutStep(s)
+
+	case plan.AgentAccountLabelStep:
+		return runAgentAccountLabelStep(s)
+
 	case plan.PrepareClonesStep:
 		return runPrepareClonesStep(s, state, recordUndo)
 

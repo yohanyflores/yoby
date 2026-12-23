@@ -1,0 +1,130 @@
+# `yoby agent account save|use|list` (ADR-0036). El PATH de la prueba no tiene
+# docker: las cuentas no lo necesitan, ni que el workspace esté en marcha.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby target add server --ssh server --root '~/yoby'
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+cp ws-server.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-remoto.toml
+
+# La ayuda.
+exec yoby agent --help
+stdout 'account'
+exec yoby agent account --help
+stdout 'save'
+stdout 'use'
+stdout 'list'
+exec yoby agent account use --help
+stdout '--new'
+stdout '--workspace'
+
+# --workspace es obligatorio, y faltan o sobran argumentos: errores de uso.
+exitcode 2 yoby agent account save claude personal --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby agent account list --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby agent account use claude --workspace api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby agent account save claude '../x' --workspace api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby agent account save claude x --new --workspace api-fix --json
+stdout '"code":"cli.usage"'
+
+# Sin nada guardado: la lista está vacía y no crea la raíz.
+exec yoby agent account list --workspace api-fix
+stdout 'Cuentas del perfil cliente en laptop'
+stdout 'sin cuentas guardadas'
+! exists $YOBY_TEST_ROOT
+exitcode 1 yoby agent account save codex personal --workspace api-fix --json
+stdout '"code":"agent.account_no_session"'
+! exists $YOBY_TEST_ROOT
+
+# Escenario: Agente sin cuentas.
+exitcode 1 yoby agent account save opencode personal --workspace api-fix --json
+stdout '"code":"agent.account_unsupported"'
+stdout 'claude y codex'
+
+# Escenario: Primera cuenta.
+mkdir $YOBY_TEST_ROOT/user/identities/cliente/claude
+chmod 700 $YOBY_TEST_ROOT
+cp personal.json $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+exec yoby agent account save claude personal --workspace api-fix
+stdout 'Cuenta personal de claude guardada'
+exec yoby agent account list --workspace api-fix
+stdout 'personal \(activa\)'
+cmp $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json personal.json
+
+# Otro workspace del mismo perfil y target: use y --new lo nombran.
+cp ws-web.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/web.toml
+
+# Sin terminal, --new no espera: deja al agente sin sesión y dice cómo seguir.
+exec yoby agent account use claude trabajo --new --workspace api-fix
+stdout 'claude quedó sin sesión'
+stdout '^También quedó sin sesión en: web\.$'
+stdout 'yoby agent account save claude trabajo --workspace api-fix'
+! exists $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+cp trabajo.json $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+exec yoby agent account save claude trabajo --workspace api-fix --json
+stdout '"account":"trabajo","status":"saved"'
+! stdout 'also_affected'
+
+# Volver sin iniciar sesión, con el aviso de claude.
+exec yoby agent account use claude personal --workspace api-fix
+stdout 'claude usa la cuenta personal'
+stdout '^También cambió en: web\.$'
+stdout 'mensaje siguiente'
+grep 'rt-personal' $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+! grep 'rt-trabajo' $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+exec yoby agent account list --workspace api-fix --json
+stdout '"name":"personal","active":true,"damaged":false'
+stdout '"name":"trabajo","active":false,"damaged":false'
+! stdout 'rt-'
+
+exec yoby agent account use claude trabajo --workspace api-fix --json
+stdout '"also_affected":\["web"\]'
+
+# Escenario: Error con una credencial ilegible: no la muestra.
+cp rota.json $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json
+exitcode 1 yoby agent account use claude trabajo --workspace api-fix --json
+stdout '"code":"agent.account_invalid"'
+! stdout 'SECRETO'
+! stderr 'SECRETO'
+cmp $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json rota.json
+
+# En un servidor: sus propias cuentas, en su raíz.
+mkdir $WORK/target-home/yoby/user/identities/cliente/claude
+chmod 700 $WORK/target-home/yoby
+cp trabajo.json $WORK/target-home/yoby/user/identities/cliente/claude/.credentials.json
+exec yoby agent account save claude remota --workspace api-remoto --json
+stdout '"account":"remota","status":"saved"'
+stdout '"target":"server"'
+exists $WORK/target-home/yoby/user/agent-accounts/cliente/claude/remota.json
+! exists $YOBY_TEST_ROOT/user/agent-accounts/cliente/claude/remota.json
+exec yoby agent account list --workspace api-remoto
+stdout 'remota \(activa\)'
+env YOBY_FAKESSH_FAIL=1
+exitcode 1 yoby agent account list --workspace api-remoto --json
+stdout '"code":"target.ssh_failed"'
+
+-- ws.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- ws-web.toml --
+id = "web"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- ws-server.toml --
+id = "api-remoto"
+project = "api"
+target = "server"
+identity = "cliente"
+-- personal.json --
+{"claudeAiOauth":{"accessToken":"at-personal","refreshToken":"rt-personal","accountUuid":"u1","organizationUuid":"o1"}}
+-- trabajo.json --
+{"claudeAiOauth":{"accessToken":"at-trabajo","refreshToken":"rt-trabajo","accountUuid":"u1","organizationUuid":"o2"}}
+-- rota.json --
+{"claudeAiOauth":{"accessToken":"SECRETO"

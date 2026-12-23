@@ -456,6 +456,12 @@ func (t *remoteTarget) ReadNodeVersion(l agent.Layout, n int) (string, error) {
 	return out, err
 }
 
+func (t *remoteTarget) ObserveAgentAccounts(rootDir string, identity catalog.ID, agentID string) (agent.Accounts, error) {
+	var out agent.Accounts
+	err := t.call(context.Background(), opObserveAgentAccounts, targetArgs{Root: rootDir, Name: identity.String(), ID: agentID}, &out)
+	return out, err
+}
+
 func (t *remoteTarget) ResolveCloneOrigins(repos []cloneRepo, rootDir string) (map[string]string, error) {
 	var out map[string]string
 	err := t.call(context.Background(), opResolveCloneOrigins, targetArgs{Clones: repos, Root: rootDir}, &out)

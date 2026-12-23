@@ -83,6 +83,11 @@ type targetPort interface {
 	ReadVersionOutput(l agent.Layout, id string, n int) (string, error)
 	ReadNodeVersion(l agent.Layout, n int) (string, error)
 
+	// ObserveAgentAccounts lee la sesión en uso y las cuentas guardadas de un
+	// agente en un perfil (ADR-0036): estados, nombres y huellas, nunca el
+	// contenido de una credencial.
+	ObserveAgentAccounts(rootDir string, identity catalog.ID, agentID string) (agent.Accounts, error)
+
 	// ResolveCloneOrigins resuelve en el target los orígenes de los repos que
 	// se van a clonar (design.md decisión 13).
 	ResolveCloneOrigins(repos []cloneRepo, rootDir string) (map[string]string, error)

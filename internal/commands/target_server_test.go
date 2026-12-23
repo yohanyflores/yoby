@@ -1,7 +1,9 @@
 package commands
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +26,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 // remoteConn es un servidor del target en el mismo proceso, con el puerto
@@ -2038,4 +2041,131 @@ func TestTargetServerReviewWork(t *testing.T) {
 	go func() { <-started; cut.cut() }()
 	_, err = cut.port.ReviewWork(ctx, root, ws, "exp")
 	requireErrCode(t, err, "target.ssh_failed")
+}
+
+// ADR-0036: lo observado de las cuentas llega igual por el servidor.
+func TestTargetServerObserveAgentAccounts(t *testing.T) {
+	lt, ports, _ := portPair(t)
+	root := filepath.Join(lt.info.Home, "r")
+	writeFixture(t, filepath.Join(root, "user/identities/cliente/codex/auth.json"), codexLogin("u1", "o1", "p"), 0o600)
+	writeFixture(t, filepath.Join(root, "user/agent-accounts/cliente/codex/rota.json"), "{", 0o600)
+	writeFixture(t, filepath.Join(root, "user/agent-accounts/cliente/codex/Nombre Raro.json"), "{", 0o600)
+	identity := testWsID("cliente")
+	l, lerr := ports["local"].ObserveAgentAccounts(root, identity, "codex")
+	r, rerr := ports["remoto"].ObserveAgentAccounts(root, identity, "codex")
+	requireSame(t, "ObserveAgentAccounts", l, r, lerr, rerr)
+	if l.Session.State != agent.SessionComplete || len(l.Session.Print) != 64 || len(l.Stored) != 1 || !l.Stored[0].Damaged || l.Stored[0].Name.String() != "rota" {
+		t.Errorf("observado = %+v", l)
+	}
+	for name, port := range ports {
+		if _, err := port.ObserveAgentAccounts(root, identity, "opencode"); err == nil {
+			t.Errorf("%s: un agente sin cuentas debía fallar", name)
+		}
+	}
+}
+
+// leaks dice si data lleva mark, tal cual o en base64.
+func leaks(data []byte, mark string) bool {
+	if bytes.Contains(data, []byte(mark)) {
+		return true
+	}
+	for pad := range 3 {
+		enc := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", pad) + mark))
+		// Sin los caracteres que dependen de lo que hay antes y después.
+		if bytes.Contains(data, []byte(enc[4:len(enc)-4])) {
+			return true
+		}
+	}
+	return false
+}
+
+// ADR-0036: ningún token cruza la conexión, en ningún sentido, aunque el
+// contenedor lo ponga en un campo de identidad, en la etiqueta o en un archivo
+// ilegible. Tampoco sale en los errores ni en los resultados.
+func TestTargetServerHidesCredentials(t *testing.T) {
+	const mark = "TOKENSEMBRADOPARALAPRUEBA"
+	if !leaks([]byte(base64.StdEncoding.EncodeToString([]byte("ab"+mark+"cd"))), mark) || leaks([]byte("otra cosa"), mark) {
+		t.Fatal("leaks no detecta la marca")
+	}
+	e := newAccountEnv(t, true)
+	var mu sync.Mutex
+	var wire bytes.Buffer
+	tap := writerFunc(func(b []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return wire.Write(b)
+	})
+	e.deps.connect = func(ctx context.Context, resolved target.Resolved, _ localTarget) (targetPort, target.Resolved, error) {
+		cr, sw := io.Pipe()
+		sr, cw := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = serveTarget(ctx, io.TeeReader(sr, tap), io.MultiWriter(tap, sw), e.remote.port, "huella")
+			_ = sw.Close()
+		}()
+		client, err := remote.NewClient(cr, cw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt := newRemoteTarget("srv", client, nil)
+		rt.closeConn = func() error {
+			_ = cw.Close()
+			<-done
+			return nil
+		}
+		return rt, resolved.Expand(rt.Info().Home), nil
+	}
+
+	var said strings.Builder
+	record := func(res Result, err error) {
+		data, _ := json.Marshal(res)
+		said.Write(data)
+		said.WriteString(res.Text())
+		if err != nil {
+			fmt.Fprintf(&said, "%v", err)
+			if cmdErr, ok := AsError(err); ok {
+				data, _ := json.Marshal(ErrorEnvelope{Error: cmdErr})
+				said.Write(data)
+			}
+			for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(inner) {
+				said.WriteString(inner.Error())
+			}
+		}
+	}
+	state := filepath.Join(filepath.Dir(e.sessionFile("claude")), ".claude.json")
+	for id, login := range agentLogins {
+		creds := []string{
+			login("u1", "o1", mark), login(mark, "o1", mark), login("u1", mark, mark), login(mark+"2", mark, mark),
+			`{"otro":"` + mark + `"}`, mark, `{"` + mark + `":`, strings.Replace(login("u1", "o1", mark), "rt-"+mark, "", 1),
+		}
+		for i, cred := range creds {
+			writeFixture(t, state, `{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","organizationName":"`+mark+`"}}`, 0o600)
+			e.login(id, cred)
+			name := fmt.Sprintf("cuenta-%d", i)
+			record(e.save(id, name))
+			record(e.use(id, name))
+			record(e.use(id, "cuenta-0"))
+			record(e.add(context.Background(), id, "nueva", func(o *AgentAccountOptions) { o.JSON = true }))
+			record(e.list("api-fix"), nil)
+			writeFixture(t, state, mark, 0o600)
+			record(e.use(id, "cuenta-0"))
+			writeFixture(t, e.accountFile(id, "rota"), mark, 0o600)
+			record(e.use(id, "rota"))
+		}
+	}
+	if len(e.list("api-fix").Agents[0].Accounts) < 4 {
+		t.Fatal("el recorrido no guardó las cuentas")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !bytes.Contains(wire.Bytes(), []byte(opObserveAgentAccounts)) || !bytes.Contains(wire.Bytes(), []byte(plan.KindAgentAccountActivate)) {
+		t.Fatal("no se registró el protocolo")
+	}
+	if leaks(wire.Bytes(), mark) {
+		t.Error("un token cruzó la conexión")
+	}
+	if leaks([]byte(said.String()), mark) {
+		t.Error("un token salió en un resultado o en un error")
+	}
 }

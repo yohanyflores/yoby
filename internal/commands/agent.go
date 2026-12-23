@@ -310,15 +310,8 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 			quoteList(notInstalled), ac.targetID, strings.Join(notInstalled, " "), targetFlagSuffix(rawTarget)))
 	}
 
-	obs, err := port.ObserveTarget(ac.root, ac.layout.Dir)
-	if err != nil {
-		return AgentResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
-	}
-	if err := workspace.ValidateRootObservation(ac.root, obs.RootExists, obs.RootIsDir, obs.RootPerm); err != nil {
-		if errors.Is(err, workspace.ErrInsecureRoot) {
-			return AgentResult{}, WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
-		}
-		return AgentResult{}, WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
+	if err := checkRootAccess(port, ac.root, ac.layout.Dir); err != nil {
+		return AgentResult{}, err
 	}
 	if len(pending) == 0 {
 		return result, nil
@@ -423,6 +416,22 @@ func agentInstallAt(ctx context.Context, catalogDir, localFile, rawTarget string
 			"no se pudo %s:\n%s", verb, strings.Join(failed, "\n"))).WithDetails(result)
 	}
 	return result, nil
+}
+
+// checkRootAccess falla si la raíz del target no es una carpeta o la pueden
+// leer otros usuarios. dir es la carpeta que se va a usar.
+func checkRootAccess(port targetPort, root, dir string) error {
+	obs, err := port.ObserveTarget(root, dir)
+	if err != nil {
+		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
+	}
+	if err := workspace.ValidateRootObservation(root, obs.RootExists, obs.RootIsDir, obs.RootPerm); err != nil {
+		if errors.Is(err, workspace.ErrInsecureRoot) {
+			return WrapError(CategoryGeneral, "workspace.insecure_root", err.Error(), err)
+		}
+		return WrapError(CategoryGeneral, "workspace.invalid_root", err.Error(), err)
+	}
+	return nil
 }
 
 // installOne instala una versión nueva de un agente y la activa. Si algo

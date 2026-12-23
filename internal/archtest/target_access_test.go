@@ -85,6 +85,9 @@ var targetPortRule = accessRule{
 		"internal/commands/open.go",
 		"internal/commands/workspace.go",
 		"internal/commands/agent.go",
+		// Cuentas de los agentes (ADR-0036): las credenciales se leen y se
+		// escriben en el target.
+		"internal/commands/agent_account.go",
 		"internal/commands/experience.go",
 		"internal/commands/experience_apply.go",
 		"internal/commands/workspace_experience.go",
@@ -127,7 +130,7 @@ var targetPortRule = accessRule{
 		modulePath + "/internal/workspace": {"ObserveTarget", "ObserveForOpen", "ObserveForOpenRepos", "ObserveImport", "ObserveImportedDir",
 			"ObserveWorkspaceReposFormat", "CheckWorkspacePaths", "WorkspaceCheckout", "ObserveTree"},
 		modulePath + "/internal/agent":     {"ObserveAgent", "ObserveNode", "ReadNodeVersion", "ReadVersionOutput"},
-		modulePath + "/internal/sys/local": {"RealPathNearest", "Docker*", "OpenInbox"},
+		modulePath + "/internal/sys/local": {"RealPathNearest", "Docker*", "OpenInbox", "ObserveAgentAccounts"},
 	},
 	exceptions: map[string][]string{
 		// Funciones de host: las llaves del perfil y el perfil del catálogo.
@@ -492,6 +495,9 @@ func TestTargetPortRuleCatchesMutations(t *testing.T) {
 			src = addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`)
 			return insertInFunc(t, src, "checkPointed", `_, _ = local.DockerExec(ctx, "c", "u", "", nil)`)
 		}, "local.DockerExec en checkPointed"},
+		{"local.ObserveAgentAccounts en las cuentas", "internal/commands/agent_account.go", func(t *testing.T, src string) string {
+			return appendFunc(addImport(src, `"github.com/yohanyflores/yoby/internal/sys/local"`), `func mutAccounts() { _, _ = local.ObserveAgentAccounts("r", "i", "a") }`)
+		}, "local.ObserveAgentAccounts en mutAccounts"},
 		{"os.ReadFile en view", "internal/commands/view.go", func(t *testing.T, src string) string {
 			return appendFunc(addImport(src, `"os"`), `func mutView() { _, _ = os.ReadFile("x") }`)
 		}, "os.ReadFile en mutView"},

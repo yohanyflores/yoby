@@ -66,6 +66,13 @@ const (
 	// Clonado privado y publicación sin reemplazar (ADR-0021).
 	KindPrepareClones StepKind = "prepare_clones"
 	KindPublishRepo   StepKind = "publish_repo"
+
+	// Cuentas de los agentes (ADR-0036).
+	KindAgentAccountSave     StepKind = "agent_account_save"
+	KindAgentAccountRename   StepKind = "agent_account_rename"
+	KindAgentAccountActivate StepKind = "agent_account_activate"
+	KindAgentAccountSignOut  StepKind = "agent_account_sign_out"
+	KindAgentAccountLabel    StepKind = "agent_account_label"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -635,6 +642,81 @@ func (s AgentVersionStep) Kind() StepKind   { return KindAgentVersion }
 func (s AgentVersionStep) Describe() string { return fmt.Sprintf("agent_version %s", s.Dir) }
 func (s AgentVersionStep) isStep()          {}
 
+// AgentAccountRef nombra una cuenta guardada de un agente (ADR-0036): la de
+// Account, en el perfil Identity del target con raíz Root. Los pasos llevan
+// huellas de la identidad, nunca el contenido de una credencial. Cada uno
+// vuelve a leer y compara antes de escribir, y ninguno tiene deshacer: un plan
+// cortado se termina repitiendo el comando.
+type AgentAccountRef struct {
+	Root     string `json:"root"`
+	Identity string `json:"identity"`
+	Agent    string `json:"agent"`
+	Account  string `json:"account"`
+}
+
+func (r AgentAccountRef) describe(kind StepKind) string {
+	return fmt.Sprintf("%s %s/%s/%s", kind, r.Identity, r.Agent, r.Account)
+}
+
+// AgentAccountSaveStep guarda en la cuenta la sesión en uso, que debe tener la
+// huella Session. Solo reemplaza una cuenta con esa misma huella.
+type AgentAccountSaveStep struct {
+	AgentAccountRef
+	Session string `json:"session"`
+}
+
+func (s AgentAccountSaveStep) Kind() StepKind   { return KindAgentAccountSave }
+func (s AgentAccountSaveStep) Describe() string { return s.describe(s.Kind()) }
+func (s AgentAccountSaveStep) isStep()          {}
+
+// AgentAccountRenameStep cambia el nombre de la cuenta, de huella Print, a
+// NewAccount, sin reemplazar nada.
+type AgentAccountRenameStep struct {
+	AgentAccountRef
+	NewAccount string `json:"new_account"`
+	Print      string `json:"print"`
+}
+
+func (s AgentAccountRenameStep) Kind() StepKind { return KindAgentAccountRename }
+func (s AgentAccountRenameStep) Describe() string {
+	return s.describe(s.Kind()) + " -> " + s.NewAccount
+}
+func (s AgentAccountRenameStep) isStep() {}
+
+// AgentAccountActivateStep pone la cuenta, de huella Print, como sesión en uso.
+// La que hay debe tener la huella Session; vacía, no debe haber ninguna.
+type AgentAccountActivateStep struct {
+	AgentAccountRef
+	Print   string `json:"print"`
+	Session string `json:"session,omitempty"`
+}
+
+func (s AgentAccountActivateStep) Kind() StepKind   { return KindAgentAccountActivate }
+func (s AgentAccountActivateStep) Describe() string { return s.describe(s.Kind()) }
+func (s AgentAccountActivateStep) isStep()          {}
+
+// AgentAccountSignOutStep deja al agente sin sesión, solo si la que hay tiene
+// la huella Session y ya está guardada en la cuenta.
+type AgentAccountSignOutStep struct {
+	AgentAccountRef
+	Session string `json:"session"`
+}
+
+func (s AgentAccountSignOutStep) Kind() StepKind   { return KindAgentAccountSignOut }
+func (s AgentAccountSignOutStep) Describe() string { return s.describe(s.Kind()) }
+func (s AgentAccountSignOutStep) isStep()          {}
+
+// AgentAccountLabelStep repone lo que el agente muestra como cuenta
+// (oauthAccount de Claude), si la cuenta en uso es la de huella Print.
+type AgentAccountLabelStep struct {
+	AgentAccountRef
+	Print string `json:"print"`
+}
+
+func (s AgentAccountLabelStep) Kind() StepKind   { return KindAgentAccountLabel }
+func (s AgentAccountLabelStep) Describe() string { return s.describe(s.Kind()) }
+func (s AgentAccountLabelStep) isStep()          {}
+
 type stepEnvelope struct {
 	Kind                   StepKind          `json:"kind"`
 	Path                   string            `json:"path,omitempty"`
@@ -697,6 +779,17 @@ type stepEnvelope struct {
 	Name                   string            `json:"name,omitempty"`
 	Exclusive              bool              `json:"exclusive,omitempty"`
 	IfMissing              bool              `json:"if_missing,omitempty"`
+	Identity               string            `json:"identity,omitempty"`
+	Agent                  string            `json:"agent,omitempty"`
+	Account                string            `json:"account,omitempty"`
+	NewAccount             string            `json:"new_account,omitempty"`
+	Print                  string            `json:"print,omitempty"`
+	Session                string            `json:"session,omitempty"`
+}
+
+// accountEnvelope es la parte común de los pasos de las cuentas.
+func accountEnvelope(kind StepKind, r AgentAccountRef) stepEnvelope {
+	return stepEnvelope{Kind: kind, Root: r.Root, Identity: r.Identity, Agent: r.Agent, Account: r.Account}
 }
 
 // MarshalStep serializa un paso individual a JSON conservando su discriminador kind.
@@ -921,12 +1014,33 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		uid, gid := s.UID, s.GID
 		return stepEnvelope{Kind: KindAgentVersion, Image: s.Image, UID: &uid, GID: &gid, Dir: s.Dir,
 			MountAt: s.MountAt, ReadOnly: s.ReadOnly, Env: s.Env, Args: s.Args, Output: s.Output}, nil
+	case AgentAccountSaveStep:
+		env := accountEnvelope(KindAgentAccountSave, s.AgentAccountRef)
+		env.Session = s.Session
+		return env, nil
+	case AgentAccountRenameStep:
+		env := accountEnvelope(KindAgentAccountRename, s.AgentAccountRef)
+		env.NewAccount, env.Print = s.NewAccount, s.Print
+		return env, nil
+	case AgentAccountActivateStep:
+		env := accountEnvelope(KindAgentAccountActivate, s.AgentAccountRef)
+		env.Print, env.Session = s.Print, s.Session
+		return env, nil
+	case AgentAccountSignOutStep:
+		env := accountEnvelope(KindAgentAccountSignOut, s.AgentAccountRef)
+		env.Session = s.Session
+		return env, nil
+	case AgentAccountLabelStep:
+		env := accountEnvelope(KindAgentAccountLabel, s.AgentAccountRef)
+		env.Print = s.Print
+		return env, nil
 	default:
 		return stepEnvelope{}, fmt.Errorf("tipo de paso no soportado: %T", step)
 	}
 }
 
 func fromEnvelope(env stepEnvelope) (Step, error) {
+	account := AgentAccountRef{Root: env.Root, Identity: env.Identity, Agent: env.Agent, Account: env.Account}
 	switch env.Kind {
 	case KindMkdir:
 		return MkdirStep{Path: env.Path, Perm: env.Perm, Exclusive: env.Exclusive}, nil
@@ -1064,6 +1178,16 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		}
 		return AgentVersionStep{Image: env.Image, UID: *env.UID, GID: *env.GID, Dir: env.Dir,
 			MountAt: env.MountAt, ReadOnly: env.ReadOnly, Env: env.Env, Args: env.Args, Output: env.Output}, nil
+	case KindAgentAccountSave:
+		return AgentAccountSaveStep{AgentAccountRef: account, Session: env.Session}, nil
+	case KindAgentAccountRename:
+		return AgentAccountRenameStep{AgentAccountRef: account, NewAccount: env.NewAccount, Print: env.Print}, nil
+	case KindAgentAccountActivate:
+		return AgentAccountActivateStep{AgentAccountRef: account, Print: env.Print, Session: env.Session}, nil
+	case KindAgentAccountSignOut:
+		return AgentAccountSignOutStep{AgentAccountRef: account, Session: env.Session}, nil
+	case KindAgentAccountLabel:
+		return AgentAccountLabelStep{AgentAccountRef: account, Print: env.Print}, nil
 	default:
 		return nil, fmt.Errorf("tipo de paso desconocido: %q", env.Kind)
 	}

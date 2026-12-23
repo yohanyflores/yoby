@@ -49,6 +49,16 @@ func (id ID) MarshalText() ([]byte, error) {
 	return []byte(id.value), nil
 }
 
+// UnmarshalText lee un ID de texto plano con las reglas de ParseID.
+func (id *ID) UnmarshalText(text []byte) error {
+	parsed, err := ParseID(string(text))
+	if err != nil {
+		return err
+	}
+	*id = parsed
+	return nil
+}
+
 func isKebabCase(s string) bool {
 	if len(s) == 0 {
 		return false

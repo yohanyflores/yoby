@@ -499,6 +499,24 @@ func (t localTarget) ReadNodeVersion(l agent.Layout, n int) (string, error) {
 	return agent.ReadNodeVersion(l, n)
 }
 
+// ObserveAgentAccounts convierte lo observado a los tipos del núcleo. Un
+// archivo cuyo nombre no puede ser el de una cuenta no lo escribió yoby.
+func (t localTarget) ObserveAgentAccounts(rootDir string, identity catalog.ID, agentID string) (agent.Accounts, error) {
+	obs, err := local.ObserveAgentAccounts(rootDir, identity.String(), agentID)
+	if err != nil {
+		return agent.Accounts{}, err
+	}
+	out := agent.Accounts{Session: agent.Session{State: agent.SessionState(obs.Session.State), Print: obs.Session.Print}}
+	for _, a := range obs.Accounts {
+		name, err := catalog.ParseID(a.Name)
+		if err != nil {
+			continue
+		}
+		out.Stored = append(out.Stored, agent.StoredAccount{Name: name, Print: a.Print, Damaged: a.Damaged})
+	}
+	return out, nil
+}
+
 // ExperienceDir resuelve .yoby/ del workspace: "" si falta; si existe, tiene
 // que ser una carpeta real dentro del workspace.
 func (t localTarget) ExperienceDir(dir string) (string, error) {

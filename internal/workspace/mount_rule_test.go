@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
@@ -104,6 +105,12 @@ var anchoredRoots = map[plan.StepKind]func(plan.Step) string{
 	plan.KindPublishRepo:    func(s plan.Step) string { return s.(plan.PublishRepoStep).Root },
 	plan.KindAgentLink:      func(s plan.Step) string { return s.(plan.AgentLinkStep).Dir },
 	plan.KindDiscardDir:     func(s plan.Step) string { return s.(plan.DiscardDirStep).Root },
+	// Cuentas de los agentes (ADR-0036).
+	plan.KindAgentAccountSave:     func(s plan.Step) string { return s.(plan.AgentAccountSaveStep).Root },
+	plan.KindAgentAccountRename:   func(s plan.Step) string { return s.(plan.AgentAccountRenameStep).Root },
+	plan.KindAgentAccountActivate: func(s plan.Step) string { return s.(plan.AgentAccountActivateStep).Root },
+	plan.KindAgentAccountSignOut:  func(s plan.Step) string { return s.(plan.AgentAccountSignOutStep).Root },
+	plan.KindAgentAccountLabel:    func(s plan.Step) string { return s.(plan.AgentAccountLabelStep).Root },
 }
 
 // noTargetWrites son los pasos que no escriben por ruta en el target: usan un
@@ -235,6 +242,9 @@ func TestMountAndWriteRule(t *testing.T) {
 					if err := checkMountRule(compose, plans); err != nil {
 						t.Fatalf("compose.json de %s: %v", name, err)
 					}
+					if err := checkAccountsNotMounted(compose, root); err != nil {
+						t.Fatalf("compose.json de %s: %v", name, err)
+					}
 				}
 			})
 		}
@@ -270,6 +280,26 @@ func mountRulePlans(t *testing.T, ws catalog.Workspace, proj catalog.Project, re
 		plans[name] = identity.BuildAgentPlan(in)
 	}
 	plans["detención del agente"] = identity.StopAgentPlan(agentDir, true)
+	// Las cuentas del perfil (ADR-0036): cambiar, renombrar y quitar la sesión.
+	scope := agent.AccountScope{Root: resolved.RootDir, Identity: ws.Identity(), Agent: "claude"}
+	personal, _ := catalog.ParseID("personal")
+	work, _ := catalog.ParseID("trabajo")
+	other, _ := catalog.ParseID("otra")
+	accounts := agent.Accounts{
+		Session: agent.Session{State: agent.SessionComplete, Print: "p"},
+		Stored:  []agent.StoredAccount{{Name: personal, Print: "p"}, {Name: work, Print: "t"}},
+	}
+	for name, decide := range map[string]func() (agent.AccountDecision, *agent.AccountError){
+		"account use":       func() (agent.AccountDecision, *agent.AccountError) { return scope.DecideUse(accounts, work) },
+		"account save":      func() (agent.AccountDecision, *agent.AccountError) { return scope.DecideSave(accounts, other) },
+		"account use --new": func() (agent.AccountDecision, *agent.AccountError) { return scope.DecideSignOut(accounts, other) },
+	} {
+		d, err := decide()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		plans[name], plans[name+", etiqueta"] = d.Plan, d.Label
+	}
 	for _, missing := range []bool{false, true} {
 		existing := map[string]bool{}
 		for _, r := range proj.Repositories() {
@@ -428,9 +458,43 @@ func TestMountRuleIdentityHome(t *testing.T) {
 	}
 }
 
-// checkMountRule aplica las dos reglas del ADR-0022 a la configuración de
-// compose (con los valores escapados por composeLiteral) y a los planes.
-func checkMountRule(compose string, plans map[string]plan.Plan) error {
+// Las cuentas guardadas no las ve ningún contenedor (ADR-0036): falla si
+// compose monta su carpeta, algo de adentro o una que la contiene.
+func TestAccountsNotMounted(t *testing.T) {
+	mount := func(source string) string {
+		return fmt.Sprintf(`{"services":{"w":{"volumes":[{"type":"bind","source":%q,"target":"/x","read_only":true}]}}}`, source)
+	}
+	for source, ok := range map[string]bool{
+		"/r/user/agent-accounts":                false,
+		"/r/user/agent-accounts/cliente/claude": false,
+		"/r/user":                               false,
+		"/r":                                    false,
+		"/r/user/agents":                        true,
+		"/r/user/identities/cliente":            true,
+	} {
+		if err := checkAccountsNotMounted(mount(source), "/r"); (err == nil) != ok {
+			t.Errorf("%s: %v", source, err)
+		}
+	}
+}
+
+func checkAccountsNotMounted(compose, root string) error {
+	mounts, err := composeMounts(compose)
+	if err != nil {
+		return err
+	}
+	dir := agent.AccountsDir(root)
+	for _, m := range mounts {
+		if PathWithin(m.Source, dir) || PathWithin(dir, m.Source) {
+			return fmt.Errorf("el montaje %s (%s) deja a la vista las cuentas guardadas de %s (ADR-0036)", m.Target, m.Source, dir)
+		}
+	}
+	return nil
+}
+
+// composeMounts lee los montajes de la configuración de compose, con los
+// valores escapados por composeLiteral.
+func composeMounts(compose string) ([]BindMount, error) {
 	var doc struct {
 		Services map[string]struct {
 			Volumes []struct {
@@ -442,13 +506,13 @@ func checkMountRule(compose string, plans map[string]plan.Plan) error {
 		} `json:"services"`
 	}
 	if err := json.Unmarshal([]byte(compose), &doc); err != nil {
-		return fmt.Errorf("compose.json: %w", err)
+		return nil, fmt.Errorf("compose.json: %w", err)
 	}
 	var mounts []BindMount
 	for _, svc := range doc.Services {
 		for _, v := range svc.Volumes {
 			if v.Type != "bind" {
-				return fmt.Errorf("montaje %s de tipo %q", v.Target, v.Type)
+				return nil, fmt.Errorf("montaje %s de tipo %q", v.Target, v.Type)
 			}
 			mounts = append(mounts, BindMount{
 				Source:   strings.ReplaceAll(v.Source, "$$", "$"),
@@ -458,7 +522,17 @@ func checkMountRule(compose string, plans map[string]plan.Plan) error {
 		}
 	}
 	if len(mounts) == 0 {
-		return fmt.Errorf("compose.json sin montajes")
+		return nil, fmt.Errorf("compose.json sin montajes")
+	}
+	return mounts, nil
+}
+
+// checkMountRule aplica las dos reglas del ADR-0022 a la configuración de
+// compose y a los planes.
+func checkMountRule(compose string, plans map[string]plan.Plan) error {
+	mounts, err := composeMounts(compose)
+	if err != nil {
+		return err
 	}
 	var problems []string
 	for _, m := range NestedMounts(mounts) {

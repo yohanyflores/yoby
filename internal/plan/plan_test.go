@@ -53,6 +53,8 @@ func TestPlanRoundTripJSON(t *testing.T) {
 	}
 }
 
+var testAccount = AgentAccountRef{Root: "/r", Identity: "cliente", Agent: "claude", Account: "personal"}
+
 func TestStepRoundTripJSON(t *testing.T) {
 	steps := []Step{
 		MkdirStep{Path: "/a/b", Perm: 0o700},
@@ -128,6 +130,12 @@ func TestStepRoundTripJSON(t *testing.T) {
 			Args:    []string{"/home/yoby/.local/share/yoby/agents/pi/releases/2/bin/pi", "--version"},
 			Output:  "/r/user/agents/pi/releases/2/.yoby-version-output",
 		},
+		AgentAccountSaveStep{AgentAccountRef: testAccount, Session: "ab"},
+		AgentAccountRenameStep{AgentAccountRef: testAccount, NewAccount: "trabajo", Print: "ab"},
+		AgentAccountActivateStep{AgentAccountRef: testAccount, Print: "ab", Session: "cd"},
+		AgentAccountActivateStep{AgentAccountRef: testAccount, Print: "ab"},
+		AgentAccountSignOutStep{AgentAccountRef: testAccount, Session: "ab"},
+		AgentAccountLabelStep{AgentAccountRef: testAccount, Print: "ab"},
 		GitWorktreeAddStep{
 			RepoDir:      "/r/ws/repositories/api",
 			WorktreeDir:  "/r/ws/lanes/fix/api",
