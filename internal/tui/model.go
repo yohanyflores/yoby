@@ -27,6 +27,16 @@ type Commands struct {
 	Filter     func() []string
 	SaveFilter func(labels []string) error
 	Now        func() time.Time
+	// Los de la ficha del workspace.
+	AccountList func(ctx context.Context, workspace string) (commands.AgentAccountListResult, error)
+	AccountUse  func(ctx context.Context, opts commands.AgentAccountOptions) (commands.AgentAccountResult, error)
+	AccountSave func(ctx context.Context, opts commands.AgentAccountOptions) (commands.AgentAccountResult, error)
+	InboxList   func(ctx context.Context, opts commands.InboxOptions) (commands.InboxListResult, error)
+	InboxClean  func(ctx context.Context, opts commands.InboxOptions) (commands.InboxCleanResult, error)
+	Settings    func(ctx context.Context, opts commands.WorkspaceSettingsOptions) (commands.WorkspaceSettingsResult, error)
+	// Los del selector de carpetas.
+	HostFolder     func(ctx context.Context, dir string) (commands.HostFolderResult, error)
+	MakeHostFolder func(ctx context.Context, dir, name string) (string, error)
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -42,6 +52,15 @@ func DefaultCommands() Commands {
 		Filter:     commands.ManagerFilter,
 		SaveFilter: commands.SaveManagerFilter,
 		Now:        time.Now,
+
+		AccountList:    commands.AgentAccountList,
+		AccountUse:     commands.AgentAccountUse,
+		AccountSave:    commands.AgentAccountSave,
+		InboxList:      commands.InboxList,
+		InboxClean:     commands.InboxClean,
+		Settings:       commands.WorkspaceSettings,
+		HostFolder:     commands.HostFolder,
+		MakeHostFolder: commands.MakeHostFolder,
 	}
 }
 
@@ -65,6 +84,7 @@ const (
 	modeConfirmStop
 	modeQuit
 	modeHelp
+	modeFicha
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -143,6 +163,21 @@ type model struct {
 	icons      map[string]*iconState
 	imageProto tea.ImageProtocol
 	imagesKnow bool
+	// cover es lo que tapa la ventana del manager en la pantalla que se
+	// está dibujando: las imágenes ahí no se dibujan.
+	cover rect
+
+	// ficha es la ficha abierta del workspace elegido; nil, ninguna. visits
+	// numera las visitas: una respuesta de otra visita no se muestra.
+	ficha  *ficha
+	visits uint64
+	// picker es el selector de carpetas abierto; nil, ninguno. pickSeq
+	// numera sus lecturas y creaciones, también entre aperturas.
+	picker  *picker
+	pickSeq uint64
+	// waits son las esperas de un inicio de sesión, una por workspace. Son del
+	// modelo, no de la ficha: salir de ella no las corta.
+	waits map[string]*loginWait
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -151,6 +186,7 @@ func newModel(ctx context.Context, cmds Commands) *model {
 		cmds: cmds, ctx: ctx, cancel: cancel, ceding: &ceding{}, inflight: &inflight{},
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
 		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
+		waits: map[string]*loginWait{},
 	}
 }
 
@@ -229,6 +265,7 @@ func (m *model) load() tea.Cmd {
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	cmd := m.update(msg)
+	m.checkFicha()
 	// Otro elegido: su vista previa empieza arriba.
 	if m.selected != m.previewOf {
 		m.previewOf, m.previewTop = m.selected, 0
@@ -280,22 +317,36 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		return m.key(msg)
 	case tea.MouseClickMsg, tea.MouseWheelMsg:
 		return m.mouse(msg)
+	case pickReadMsg:
+		m.pickRead(msg)
+	case pickMadeMsg:
+		return m.pickMade(msg)
+	case fichaReadMsg:
+		m.fichaRead(msg)
+	case fichaDoneMsg:
+		return m.fichaDone(msg)
+	case signedOutMsg:
+		if w := m.waits[msg.ws]; w == msg.wait {
+			w.signedOut, w.previous, w.also = true, msg.res.Previous, msg.res.AlsoAffected
+			// La pestaña muestra cómo quedaron las cuentas, sin sesión.
+			if f := m.ficha; f != nil && f.ws == msg.ws && f.tab == tabAccounts {
+				f.top, f.follow = 0, false
+				return m.readTab(tabAccounts, false)
+			}
+		}
+	case loginDoneMsg:
+		return m.loginDone(msg)
 	}
 	return nil
 }
 
-// busy dice si hay alguna acción en curso.
-func (m *model) busy() bool {
-	for _, e := range m.entries {
-		if e.action != nil {
-			return true
-		}
-	}
-	return false
-}
+// busy dice si hay alguna acción en curso: una apertura, un apagado o la
+// espera de un inicio de sesión.
+func (m *model) busy() bool { return m.opening() > 0 }
 
+// opening cuenta lo que está en curso: aperturas, apagados y esperas.
 func (m *model) opening() int {
-	n := 0
+	n := len(m.waits)
 	for _, e := range m.entries {
 		if e.action != nil {
 			n++
@@ -311,7 +362,19 @@ func (m *model) cancelAll() {
 			e.action.cancel()
 		}
 	}
+	for _, w := range m.waits {
+		w.stop()
+	}
 	m.cancel()
+}
+
+// home es el modo al que se vuelve al cerrar una ventana: la ficha, si sigue
+// abierta, o la lista.
+func (m *model) home() mode {
+	if m.ficha != nil {
+		return modeFicha
+	}
+	return modeList
 }
 
 func (m *model) applyLoaded(msg loadedMsg) tea.Cmd {

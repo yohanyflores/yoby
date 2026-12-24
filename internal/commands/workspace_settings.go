@@ -17,6 +17,10 @@ import (
 // SettingInherit vuelve a heredar el valor general.
 const SettingInherit = "inherit"
 
+// OpenInChoices son los lugares de `yoby view`, con el valor que acepta
+// --open-in, en el orden en que se ofrecen.
+var OpenInChoices = []string{string(config.OpenFloating), string(config.OpenRight), string(config.OpenDown), string(config.OpenTab)}
+
 // WorkspaceSettingsOptions agrupa los parámetros de
 // `yoby workspace settings <ws> [--open-in <lugar>] [--downloads <carpeta>]`.
 // Un campo vacío no cambia; SettingInherit quita el del workspace.

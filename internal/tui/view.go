@@ -189,7 +189,7 @@ func (m *model) View() tea.View {
 // render es la pantalla y las imágenes que van encima.
 func (m *model) render() (string, []tea.Image) {
 	w, h := m.width, m.height
-	m.hits, m.footY = m.hits[:0], h-1
+	m.hits, m.footY, m.cover = m.hits[:0], h-1, rect{}
 	if w == 0 || h == 0 {
 		return "", nil
 	}
@@ -210,6 +210,11 @@ func (m *model) render() (string, []tea.Image) {
 			}
 		}
 		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, strings.Join(msg, "\n")), nil
+	}
+	// La ventana va primero: las imágenes que tapa no se dibujan.
+	top, ox, oy := m.window(w, h)
+	if top != "" {
+		m.cover = rect{ox, oy, ox + lipgloss.Width(top), oy + lipgloss.Height(top)}
 	}
 	head := m.header(w)
 	foot := m.footer(w)
@@ -234,7 +239,9 @@ func (m *model) render() (string, []tea.Image) {
 		body, images = m.dayView(w, bodyH)
 	}
 	screen := head + "\n" + body + "\n" + foot
-	screen = m.overlay(screen, w, h)
+	if top != "" {
+		screen = over(screen, top, ox, oy, w)
+	}
 	for i := range images {
 		images[i].Y++ // por la barra de arriba
 	}
@@ -350,6 +357,8 @@ func (m *model) modeName() (string, color.Color) {
 		return "SALIR", cWarn
 	case modeHelp:
 		return "AYUDA", cInfo
+	case modeFicha:
+		return "FICHA", cInfo
 	}
 	// Con la búsqueda puesta sigue siendo BUSCAR hasta que esc la quite.
 	if m.search != "" {
@@ -411,11 +420,57 @@ func (m *model) footer(w int) string {
 		}
 	case m.mode == modeHelp:
 		keys = append(keys, k{"esc", "cerrar"})
+	case m.picking() && m.picker.input != nil:
+		keys = append(keys, k{"enter", "aceptar"}, k{"esc", "cancelar"})
+	case m.picking():
+		if p := m.picker; p.loaded && p.at < len(p.rows) {
+			what := "entrar"
+			if p.rows[p.at].use {
+				what = "usar"
+			}
+			keys = append(keys, k{"enter", what})
+		}
+		keys = append(keys, k{"←", "arriba"}, k{"esc", "cancelar"}, k{"a", "nueva carpeta"}, k{"e", "escribir"}, k{".", "ocultas"}, k{"~", "home"})
+	case m.mode == modeFicha && m.ficha.dlg != nil:
+		switch d := m.ficha.dlg; d.kind {
+		case dlgChoice:
+			keys = append(keys, k{"enter", "elegir"}, k{"esc", "cancelar"}, k{"↑↓", "mover"})
+		case dlgInput:
+			keys = append(keys, k{"enter", "aceptar"}, k{"esc", "cancelar"})
+		case dlgConfirm:
+			keys = append(keys, k{"enter", "borrar"}, k{"esc", "cancelar"})
+		}
+		if d := m.ficha.dlg; d.kind == dlgConfirm || d.purpose == "inbox" {
+			keys = append(keys, k{"avpág", "archivos"})
+		}
+	case m.mode == modeFicha:
+		if what := m.enterLabel(); what != "" {
+			keys = append(keys, k{"enter", what})
+		}
+		if r, ok := m.selectedRow(); ok {
+			if m.canSave(r) {
+				keys = append(keys, k{"s", "guardar"})
+			}
+			if m.canAdd(r) {
+				keys = append(keys, k{"+", "agregar otra"})
+			}
+		}
+		// Mientras se espera, esc deja de esperar y ← vuelve a la lista.
+		if m.ficha.tab == tabAccounts && m.waiting() {
+			keys = append(keys, k{"esc", "dejar de esperar"}, k{"←", "lista"})
+		} else {
+			keys = append(keys, k{"←→", "pestañas"}, k{"esc", "lista"})
+		}
+		if m.canRetryTab() {
+			keys = append(keys, k{"t", "terminal"})
+		}
+		keys = append(keys, k{"r", "actualizar"}, k{"?", "ayuda"}, k{"q", "salir"})
+		more = true
 	default:
 		// Por importancia: si no entran, se caen las últimas.
-		names := map[string]string{"act:open": "abrir ventana", "act:terminal": "terminal", "act:filter": "labels", "act:search": "buscar", "act:quit": "salir", "act:help": "ayuda", "act:refresh": "actualizar"}
+		names := map[string]string{"act:open": "abrir ventana", "act:terminal": "terminal", "act:filter": "labels", "act:search": "buscar", "act:quit": "salir", "act:help": "ayuda", "act:refresh": "actualizar", "act:accounts": "cuentas"}
 		acts := m.actions()
-		for _, id := range []string{"act:open", "act:terminal", "act:filter", "act:search", "act:quit", "act:help", "act:refresh"} {
+		for _, id := range []string{"act:open", "act:terminal", "act:filter", "act:search", "act:quit", "act:help", "act:refresh", "act:accounts"} {
 			for _, a := range acts {
 				if a.id != id {
 					continue
@@ -426,6 +481,14 @@ func (m *model) footer(w int) string {
 				}
 				keys = append(keys, k{a.key, what})
 			}
+		}
+		// La ficha, después de ⏎ y antes que lo demás.
+		if m.selectedEntry() != nil {
+			at := 0
+			if len(keys) > 0 && keys[0].key == "enter" {
+				at = 1
+			}
+			keys = slices.Insert(keys, at, k{"→", "ficha"})
 		}
 		// Con una búsqueda puesta, cómo quitarla va segundo.
 		if m.search != "" {
@@ -460,10 +523,11 @@ func (m *model) footer(w int) string {
 	}
 	for _, kk := range keys {
 		kw := width(seg{" " + keyName(kk.key) + " ", sText}, seg{" " + kk.what + " ", sText})
-		if kk.key == "↑↓" {
-			// « ↑↓ »: hasta la flecha de arriba, ↑; el resto, ↓.
-			m.addHit(x, x+2, m.footY, m.footY, "key", "↑")
-			m.addHit(x+2, x+kw, m.footY, m.footY, "key", "↓")
+		if kk.key == "↑↓" || kk.key == "←→" {
+			// « ↑↓ »: hasta la primera flecha, ella; el resto, la segunda.
+			arrows := []rune(kk.key)
+			m.addHit(x, x+2, m.footY, m.footY, "key", string(arrows[0]))
+			m.addHit(x+2, x+kw, m.footY, m.footY, "key", string(arrows[1]))
 		} else {
 			m.addHit(x, x+kw, m.footY, m.footY, "key", kk.key)
 		}
@@ -477,7 +541,13 @@ func (m *model) dayView(w, h int) (string, []tea.Image) {
 	pw := w * 9 / 20
 	lw := w - pw
 	list, images := m.listBox(lw, h)
-	preview, img := m.previewBox(pw, h, lw)
+	var preview string
+	var img *tea.Image
+	if m.ficha != nil {
+		preview, img = m.fichaBox(pw, h, lw)
+	} else {
+		preview, img = m.previewBox(pw, h, lw)
+	}
 	if img != nil {
 		images = append(images, *img)
 	}
@@ -865,6 +935,8 @@ var helpKeys = [][2]string{
 	{"esc", "quitar la búsqueda"},
 	{"f", "filtrar por labels"},
 	{"r", "volver a consultar los estados"},
+	{"→  l", "la ficha: cuentas, inbox y ajustes"},
+	{"c", "ir a las cuentas de sus agentes"},
 	{"espacio", "todas las acciones; apagar está ahí"},
 	{"avpág repág", "recorrer la vista previa, si no entra"},
 	{"mouse", "clic elige, doble clic abre, la rueda mueve"},
@@ -886,15 +958,15 @@ func scroll(n, at, room int) (from, to int) {
 	return from, from + room
 }
 
-// overlay dibuja la ventana del modo, si hay una.
-func (m *model) overlay(screen string, w, h int) string {
+// window es la ventana del modo, si hay una, y su esquina en la pantalla.
+func (m *model) window(w, h int) (top string, x, y int) {
+	if m.picking() {
+		bw := min(64, w-8)
+		title, lines, marks := m.pickerLines(bw, h)
+		return m.placeWindow(title, lines, marks, bw, w, h)
+	}
 	var title string
 	var lines []string
-	// marks son las filas que responden a un clic: cuál línea y qué es.
-	type mark struct {
-		line     int
-		kind, id string
-	}
 	var marks []mark
 	bw := min(56, w-8)
 	switch m.mode {
@@ -961,8 +1033,21 @@ func (m *model) overlay(screen string, w, h int) string {
 		}
 	case modeHelp:
 		title = "ayuda"
-		for _, kk := range helpKeys {
+		keys := helpKeys
+		if m.ficha != nil {
+			title, keys = "ayuda de la ficha", fichaHelpKeys
+		}
+		for _, kk := range keys {
 			lines = append(lines, sBrand.Render(col(kk[0], 12))+sText.Render(kk[1]))
+		}
+	case modeFicha:
+		if m.ficha.dlg == nil {
+			return "", 0, 0
+		}
+		var opts map[int]string
+		title, lines, opts = m.dialogLines(bw, h)
+		for line, id := range opts {
+			marks = append(marks, mark{line, "fopt", id})
 		}
 	case modeQuit:
 		title = "salir"
@@ -978,17 +1063,29 @@ func (m *model) overlay(screen string, w, h int) string {
 			lines = append(lines, sSub.Render("Para salir, "+what+"."), sSub.Render("esc vuelve sin salir."))
 		}
 	default:
-		return screen
+		return "", 0, 0
 	}
+	return m.placeWindow(title, lines, marks, bw, w, h)
+}
+
+// mark es una fila de una ventana que responde a un clic: cuál línea y qué es.
+type mark struct {
+	line     int
+	kind, id string
+}
+
+// placeWindow arma la ventana con su título y sus líneas, de bw de ancho, y
+// la ubica en la pantalla; registra sus zonas de clic.
+func (m *model) placeWindow(title string, lines []string, marks []mark, bw, w, h int) (top string, x, y int) {
 	for i, l := range lines {
 		lines[i] = " " + l
 	}
-	top := box(title, "", lines, bw, len(lines)+2, cBrand)
-	x := (w - bw) / 2
-	y := max(1, (h-len(lines)-2)/3)
+	top = box(title, "", lines, bw, len(lines)+2, cBrand)
+	x = (w - bw) / 2
+	y = max(1, (h-len(lines)-2)/3)
 	m.addHit(x, x+bw, y, y+len(lines)+1, "box", "")
 	for _, mk := range marks {
 		m.addHit(x, x+bw, y+1+mk.line, y+1+mk.line, mk.kind, mk.id)
 	}
-	return over(screen, top, x, y, w)
+	return top, x, y
 }

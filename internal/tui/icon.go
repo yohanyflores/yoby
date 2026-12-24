@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"fmt"
+	"image"
 	"image/color"
 	"strings"
 
@@ -64,10 +66,43 @@ func (m *model) iconColor(project string) color.Color {
 	return cSub
 }
 
-// images dice si se dibujan imágenes: no con una ventana del manager
-// encima, que quedaría debajo de ellas.
-func (m *model) images() bool {
-	return m.mode == modeList || m.mode == modeSearch
+// rect es un rectángulo de la pantalla, en celdas: x0 ≤ x < x1, y0 ≤ y < y1.
+// El vacío (x1 = 0) no tapa nada.
+type rect struct{ x0, y0, x1, y1 int }
+
+// images dice si se dibuja una imagen de w×h celdas en (x, y) del cuerpo: no
+// si la tapa la ventana del manager, que quedaría debajo de ella.
+func (m *model) images(x, y, w, h int) bool {
+	v, ok := m.visible(x, y, w, h)
+	return ok && v == rect{0, 0, w, h}
+}
+
+// visible es la parte de una imagen de w×h celdas en (x, y) del cuerpo que
+// la ventana del manager no tapa, en celdas de la imagen. ok es falso si no
+// queda nada a la vista o si lo que queda no es un rectángulo.
+func (m *model) visible(x, y, w, h int) (rect, bool) {
+	c := m.cover
+	full := rect{0, 0, w, h}
+	if c.x1 == 0 {
+		return full, true
+	}
+	// La ventana, en celdas de la imagen (la barra de arriba corre una fila).
+	c = rect{c.x0 - x, c.y0 - y - 1, c.x1 - x, c.y1 - y - 1}
+	if c.x1 <= 0 || c.x0 >= w || c.y1 <= 0 || c.y0 >= h {
+		return full, true
+	}
+	across, down := c.x0 <= 0 && c.x1 >= w, c.y0 <= 0 && c.y1 >= h
+	switch {
+	case across && c.y0 > 0 && c.y1 >= h:
+		return rect{0, 0, w, c.y0}, true
+	case across && c.y1 < h && c.y0 <= 0:
+		return rect{0, c.y1, w, h}, true
+	case down && c.x0 > 0 && c.x1 >= w:
+		return rect{0, 0, c.x0, h}, true
+	case down && c.x1 < w && c.x0 <= 0:
+		return rect{c.x1, 0, w, h}, true
+	}
+	return rect{}, false
 }
 
 // sharpImages dice si la terminal dibuja imágenes de verdad, no con bloques.
@@ -79,12 +114,14 @@ func (m *model) sharpImages() bool {
 // hay. Sin imagen, un bloque del color del proyecto.
 func (m *model) bigIcon(project string, x, y int) ([]string, *tea.Image) {
 	res, ok := m.iconOf(project)
-	if ok && res.Image != nil && m.images() {
-		rows := make([]string, bigH)
-		for i := range rows {
-			rows[i] = strings.Repeat(" ", bigW)
+	if ok && res.Image != nil {
+		if img, ok := m.cut(res.Image, "big-"+project, x, y); ok {
+			rows := make([]string, bigH)
+			for i := range rows {
+				rows[i] = strings.Repeat(" ", bigW)
+			}
+			return rows, img
 		}
-		return rows, &tea.Image{Image: res.Image, Key: "big-" + project, X: x, Y: y, Width: bigW, Height: bigH}
 	}
 	block := fg(m.iconColor(project)).Render(strings.Repeat("█", bigW))
 	rows := make([]string, bigH)
@@ -94,11 +131,39 @@ func (m *model) bigIcon(project string, x, y int) ([]string, *tea.Image) {
 	return rows, nil
 }
 
+// cut es la imagen grande en (x, y), o la parte que la ventana del manager
+// deja a la vista.
+func (m *model) cut(src image.Image, key string, x, y int) (*tea.Image, bool) {
+	v, ok := m.visible(x, y, bigW, bigH)
+	if !ok {
+		return nil, false
+	}
+	img := &tea.Image{Image: src, Key: key, X: x, Y: y, Width: bigW, Height: bigH}
+	if v == (rect{0, 0, bigW, bigH}) {
+		return img, true
+	}
+	sub, ok := src.(interface {
+		SubImage(image.Rectangle) image.Image
+	})
+	if !ok {
+		return nil, false
+	}
+	b := src.Bounds()
+	px := func(c, n, size int) int { return c * size / n }
+	part := image.Rect(
+		b.Min.X+px(v.x0, bigW, b.Dx()), b.Min.Y+px(v.y0, bigH, b.Dy()),
+		b.Min.X+px(v.x1, bigW, b.Dx()), b.Min.Y+px(v.y1, bigH, b.Dy()))
+	img.Image = sub.SubImage(part)
+	img.Key = fmt.Sprintf("%s-%d-%d-%d-%d", key, v.x0, v.y0, v.x1, v.y1)
+	img.X, img.Y, img.Width, img.Height = x+v.x0, y+v.y0, v.x1-v.x0, v.y1-v.y0
+	return img, true
+}
+
 // smallIcon es el ícono chico de una fila, y la imagen si la terminal la
 // dibuja de verdad. Si no, un cuadro del color del proyecto.
 func (m *model) smallIcon(project string, x, y int) (seg, *tea.Image) {
 	res, ok := m.iconOf(project)
-	if ok && res.Image != nil && m.images() && m.sharpImages() {
+	if ok && res.Image != nil && m.images(x, y, smallW, smallH) && m.sharpImages() {
 		return seg{strings.Repeat(" ", smallW), sText}, &tea.Image{Image: res.Image, Key: "small-" + project, X: x, Y: y, Width: smallW, Height: smallH}
 	}
 	return seg{"■ ", fg(m.iconColor(project))}, nil

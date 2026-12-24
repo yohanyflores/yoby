@@ -30,6 +30,11 @@ type InboxOptions struct {
 	Yes       bool
 	// JSON dice si la salida es --json: sin --yes, solo se informa.
 	JSON bool
+	// Files, si no es nil, es la selección que se borra, tal como la dio
+	// InboxList: en vez de elegir por plazo, clean borra solo esos archivos y
+	// solo si siguen siendo los mismos (nombre, tamaño, fecha e identidad). Una
+	// lista vacía no borra nada. Lo usa el manager; el CLI no lo expone.
+	Files []InboxFile
 }
 
 // Estados de un archivo de `yoby inbox clean`.
@@ -54,7 +59,17 @@ type InboxFile struct {
 	Removed bool   `json:"removed"`
 	Status  string `json:"status,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// dev e ino son la identidad del archivo cuando se listó; no salen en
+	// --json.
+	dev, ino uint64
 }
+
+// InboxDisplayName muestra el nombre de un archivo de inbox/ en una línea, con
+// los caracteres de control escapados.
+func InboxDisplayName(name string) string { return interaction.DisplayPath(name) }
+
+// inboxNotSame es el motivo de un archivo omitido de una selección.
+const inboxNotSame = "ya no es el mismo archivo"
 
 // InboxListResult es el resultado de `yoby inbox list`.
 type InboxListResult struct {
@@ -101,7 +116,7 @@ func (r InboxCleanResult) Text() string {
 		case InboxRemoved:
 			line += " borrado"
 		case InboxSkipped:
-			line += " omitido: ya no es el mismo archivo"
+			line += " omitido: " + inboxNotSame
 		}
 		b.WriteString(line + "\n")
 	}
@@ -209,7 +224,35 @@ func listInbox(t inboxTarget) ([]inboxEntry, error) {
 }
 
 func inboxFileOf(e inboxEntry) InboxFile {
-	return InboxFile{Path: interaction.InboxPath(e.Name), Name: e.Name, Size: e.Size, ModTime: e.ModTime}
+	return InboxFile{Path: interaction.InboxPath(e.Name), Name: e.Name, Size: e.Size, ModTime: e.ModTime, dev: e.Dev, ino: e.Ino}
+}
+
+// entry es la entrada de inbox/ que se vio al listar f.
+func (f InboxFile) entry() inboxEntry {
+	return inboxEntry{Name: f.Name, Size: f.Size, ModTime: f.ModTime, Dev: f.dev, Ino: f.ino}
+}
+
+// sameEntry dice si e es el archivo que se vio al listar f.
+func (f InboxFile) sameEntry(e inboxEntry) bool {
+	return f.Name == e.Name && f.Size == e.Size && f.ModTime.Equal(e.ModTime) && f.dev == e.Dev && f.ino == e.Ino
+}
+
+// selectSeen cruza una selección con lo que hay ahora en inbox/: los que siguen
+// siendo los mismos se borran con la identidad de la lista que se vio, y los
+// demás quedan omitidos.
+func selectSeen(entries []inboxEntry, seen []InboxFile) (chosen []inboxEntry, files []InboxFile) {
+	files = []InboxFile{}
+	for _, f := range seen {
+		i := slices.IndexFunc(entries, func(e inboxEntry) bool { return e.Name == f.Name })
+		f.Status, f.Reason, f.Removed = InboxPending, "", false
+		if i < 0 || !f.sameEntry(entries[i]) {
+			f.Status, f.Reason = InboxSkipped, inboxNotSame
+		} else {
+			chosen = append(chosen, f.entry())
+		}
+		files = append(files, f)
+	}
+	return chosen, files
 }
 
 func inboxListAt(ctx context.Context, catalogDir, localFile string, opts InboxOptions, deps inboxDeps) (_ InboxListResult, err error) {
@@ -260,15 +303,22 @@ func inboxCleanAt(ctx context.Context, catalogDir, localFile string, opts InboxO
 	if err != nil {
 		return InboxCleanResult{}, err
 	}
-	chosen := interaction.SelectOld(entries, func(e inboxEntry) time.Time { return e.ModTime }, deps.now().Add(-age), opts.All)
 	res := InboxCleanResult{Workspace: wsID.String(), Files: []InboxFile{}}
+	var chosen []inboxEntry
+	if opts.Files != nil {
+		chosen, res.Files = selectSeen(entries, opts.Files)
+	} else {
+		chosen = interaction.SelectOld(entries, func(e inboxEntry) time.Time { return e.ModTime }, deps.now().Add(-age), opts.All)
+		for _, e := range chosen {
+			f := inboxFileOf(e)
+			f.Status = InboxPending
+			res.Files = append(res.Files, f)
+		}
+	}
 	for _, e := range chosen {
-		f := inboxFileOf(e)
-		f.Status = InboxPending
-		res.Files = append(res.Files, f)
 		res.Total += e.Size
 	}
-	if len(chosen) == 0 {
+	if len(res.Files) == 0 {
 		return res, nil
 	}
 
@@ -290,13 +340,26 @@ func inboxCleanAt(ctx context.Context, catalogDir, localFile string, opts InboxO
 	}
 
 	res.Confirmed = true
-	outcomes, err := t.port.RemoveInbox(t.root, wsID, chosen)
-	if err != nil {
-		return InboxCleanResult{}, err
+	var outcomes []removeOutcome
+	if len(chosen) > 0 {
+		if outcomes, err = t.port.RemoveInbox(t.root, wsID, chosen); err != nil {
+			return InboxCleanResult{}, err
+		}
 	}
-	for i, o := range outcomes {
-		res.Files[i].Status, res.Files[i].Reason = o.Status, o.Reason
-		res.Files[i].Removed = o.Status == removeRemoved
+	// Por nombre: con una selección, no todos los elegidos llegan a borrarse.
+	for i := range res.Files {
+		f := &res.Files[i]
+		if f.Status != InboxPending {
+			continue
+		}
+		f.Status = InboxSkipped
+		if j := slices.IndexFunc(outcomes, func(o removeOutcome) bool { return o.Name == f.Name }); j >= 0 {
+			f.Status, f.Reason = outcomes[j].Status, outcomes[j].Reason
+		}
+		f.Removed = f.Status == removeRemoved
+		if opts.Files != nil && f.Status == InboxSkipped && f.Reason == "" {
+			f.Reason = inboxNotSame
+		}
 	}
 	if err := cleanFailure(res); err != nil {
 		return res, err

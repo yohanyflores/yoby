@@ -140,3 +140,69 @@ func TestMouseWhileSearching(t *testing.T) {
 		t.Fatal("el clic abrió")
 	}
 }
+
+// La ficha con el mouse: clic en una pestaña la muestra, clic en una fila la
+// elige y doble clic hace lo de ⏎; borrar del inbox siempre pide confirmar.
+func TestMouseFicha(t *testing.T) {
+	for _, size := range sizes {
+		f := fichaFake()
+		h := newHarness(t, f, size[0], size[1])
+		clock := now
+		h.m.cmds.Now = func() time.Time { return clock }
+		// → de la barra abre la ficha.
+		h.clickOn("key", "→")
+		if h.m.mode != modeFicha {
+			t.Fatalf("%v: → de la barra: modo %v", size, h.m.mode)
+		}
+		h.clickOn("tab", "inbox")
+		if h.m.ficha.tab != tabInbox {
+			t.Fatalf("%v: clic en inbox: %v", size, h.m.ficha.tab)
+		}
+		h.clickOn("tab", "cuentas")
+		// Doble clic en trabajo: la usa.
+		h.clickOn("frow", "2")
+		if r, _ := h.m.selectedRow(); r.account == nil || r.account.Name != "trabajo" || len(f.list(&f.used)) != 0 {
+			t.Fatalf("%v: un clic: fila %+v, cambios %v", size, r, f.list(&f.used))
+		}
+		clock = clock.Add(100 * time.Millisecond)
+		h.clickOn("frow", "2")
+		if got := f.list(&f.used); !slices.Equal(got, []string{"api claude trabajo"}) {
+			t.Fatalf("%v: doble clic: cambios %v", size, got)
+		}
+		// Inbox: el doble clic en un archivo y en una opción no borra.
+		h.clickOn("tab", "inbox")
+		clock = clock.Add(time.Second)
+		h.clickOn("frow", "0")
+		clock = clock.Add(100 * time.Millisecond)
+		h.clickOn("frow", "0")
+		if h.m.ficha.dlg == nil || h.m.ficha.dlg.kind != dlgChoice {
+			t.Fatalf("%v: doble clic en un archivo: %+v", size, h.m.ficha.dlg)
+		}
+		clock = clock.Add(time.Second)
+		h.clickOn("fopt", "0")
+		clock = clock.Add(100 * time.Millisecond)
+		h.clickOn("fopt", "0")
+		if h.m.ficha.dlg == nil || h.m.ficha.dlg.kind != dlgConfirm || len(f.list(&f.cleaned)) != 0 {
+			t.Fatalf("%v: doble clic en una opción: %+v, borrados %v", size, h.m.ficha.dlg, f.list(&f.cleaned))
+		}
+		// Confirmar es la tecla de la barra.
+		h.clickOn("key", "enter")
+		if got := f.list(&f.cleaned); len(got) != 1 {
+			t.Fatalf("%v: ⏎ de la barra: borrados %v", size, got)
+		}
+		// ← de la barra cambia de pestaña.
+		h.clickOn("key", "←")
+		if h.m.ficha.tab != tabAccounts {
+			t.Fatalf("%v: ← de la barra: %v", size, h.m.ficha.tab)
+		}
+		h.clickOn("key", "→")
+		if h.m.ficha.tab != tabInbox {
+			t.Fatalf("%v: → de la barra: %v", size, h.m.ficha.tab)
+		}
+		// Clic en otra fila de la lista: cierra la ficha y la elige.
+		h.clickOn("row", "web")
+		if h.m.ficha != nil || h.m.mode != modeList || h.m.selected != "web" {
+			t.Fatalf("%v: clic en web: ficha %+v, modo %v, elegido %q", size, h.m.ficha, h.m.mode, h.m.selected)
+		}
+	}
+}

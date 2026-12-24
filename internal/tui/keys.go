@@ -40,6 +40,12 @@ func (m *model) actions() []menuItem {
 	if m.canRefresh() {
 		out = append(out, menuItem{id: "act:refresh", key: "r", name: "actualizar los estados"})
 	}
+	if e != nil {
+		if m.canAccounts(e) {
+			out = append(out, menuItem{id: "act:accounts", key: "c", name: "cuentas de " + e.id})
+		}
+		out = append(out, menuItem{id: "act:inbox", name: "inbox de " + e.id}, menuItem{id: "act:settings", name: "ajustes de " + e.id})
+	}
 	out = append(out, menuItem{id: "act:help", key: "?", name: "ayuda"})
 	return append(out, menuItem{id: "act:quit", key: "q", name: "salir"})
 }
@@ -131,6 +137,9 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
+	if m.picking() {
+		return m.keyPicker(k)
+	}
 	switch m.mode {
 	case modeSearch:
 		return m.keySearch(k)
@@ -144,9 +153,11 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		return m.keyQuit(k)
 	case modeHelp:
 		if s := k.String(); s == "esc" || s == "?" || s == "q" {
-			m.mode = modeList
+			m.mode = m.home()
 		}
 		return nil
+	case modeFicha:
+		return m.keyFicha(k)
 	}
 	return m.keyList(k)
 }
@@ -177,6 +188,10 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 		m.chosen = true
 		m.mode, m.menuText = modeMenu, ""
 		m.menuReset()
+	case "right", "l":
+		return m.openFicha(tabAccounts)
+	case "c":
+		return m.do("act:accounts")
 	case "enter":
 		return m.do("act:open")
 	case "o":
@@ -219,7 +234,15 @@ func (m *model) do(id string) tea.Cmd {
 		return m.retryInTerminal(e)
 	case "act:stop":
 		m.mode, m.confirm = modeConfirmStop, e.id
+	case "act:accounts":
+		return m.openFicha(tabAccounts)
+	case "act:inbox":
+		return m.openFicha(tabInbox)
+	case "act:settings":
+		return m.openFicha(tabSettings)
 	case "act:search":
+		// La búsqueda es de la lista: deja la ficha.
+		m.closeFicha()
 		// Con una búsqueda puesta, se sigue escribiendo en ella.
 		if m.search != "" {
 			m.mode = modeSearch
@@ -289,7 +312,7 @@ func (m *model) keySearch(k tea.KeyPressMsg) tea.Cmd {
 func (m *model) keyMenu(k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
 	case "esc":
-		m.mode = modeList
+		m.mode = m.home()
 	case "up", "ctrl+p":
 		m.menuMove(-1)
 	case "down", "ctrl+n":
@@ -299,7 +322,7 @@ func (m *model) keyMenu(k tea.KeyPressMsg) tea.Cmd {
 		if !ok {
 			return nil
 		}
-		m.mode = modeList
+		m.mode = m.home()
 		if id, found := strings.CutPrefix(it.id, "ws:"); found {
 			m.selected, m.chosen = id, true
 			m.fixSelection()
@@ -324,7 +347,7 @@ func (m *model) keyFilter(k tea.KeyPressMsg) tea.Cmd {
 	labels := m.catalogLabels()
 	switch k.String() {
 	case "esc":
-		m.mode = modeList
+		m.mode = m.home()
 	case "j", "down":
 		m.labelAt = max(0, min(m.labelAt+1, len(labels)-1))
 	case "k", "up":
@@ -341,7 +364,7 @@ func (m *model) keyFilter(k tea.KeyPressMsg) tea.Cmd {
 				chosen = append(chosen, l)
 			}
 		}
-		m.mode = modeList
+		m.mode = m.home()
 		return m.applyFilter(chosen)
 	}
 	return nil
@@ -350,10 +373,10 @@ func (m *model) keyFilter(k tea.KeyPressMsg) tea.Cmd {
 func (m *model) keyConfirm(k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
 	case "esc":
-		m.mode, m.confirm = modeList, ""
+		m.mode, m.confirm = m.home(), ""
 	case "enter":
 		e := m.entries[m.confirm]
-		m.mode, m.confirm = modeList, ""
+		m.mode, m.confirm = m.home(), ""
 		if m.canStop(e) && e.id == m.selected {
 			return m.startStop(e)
 		}
@@ -375,7 +398,7 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
 	case "esc":
 		if !m.quitting {
-			m.mode = modeList
+			m.mode = m.home()
 		}
 	case "e", "enter":
 		m.quitting = true
@@ -385,6 +408,9 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 			if e.action != nil {
 				e.action.cancel()
 			}
+		}
+		for _, w := range m.waits {
+			w.stop()
 		}
 	}
 	return nil

@@ -858,3 +858,150 @@ func TestAgentAccountListJSON(t *testing.T) {
 		t.Errorf("texto = %s", res.Text())
 	}
 }
+
+// Escenarios «Workspaces que comparten las cuentas» y «Nadie más»: los de otro
+// perfil y los de otro target no cuentan, y sin ninguno shared_with es [].
+func TestAgentAccountListSharedWith(t *testing.T) {
+	bothAccountEnvs(t, func(t *testing.T, e *accountEnv) {
+		here, there := "laptop", "remoto"
+		if e.remote != nil {
+			here, there = there, here
+		}
+		check := func(what string, want ...string) {
+			t.Helper()
+			res := e.list("api-fix")
+			if res.SharedWith == nil || !slices.Equal(res.SharedWith, append([]string{}, want...)) {
+				t.Errorf("%s: shared_with = %#v, esperaba %v", what, res.SharedWith, want)
+			}
+			data, _ := json.Marshal(res)
+			text := res.Text()
+			if len(want) == 0 {
+				if !strings.Contains(string(data), `"shared_with":[]`) || strings.Contains(text, "vale también") {
+					t.Errorf("%s: json = %s\ntexto = %s", what, data, text)
+				}
+				return
+			}
+			if line := "Un cambio de cuenta vale también en: " + strings.Join(want, ", ") + "."; !strings.HasSuffix(text, "\n"+line) {
+				t.Errorf("%s: texto = %s", what, text)
+			}
+		}
+		writeCatalog(t, e.fx, map[string]string{
+			"identities/personal.toml":   "id = \"personal\"\n",
+			"projects/api/project.toml":  "id = \"api\"\nidentities = [\"cliente\", \"personal\"]\n\n[[repositories]]\nurl = \"git@github.com:org/api.git\"\n",
+			"workspaces/api-remoto.toml": wsTOML("api-remoto", there),
+			"workspaces/web-fix.toml":    "id = \"web-fix\"\nproject = \"api\"\ntarget = \"" + here + "\"\nidentity = \"personal\"\n",
+		})
+		check("otro perfil y otro target")
+		writeCatalog(t, e.fx, map[string]string{
+			"workspaces/web.toml":  wsTOML("web", here),
+			"workspaces/docs.toml": wsTOML("docs", here),
+		})
+		check("tres del mismo perfil y target", "docs", "web")
+	})
+}
+
+// WaitLogin: el manager pide la espera sin terminal ni Progress, y SignedOut
+// llega una vez, con la sesión ya quitada y antes de esperar.
+func TestAgentAccountNewWaitLogin(t *testing.T) {
+	bothAccountEnvs(t, func(t *testing.T, e *accountEnv) {
+		ctx := context.Background()
+		here, there := "laptop", "remoto"
+		if e.remote != nil {
+			here, there = there, here
+		}
+		writeCatalog(t, e.fx, map[string]string{"workspaces/web.toml": wsTOML("web", here), "workspaces/api-remoto.toml": wsTOML("api-remoto", there)})
+		e.deps.interactive = func() bool { return false }
+		var signed []AgentAccountResult
+		manager := func(o *AgentAccountOptions) {
+			o.WaitLogin = true
+			o.SignedOut = func(res AgentAccountResult) {
+				signed = append(signed, res)
+				if e.read(e.sessionFile("codex")) != "" {
+					t.Error("SignedOut llegó con la sesión todavía puesta")
+				}
+				if len(e.ticks) == 0 {
+					t.Error("SignedOut llegó después de empezar a esperar")
+				}
+			}
+		}
+
+		// Sin cuenta anterior: Previous vacío y nadie más quedó sin sesión.
+		e.ticks = []func(){func() { e.login("codex", codexLogin("u1", "o", "p")) }}
+		res, err := e.add(ctx, "codex", "personal", manager)
+		requireStatus(t, res, err, agent.AccountSaved)
+		if len(signed) != 1 || signed[0].Status != agent.AccountSignedOut || signed[0].Previous != "" || len(signed[0].AlsoAffected) != 0 {
+			t.Errorf("SignedOut sin anterior = %+v", signed)
+		}
+		e.requireState("codex", "personal*")
+
+		// Con anterior: la nombra, con los otros workspaces que la perdieron.
+		signed = nil
+		e.ticks = []func(){func() { e.login("codex", codexLogin("u2", "o", "w")) }}
+		res, err = e.add(ctx, "codex", "trabajo", manager)
+		requireStatus(t, res, err, agent.AccountSaved)
+		if len(signed) != 1 || signed[0].Previous != "personal" || !slices.Equal(signed[0].AlsoAffected, []string{"web"}) {
+			t.Errorf("SignedOut con anterior = %+v", signed)
+		}
+		if res.Previous != "personal" || len(e.ticks) != 0 {
+			t.Errorf("resultado = %+v, esperas sin usar %d", res, len(e.ticks))
+		}
+		e.requireState("codex", "personal trabajo*")
+
+		// Nombre en uso y sesión sin guardar: falla antes, sin SignedOut.
+		signed = nil
+		e.requireRefused("agent.account_exists", []string{"personal"}, func() (AgentAccountResult, error) {
+			return e.add(ctx, "codex", "personal", manager)
+		})
+		e.login("codex", codexLogin("u3", "o", "z"))
+		e.requireRefused("agent.account_unsaved", nil, func() (AgentAccountResult, error) { return e.add(ctx, "codex", "otra", manager) })
+		if len(signed) != 0 {
+			t.Errorf("SignedOut sin haber quitado la sesión: %+v", signed)
+		}
+
+		// Sin WaitLogin y sin terminal, como hoy: no espera ni avisa.
+		if _, err := e.save("codex", "tercera"); err != nil {
+			t.Fatal(err)
+		}
+		res, err = e.add(ctx, "codex", "cuarta", func(o *AgentAccountOptions) {
+			o.SignedOut = func(AgentAccountResult) { t.Error("SignedOut sin WaitLogin") }
+		})
+		requireStatus(t, res, err, agent.AccountSignedOut)
+		if !strings.Contains(res.Notice, "save codex cuarta") {
+			t.Errorf("sin WaitLogin = %+v", res)
+		}
+		if AgentLoginHint("codex") == "" || AgentLoginHint("claude") == "" {
+			t.Error("AgentLoginHint vacío")
+		}
+	})
+}
+
+// OnlyUnsaved: si mientras tanto la sesión se guardó con otro nombre, save no
+// la renombra.
+func TestAgentAccountSaveOnlyUnsaved(t *testing.T) {
+	bothAccountEnvs(t, func(t *testing.T, e *accountEnv) {
+		onlyUnsaved := func(name string) (AgentAccountResult, error) {
+			return agentAccountSaveAt(context.Background(), e.fx.catalogDir, e.fx.localFile,
+				AgentAccountOptions{Agent: "claude", Account: name, Workspace: "api-fix", OnlyUnsaved: true}, e.deps)
+		}
+		e.login("claude", claudeLogin("u1", "o", "p"))
+		if _, err := e.save("claude", "trabajo"); err != nil {
+			t.Fatal(err)
+		}
+		before := e.tree()
+		res, err := onlyUnsaved("personal")
+		requireStatus(t, res, err, agent.AccountUnchanged)
+		if res.Account != "trabajo" {
+			t.Errorf("cuenta = %q, esperaba trabajo", res.Account)
+		}
+		if e.tree() != before {
+			t.Error("save con OnlyUnsaved cambió algo")
+		}
+		e.requireState("claude", "trabajo*")
+
+		// Sin guardar, guarda como siempre.
+		e.login("claude", claudeLogin("u2", "o", "w"))
+		res, err = onlyUnsaved("personal")
+		requireStatus(t, res, err, agent.AccountSaved)
+		e.requireState("claude", "personal* trabajo")
+	})
+}

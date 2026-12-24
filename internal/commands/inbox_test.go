@@ -584,3 +584,124 @@ func TestInboxCorteDuranteLaPregunta(t *testing.T) {
 		}
 	})
 }
+
+// Files: clean borra solo la selección que se vio, con su identidad.
+func TestInboxCleanSelection(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root borra sin permiso de escritura")
+	}
+	bothInboxFixtures(t, func(t *testing.T, f *inboxCmdFixture) {
+		seen := func(names ...string) []InboxFile {
+			t.Helper()
+			res, err := f.list(InboxOptions{Workspace: f.ws})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out []InboxFile
+			for _, file := range res.Files {
+				if slices.Contains(names, file.Name) {
+					out = append(out, file)
+				}
+			}
+			return out
+		}
+		clean := func(files []InboxFile) (InboxCleanResult, error) {
+			return f.clean(InboxOptions{Workspace: f.ws, Yes: true, Files: files})
+		}
+
+		t.Run("Llegó otro archivo", func(t *testing.T) {
+			f.put(t, "a.png", "a", day)
+			f.put(t, "b.png", "b", 0)
+			files := seen("a.png", "b.png")
+			f.put(t, "c.png", "c", 10*day)
+			res, err := clean(files)
+			if err != nil || !res.Confirmed || len(res.Files) != 2 || !res.Files[0].Removed || !res.Files[1].Removed {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+			if got := f.names(t); !slices.Equal(got, []string{"c.png"}) {
+				t.Fatalf("inbox = %v", got)
+			}
+			// JSON: la identidad no sale.
+			raw, _ := json.Marshal(res)
+			if strings.Contains(string(raw), "dev") || strings.Contains(string(raw), "ino") {
+				t.Fatalf("json = %s", raw)
+			}
+			_ = os.Remove(filepath.Join(f.inbox, "c.png"))
+		})
+
+		t.Run("Reemplazado con el mismo nombre, tamaño y fecha", func(t *testing.T) {
+			f.put(t, "datos.csv", "uno", 10*day)
+			files := seen("datos.csv")
+			writeFixture(t, filepath.Join(f.inbox, "otro"), "dos", 0o644)
+			if err := os.Chtimes(filepath.Join(f.inbox, "otro"), files[0].ModTime, files[0].ModTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(f.inbox, "otro"), filepath.Join(f.inbox, "datos.csv")); err != nil {
+				t.Fatal(err)
+			}
+			if again := seen("datos.csv"); again[0].Size != files[0].Size || !again[0].ModTime.Equal(files[0].ModTime) {
+				t.Fatalf("el reemplazo no imita al original: %+v", again)
+			}
+			res, err := clean(files)
+			if err != nil || len(res.Files) != 1 || res.Files[0].Status != InboxSkipped || res.Files[0].Reason != "ya no es el mismo archivo" {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+			if data, _ := os.ReadFile(filepath.Join(f.inbox, "datos.csv")); string(data) != "dos" {
+				t.Fatalf("se tocó el reemplazo: %q", data)
+			}
+			_ = os.Remove(filepath.Join(f.inbox, "datos.csv"))
+		})
+
+		t.Run("Uno que cruzó el plazo no se suma", func(t *testing.T) {
+			f.put(t, "vieja.png", "v", 10*day)
+			f.put(t, "casi.png", "c", 7*day-time.Minute)
+			files := seen("vieja.png")
+			f.deps.now = func() time.Time { return time.Now().Add(day) }
+			defer func() { f.deps.now = time.Now }()
+			if _, err := clean(files); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.names(t); !slices.Equal(got, []string{"casi.png"}) {
+				t.Fatalf("inbox = %v", got)
+			}
+			_ = os.Remove(filepath.Join(f.inbox, "casi.png"))
+		})
+
+		t.Run("Selección vacía", func(t *testing.T) {
+			f.put(t, "vieja.png", "v", 10*day)
+			res, err := clean([]InboxFile{})
+			if err != nil || len(res.Files) != 0 || res.Confirmed {
+				t.Fatalf("res = %+v, err = %v", res, err)
+			}
+			if got := f.names(t); !slices.Equal(got, []string{"vieja.png"}) {
+				t.Fatalf("inbox = %v", got)
+			}
+			_ = os.Remove(filepath.Join(f.inbox, "vieja.png"))
+		})
+
+		t.Run("Fallo parcial", func(t *testing.T) {
+			f.put(t, "a.png", "a", 0)
+			f.put(t, "b.png", "b", 0)
+			f.put(t, "d.png", "d", 0)
+			files := seen("a.png", "b.png", "d.png")
+			f.deps.connect = func(ctx context.Context, r target.Resolved, lt localTarget) (targetPort, target.Resolved, error) {
+				port, r, err := connectAnyTarget(ctx, r, lt)
+				if err != nil {
+					return nil, r, err
+				}
+				return partialPort{targetPort: port, t: t, inbox: f.inbox, skipName: "d.png", failName: "b.png"}, r, nil
+			}
+			defer func() { f.deps.connect = connectAnyTarget }()
+			res, err := clean(files)
+			requireCode(t, err, "inbox.clean_failed", CategoryGeneral)
+			status := map[string]InboxFile{}
+			for _, file := range res.Files {
+				status[file.Name] = file
+			}
+			if !status["a.png"].Removed || status["b.png"].Status != InboxFailed || status["b.png"].Reason == "" ||
+				status["d.png"].Status != InboxSkipped || status["d.png"].Reason != "ya no es el mismo archivo" {
+				t.Fatalf("res = %+v", res)
+			}
+		})
+	})
+}

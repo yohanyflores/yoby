@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ func TestHelp(t *testing.T) {
 		if h.m.mode != modeHelp {
 			t.Fatalf("? no abrió la ayuda: modo %v", h.m.mode)
 		}
-		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda")
+		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda", "→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas")
 		if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
 			t.Fatalf("barra de abajo = %q", bottom)
 		}
@@ -44,4 +45,25 @@ func TestHelpNamesNoEntity(t *testing.T) {
 	// Y está en el menú de espacio.
 	h.keys("esc", "space")
 	h.mustShow("? ayuda")
+}
+
+// La ayuda nombra → y c, y desde la ficha muestra sus teclas y vuelve a ella,
+// en la misma pestaña; tampoco nombra cuentas.
+func TestHelpFicha(t *testing.T) {
+	h := newHarness(t, fichaFake(), 80, 24)
+	h.keys("?")
+	h.mustShow("→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas")
+	h.keys("esc", "right", "right", "?")
+	h.mustShow("ayuda de la ficha", "← → h l cambiar de pestaña", "s guardar una sesión sin guardar", "+ agregar otra cuenta", "esc volver a la lista, o dejar de esperar")
+	h.keys("esc")
+	if h.m.mode != modeFicha || h.m.ficha == nil || h.m.ficha.tab != tabInbox {
+		t.Fatalf("esc: modo %v, ficha %+v", h.m.mode, h.m.ficha)
+	}
+	for _, kk := range append(slices.Clone(helpKeys), fichaHelpKeys...) {
+		for _, name := range []string{"personal", "trabajo", "codex", "claude", "api", "acme"} {
+			if strings.Contains(kk[0]+" "+kk[1], name) {
+				t.Errorf("la ayuda nombra %q", name)
+			}
+		}
+	}
 }

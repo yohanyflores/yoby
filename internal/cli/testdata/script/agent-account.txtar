@@ -53,10 +53,19 @@ exec yoby agent account save claude personal --workspace api-fix
 stdout 'Cuenta personal de claude guardada'
 exec yoby agent account list --workspace api-fix
 stdout 'personal \(activa\)'
+! stdout 'vale también'
 cmp $YOBY_TEST_ROOT/user/identities/cliente/claude/.credentials.json personal.json
 
-# Otro workspace del mismo perfil y target: use y --new lo nombran.
+# Escenario: Nadie más (api-remoto es de otro target).
+exec yoby agent account list --workspace api-fix --json
+stdout '"shared_with":\[\]'
+
+# Otro workspace del mismo perfil y target: list, use y --new lo nombran.
 cp ws-web.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/web.toml
+exec yoby agent account list --workspace api-fix
+stdout '^Un cambio de cuenta vale también en: web\.$'
+exec yoby agent account list --workspace api-fix --json
+stdout '"shared_with":\["web"\]'
 
 # Sin terminal, --new no espera: deja al agente sin sesión y dice cómo seguir.
 exec yoby agent account use claude trabajo --new --workspace api-fix

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,29 @@ func (m *model) mouse(msg tea.Msg) tea.Cmd {
 	case tea.MouseWheelMsg:
 		// Lo que pasa entre dos clics los separa.
 		m.lastClick.id = ""
+		// En el selector, la rueda mueve la fila.
+		if m.picking() {
+			p := m.picker
+			if msg.Button == tea.MouseWheelUp {
+				p.at = max(0, p.at-3)
+			} else {
+				p.at = max(0, min(p.at+3, len(p.rows)-1))
+			}
+			return nil
+		}
+		// En la ficha, la rueda la recorre.
+		if m.mode == modeFicha {
+			delta := 3
+			if msg.Button == tea.MouseWheelUp {
+				delta = -3
+			}
+			if d := m.ficha.dlg; d != nil {
+				d.top = max(0, d.top+delta)
+			} else {
+				m.ficha.top, m.ficha.follow = max(0, m.ficha.top+delta), false
+			}
+			return nil
+		}
 		// Sobre la vista previa, la recorre.
 		if m.mode == modeList && msg.X >= m.width-m.width*9/20 {
 			switch msg.Button {
@@ -71,6 +95,14 @@ func (m *model) click(x, y int) tea.Cmd {
 			return m.key(k)
 		}
 		return nil
+	}
+	if m.picking() {
+		return m.clickPicker(x, y)
+	}
+	if m.mode == modeFicha {
+		if cmd, done := m.clickFicha(x, y); done {
+			return cmd
+		}
 	}
 	switch m.mode {
 	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp:
@@ -126,9 +158,89 @@ func pressOf(key string) (tea.KeyPressMsg, bool) {
 		return tea.KeyPressMsg{Code: tea.KeyUp}, true
 	case "↓":
 		return tea.KeyPressMsg{Code: tea.KeyDown}, true
+	case "←":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}, true
+	case "→":
+		return tea.KeyPressMsg{Code: tea.KeyRight}, true
+	case "avpág":
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}, true
 	}
-	if r := []rune(key); len(r) == 1 && !strings.ContainsAny(key, "↑↓") {
+	if r := []rune(key); len(r) == 1 && !strings.ContainsAny(key, "↑↓←→") {
 		return tea.KeyPressMsg{Code: r[0], Text: key}, true
 	}
 	return tea.KeyPressMsg{}, false
+}
+
+// clickPicker responde a un clic con el selector abierto: un clic elige la
+// fila, un doble clic hace lo de ⏎, y fuera de la ventana la cierra.
+func (m *model) clickPicker(x, y int) tea.Cmd {
+	p := m.picker
+	if h, ok := m.hitAt(x, y, "prow"); ok && p.input == nil {
+		i, _ := strconv.Atoi(h.id)
+		p.at = i
+		now := m.now()
+		double := m.lastClick.id == "prow:"+h.id && now.Sub(m.lastClick.at) < doubleClick
+		m.lastClick.id, m.lastClick.at = "prow:"+h.id, now
+		if double {
+			m.lastClick.id = ""
+			return m.pickEnter(true)
+		}
+		return nil
+	}
+	m.lastClick.id = ""
+	if _, inside := m.hitAt(x, y, "box"); !inside {
+		m.picker = nil
+	}
+	return nil
+}
+
+// clickFicha responde a un clic en la ficha o en su ventana; done dice si lo
+// atendió. Un clic en la lista sigue como siempre: elegir otro workspace
+// cierra la ficha.
+func (m *model) clickFicha(x, y int) (tea.Cmd, bool) {
+	f := m.ficha
+	double := func(id string) bool {
+		now := m.now()
+		d := m.lastClick.id == id && now.Sub(m.lastClick.at) < doubleClick
+		m.lastClick.id, m.lastClick.at = id, now
+		if d {
+			m.lastClick.id = ""
+		}
+		return d
+	}
+	if d := f.dlg; d != nil {
+		if h, ok := m.hitAt(x, y, "fopt"); ok && d.kind == dlgChoice {
+			i, _ := strconv.Atoi(h.id)
+			if i != d.at {
+				d.at, d.top = i, 0
+			}
+			// Un doble clic elige: en el inbox, lleva a confirmar.
+			if double("fopt:" + h.id) {
+				return m.chooseOption(), true
+			}
+			return nil, true
+		}
+		if _, inside := m.hitAt(x, y, "box"); !inside {
+			f.dlg = nil
+		}
+		return nil, true
+	}
+	if h, ok := m.hitAt(x, y, "tab"); ok {
+		m.lastClick.id = ""
+		for _, t := range fichaTabs {
+			if t.String() == h.id && t != f.tab {
+				return m.showTab(t), true
+			}
+		}
+		return nil, true
+	}
+	if h, ok := m.hitAt(x, y, "frow"); ok {
+		i, _ := strconv.Atoi(h.id)
+		f.row, f.follow = i, true
+		if double("frow:" + h.id) {
+			return m.fichaEnter(), true
+		}
+		return nil, true
+	}
+	return nil, false
 }

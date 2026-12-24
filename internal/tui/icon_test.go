@@ -128,33 +128,147 @@ func TestIconsDoNotDelayTheList(t *testing.T) {
 	}
 }
 
-// Con una ventana del manager encima, ninguna imagen.
+// underWindow son las imágenes que la ventana del manager tapa, aunque sea
+// en parte: quedarían encima de ella.
+func underWindow(h *harness) []tea.Image {
+	var out []tea.Image
+	for _, img := range images(h) {
+		c := h.m.cover
+		if c.x1 != 0 && img.X < c.x1 && img.X+img.Width > c.x0 && img.Y < c.y1 && img.Y+img.Height > c.y0 {
+			out = append(out, img)
+		}
+	}
+	return out
+}
+
+// Con una ventana del manager encima, ninguna imagen queda debajo de ella,
+// y las que no tapa siguen.
 func TestIconsNotUnderWindows(t *testing.T) {
 	f := dayFake()
 	f.icon = testIcon()
 	h := newHarness(t, f, 120, 36)
 	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
-	for _, keys := range [][]string{{"space"}, {"f"}, {"space", "x", "enter"}} {
+	all := len(images(h))
+	for _, keys := range [][]string{{"space"}, {"f"}, {"space", "x", "enter"}, {"?"}} {
 		h.keys(keys...)
-		if imgs := images(h); len(imgs) != 0 {
-			t.Errorf("con %v abierto hay %d imágenes", keys, len(imgs))
+		if images(h); h.m.cover.x1 == 0 {
+			t.Fatalf("con %v no hay ventana", keys)
+		}
+		if under := underWindow(h); len(under) != 0 {
+			t.Errorf("con %v abierto hay imágenes debajo: %+v", keys, under)
 		}
 		for h.m.mode != modeList {
 			h.keys("esc")
 		}
 	}
+	// El menú no tapa los íconos de la lista: siguen siendo imágenes.
+	h.keys("space")
+	small := 0
+	for _, img := range images(h) {
+		if img.Width == smallW {
+			small++
+		}
+	}
+	if small != len(h.rowIDs()) {
+		t.Errorf("con el menú hay %d íconos chicos, filas = %d", small, len(h.rowIDs()))
+	}
+	h.keys("esc")
 	f.gate("open:notas")
 	h.choose("notas")
 	h.keys("enter", "q")
-	if imgs := images(h); len(imgs) != 0 {
-		t.Errorf("con la pregunta de salir hay %d imágenes", len(imgs))
+	if under := underWindow(h); len(under) != 0 {
+		t.Errorf("con la pregunta de salir hay imágenes debajo: %+v", under)
 	}
 	h.keys("esc")
-	if imgs := images(h); len(imgs) == 0 {
-		t.Error("al cerrar la ventana no volvieron las imágenes")
+	if got := len(images(h)); got != all {
+		t.Errorf("al cerrar la ventana hay %d imágenes, antes %d", got, all)
 	}
 	f.release("open:notas")
 	h.settle()
+}
+
+// Una ventana que tapa parte del ícono grande deja ver el resto, recortado:
+// no lo cambia por el bloque de color.
+func TestIconsCutByWindow(t *testing.T) {
+	f := dayFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 120, 36)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	var big tea.Image
+	for _, img := range images(h) {
+		if img.Width == bigW {
+			big = img
+		}
+	}
+	// Una ventana que tapa las dos filas de abajo del ícono, de lado a lado.
+	h.m.mode = modeList
+	m := h.m
+	cover := rect{big.X - 3, big.Y + 2, big.X + bigW + 3, big.Y + 10}
+	m.cover = cover
+	m.hits = m.hits[:0]
+	rows, img := m.bigIcon("pagos", big.X, big.Y-1)
+	if img == nil || img.Height != 2 || img.Width != bigW || img.X != big.X || img.Y != big.Y-1 {
+		t.Fatalf("recorte = %+v", img)
+	}
+	if b := img.Image.Bounds(); b.Dy() != 8 || b.Dx() != 16 {
+		t.Fatalf("píxeles del recorte = %v, quiero la mitad de arriba", b)
+	}
+	if img.Key == "big-pagos" {
+		t.Fatal("el recorte usa la clave del ícono entero")
+	}
+	if strings.Contains(strings.Join(rows, ""), "█") {
+		t.Fatal("con el recorte también dibuja el bloque")
+	}
+	// Tapado entero: el bloque, debajo de la ventana.
+	m.cover = rect{big.X - 3, big.Y - 3, big.X + bigW + 3, big.Y + 10}
+	if _, img := m.bigIcon("pagos", big.X, big.Y-1); img != nil {
+		t.Fatalf("tapado entero, imagen = %+v", img)
+	}
+	// Una esquina tapada no deja un rectángulo: el bloque.
+	m.cover = rect{big.X + 4, big.Y + 2, big.X + 20, big.Y + 10}
+	if _, img := m.bigIcon("pagos", big.X, big.Y-1); img != nil {
+		t.Fatalf("esquina tapada, imagen = %+v", img)
+	}
+	m.cover = rect{}
+}
+
+// En la ficha, el ícono grande sigue siendo imagen en cada pestaña; con un
+// diálogo encima, nada queda debajo de él.
+func TestIconsInFicha(t *testing.T) {
+	f := fichaFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 120, 36)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	all := len(images(h))
+	for _, k := range []string{"right", "right", "right"} {
+		h.keys(k)
+		if got := len(images(h)); got != all {
+			t.Fatalf("en la pestaña %v hay %d imágenes, en la lista %d", h.m.ficha.tab, got, all)
+		}
+		var big []tea.Image
+		for _, img := range images(h) {
+			if img.Width == bigW && img.Height == bigH {
+				big = append(big, img)
+			}
+		}
+		if len(big) != 1 || big[0].Key != "big-pagos" {
+			t.Fatalf("en la pestaña %v, ícono grande = %+v", h.m.ficha.tab, big)
+		}
+		if got := cells(h, big[0].Y, big[0].X+bigW, 6); got != "  api " {
+			t.Fatalf("al lado del ícono grande hay %q", got)
+		}
+	}
+	h.keys("left", "enter")
+	if h.m.ficha.dlg == nil {
+		t.Fatal("⏎ en el inbox no abrió el diálogo")
+	}
+	if under := underWindow(h); len(under) != 0 {
+		t.Errorf("con el diálogo hay imágenes debajo: %+v", under)
+	}
+	h.keys("esc")
+	if got := len(images(h)); got != all {
+		t.Errorf("al cerrar el diálogo hay %d imágenes, antes %d", got, all)
+	}
 }
 
 var apc = regexp.MustCompile("\x1b_G([^;\x1b]*)(?:;[^\x1b]*)?\x1b\\\\")

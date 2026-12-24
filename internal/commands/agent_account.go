@@ -38,6 +38,16 @@ type AgentAccountOptions struct {
 	JSON bool
 	// Progress recibe las indicaciones mientras se espera; nil las calla.
 	Progress io.Writer
+	// WaitLogin, solo con New: espera el inicio de sesión aunque no haya una
+	// terminal. Lo pide el manager, que no mira stderr; el CLI no lo usa.
+	WaitLogin bool
+	// SignedOut, solo con New, se llama una vez, después de dejar al agente sin
+	// sesión y antes de esperar, con la cuenta anterior (puede no haber) y los
+	// otros workspaces que también quedaron sin sesión.
+	SignedOut func(AgentAccountResult)
+	// OnlyUnsaved, solo en save: si la sesión ya es de una cuenta guardada, no
+	// la renombra y devuelve unchanged con su nombre.
+	OnlyUnsaved bool
 }
 
 // AgentAccountResult es el resultado de `yoby agent account save` y `use`.
@@ -120,10 +130,13 @@ type AgentAccounts struct {
 
 // AgentAccountListResult es el resultado de `yoby agent account list`.
 type AgentAccountListResult struct {
-	Workspace string          `json:"workspace"`
-	Target    string          `json:"target"`
-	Identity  string          `json:"identity"`
-	Agents    []AgentAccounts `json:"agents"`
+	Workspace string `json:"workspace"`
+	Target    string `json:"target"`
+	Identity  string `json:"identity"`
+	// SharedWith son los otros workspaces del catálogo con el mismo perfil y
+	// target, a los que un cambio de cuenta también llega. Nunca es nil.
+	SharedWith []string        `json:"shared_with"`
+	Agents     []AgentAccounts `json:"agents"`
 }
 
 // Text devuelve la representación legible del resultado.
@@ -154,6 +167,9 @@ func (r AgentAccountListResult) Text() string {
 		case a.Session == agent.SessionUnsupported:
 			lines = append(lines, "  La sesión en uso no es de una cuenta (por ejemplo, una clave de API)")
 		}
+	}
+	if len(r.SharedWith) > 0 {
+		lines = append(lines, "Un cambio de cuenta vale también en: "+strings.Join(r.SharedWith, ", ")+".")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -398,7 +414,19 @@ func agentAccountSaveAt(ctx context.Context, catalogDir, localFile string, opts 
 		return AgentAccountResult{}, err
 	}
 	defer r.port.Close()
-	res, _, err := r.decide(ctx, always(r.scope.DecideSave, r.account))
+	// kept es la cuenta en uso que OnlyUnsaved no renombró.
+	var kept *catalog.ID
+	res, _, err := r.decide(ctx, func(obs agent.Accounts) (agent.AccountDecision, bool, *agent.AccountError) {
+		if active, saved := obs.Active(); opts.OnlyUnsaved && saved {
+			kept = &active
+			return agent.AccountDecision{Status: agent.AccountUnchanged}, true, nil
+		}
+		d, err := r.scope.DecideSave(obs, r.account)
+		return d, true, err
+	})
+	if err == nil && kept != nil {
+		res.Account = kept.String()
+	}
 	return res, err
 }
 
@@ -425,6 +453,9 @@ var switchNotices = map[string]string{
 	"codex":  "Si tienes un codex abierto, sigue con la cuenta anterior: ciérralo y retoma la conversación con el `codex resume <ID>` que muestra al salir, o con `codex resume <nombre>` si le pusiste uno con /rename. La lista de `codex resume` solo trae las conversaciones creadas con la cuenta en uso.",
 }
 
+// AgentLoginHint dice cómo iniciar la otra sesión de un agente con cuentas.
+func AgentLoginHint(agentID string) string { return loginHints[agentID] }
+
 // loginHints dicen, por agente, cómo iniciar la otra sesión.
 var loginHints = map[string]string{
 	"claude": "Abre claude en un workspace de este perfil, o usa /login en uno abierto, e inicia sesión con la otra cuenta.",
@@ -445,9 +476,12 @@ func (r accountRequest) addAccount(ctx context.Context) (AgentAccountResult, err
 		res.AlsoAffected = r.sharing
 	}
 	saveIt := "guárdala con " + r.command("save", r.account.String())
-	if r.opts.JSON || !r.deps.interactive() {
+	if !r.opts.WaitLogin && (r.opts.JSON || !r.deps.interactive()) {
 		res.Notice = loginHints[r.opts.Agent] + " Después, " + saveIt + "."
 		return res, nil
+	}
+	if r.opts.SignedOut != nil {
+		r.opts.SignedOut(res)
 	}
 	if r.opts.Progress != nil {
 		if res.Previous != "" {
@@ -512,7 +546,8 @@ func agentAccountListAt(ctx context.Context, catalogDir, localFile, workspace st
 		return AgentAccountListResult{}, err
 	}
 	defer release()
-	res := AgentAccountListResult{Workspace: s.workspace.String(), Target: s.target.String(), Identity: s.scope.Identity.String()}
+	res := AgentAccountListResult{Workspace: s.workspace.String(), Target: s.target.String(), Identity: s.scope.Identity.String(),
+		SharedWith: append([]string{}, s.sharing...)}
 	for _, id := range agent.AccountAgents {
 		obs, err := s.observe(id)
 		if err != nil {

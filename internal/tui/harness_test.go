@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -68,13 +69,32 @@ type fake struct {
 	cancelErr map[string]error
 	// finished anota lo que terminó, en orden, también lo cancelado.
 	finished []string
+
+	// Lo de la ficha, por workspace.
+	accounts   map[string][]commands.AgentAccounts
+	sharedWith map[string][]string
+	inbox      map[string][]commands.InboxFile
+	settings   map[string]commands.WorkspaceSettingsResult
+	// readErr falla la consulta «accounts:<ws>», «inbox:<ws>» o «settings:<ws>».
+	readErr map[string]error
+	// useErr falla el cambio de cuenta de un workspace.
+	useErr map[string]error
+	// reads anota cada consulta de la ficha; readsNoMark, las que corrieron
+	// con la terminal cedida.
+	reads, readsNoMark []string
+	// used anota los cambios de cuenta: «ws agente cuenta», con «+» si es
+	// nueva; saved, las sesiones guardadas; cleaned, cada selección borrada;
+	// changed, cada ajuste.
+	used, saved2, cleaned, changed []string
 }
 
 func newFake() *fake {
 	return &fake{
 		state: map[string]string{}, down: map[string]string{}, gates: map[string]*gateState{},
 		openErr: map[string]error{}, openErrOnce: map[string]error{}, openWarn: map[string][]string{}, cancelErr: map[string]error{}, stopErr: map[string]error{}, progress: map[string][]string{},
-		windows: map[string]bool{},
+		windows:  map[string]bool{},
+		accounts: map[string][]commands.AgentAccounts{}, sharedWith: map[string][]string{}, inbox: map[string][]commands.InboxFile{},
+		settings: map[string]commands.WorkspaceSettingsResult{}, readErr: map[string]error{}, useErr: map[string]error{},
 	}
 }
 
@@ -300,8 +320,233 @@ func (f *fake) commands() Commands {
 			}
 			return f.saveErr
 		},
-		Now: func() time.Time { return now },
+		Now:         func() time.Time { return now },
+		AccountList: f.accountList,
+		AccountUse:  f.accountUse,
+		AccountSave: f.accountSave,
+		InboxList: func(ctx context.Context, opts commands.InboxOptions) (commands.InboxListResult, error) {
+			// Lo que hay cuando empieza la consulta.
+			f.mu.Lock()
+			res := commands.InboxListResult{Workspace: opts.Workspace, Files: slices.Clone(f.inbox[opts.Workspace])}
+			f.mu.Unlock()
+			if err := f.read(ctx, "inbox:"+opts.Workspace); err != nil {
+				return commands.InboxListResult{}, err
+			}
+			if res.Files == nil {
+				res.Files = []commands.InboxFile{}
+			}
+			return res, nil
+		},
+		InboxClean: func(ctx context.Context, opts commands.InboxOptions) (commands.InboxCleanResult, error) {
+			if opts.Files == nil || !opts.Yes {
+				return commands.InboxCleanResult{}, errors.New("la ficha borra con Yes y una selección")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			res := commands.InboxCleanResult{Workspace: opts.Workspace, Confirmed: true}
+			var names []string
+			var failed []string
+			for _, file := range opts.Files {
+				names = append(names, file.Name)
+				i := slices.IndexFunc(f.inbox[opts.Workspace], func(g commands.InboxFile) bool { return g.Name == file.Name })
+				switch {
+				case i < 0 || !f.inbox[opts.Workspace][i].ModTime.Equal(file.ModTime):
+					file.Status = commands.InboxSkipped
+				case strings.HasPrefix(file.Name, "fallido"):
+					file.Status, file.Reason = commands.InboxFailed, "permission denied"
+					failed = append(failed, file.Name)
+				default:
+					file.Status, file.Removed = commands.InboxRemoved, true
+					f.inbox[opts.Workspace] = slices.Delete(f.inbox[opts.Workspace], i, i+1)
+				}
+				res.Files = append(res.Files, file)
+			}
+			f.cleaned = append(f.cleaned, opts.Workspace+": "+strings.Join(names, " "))
+			if len(failed) > 0 {
+				return res, cmdErr("inbox.clean_failed", "no se pudieron borrar: "+strings.Join(failed, ", "))
+			}
+			return res, nil
+		},
+		Settings: f.settingsOf,
+		// El selector de carpetas lee de verdad: los tests fijan HOME.
+		HostFolder:     commands.HostFolder,
+		MakeHostFolder: commands.MakeHostFolder,
 	}
+}
+
+// read anota una consulta de la ficha, la retiene si hay una compuerta y la
+// falla si se pidió.
+func (f *fake) read(ctx context.Context, key string) error {
+	f.note(&f.reads, key)
+	if !commands.PromptsDisabled(ctx) {
+		f.note(&f.readsNoMark, key)
+	}
+	if err := f.wait(ctx, key); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readErr[key]
+}
+
+func (f *fake) accountList(ctx context.Context, ws string) (commands.AgentAccountListResult, error) {
+	f.mu.Lock()
+	res := commands.AgentAccountListResult{Workspace: ws, SharedWith: slices.Clone(f.sharedWith[ws])}
+	for _, a := range f.accounts[ws] {
+		a.Accounts = slices.Clone(a.Accounts)
+		res.Agents = append(res.Agents, a)
+	}
+	f.mu.Unlock()
+	if err := f.read(ctx, "accounts:"+ws); err != nil {
+		return commands.AgentAccountListResult{}, err
+	}
+	if res.SharedWith == nil {
+		res.SharedWith = []string{}
+	}
+	return res, nil
+}
+
+// agentOf es el agente id de ws; con f.mu tomado.
+func (f *fake) agentOf(ws, id string) *commands.AgentAccounts {
+	for i := range f.accounts[ws] {
+		if f.accounts[ws][i].Agent == id {
+			return &f.accounts[ws][i]
+		}
+	}
+	return nil
+}
+
+// activate deja activa la cuenta name de a, o ninguna; con f.mu tomado.
+func activate(a *commands.AgentAccounts, name string) (previous string) {
+	for i := range a.Accounts {
+		if a.Accounts[i].Active {
+			previous = a.Accounts[i].Name
+		}
+		a.Accounts[i].Active = a.Accounts[i].Name == name
+	}
+	return previous
+}
+
+func (f *fake) accountUse(ctx context.Context, opts commands.AgentAccountOptions) (commands.AgentAccountResult, error) {
+	ws := opts.Workspace
+	mark := ""
+	if opts.New {
+		mark = " +"
+	}
+	f.note(&f.used, ws+" "+opts.Agent+" "+opts.Account+mark)
+	f.mu.Lock()
+	if err := f.useErr[ws]; err != nil {
+		f.mu.Unlock()
+		return commands.AgentAccountResult{}, err
+	}
+	a := f.agentOf(ws, opts.Agent)
+	exists := slices.ContainsFunc(a.Accounts, func(e commands.AgentAccountEntry) bool { return e.Name == opts.Account })
+	res := commands.AgentAccountResult{Agent: opts.Agent, Account: opts.Account, Workspace: ws}
+	if !opts.New {
+		defer f.mu.Unlock()
+		if !exists {
+			return commands.AgentAccountResult{}, cmdErr("agent.account_not_found", "no hay ninguna cuenta "+opts.Account)
+		}
+		res.Previous, res.Status = activate(a, opts.Account), "activated"
+		res.AlsoAffected = slices.Clone(f.sharedWith[ws])
+		res.Notice = "Si tienes un " + opts.Agent + " abierto, sigue con la cuenta anterior: ciérralo y retoma la conversación con el `" + opts.Agent + " resume <ID>` que muestra al salir, o con el nombre que le pusiste con /rename. La lista de resume solo trae las conversaciones creadas con la cuenta en uso."
+		return res, nil
+	}
+	if exists {
+		f.mu.Unlock()
+		return commands.AgentAccountResult{}, cmdErr("agent.account_exists", "ya hay otra cuenta de "+opts.Agent+" guardada como "+opts.Account)
+	}
+	if a.Unsaved {
+		f.mu.Unlock()
+		return commands.AgentAccountResult{}, cmdErr("agent.account_unsaved", "la sesión en uso no está guardada")
+	}
+	signed := commands.AgentAccountResult{Agent: opts.Agent, Account: opts.Account, Status: "signed_out", Workspace: ws, Previous: activate(a, "")}
+	if signed.Previous != "" {
+		signed.AlsoAffected = slices.Clone(f.sharedWith[ws])
+	}
+	a.Session = "none"
+	f.mu.Unlock()
+	if !opts.WaitLogin || opts.SignedOut == nil {
+		return commands.AgentAccountResult{}, errors.New("la ficha pide la espera")
+	}
+	opts.SignedOut(signed)
+	if err := f.wait(ctx, "login:"+ws); err != nil {
+		return commands.AgentAccountResult{}, commands.WrapError(commands.CategoryGeneral, "agent.account_failed", "se dejó de esperar el inicio de sesión de "+opts.Agent+" en "+ws, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a.Session = "complete"
+	a.Accounts = append(a.Accounts, commands.AgentAccountEntry{Name: opts.Account, Active: true})
+	res.Status, res.Previous, res.AlsoAffected = "saved", signed.Previous, slices.Clone(f.sharedWith[ws])
+	return res, nil
+}
+
+func (f *fake) accountSave(ctx context.Context, opts commands.AgentAccountOptions) (commands.AgentAccountResult, error) {
+	ws := opts.Workspace
+	f.note(&f.saved2, ws+" "+opts.Agent+" "+opts.Account)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.agentOf(ws, opts.Agent)
+	res := commands.AgentAccountResult{Agent: opts.Agent, Account: opts.Account, Workspace: ws}
+	if !opts.OnlyUnsaved {
+		return res, errors.New("la ficha guarda con OnlyUnsaved")
+	}
+	if !a.Unsaved {
+		for _, acc := range a.Accounts {
+			if acc.Active {
+				res.Account = acc.Name
+			}
+		}
+		res.Status = "unchanged"
+		return res, nil
+	}
+	if slices.ContainsFunc(a.Accounts, func(e commands.AgentAccountEntry) bool { return e.Name == opts.Account }) {
+		return commands.AgentAccountResult{}, cmdErr("agent.account_exists", "ya hay otra cuenta guardada como "+opts.Account)
+	}
+	a.Unsaved = false
+	a.Accounts = append(a.Accounts, commands.AgentAccountEntry{Name: opts.Account})
+	activate(a, opts.Account)
+	res.Status = "saved"
+	return res, nil
+}
+
+func (f *fake) settingsOf(ctx context.Context, opts commands.WorkspaceSettingsOptions) (commands.WorkspaceSettingsResult, error) {
+	ws := opts.Workspace
+	if opts.OpenIn == "" && opts.Downloads == "" {
+		if err := f.read(ctx, "settings:"+ws); err != nil {
+			return commands.WorkspaceSettingsResult{}, err
+		}
+	} else {
+		f.note(&f.changed, ws+" open_in="+opts.OpenIn+" downloads="+opts.Downloads)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	res := f.settings[ws]
+	res.Workspace = ws
+	if res.OpenIn.Value == "" {
+		res.OpenIn = commands.SettingValue{Value: "floating", Origin: "default"}
+	}
+	if res.Downloads.Value == "" {
+		res.Downloads = commands.SettingValue{Value: "~/Downloads/yoby/" + ws, Origin: "default"}
+	}
+	switch opts.OpenIn {
+	case "":
+	case commands.SettingInherit:
+		res.OpenIn, res.Changed = commands.SettingValue{Value: "floating", Origin: "default"}, true
+	default:
+		res.OpenIn, res.Changed = commands.SettingValue{Value: opts.OpenIn, Origin: "workspace"}, true
+	}
+	switch d := opts.Downloads; {
+	case d == "":
+	case d == commands.SettingInherit:
+		res.Downloads, res.Changed = commands.SettingValue{Value: "~/Downloads/yoby/" + ws, Origin: "default"}, true
+	case strings.HasPrefix(d, "/") || strings.HasPrefix(d, "~/"):
+		res.Downloads, res.Changed = commands.SettingValue{Value: d, Origin: "workspace"}, true
+	default:
+		return commands.WorkspaceSettingsResult{}, cmdErr("usage.invalid_flag", "--downloads: la carpeta tiene que ser absoluta o empezar con ~/")
+	}
+	f.settings[ws] = res
+	return res, nil
 }
 
 // harness corre el modelo sin terminal: cada comando en su goroutine, y
@@ -320,8 +565,15 @@ type harness struct {
 
 type doneMsg struct{ msg tea.Msg }
 
+// realHome es el HOME con el que arrancó el test.
+var realHome = os.Getenv("HOME")
+
 func newHarness(t *testing.T, f *fake, w, h int) *harness {
 	t.Helper()
+	// El selector de carpetas lee el home de verdad: nunca el del usuario.
+	if os.Getenv("HOME") == realHome {
+		t.Setenv("HOME", t.TempDir())
+	}
 	m := newModel(context.Background(), f.commands())
 	m.every = 0
 	hs := &harness{t: t, f: f, m: m, msgs: make(chan tea.Msg, 256)}
@@ -440,6 +692,14 @@ func keyMsg(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
 		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}
+	case "right":
+		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "pgdown":
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}
+	case "pgup":
+		return tea.KeyPressMsg{Code: tea.KeyPgUp}
 	case "backspace":
 		return tea.KeyPressMsg{Code: tea.KeyBackspace}
 	case "ctrl+c":
