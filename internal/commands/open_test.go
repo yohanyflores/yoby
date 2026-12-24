@@ -27,8 +27,10 @@ import (
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -211,9 +213,26 @@ func launchedHandoff(p plan.Plan) string {
 			if i := slices.Index(l.Args, "--agent-handoff"); i >= 0 {
 				return l.Args[i+1]
 			}
+			// En kitty, el comando va en la sesión, con cada palabra entre
+			// comillas (ADR-0041).
+			if _, rest, ok := strings.Cut(l.Stdin, "'--agent-handoff' '"); ok {
+				mark, _, _ := strings.Cut(rest, "'")
+				return mark
+			}
 		}
 	}
 	return ""
+}
+
+// launches cuenta los planes que lanzan una ventana.
+func launches(plans []plan.Plan) int {
+	n := 0
+	for _, p := range plans {
+		if hasStep(p, plan.KindTerminalLaunch) {
+			n++
+		}
+	}
+	return n
 }
 
 // planWith devuelve el último plan aplicado con un paso de tipo kind.
@@ -264,6 +283,9 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		workspaceLockBase: lockBase,
 		// El entorno ya está aislado (setupIsolatedEnv).
 		hostState: defaultHostState(),
+		// Sin Hyprland: los tests de ir a la ventana ponen el suyo.
+		windows: func(context.Context) ([]terminal.Window, error) { return nil, desktop.ErrUnavailable },
+		dataDir: config.DefaultDataDir,
 	}
 }
 
@@ -596,7 +618,7 @@ func TestOpenBusyLockAndOutdatedAndDerivedUIDAndJSON(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatal(err)
 		}
-		for _, key := range []string{"workspace", "target", "container", "cloned_repositories", "terminal", "warnings"} {
+		for _, key := range []string{"workspace", "target", "window", "container", "cloned_repositories", "terminal", "warnings"} {
 			if _, ok := doc[key]; !ok {
 				t.Errorf("falta el campo %q en el JSON: %s", key, string(raw))
 			}
@@ -1809,7 +1831,7 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 		if layers := targetApp.plans[len(targetApp.plans)-1]; !reflect.DeepEqual(layers, wantLayers) {
 			t.Errorf("plan de las capas:\n got  %#v\n want %#v", layers, wantLayers)
 		}
-		if len(hostApp.plans) != 1 {
+		if launches(hostApp.plans) != 1 {
 			t.Error("después de las capas se conecta la terminal")
 		}
 		if !strings.Contains(progress.String(), "Aplicando las capas de mise…") {
@@ -1851,7 +1873,7 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 				t.Fatal("no debía ejecutar mise en un contenedor de otra imagen")
 			}
 		}
-		if len(hostApp.plans) != 1 {
+		if launches(hostApp.plans) != 1 {
 			t.Error("debía conectar la terminal igual")
 		}
 		found := false
@@ -5309,6 +5331,252 @@ func TestOpenRecordsLastOpened(t *testing.T) {
 		}
 		if !strings.Contains(progress.String(), "no se pudo anotar la última apertura de api-fix") {
 			t.Errorf("--here no lo avisó:\n%s", progress.String())
+		}
+	})
+}
+
+// mainWindowOf es la ventana principal de ws, como la da Hyprland.
+func mainWindowOf(ws, address string, focusHistory int) terminal.Window {
+	return terminal.Window{Address: address, Class: "dev.yoby.ws-" + ws, Title: "yoby · " + ws, FocusHistoryID: focusHistory}
+}
+
+// entryPlans son los planes del host que escriben la entrada de escritorio.
+func entryPlans(plans []plan.Plan) []plan.Plan {
+	var out []plan.Plan
+	for _, p := range plans {
+		for _, s := range p.Steps {
+			if w, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(w.Path, ".desktop") {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// Ir a la ventana abierta (spec terminal, «Ir a la ventana abierta», y
+// ADR-0041).
+func TestOpenGoesToWindow(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ventana encontrada: sin terminal, sin candado, sin Docker y sin tocar el target", func(t *testing.T) {
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		deps.windows = func(context.Context) ([]terminal.Window, error) {
+			return []terminal.Window{
+				mainWindowOf("api-fix", "0xa", 5),
+				{Address: "0xb", Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix · fix", FocusHistoryID: 0},
+				mainWindowOf("api-fix", "0xc", 2),
+			}, nil
+		}
+		deps.detectTerminals = func() local.InstalledTerminals {
+			t.Error("no debía buscar la terminal")
+			return local.InstalledTerminals{}
+		}
+		deps.dockerCheck = func(context.Context) error {
+			t.Error("no debía consultar Docker")
+			return local.ErrDockerUnavailable
+		}
+		// Una actualización tiene el candado del workspace.
+		release, err := deps.localTarget().LockWorkspace(testProject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		api := mustID(t, "api-fix")
+		before := time.Now()
+
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if res.Window != WindowFocused || res.Container != nil || res.ClonedRepos != nil || res.Terminal != "" || res.Target != "laptop" {
+			t.Fatalf("resultado: %+v", res)
+		}
+		if len(targetApp.plans) != 0 {
+			t.Fatalf("no debía aplicar nada en el target: %#v", targetApp.plans)
+		}
+		// La entrada de escritorio, en su propio plan, antes del foco.
+		if len(hostApp.plans) != 2 || len(entryPlans(hostApp.plans[:1])) != 1 {
+			t.Fatalf("planes del host: %#v", hostApp.plans)
+		}
+		if focus := hostApp.plans[1]; len(focus.Steps) != 1 || focus.Steps[0] != (plan.WindowFocusStep{Address: "0xc"}) {
+			t.Fatalf("plan del foco: %#v", focus.Steps)
+		}
+		data := os.Getenv("XDG_DATA_HOME")
+		entry := hostApp.plans[0].Steps[3].(plan.WriteFileStep)
+		if entry.Path != filepath.Join(data, "applications", "dev.yoby.ws-api-fix.desktop") ||
+			!strings.Contains(entry.Content, "\nIcon="+filepath.Join(data, "yoby", "icons", "dev.yoby.ws-api-fix.svg")+"\n") ||
+			!strings.Contains(entry.Content, "\nExec=/abs/yoby open api-fix\n") {
+			t.Fatalf("entrada: %#v", entry)
+		}
+		if svg := hostApp.plans[0].Steps[1].(plan.WriteFileStep); !strings.HasPrefix(svg.Content, "<svg") {
+			t.Fatalf("ícono: %.40q", svg.Content)
+		}
+		if got := deps.hostState.lastOpened(api); got.Before(before) {
+			t.Errorf("la última apertura debía actualizarse: %v", got)
+		}
+		if got := res.Text(); got != "api-fix (en laptop) ya tenía una ventana: se enfocó." {
+			t.Errorf("Text() = %q", got)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != `{"workspace":"api-fix","target":"laptop","window":"focused","warnings":[]}` {
+			t.Errorf("JSON: %s", raw)
+		}
+	})
+
+	// opensWith abre api-fix con las ventanas dadas y comprueba que lanzó
+	// una ventana, sin enfocar ninguna.
+	opensWith := func(t *testing.T, opts OpenOptions, windows func(context.Context) ([]terminal.Window, error), hostFn func(context.Context, plan.Plan) error) (OpenResult, *openRecordingApplier) {
+		t.Helper()
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{fn: hostFn}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		if windows != nil {
+			deps.windows = windows
+		}
+		opts.Workspace = "api-fix"
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, opts, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if res.Window != WindowOpened || res.Container == nil || launches(hostApp.plans) != 1 {
+			t.Fatalf("debía abrir una ventana: %+v, planes del host %#v", res, hostApp.plans)
+		}
+		// La entrada de escritorio, una sola vez y antes del lanzamiento.
+		if entries := entryPlans(hostApp.plans); len(entries) != 1 || !hasStep(hostApp.plans[len(hostApp.plans)-1], plan.KindTerminalLaunch) {
+			t.Fatalf("planes del host: %#v", hostApp.plans)
+		}
+		return res, hostApp
+	}
+	noWindowWarnings := func(t *testing.T, res OpenResult) {
+		t.Helper()
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "ventana") || strings.Contains(w, "ícono") {
+				t.Errorf("aviso inesperado: %q", w)
+			}
+		}
+	}
+
+	t.Run("solo una ventana de lane: abre la principal", func(t *testing.T) {
+		res, _ := opensWith(t, OpenOptions{}, func(context.Context) ([]terminal.Window, error) {
+			return []terminal.Window{{Address: "0xb", Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix · fix"}}, nil
+		}, nil)
+		noWindowWarnings(t, res)
+	})
+
+	t.Run("la ventana de un workspace que empieza igual no cuenta", func(t *testing.T) {
+		res, _ := opensWith(t, OpenOptions{}, func(context.Context) ([]terminal.Window, error) {
+			return []terminal.Window{mainWindowOf("api-fix-remoto", "0xd", 0)}, nil
+		}, nil)
+		noWindowWarnings(t, res)
+	})
+
+	t.Run("sin Hyprland abre sin aviso", func(t *testing.T) {
+		res, _ := opensWith(t, OpenOptions{}, nil, nil)
+		noWindowWarnings(t, res)
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"window":"opened"`) || !strings.Contains(string(raw), `"cloned_repositories":[]`) {
+			t.Errorf("JSON: %s", raw)
+		}
+	})
+
+	t.Run("la búsqueda falla: abre con un aviso", func(t *testing.T) {
+		res, _ := opensWith(t, OpenOptions{}, func(context.Context) ([]terminal.Window, error) {
+			return nil, errors.New("hyprctl no respondió en 1s")
+		}, nil)
+		if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+			return strings.Contains(w, "no se pudo buscar la ventana abierta de api-fix") && strings.Contains(w, "hyprctl no respondió")
+		}) {
+			t.Fatalf("avisos: %v", res.Warnings)
+		}
+	})
+
+	t.Run("el foco falla: abre otra con un aviso y la entrada una sola vez", func(t *testing.T) {
+		res, hostApp := opensWith(t, OpenOptions{}, func(context.Context) ([]terminal.Window, error) {
+			return []terminal.Window{mainWindowOf("api-fix", "0xa", 0)}, nil
+		}, func(_ context.Context, p plan.Plan) error {
+			if hasStep(p, plan.KindWindowFocus) {
+				return errors.New("No such window found")
+			}
+			return nil
+		})
+		if !hasStep(hostApp.plans[1], plan.KindWindowFocus) {
+			t.Fatalf("debía intentar el foco: %#v", hostApp.plans)
+		}
+		if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+			return strings.Contains(w, "no se pudo ir a la ventana abierta de api-fix") && strings.Contains(w, "No such window")
+		}) {
+			t.Fatalf("avisos: %v", res.Warnings)
+		}
+	})
+
+	t.Run("la entrada no se puede escribir: abre igual con un aviso", func(t *testing.T) {
+		res, _ := opensWith(t, OpenOptions{}, nil, func(_ context.Context, p plan.Plan) error {
+			if len(entryPlans([]plan.Plan{p})) > 0 {
+				return errors.New("permission denied")
+			}
+			return nil
+		})
+		if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+			return strings.Contains(w, "no se pudo dejar el ícono de la ventana de api-fix") && strings.Contains(w, "permission denied")
+		}) {
+			t.Fatalf("avisos: %v", res.Warnings)
+		}
+	})
+
+	t.Run("una carpeta de datos que no sirve: abre igual con un aviso", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.dataDir = func() (string, error) { return "/datos\nraros", nil }
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if len(entryPlans(hostApp.plans)) != 0 || !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "ícono") }) {
+			t.Fatalf("avisos: %v, planes %#v", res.Warnings, hostApp.plans)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		opts OpenOptions
+	}{
+		{"--new-window abre otra", OpenOptions{NewWindow: true}},
+		{"--recreate no busca", OpenOptions{Recreate: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _ := opensWith(t, tc.opts, func(context.Context) ([]terminal.Window, error) {
+				t.Error("no debía buscar la ventana")
+				return []terminal.Window{mainWindowOf("api-fix", "0xa", 0)}, nil
+			}, nil)
+			noWindowWarnings(t, res)
+		})
+	}
+
+	t.Run("--here no busca ni escribe la entrada", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.windows = func(context.Context) ([]terminal.Window, error) {
+			t.Error("no debía buscar la ventana")
+			return nil, nil
+		}
+		if _, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Here: true}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if len(entryPlans(hostApp.plans)) != 0 {
+			t.Fatalf("no debía escribir la entrada: %#v", hostApp.plans)
 		}
 	})
 }

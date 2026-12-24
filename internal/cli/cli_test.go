@@ -370,6 +370,9 @@ func setupIsolatedCLIEnv(t *testing.T) string {
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("HOME", base)
+	// Ni las ventanas ni el ícono del escritorio del usuario (ADR-0041).
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
 	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
 		prev, had := os.LookupEnv(k)
 		_ = os.Unsetenv(k)

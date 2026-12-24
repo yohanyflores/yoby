@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -222,14 +223,24 @@ func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []
 	default:
 		// kitty: escritura sin lectura, y ctrl+alt+v envía el portapapeles
 		// del host con `yoby send`, que hereda YOBY_WORKSPACE (y YOBY_LANE)
-		// del entorno de la ventana.
+		// del entorno de la ventana. La clase y el título van en la sesión,
+		// que kitty lee de su entrada: solo valen para la ventana que ella
+		// crea. Con `--class` y `--title`, una pestaña desacoplada o una
+		// ventana nueva del mismo proceso los heredaría y pasaría por la del
+		// workspace (ADR-0041).
 		args = append([]string{
-			"--class", class,
-			"--title", title,
+			"--session", "-",
 			"-o", "clipboard_control=write-clipboard write-primary",
 			"-o", "map ctrl+alt+v launch --type=background " + kittyQuote(cmdArgs[0]) + " send --notify",
 		}, kittyMaps...)
-		args = append(args, cmdArgs...)
+		var p plan.Plan
+		p.Add(plan.TerminalLaunchStep{
+			Binary: choice.BinaryPath,
+			Args:   args,
+			Env:    env,
+			Stdin:  KittySession(class, title, cmdArgs),
+		})
+		return p
 	}
 
 	var p plan.Plan
@@ -241,9 +252,106 @@ func planLaunchWithArgs(choice Choice, wsID catalog.ID, title string, cmdArgs []
 	return p
 }
 
+// KittySession es la sesión de kitty de una ventana de yoby: su clase, su
+// título y el comando, con cada palabra entre comillas.
+func KittySession(class, title string, cmdArgs []string) string {
+	words := make([]string, len(cmdArgs))
+	for i, a := range cmdArgs {
+		words[i] = kittyQuote(a)
+	}
+	return "os_window_class " + class + "\nos_window_title " + title + "\nlaunch " + strings.Join(words, " ") + "\n"
+}
+
 // kittyQuote cita una palabra para la línea de un `map … launch` de kitty,
 // que la separa como una shell: entre comillas simples, y cada comilla simple
 // como '"'"'.
 func kittyQuote(word string) string {
 	return "'" + strings.ReplaceAll(word, "'", `'"'"'`) + "'"
+}
+
+// Window es una ventana del escritorio, como la observa el borde (ADR-0041).
+type Window struct {
+	Address string
+	Class   string
+	Title   string
+	// FocusHistoryID: cuanto más bajo, más reciente fue su último foco.
+	FocusHistoryID int
+}
+
+// MainWindow elige, entre windows, la ventana principal de wsID: la de su
+// clase exacta y el título de la ventana principal, nunca una de lane. Si hay
+// varias, la usada más recientemente. ok es false si no hay ninguna.
+func MainWindow(wsID catalog.ID, windows []Window) (w Window, ok bool) {
+	for _, c := range windows {
+		id, lane, yoby := ParseWindow(c.Class, c.Title)
+		if !yoby || lane || id != wsID {
+			continue
+		}
+		if !ok || c.FocusHistoryID < w.FocusHistoryID {
+			w, ok = c, true
+		}
+	}
+	return w, ok
+}
+
+// PlanFocus arma el plan del host que enfoca w.
+func PlanFocus(w Window) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.WindowFocusStep{Address: w.Address})
+	return p
+}
+
+// desktopEntryPaths son las rutas de la entrada de escritorio de wsID y de
+// su ícono bajo dataDir (ADR-0041). Una ruta que no es absoluta, o que tiene
+// caracteres de control o `\`, que una entrada de escritorio no admite, es un
+// error.
+func desktopEntryPaths(wsID catalog.ID, dataDir string) (entry, svg string, err error) {
+	if !filepath.IsAbs(dataDir) || config.HasControlChars(dataDir) || strings.Contains(dataDir, `\`) {
+		return "", "", fmt.Errorf("la carpeta de datos %q no sirve para una entrada de escritorio", dataDir)
+	}
+	name := WindowClass(wsID)
+	return filepath.Join(dataDir, "applications", name+".desktop"),
+		filepath.Join(dataDir, "yoby", "icons", name+".svg"), nil
+}
+
+// PlanDesktopEntry arma el plan del host que deja la entrada de escritorio
+// oculta de wsID, con su ícono svg, en dataDir (ADR-0041): primero el ícono
+// y después la entrada, las dos atómicas. yobyExec va en Exec si es una ruta
+// segura; si no, `yoby` a secas.
+func PlanDesktopEntry(wsID catalog.ID, svg, yobyExec, dataDir string) (plan.Plan, error) {
+	entryPath, svgPath, err := desktopEntryPaths(wsID, dataDir)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	bin := "yoby"
+	if SafeBinaryPath(yobyExec) {
+		bin = yobyExec
+	}
+	content := "[Desktop Entry]\n" +
+		"Type=Application\n" +
+		"Name=" + WindowTitle(wsID) + "\n" +
+		"NoDisplay=true\n" +
+		"StartupWMClass=" + WindowClass(wsID) + "\n" +
+		"Icon=" + svgPath + "\n" +
+		"Exec=" + bin + " open " + wsID.String() + "\n"
+	var p plan.Plan
+	p.Add(
+		plan.MkdirStep{Path: filepath.Dir(svgPath), Perm: 0o755},
+		plan.WriteFileStep{Path: svgPath, Content: svg, Perm: 0o644, Atomic: true},
+		plan.MkdirStep{Path: filepath.Dir(entryPath), Perm: 0o755},
+		plan.WriteFileStep{Path: entryPath, Content: content, Perm: 0o644, Atomic: true},
+	)
+	return p, nil
+}
+
+// PlanRemoveDesktopEntry arma el plan del host que borra la entrada de
+// escritorio de wsID y su ícono; si no existen, no hay nada que hacer.
+func PlanRemoveDesktopEntry(wsID catalog.ID, dataDir string) (plan.Plan, error) {
+	entryPath, svgPath, err := desktopEntryPaths(wsID, dataDir)
+	if err != nil {
+		return plan.Plan{}, err
+	}
+	var p plan.Plan
+	p.Add(plan.RemoveStep{Path: entryPath}, plan.RemoveStep{Path: svgPath})
+	return p, nil
 }

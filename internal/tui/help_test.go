@@ -14,7 +14,7 @@ func TestHelp(t *testing.T) {
 		if h.m.mode != modeHelp {
 			t.Fatalf("? no abrió la ayuda: modo %v", h.m.mode)
 		}
-		h.mustShow("ayuda", "⏎ abrir en una ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda")
+		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda")
 		if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
 			t.Fatalf("barra de abajo = %q", bottom)
 		}

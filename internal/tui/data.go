@@ -26,6 +26,8 @@ type entry struct {
 	// foreign, unknown o unchecked.
 	state      string
 	lastOpened time.Time
+	// window dice si tiene su ventana abierta en este host (ADR-0041).
+	window bool
 	// estimated dice que lastOpened es la hora en que el manager lanzó la
 	// apertura, hasta que su target dé la que anotó yoby.
 	estimated bool
@@ -49,6 +51,9 @@ type action struct {
 	started time.Time
 	// interrupted dice que un Ctrl+C la canceló con la terminal cedida.
 	interrupted bool
+	// newWindow dice que la apertura abre otra ventana aunque ya haya una
+	// (`o`): reintentarla la repite igual.
+	newWindow bool
 }
 
 const (

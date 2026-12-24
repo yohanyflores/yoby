@@ -119,6 +119,8 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindAgentAddKey,
 	plan.KindCheckpoint,
 	plan.KindTerminalLaunch,
+	// Enfoca una ventana del host (ADR-0041).
+	plan.KindWindowFocus,
 	plan.KindComposeUp,
 	plan.KindAttach,
 	plan.KindExec,

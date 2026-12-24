@@ -23,6 +23,7 @@ func (m *model) actions() []menuItem {
 			name = "reintentar abrir " + e.id
 		}
 		out = append(out, menuItem{id: "act:open", key: "enter", name: name})
+		out = append(out, menuItem{id: "act:open-new", key: "o", name: "abrir otra ventana de " + e.id})
 	}
 	if m.canRetryInTerminal(e) {
 		out = append(out, menuItem{id: "act:terminal", key: "t", name: "conectar en la terminal"})
@@ -178,6 +179,8 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 		m.menuReset()
 	case "enter":
 		return m.do("act:open")
+	case "o":
+		return m.do("act:open-new")
 	case "t":
 		return m.do("act:terminal")
 	case "/":
@@ -208,7 +211,10 @@ func (m *model) do(id string) tea.Cmd {
 	switch id {
 	case "act:open":
 		m.chosen = true
-		return m.startOpen(e, false)
+		return m.startOpen(e, false, false)
+	case "act:open-new":
+		m.chosen = true
+		return m.startOpen(e, false, true)
 	case "act:terminal":
 		return m.retryInTerminal(e)
 	case "act:stop":

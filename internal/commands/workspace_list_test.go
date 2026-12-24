@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
 )
 
 func (f *lifecycleFixture) list(t *testing.T, ctx context.Context) (WorkspaceListResult, map[string]string) {
@@ -331,5 +333,83 @@ func TestWorkspaceListPartial(t *testing.T) {
 				t.Errorf("el error nombra %q: %s", other, e.Message)
 			}
 		}
+	}
+}
+
+// En Hyprland, la lista dice qué workspaces tienen su ventana principal
+// abierta en este host; fuera de Hyprland, o si falla, no dice nada
+// (ADR-0041).
+func TestWorkspaceListWindows(t *testing.T) {
+	windowsOf := func(res WorkspaceListResult) map[string]string {
+		out := map[string]string{}
+		for _, w := range res.Workspaces {
+			switch {
+			case w.Window == nil:
+				out[w.Workspace] = "nil"
+			case *w.Window:
+				out[w.Workspace] = "sí"
+			default:
+				out[w.Workspace] = "no"
+			}
+		}
+		return out
+	}
+	setup := func(t *testing.T) *lifecycleFixture {
+		f := newLifecycleFixture(t, false)
+		writeCatalog(t, f.fx, map[string]string{"workspaces/web.toml": wsTOML("web", f.target)})
+		if err := os.Remove(filepath.Join(f.fx.catalogDir, "workspaces", "api-remoto.toml")); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	t.Run("en Hyprland", func(t *testing.T) {
+		f := setup(t)
+		calls := 0
+		f.deps.open.windows = func(context.Context) ([]terminal.Window, error) {
+			calls++
+			return []terminal.Window{
+				mainWindowOf("api-fix", "0xa", 1),
+				{Address: "0xb", Class: "dev.yoby.ws-web", Title: "yoby · web · fix"},
+			}, nil
+		}
+		for _, opts := range []WorkspaceListOptions{{}, {NoState: true}} {
+			calls = 0
+			res, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, opts, f.deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(windowsOf(res)); got != "map[api-fix:sí web:no]" || calls != 1 || len(res.Warnings) != 0 {
+				t.Fatalf("NoState=%v: ventanas %s, búsquedas %d, avisos %q", opts.NoState, got, calls, res.Warnings)
+			}
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"window":true`) || !strings.Contains(string(raw), `"window":false`) {
+				t.Fatalf("JSON: %s", raw)
+			}
+			if text := res.Text(); !strings.Contains(text, "VENTANA") || !strings.Contains(text, "abierta") {
+				t.Fatalf("texto:\n%s", text)
+			}
+		}
+	})
+
+	for name, windows := range map[string]func(context.Context) ([]terminal.Window, error){
+		"fuera de Hyprland": func(context.Context) ([]terminal.Window, error) { return nil, desktop.ErrUnavailable },
+		"la búsqueda falla": func(context.Context) ([]terminal.Window, error) { return nil, fmt.Errorf("hyprctl no respondió") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.deps.open.windows = windows
+			res, _ := f.list(t, context.Background())
+			if got := fmt.Sprint(windowsOf(res)); got != "map[api-fix:nil web:nil]" || len(res.Warnings) != 0 {
+				t.Fatalf("ventanas %s, avisos %q", got, res.Warnings)
+			}
+			raw, _ := json.Marshal(res)
+			if strings.Contains(string(raw), `"window"`) || strings.Contains(res.Text(), "VENTANA") {
+				t.Fatalf("no debía decir nada de ventanas: %s\n%s", raw, res.Text())
+			}
+		})
 	}
 }

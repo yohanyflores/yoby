@@ -725,6 +725,48 @@ func TestWorkspaceDeleteReadOnlyFolders(t *testing.T) {
 	f.requireDeleted(t)
 }
 
+// Borrar quita la entrada de escritorio de la ventana y su ícono en este
+// host; si no están no es un error, y no poder quitarlos es un aviso
+// (ADR-0041).
+func TestWorkspaceDeleteRemovesDesktopEntry(t *testing.T) {
+	paths := func(t *testing.T, ws string) (entry, svg string) {
+		data := os.Getenv("XDG_DATA_HOME")
+		if data == "" {
+			t.Fatal("XDG_DATA_HOME sin aislar")
+		}
+		return filepath.Join(data, "applications", "dev.yoby.ws-"+ws+".desktop"),
+			filepath.Join(data, "yoby", "icons", "dev.yoby.ws-"+ws+".svg")
+	}
+	bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+		entry, svg := paths(t, f.ws)
+		writeFixture(t, entry, "[Desktop Entry]\n", 0o644)
+		writeFixture(t, svg, "<svg/>", 0o644)
+		other, _ := paths(t, "otro")
+		writeFixture(t, other, "[Desktop Entry]\n", 0o644)
+		res, err := f.delete(WorkspaceDeleteOptions{Yes: true})
+		if err != nil || !res.Deleted || len(res.Warnings) != 0 {
+			t.Fatalf("= %+v, %v", res, err)
+		}
+		if pathExists(entry) || pathExists(svg) {
+			t.Error("debía quitar la entrada y su ícono")
+		}
+		if !pathExists(other) {
+			t.Error("no debía tocar la entrada de otro workspace")
+		}
+	})
+	t.Run("sin poder quitarla", func(t *testing.T) {
+		f := newDeleteFixture(t, false)
+		entry, _ := paths(t, f.ws)
+		// Una carpeta con algo adentro en lugar del archivo: no se borra.
+		writeFixture(t, filepath.Join(entry, "x"), "1", 0o644)
+		res, err := f.delete(WorkspaceDeleteOptions{Yes: true})
+		if err != nil || !res.Deleted || len(res.Warnings) != 1 || !strings.Contains(res.Text(), "Aviso: no se pudo quitar el ícono de la ventana de api-fix en este host") {
+			t.Fatalf("= %+v, %v\n%s", res, err, res.Text())
+		}
+		f.requireDeleted(t)
+	})
+}
+
 // Borrar quita la última apertura de este host; cancelar la deja, y no poder
 // quitarla es un aviso.
 func TestWorkspaceDeleteForgetsLastOpened(t *testing.T) {

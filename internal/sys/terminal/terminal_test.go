@@ -71,7 +71,8 @@ func TestDetectAndLaunchFakeTerminalsInIsolatedPath(t *testing.T) {
 		pidFile := filepath.Join(logDir, name+".pid")
 		// El script escribe PID, YOBY_WORKSPACE y argumentos y duerme 30s para
 		// demostrar que Launch no espera a que la ventana termine.
-		script := fmt.Sprintf("#!/bin/sh\necho \"$$\" > %q\n{\n  printf 'YOBY_WORKSPACE=%%s\\n' \"$YOBY_WORKSPACE\"\n  for a in \"$@\"; do\n    printf 'ARG=%%s\\n' \"$a\"\n  done\n} > %q\nexec sleep 30\n", pidFile, logFile)
+		// También anota su entrada, línea por línea (la sesión de kitty).
+		script := fmt.Sprintf("#!/bin/sh\necho \"$$\" > %q\n{\n  printf 'YOBY_WORKSPACE=%%s\\n' \"$YOBY_WORKSPACE\"\n  for a in \"$@\"; do\n    printf 'ARG=%%s\\n' \"$a\"\n  done\n  while IFS= read -r l; do\n    printf 'IN=%%s\\n' \"$l\"\n  done\n  printf 'FIN\\n'\n} > %q\nexec sleep 30\n", pidFile, logFile)
 		if err := os.WriteFile(filepath.Join(isolatedDir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -100,12 +101,14 @@ func TestDetectAndLaunchFakeTerminalsInIsolatedPath(t *testing.T) {
 		name    string
 		bin     string
 		args    []string
+		stdin   string
 		logFile string
 	}{
 		{
 			name:    "kitty",
 			bin:     inst.KittyPath,
-			args:    []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/abs/yoby", "attach", "api-fix"},
+			args:    []string{"--session", "-"},
+			stdin:   "os_window_class dev.yoby.ws-api-fix\nlaunch '/abs/yoby' 'attach' 'api-fix'\n",
 			logFile: filepath.Join(logDir, "kitty.log"),
 		},
 		{
@@ -120,7 +123,7 @@ func TestDetectAndLaunchFakeTerminalsInIsolatedPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assertIsolatedPath(t, isolatedDir)
 			start := time.Now()
-			if err := Launch(tc.bin, tc.args, map[string]string{"YOBY_WORKSPACE": "api-fix"}); err != nil {
+			if err := Launch(tc.bin, tc.args, map[string]string{"YOBY_WORKSPACE": "api-fix"}, tc.stdin); err != nil {
 				t.Fatalf("Launch(%s) falló: %v", tc.name, err)
 			}
 			// Debe regresar de inmediato sin esperar el sleep 30.
@@ -131,7 +134,7 @@ func TestDetectAndLaunchFakeTerminalsInIsolatedPath(t *testing.T) {
 			var content string
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
-				if data, err := os.ReadFile(tc.logFile); err == nil && strings.Contains(string(data), "ARG=api-fix") {
+				if data, err := os.ReadFile(tc.logFile); err == nil && strings.Contains(string(data), "FIN") {
 					content = string(data)
 					break
 				}
@@ -148,6 +151,25 @@ func TestDetectAndLaunchFakeTerminalsInIsolatedPath(t *testing.T) {
 					t.Errorf("registro de %s sin argumento %q:\n%s", tc.name, arg, content)
 				}
 			}
+			// La entrada llega entera; sin ella, /dev/null.
+			var in strings.Builder
+			for _, l := range strings.Split(content, "\n") {
+				if v, ok := strings.CutPrefix(l, "IN="); ok {
+					in.WriteString(v + "\n")
+				}
+			}
+			if in.String() != tc.stdin {
+				t.Errorf("entrada de %s = %q, esperaba %q", tc.name, in.String(), tc.stdin)
+			}
 		})
+	}
+}
+
+// Una entrada que no cabe en el tubo sin lector no lanza nada.
+func TestLaunchRejectsLongStdin(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	err := Launch("/nonexistent/kitty", []string{"--session", "-"}, nil, strings.Repeat("x", maxStdin+1))
+	if err == nil || !strings.Contains(err.Error(), "máximo") {
+		t.Fatalf("err = %v", err)
 	}
 }

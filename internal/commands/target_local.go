@@ -19,10 +19,13 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/agent"
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -249,7 +252,22 @@ func defaultOpenDeps() openDeps {
 		sessionStopTimeout:  5 * time.Second,
 		sessionPollInterval: 50 * time.Millisecond,
 		hostState:           defaultHostState(),
+		windows:             hyprlandWindows,
+		dataDir:             config.DefaultDataDir,
 	}
+}
+
+// hyprlandWindows lista las ventanas de Hyprland (ADR-0041).
+func hyprlandWindows(ctx context.Context) ([]terminal.Window, error) {
+	found, err := desktop.Windows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]terminal.Window, 0, len(found))
+	for _, w := range found {
+		out = append(out, terminal.Window{Address: w.Address, Class: w.Class, Title: w.Title, FocusHistoryID: w.FocusHistoryID})
+	}
+	return out, nil
 }
 
 func defaultAgentDeps() agentDeps {

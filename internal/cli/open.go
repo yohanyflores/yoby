@@ -8,8 +8,9 @@ import (
 
 func (a *App) newOpenCmd() *cobra.Command {
 	var (
-		here     bool
-		recreate bool
+		here      bool
+		recreate  bool
+		newWindow bool
 	)
 	cmd := &cobra.Command{
 		Use:   "open <workspace>",
@@ -17,6 +18,10 @@ func (a *App) newOpenCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
+				if here && newWindow {
+					return nil, commands.NewError(commands.CategoryUsage, "cli.usage",
+						"--here se conecta en la terminal actual y no se puede combinar con --new-window")
+				}
 				if here && a.jsonOutput {
 					return nil, commands.NewError(commands.CategoryUsage, "cli.usage",
 						"la opción --here es interactiva y no se puede combinar con --json")
@@ -25,6 +30,7 @@ func (a *App) newOpenCmd() *cobra.Command {
 					Workspace: args[0],
 					Here:      here,
 					Recreate:  recreate,
+					NewWindow: newWindow,
 					Progress:  a.progress(),
 				})
 			})
@@ -32,6 +38,7 @@ func (a *App) newOpenCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&here, "here", false, "Conectarse a la sesión del workspace en la terminal actual")
 	cmd.Flags().BoolVar(&recreate, "recreate", false, "Eliminar el contenedor existente y crear uno nuevo")
+	cmd.Flags().BoolVar(&newWindow, "new-window", false, "Abrir otra ventana aunque el workspace ya tenga una")
 	return cmd
 }
 

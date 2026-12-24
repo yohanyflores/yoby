@@ -106,11 +106,13 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 		if !ok {
 			t.Fatalf("esperaba TerminalLaunchStep, obtuvo %T", pKitty.Steps[0])
 		}
-		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix",
+		// La clase y el título van en la sesión, no en la línea: así no los
+		// heredan las ventanas nuevas del mismo kitty (ADR-0041).
+		wantArgsK := []string{"--session", "-",
 			"-o", "clipboard_control=write-clipboard write-primary",
-			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify",
-			"/abs/yoby", "attach", "api-fix"}
-		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Env["YOBY_WORKSPACE"] != "api-fix" {
+			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify"}
+		wantSessionK := "os_window_class dev.yoby.ws-api-fix\nos_window_title yoby · api-fix\nlaunch '/abs/yoby' 'attach' 'api-fix'\n"
+		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Stdin != wantSessionK || stepK.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso kitty inesperado: %+v", stepK)
 		}
 
@@ -118,7 +120,7 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 		stepG := pGhostty.Steps[0].(plan.TerminalLaunchStep)
 		wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix",
 			"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix"}
-		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Env["YOBY_WORKSPACE"] != "api-fix" {
+		if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || stepG.Stdin != "" || stepG.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso ghostty inesperado: %+v", stepG)
 		}
 	})
@@ -128,19 +130,26 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 	t.Run("marca del traspaso del agente para kitty y ghostty", func(t *testing.T) {
 		wsID := mustID(t, "api-fix")
 		const mark = "0123456789abcdef"
-		for _, choice := range []Choice{
-			{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"},
-			{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"},
-		} {
-			plain := PlanLaunch(choice, wsID, "/abs/yoby", defaultPathKeys(), "").Steps[0].(plan.TerminalLaunchStep)
-			marked := PlanLaunch(choice, wsID, "/abs/yoby", defaultPathKeys(), mark).Steps[0].(plan.TerminalLaunchStep)
-			want := append(slices.Clone(plain.Args), "--agent-handoff", mark)
-			if !slices.Equal(marked.Args, want) {
-				t.Errorf("%s: argumentos = %q\nesperados %q", choice.Name, marked.Args, want)
-			}
-			if n := len(want); !slices.Equal(want[n-5:n-2], []string{"/abs/yoby", "attach", "api-fix"}) {
-				t.Errorf("%s: la marca debía ir en el comando attach: %q", choice.Name, want)
-			}
+		ghostty := Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}
+		plain := PlanLaunch(ghostty, wsID, "/abs/yoby", defaultPathKeys(), "").Steps[0].(plan.TerminalLaunchStep)
+		marked := PlanLaunch(ghostty, wsID, "/abs/yoby", defaultPathKeys(), mark).Steps[0].(plan.TerminalLaunchStep)
+		want := append(slices.Clone(plain.Args), "--agent-handoff", mark)
+		if !slices.Equal(marked.Args, want) {
+			t.Errorf("ghostty: argumentos = %q\nesperados %q", marked.Args, want)
+		}
+		if n := len(want); !slices.Equal(want[n-5:n-2], []string{"/abs/yoby", "attach", "api-fix"}) {
+			t.Errorf("ghostty: la marca debía ir en el comando attach: %q", want)
+		}
+
+		// En kitty, en el comando de la sesión.
+		kitty := Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}
+		plain = PlanLaunch(kitty, wsID, "/abs/yoby", defaultPathKeys(), "").Steps[0].(plan.TerminalLaunchStep)
+		marked = PlanLaunch(kitty, wsID, "/abs/yoby", defaultPathKeys(), mark).Steps[0].(plan.TerminalLaunchStep)
+		if !slices.Equal(marked.Args, plain.Args) {
+			t.Errorf("kitty: la marca no debía cambiar los argumentos: %q", marked.Args)
+		}
+		if wantLine := "launch '/abs/yoby' 'attach' 'api-fix' '--agent-handoff' '" + mark + "'\n"; !strings.HasSuffix(marked.Stdin, wantLine) {
+			t.Errorf("kitty: sesión = %q, esperaba que terminara en %q", marked.Stdin, wantLine)
 		}
 	})
 
@@ -170,11 +179,11 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 
 		pKitty := PlanLaneLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, laneID, "/abs/yoby")
 		stepK := pKitty.Steps[0].(plan.TerminalLaunchStep)
-		wantArgsK := []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix · fix-login",
+		wantArgsK := []string{"--session", "-",
 			"-o", "clipboard_control=write-clipboard write-primary",
-			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify",
-			"/abs/yoby", "attach", "api-fix", "--lane", "fix-login"}
-		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Env["YOBY_WORKSPACE"] != "api-fix" || stepK.Env["YOBY_LANE"] != "fix-login" {
+			"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify"}
+		wantSessionK := "os_window_class dev.yoby.ws-api-fix\nos_window_title yoby · api-fix · fix-login\nlaunch '/abs/yoby' 'attach' 'api-fix' '--lane' 'fix-login'\n"
+		if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Stdin != wantSessionK || stepK.Env["YOBY_WORKSPACE"] != "api-fix" || stepK.Env["YOBY_LANE"] != "fix-login" {
 			t.Fatalf("paso kitty lane inesperado: %+v", stepK)
 		}
 
@@ -195,6 +204,10 @@ func TestKittyShortcutQuotesThePath(t *testing.T) {
 	want := `map ctrl+alt+v launch --type=background '/home/a b/it'"'"'s/yoby' send --notify`
 	if !slices.Contains(step.Args, want) {
 		t.Fatalf("args = %q, esperaba %q", step.Args, want)
+	}
+	// Y en el comando de la sesión.
+	if wantLine := `launch '/home/a b/it'"'"'s/yoby' 'attach' 'api-fix'`; !strings.Contains(step.Stdin, wantLine) {
+		t.Fatalf("sesión = %q, esperaba %q", step.Stdin, wantLine)
 	}
 }
 
@@ -345,9 +358,10 @@ func TestKittyPathKeys(t *testing.T) {
 				t.Errorf("%s:\n got  %s\n want %s", key, action, want[key])
 			}
 		}
-		// El resto de la ventana sigue igual: ctrl+alt+v y el comando al final.
+		// El resto de la ventana sigue igual: ctrl+alt+v, y el comando en la
+		// sesión (ADR-0041).
 		if !slices.Contains(args, "map ctrl+alt+v launch --type=background '/usr/local/bin/yoby' send --notify") ||
-			!slices.Equal(args[len(args)-3:], []string{"/usr/local/bin/yoby", "attach", "api-fix"}) {
+			!slices.Equal(args[:2], []string{"--session", "-"}) {
 			t.Fatalf("args %q", args)
 		}
 	})
@@ -402,6 +416,94 @@ func TestKittyPathKeys(t *testing.T) {
 			if strings.Contains(a, "map ") || strings.Contains(a, "hints") {
 				t.Fatalf("ghostty con atajos: %q", a)
 			}
+		}
+	})
+}
+
+func TestMainWindow(t *testing.T) {
+	mig := mustID(t, "mig")
+	windows := []Window{
+		{Address: "0x1", Class: "dev.yoby.ws-mig-remoto", Title: "yoby · mig-remoto", FocusHistoryID: 0},
+		{Address: "0x2", Class: "dev.yoby.ws-mig", Title: "yoby · mig · fix", FocusHistoryID: 1},
+		{Address: "0x3", Class: "dev.yobydev.project.mig", Title: "yoby · mig", FocusHistoryID: 2},
+		{Address: "0x4", Class: "kitty", Title: "yoby · mig", FocusHistoryID: 3},
+	}
+	t.Run("solo de lane, de otro workspace o de otro programa", func(t *testing.T) {
+		if w, ok := MainWindow(mig, windows); ok {
+			t.Fatalf("no debería encontrar ventana, encontró %+v", w)
+		}
+	})
+	t.Run("la usada más recientemente", func(t *testing.T) {
+		all := append(slices.Clone(windows),
+			Window{Address: "0x5", Class: "dev.yoby.ws-mig", Title: "yoby · mig", FocusHistoryID: 7},
+			Window{Address: "0x6", Class: "dev.yoby.ws-mig", Title: "yoby · mig", FocusHistoryID: 4},
+			Window{Address: "0x7", Class: "dev.yoby.ws-mig", Title: "yoby · mig", FocusHistoryID: 9},
+		)
+		w, ok := MainWindow(mig, all)
+		if !ok || w.Address != "0x6" {
+			t.Fatalf("MainWindow = %+v, %v; esperaba 0x6", w, ok)
+		}
+		p := PlanFocus(w)
+		if len(p.Steps) != 1 || p.Steps[0] != (plan.WindowFocusStep{Address: "0x6"}) {
+			t.Fatalf("PlanFocus = %#v", p.Steps)
+		}
+	})
+}
+
+func TestPlanDesktopEntry(t *testing.T) {
+	ws := mustID(t, "api-fix")
+	p, err := PlanDesktopEntry(ws, "<svg/>", "/home/ana/.local/bin/yoby", "/home/ana/.local/share")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []plan.Step{
+		plan.MkdirStep{Path: "/home/ana/.local/share/yoby/icons", Perm: 0o755},
+		plan.WriteFileStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg", Content: "<svg/>", Perm: 0o644, Atomic: true},
+		plan.MkdirStep{Path: "/home/ana/.local/share/applications", Perm: 0o755},
+		plan.WriteFileStep{Path: "/home/ana/.local/share/applications/dev.yoby.ws-api-fix.desktop", Perm: 0o644, Atomic: true, Content: "[Desktop Entry]\n" +
+			"Type=Application\n" +
+			"Name=yoby · api-fix\n" +
+			"NoDisplay=true\n" +
+			"StartupWMClass=dev.yoby.ws-api-fix\n" +
+			"Icon=/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg\n" +
+			"Exec=/home/ana/.local/bin/yoby open api-fix\n"},
+	}
+	if !slices.Equal(p.Steps, want) {
+		t.Fatalf("plan:\n%#v", p.Steps)
+	}
+
+	t.Run("binario con una ruta insegura", func(t *testing.T) {
+		p, err := PlanDesktopEntry(ws, "<svg/>", "/home/ana/mis bin/yoby", "/d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := p.Steps[3].(plan.WriteFileStep).Content; !strings.Contains(c, "\nExec=yoby open api-fix\n") {
+			t.Fatalf("Exec:\n%s", c)
+		}
+	})
+
+	t.Run("carpeta de datos que no sirve", func(t *testing.T) {
+		for _, dir := range []string{"", "relativa", "/d\n[Desktop Entry]", `/d\x`, "/d\x7f"} {
+			if _, err := PlanDesktopEntry(ws, "<svg/>", "/bin/yoby", dir); err == nil {
+				t.Errorf("%q: debería fallar", dir)
+			}
+			if _, err := PlanRemoveDesktopEntry(ws, dir); err == nil {
+				t.Errorf("%q: el retiro debería fallar", dir)
+			}
+		}
+	})
+
+	t.Run("retiro", func(t *testing.T) {
+		p, err := PlanRemoveDesktopEntry(ws, "/home/ana/.local/share")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []plan.Step{
+			plan.RemoveStep{Path: "/home/ana/.local/share/applications/dev.yoby.ws-api-fix.desktop"},
+			plan.RemoveStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg"},
+		}
+		if !slices.Equal(p.Steps, want) {
+			t.Fatalf("plan:\n%#v", p.Steps)
 		}
 	})
 }

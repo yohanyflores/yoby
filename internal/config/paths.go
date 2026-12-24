@@ -105,6 +105,35 @@ func ResolveStateDir(xdgStateHome, homeDir string) (string, error) {
 	return filepath.Join(filepath.Clean(base), "yoby"), nil
 }
 
+// DefaultDataDir devuelve la carpeta de datos del usuario en este host
+// ($XDG_DATA_HOME o ~/.local/share), donde van las entradas de escritorio
+// (ADR-0041). Un $XDG_DATA_HOME relativo no vale, como dice XDG.
+func DefaultDataDir() (string, error) {
+	xdg := os.Getenv("XDG_DATA_HOME")
+	if strings.TrimSpace(xdg) != "" && filepath.IsAbs(xdg) {
+		return ResolveDataDir(xdg, "")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo determinar el directorio home: %w", err)
+	}
+	return ResolveDataDir("", home)
+}
+
+// ResolveDataDir calcula la carpeta de datos a partir de xdgDataHome y
+// homeDir.
+func ResolveDataDir(xdgDataHome, homeDir string) (string, error) {
+	base := strings.TrimSpace(xdgDataHome)
+	if base == "" {
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			return "", fmt.Errorf("no se pudo resolver la carpeta de datos: falta XDG_DATA_HOME y HOME")
+		}
+		base = filepath.Join(home, ".local", "share")
+	}
+	return filepath.Clean(base), nil
+}
+
 // HasControlChars informa si s contiene bytes UTF-8 inválidos o caracteres de control ASCII.
 func HasControlChars(s string) bool {
 	if !utf8.ValidString(s) {

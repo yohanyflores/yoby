@@ -49,13 +49,20 @@ type fake struct {
 	// openErrOnce falla solo la primera apertura de cada workspace.
 	openErrOnce map[string]error
 	openWarn    map[string][]string
-	progress    map[string][]string
-	stopped     []string
-	stopErr     map[string]error
-	remembered  []string
-	saved       [][]string
-	saveErr     error
-	icon        image.Image
+	// openNew son las aperturas que pidieron otra ventana (`o`).
+	openNew []string
+	// windows son los workspaces con una ventana abierta: abrirlos va a
+	// ella, salvo que se pida otra.
+	windows map[string]bool
+	// hyprland dice si la lista informa las ventanas (window).
+	hyprland   bool
+	progress   map[string][]string
+	stopped    []string
+	stopErr    map[string]error
+	remembered []string
+	saved      [][]string
+	saveErr    error
+	icon       image.Image
 	// cancelErr es lo que devuelve una apertura cancelada en vez de
 	// ctx.Err(), como ssh-add cuando muere con una señal.
 	cancelErr map[string]error
@@ -67,6 +74,7 @@ func newFake() *fake {
 	return &fake{
 		state: map[string]string{}, down: map[string]string{}, gates: map[string]*gateState{},
 		openErr: map[string]error{}, openErrOnce: map[string]error{}, openWarn: map[string][]string{}, cancelErr: map[string]error{}, stopErr: map[string]error{}, progress: map[string][]string{},
+		windows: map[string]bool{},
 	}
 }
 
@@ -184,12 +192,21 @@ func (f *fake) commands() Commands {
 				return len(opts.Labels) == 0 || slices.ContainsFunc(it.Labels, func(l string) bool { return slices.Contains(opts.Labels, l) })
 			}
 			var res commands.WorkspaceListResult
+			withWindow := func(it commands.WorkspaceListItem) commands.WorkspaceListItem {
+				if f.hyprland {
+					w := f.windows[it.Workspace]
+					it.Window = &w
+				}
+				return it
+			}
 			if opts.NoState {
+				f.mu.Lock()
 				for _, it := range f.items {
 					if keep(it) {
-						res.Workspaces = append(res.Workspaces, it)
+						res.Workspaces = append(res.Workspaces, withWindow(it))
 					}
 				}
+				f.mu.Unlock()
 				return res, nil
 			}
 			// El estado es el del momento en que empieza la consulta.
@@ -205,7 +222,7 @@ func (f *fake) commands() Commands {
 				} else {
 					it.State = f.state[it.Workspace]
 				}
-				res.Workspaces = append(res.Workspaces, it)
+				res.Workspaces = append(res.Workspaces, withWindow(it))
 			}
 			if code != "" {
 				msg := "ssh: connect to host " + opts.Target + ": Connection refused"
@@ -221,6 +238,9 @@ func (f *fake) commands() Commands {
 		Open: func(ctx context.Context, opts commands.OpenOptions) (commands.OpenResult, error) {
 			id := opts.Workspace
 			f.note(&f.opened, id)
+			if opts.NewWindow {
+				f.note(&f.openNew, id)
+			}
 			if !commands.PromptsDisabled(ctx) {
 				f.note(&f.openNoMark, id)
 			}
@@ -246,8 +266,11 @@ func (f *fake) commands() Commands {
 			if err := f.openErr[id]; err != nil {
 				return commands.OpenResult{}, err
 			}
+			if f.windows[id] && !opts.NewWindow {
+				return commands.OpenResult{Workspace: id, Window: commands.WindowFocused, Warnings: f.openWarn[id]}, nil
+			}
 			f.state[id] = commands.WorkspaceRunning
-			return commands.OpenResult{Workspace: id, Warnings: f.openWarn[id]}, nil
+			return commands.OpenResult{Workspace: id, Window: commands.WindowOpened, Warnings: f.openWarn[id]}, nil
 		},
 		Stop: func(ctx context.Context, opts commands.WorkspaceStopOptions) (commands.WorkspaceStopResult, error) {
 			id := opts.Workspace

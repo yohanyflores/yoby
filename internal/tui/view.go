@@ -134,6 +134,15 @@ func (m *model) stateLook(e *entry) (mark, text string, st lipgloss.Style) {
 	return "·", "sin consultar", sMuted
 }
 
+// windowMark es la columna de la ventana en la fila: `▣` si tiene una
+// abierta en este host (ADR-0041).
+func windowMark(e *entry) seg {
+	if e.window {
+		return seg{"▣ ", sInfo}
+	}
+	return seg{"  ", sText}
+}
+
 // ago dice hace cuánto, corto para la lista o largo para la vista previa.
 func ago(now, t time.Time, short bool) string {
 	if t.IsZero() {
@@ -534,11 +543,11 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		}
 	}
 
-	// Lo fijo: marca, estado, espacio, ícono y los espacios entre columnas,
-	// y la última apertura.
+	// Lo fijo: marca, estado, espacio, la ventana, ícono y los espacios
+	// entre columnas, y la última apertura.
 	// Las columnas tienen un tope: en una terminal ancha, lo que sobra queda
 	// al final y no separa cada dato del siguiente.
-	avail := inner - 16
+	avail := inner - 18
 	wsW := min(avail*2/5, 24)
 	projW := min((avail-wsW)/2, 16)
 	tgtW := min(avail-wsW-projW, 14)
@@ -565,8 +574,8 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		if cur {
 			name = sBold
 		}
-		// x: borde, marca, estado, espacio, workspace, espacio.
-		icon, img := m.smallIcon(e.project, 1+1+1+1+wsW+1, i+1)
+		// x: borde, marca, estado, espacio, workspace, espacio, ventana.
+		icon, img := m.smallIcon(e.project, 1+1+1+1+wsW+1+2, i+1)
 		if img != nil {
 			images = append(images, *img)
 		}
@@ -577,6 +586,7 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		lines = append(lines, paint(inner, bg,
 			mark, seg{glyph, st}, seg{" ", sText},
 			seg{col(e.id, wsW) + " ", name},
+			windowMark(e),
 			icon, seg{" " + col(e.project, projW) + " ", sSub},
 			seg{col(e.target, tgtW) + " ", tgtSt},
 			seg{fmt.Sprintf("%6s", ago(now, e.lastOpened, true)), sMuted},
@@ -618,9 +628,19 @@ func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
 	p := m.projects[e.project]
 	icon, img := m.bigIcon(e.project, x0+2, 2)
 	glyph, stText, stStyle := m.stateLook(e)
+	stateLine := stStyle.Render(glyph + " " + stText)
+	if e.window {
+		// Junto al ícono queda el ancho menos el margen, el ícono y su
+		// separación; si no entra, la forma corta.
+		mark := "▣ con ventana"
+		if lipgloss.Width(stateLine)+2+lipgloss.Width(mark) > inner-1-bigW-2-1 {
+			mark = "▣ ventana"
+		}
+		stateLine += "  " + sInfo.Render(mark)
+	}
 	side := []string{
 		fg(m.iconColor(e.project)).Bold(true).Render(e.id),
-		stStyle.Render(glyph + " " + stText),
+		stateLine,
 		sText.Render(e.project) + sMuted.Render(" en ") + sText.Render(e.target),
 		"",
 	}
@@ -837,7 +857,8 @@ func names(s, name string) bool {
 // nombrar nada del catálogo.
 var helpKeys = [][2]string{
 	{"↑↓  j k", "mover"},
-	{"⏎", "abrir en una ventana, o reintentar"},
+	{"⏎", "ir a su ventana o abrirla, o reintentar"},
+	{"o", "abrir otra ventana"},
 	{"t", "conectar en la terminal, si falló SSH"},
 	{"/", "buscar por workspace, proyecto o target"},
 	{"", "  ⏎ abre el primero; ↑↓ deja la lista reducida"},

@@ -14,5 +14,5 @@ func DetectTerminals() InstalledTerminals {
 }
 
 func runTerminalLaunchStep(s plan.TerminalLaunchStep) error {
-	return systerm.Launch(s.Binary, s.Args, s.Env)
+	return systerm.Launch(s.Binary, s.Args, s.Env, s.Stdin)
 }

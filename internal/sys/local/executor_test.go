@@ -607,6 +607,39 @@ func dockerCalls(t *testing.T, dir string) []string {
 	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 }
 
+// El paso de foco enfoca la ventana con hyprctl (ADR-0041); si hyprctl no la
+// enfoca, el paso falla.
+func TestExecutorWindowFocusStep(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+	calls := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$*\" >> " + calls + "\ncase \"$*\" in *0x2*) echo 'No such window found';; *) echo ok;; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "hyprctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var p plan.Plan
+	p.Add(plan.WindowFocusStep{Address: "0x1"})
+	if err := NewExecutor().Apply(context.Background(), p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	var q plan.Plan
+	q.Add(plan.WindowFocusStep{Address: "0x2"})
+	var stepErr *StepError
+	if err := NewExecutor().Apply(context.Background(), q); !errors.As(err, &stepErr) {
+		t.Fatalf("esperaba *StepError, obtuvo %T: %v", err, err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "dispatch hl.dsp.focus({ window = \"address:0x1\" })\n" +
+		"dispatch hl.dsp.focus({ window = \"address:0x2\" })\ndispatch focuswindow address:0x2\n"
+	if got := string(data); got != want {
+		t.Fatalf("llamadas a hyprctl:\n%s", got)
+	}
+}
+
 func TestExecutorComposeUpStep(t *testing.T) {
 	dir := fakeDockerCalls(t)
 	var p plan.Plan

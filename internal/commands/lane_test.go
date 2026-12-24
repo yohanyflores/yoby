@@ -397,8 +397,9 @@ func TestLaneOpenCreateResumeAndList(t *testing.T) {
 		if launch.Env["YOBY_WORKSPACE"] != "api-fix" || launch.Env["YOBY_LANE"] != "fix-login" {
 			t.Errorf("entorno ventana = %v", launch.Env)
 		}
-		if !slices.Contains(launch.Args, "--lane") || !slices.Contains(launch.Args, "fix-login") || !slices.Contains(launch.Args, "yoby · api-fix · fix-login") {
-			t.Errorf("args ventana = %v", launch.Args)
+		// En kitty, título y comando van en la sesión (ADR-0041).
+		if !strings.Contains(launch.Stdin, "os_window_title yoby · api-fix · fix-login\n") || !strings.Contains(launch.Stdin, "'--lane' 'fix-login'") {
+			t.Errorf("sesión de la ventana = %q", launch.Stdin)
 		}
 
 		// Los worktrees parten de cada repo y repositories/api conserva su cambio sin commit.

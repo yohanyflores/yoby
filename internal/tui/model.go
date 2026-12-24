@@ -329,7 +329,7 @@ func (m *model) applyLoaded(msg loadedMsg) tea.Cmd {
 		m.projects[p.ID] = &project{id: p.ID, labels: p.Labels, icon: p.Icon, repos: p.Repositories}
 	}
 	for _, w := range msg.list.Workspaces {
-		e := &entry{id: w.Workspace, project: w.Project, target: w.Target, identity: w.Identity, state: w.State}
+		e := &entry{id: w.Workspace, project: w.Project, target: w.Target, identity: w.Identity, state: w.State, window: w.Window != nil && *w.Window}
 		if w.LastOpened != nil {
 			e.lastOpened = *w.LastOpened
 		}
@@ -450,6 +450,7 @@ func (m *model) applyTarget(msg targetMsg) {
 		if e == nil && item.Target == msg.target && m.projects[item.Project] != nil {
 			// Creado fuera del manager.
 			e = &entry{id: item.Workspace, project: item.Project, target: item.Target, identity: item.Identity, state: commands.WorkspaceUnchecked}
+			e.window = item.Window != nil && *item.Window
 			m.entries[e.id] = e
 		}
 		if e == nil || e.target != msg.target {
@@ -458,6 +459,10 @@ func (m *model) applyTarget(msg targetMsg) {
 		returned[e.id] = true
 		if e.changed <= msg.seq {
 			e.state = item.State
+			// Sin respuesta sobre las ventanas, se queda lo que se sabía.
+			if item.Window != nil {
+				e.window = *item.Window
+			}
 		}
 		// La hora que anotó yoby reemplaza la estimada, si la consulta
 		// empezó después de la apertura.
@@ -538,10 +543,11 @@ func (c *cededRun) SetStdin(io.Reader)    {}
 func (c *cededRun) SetStdout(io.Writer)   {}
 func (c *cededRun) SetStderr(w io.Writer) { c.stderr = w }
 
-// startOpen abre e, sin preguntas o con la terminal cedida.
-func (m *model) startOpen(e *entry, ceded bool) tea.Cmd {
+// startOpen abre e, sin preguntas o con la terminal cedida. Sin newWindow
+// va a su ventana si ya tiene una (ADR-0041).
+func (m *model) startOpen(e *entry, ceded, newWindow bool) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
-	act := &action{kind: actionOpen, cancel: cancel, ceded: ceded, started: m.now()}
+	act := &action{kind: actionOpen, cancel: cancel, ceded: ceded, started: m.now(), newWindow: newWindow}
 	if e.action != nil {
 		act.progress, act.started = e.action.progress, e.action.started
 	}
@@ -552,7 +558,7 @@ func (m *model) startOpen(e *entry, ceded bool) tea.Cmd {
 		progress := &lineWriter{send: m.send, ws: id, act: act}
 		return m.background(func() tea.Msg {
 			defer cancel()
-			res, err := cmds.Open(ctx, commands.OpenOptions{Workspace: id, Progress: progress})
+			res, err := cmds.Open(ctx, commands.OpenOptions{Workspace: id, NewWindow: newWindow, Progress: progress})
 			return openedMsg{ws: id, act: act, res: res, err: err, canceled: ctx.Err() != nil}
 		})
 	}
@@ -560,7 +566,7 @@ func (m *model) startOpen(e *entry, ceded bool) tea.Cmd {
 	var res commands.OpenResult
 	var err error
 	run.run = func(out io.Writer) {
-		res, err = cmds.Open(ctx, commands.OpenOptions{Workspace: id, Progress: out})
+		res, err = cmds.Open(ctx, commands.OpenOptions{Workspace: id, NewWindow: newWindow, Progress: out})
 	}
 	return tea.Exec(run, func(error) tea.Msg {
 		canceled := ctx.Err() != nil
@@ -579,9 +585,20 @@ func (m *model) opened(msg openedMsg) tea.Cmd {
 	// filtro oculta, que se nombraría en la terminal.
 	if msg.err != nil && !msg.act.ceded && !msg.canceled && m.ctx.Err() == nil &&
 		errorCode(msg.err) == "identity.passphrase_required" && inFilter(m.projects[e.project], m.filter) {
-		return m.startOpen(e, true)
+		return m.startOpen(e, true, msg.act.newWindow)
 	}
 	e.action = nil
+	// Fue a la ventana que ya estaba: no se consultó el target, así que su
+	// estado y lo que diga una consulta en curso quedan como estaban. El foco
+	// ya se ve: sin aviso propio (ADR-0041).
+	if msg.err == nil && msg.res.Window == commands.WindowFocused {
+		e.warnings, e.window = msg.res.Warnings, true
+		if msg.act.started.After(e.lastOpened) {
+			e.lastOpened, e.estimated = msg.act.started, false
+		}
+		m.fixSelection()
+		return nil
+	}
 	m.seq++
 	e.changed = m.seq
 	if msg.err != nil {
@@ -589,7 +606,7 @@ func (m *model) opened(msg openedMsg) tea.Cmd {
 		m.fixSelection()
 		return nil
 	}
-	e.state, e.warnings = commands.WorkspaceRunning, msg.res.Warnings
+	e.state, e.warnings, e.window = commands.WorkspaceRunning, msg.res.Warnings, true
 	e.lastOpened, e.estimated = msg.act.started, true
 	m.fixSelection()
 	return nil
@@ -665,7 +682,7 @@ func (m *model) retryInTerminal(e *entry) tea.Cmd {
 	// Solo una apertura se repite: después de un apagado que falló, t
 	// conecta con el target, nunca abre.
 	if e.failure != nil && e.failure.code == "target.ssh_failed" && e.failure.kind == actionOpen {
-		return m.startOpen(e, true)
+		return m.startOpen(e, true, e.failure.act != nil && e.failure.act.newWindow)
 	}
 	return m.queryTarget(e.target, true)
 }

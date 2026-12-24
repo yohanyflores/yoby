@@ -41,16 +41,15 @@ checkimages images-before.txt
 checkproject $IT_WS_OPEN
 savecid $IT_WS_OPEN cid1.txt
 
-# Comprobar que la terminal falsa recibió clase, título, YOBY_WORKSPACE y attach.
+# Comprobar que la terminal falsa recibió YOBY_WORKSPACE, y en la sesión de
+# su entrada, la clase, el título y attach (ADR-0041).
 waitfile kitty.log
 grep YOBY_WORKSPACE=$IT_WS_OPEN kitty.log
-grep 'ARG=--class' kitty.log
-grep ARG=dev\.yoby\.ws-$IT_WS_OPEN kitty.log
-grep 'ARG=--title' kitty.log
-grep 'ARG=yoby · ' kitty.log
-grep ARG=yoby.*$IT_WS_OPEN kitty.log
-grep 'ARG=attach' kitty.log
-grep ARG=$IT_WS_OPEN kitty.log
+grep 'ARG=--session' kitty.log
+! grep 'ARG=--class' kitty.log
+grep IN=os_window_class\sdev\.yoby\.ws-$IT_WS_OPEN\b kitty.log
+grep IN=os_window_title\syoby\s·\s$IT_WS_OPEN\b kitty.log
+grep IN=launch\s.*.attach.\s.$IT_WS_OPEN. kitty.log
 
 # Escenario: Un contenedor por workspace (segunda apertura reutiliza y no toca el catálogo).
 exec yoby open $IT_WS_OPEN --json

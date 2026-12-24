@@ -89,9 +89,11 @@ func TestStepRoundTripJSON(t *testing.T) {
 		},
 		TerminalLaunchStep{
 			Binary: "/usr/bin/kitty",
-			Args:   []string{"--class", "dev.yoby.ws-api-fix", "--title", "yoby · api-fix", "/usr/local/bin/yoby", "attach", "api-fix"},
+			Args:   []string{"--session", "-"},
 			Env:    map[string]string{"YOBY_WORKSPACE": "api-fix"},
+			Stdin:  "os_window_class dev.yoby.ws-api-fix\nlaunch '/usr/local/bin/yoby' 'attach' 'api-fix'\n",
 		},
+		WindowFocusStep{Address: "0x55d3f1a2b3c0"},
 		ExecStep{
 			Container: "c0ffee",
 			User:      "yoby",
@@ -206,6 +208,22 @@ func TestAttachStepJSONLiteral(t *testing.T) {
 	}
 	if string(raw) != literal {
 		t.Errorf("JSON:\n got  %s\n want %s", raw, literal)
+	}
+}
+
+// El paso de foco es parte de la forma de `--json` del plan (ADR-0041).
+func TestWindowFocusStepJSONLiteral(t *testing.T) {
+	const literal = `{"kind":"window_focus","address":"0x55d3f1a2b3c0"}`
+	step := WindowFocusStep{Address: "0x55d3f1a2b3c0"}
+	raw, err := MarshalStep(step)
+	if err != nil {
+		t.Fatalf("MarshalStep falló: %v", err)
+	}
+	if string(raw) != literal {
+		t.Errorf("JSON:\n got  %s\n want %s", raw, literal)
+	}
+	if got := step.Describe(); got != "window_focus 0x55d3f1a2b3c0" {
+		t.Errorf("Describe() = %q", got)
 	}
 }
 

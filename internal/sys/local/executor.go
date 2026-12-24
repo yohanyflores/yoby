@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/docker"
 	"github.com/yohanyflores/yoby/internal/sys/git"
 	"github.com/yohanyflores/yoby/internal/sys/sshagent"
@@ -604,6 +605,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.TerminalLaunchStep:
 		return runTerminalLaunchStep(s)
+
+	case plan.WindowFocusStep:
+		return desktop.Focus(ctx, s.Address)
 
 	case plan.ComposeUpStep:
 		return runComposeUpStep(ctx, s)

@@ -5,6 +5,16 @@ exec yoby project create api --identity cliente
 exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
 cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
 
+# Escenario: --new-window con --here es un error de uso, sin modificar nada.
+exitcode 2 yoby open api-fix --here --new-window --json
+stdout '"code":"cli.usage"'
+stdout 'new-window'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+# --new-window abre otra ventana: pasa por las mismas comprobaciones.
+exitcode 1 yoby open api-fix --new-window --json
+stdout '"code":"terminal.not_configured"'
+
 # Escenario: Terminal antes que Docker (sin docker ni terminales, sin terminal en local.toml).
 exitcode 1 yoby open api-fix --json
 stdout '"code":"terminal.not_configured"'

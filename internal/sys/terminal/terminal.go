@@ -26,9 +26,14 @@ func Detect() Installed {
 	}
 }
 
-// Launch inicia la terminal como un proceso independiente (Setsid, entrada y
-// salidas redirigidas a /dev/null) y libera el proceso sin esperar a que termine.
-func Launch(binary string, args []string, extraEnv map[string]string) error {
+// maxStdin es lo que cabe en un tubo sin lector: en Linux, al menos una
+// página, aun con el límite de páginas por usuario agotado.
+const maxStdin = 4096
+
+// Launch inicia la terminal como un proceso independiente (Setsid, salidas a
+// /dev/null) y libera el proceso sin esperar a que termine. Su entrada es
+// stdin, o /dev/null si es vacía.
+func Launch(binary string, args []string, extraEnv map[string]string, stdin string) error {
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("abrir %s: %w", os.DevNull, err)
@@ -37,6 +42,26 @@ func Launch(binary string, args []string, extraEnv map[string]string) error {
 
 	cmd := exec.Command(binary, args...)
 	cmd.Stdin = devNull
+	if stdin != "" {
+		// Se escribe entera antes de lanzar, y la escritura se cierra: la
+		// terminal no depende de que yoby siga vivo para leerla.
+		if len(stdin) > maxStdin {
+			return fmt.Errorf("la entrada de %s tiene %d bytes; el máximo es %d", binary, len(stdin), maxStdin)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			return fmt.Errorf("crear la entrada de %s: %w", binary, err)
+		}
+		defer func() { _ = r.Close() }()
+		_, err = w.WriteString(stdin)
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("escribir la entrada de %s: %w", binary, err)
+		}
+		cmd.Stdin = r
+	}
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.SysProcAttr = &syscall.SysProcAttr{

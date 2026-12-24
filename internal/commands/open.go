@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,21 +15,33 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/icon"
 	"github.com/yohanyflores/yoby/internal/identity"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
-// OpenOptions agrupa los parámetros de `yoby open <ws> [--here] [--recreate]`.
+// OpenOptions agrupa los parámetros de `yoby open <ws> [--here] [--recreate] [--new-window]`.
 type OpenOptions struct {
 	Workspace string
 	Here      bool
 	Recreate  bool
+	// NewWindow abre otra ventana aunque el workspace ya tenga una (ADR-0041).
+	NewWindow bool
 	Progress  io.Writer
 }
+
+// Lo que hizo `yoby open` con la ventana del workspace (ADR-0041).
+const (
+	// WindowOpened: abrió una ventana.
+	WindowOpened = "opened"
+	// WindowFocused: fue a la ventana que ya estaba abierta.
+	WindowFocused = "focused"
+)
 
 // OpenContainerResult resume el contenedor resultante de `yoby open`.
 type OpenContainerResult struct {
@@ -36,15 +49,41 @@ type OpenContainerResult struct {
 	State string `json:"state"`
 }
 
-// OpenResult describe el resultado exitoso de `yoby open`.
+// OpenResult describe el resultado exitoso de `yoby open`. Con Window
+// WindowFocused no hay contenedor, repositorios clonados ni terminal: no se
+// tocó el workspace.
 type OpenResult struct {
-	Workspace   string              `json:"workspace"`
-	Target      string              `json:"target"`
-	Container   OpenContainerResult `json:"container"`
-	ClonedRepos []string            `json:"cloned_repositories"`
-	Terminal    string              `json:"terminal,omitempty"`
-	Warnings    []string            `json:"warnings"`
+	Workspace   string
+	Target      string
+	Window      string
+	Container   *OpenContainerResult
+	ClonedRepos []string
+	Terminal    string
+	Warnings    []string
 	here        bool
+}
+
+// MarshalJSON da el documento de `--json`: al abrir una ventana, el de
+// siempre más `window`; al ir a la que estaba, solo el workspace, el target,
+// `window` y los avisos.
+func (r OpenResult) MarshalJSON() ([]byte, error) {
+	if r.Window == WindowFocused {
+		return json.Marshal(struct {
+			Workspace string   `json:"workspace"`
+			Target    string   `json:"target"`
+			Window    string   `json:"window"`
+			Warnings  []string `json:"warnings"`
+		}{r.Workspace, r.Target, r.Window, r.Warnings})
+	}
+	return json.Marshal(struct {
+		Workspace   string               `json:"workspace"`
+		Target      string               `json:"target"`
+		Window      string               `json:"window,omitempty"`
+		Container   *OpenContainerResult `json:"container,omitempty"`
+		ClonedRepos []string             `json:"cloned_repositories"`
+		Terminal    string               `json:"terminal,omitempty"`
+		Warnings    []string             `json:"warnings"`
+	}{r.Workspace, r.Target, r.Window, r.Container, r.ClonedRepos, r.Terminal, r.Warnings})
 }
 
 // Text devuelve la representación legible para personas del resultado de `yoby open`.
@@ -54,8 +93,19 @@ func (r OpenResult) Text() string {
 		return ""
 	}
 	var b strings.Builder
-	stateDesc := r.Container.State
-	switch r.Container.State {
+	if r.Window == WindowFocused {
+		fmt.Fprintf(&b, "%s (en %s) ya tenía una ventana: se enfocó.", r.Workspace, r.Target)
+		for _, w := range r.Warnings {
+			fmt.Fprintf(&b, "\nAviso: %s", w)
+		}
+		return b.String()
+	}
+	var container OpenContainerResult
+	if r.Container != nil {
+		container = *r.Container
+	}
+	stateDesc := container.State
+	switch container.State {
 	case "created":
 		stateDesc = "creado"
 	case "started":
@@ -64,8 +114,8 @@ func (r OpenResult) Text() string {
 		stateDesc = "en marcha"
 	}
 	fmt.Fprintf(&b, "Workspace %s abierto en el target %s", r.Workspace, r.Target)
-	if r.Container.ID != "" {
-		shortID := r.Container.ID
+	if container.ID != "" {
+		shortID := container.ID
 		if len(shortID) > 12 {
 			shortID = shortID[:12]
 		}
@@ -143,6 +193,12 @@ type openDeps struct {
 	target targetPort
 	// hostState guarda la última apertura de cada workspace (ADR-0038).
 	hostState hostState
+	// windows lista las ventanas del escritorio (ADR-0041): sin Hyprland,
+	// desktop.ErrUnavailable. nil equivale a no tener Hyprland.
+	windows func(ctx context.Context) ([]terminal.Window, error)
+	// dataDir es la carpeta de datos del usuario en este host, donde va la
+	// entrada de escritorio de la ventana (ADR-0041).
+	dataDir func() (string, error)
 }
 
 // Open prepara el workspace, levanta su contenedor y abre su terminal (o se conecta con --here).
@@ -204,6 +260,31 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{}, NewError(CategoryGeneral, "target.unreachable", resolvedTarget.Reason)
 	}
 	isRemote := resolvedTarget.Kind == target.KindRemote
+
+	// Ir a la ventana abierta, antes de todo lo demás: no se conecta al
+	// target, no toma la exclusión ni consulta Docker (ADR-0041).
+	var windowWarnings []string
+	entryTried := false
+	if !opts.NewWindow && !opts.Here && !opts.Recreate {
+		w, found, searchWarnings := findOpenWindow(ctx, deps, wsID)
+		windowWarnings = append(windowWarnings, searchWarnings...)
+		if found {
+			windowWarnings = append(windowWarnings, applyDesktopEntry(ctx, deps, wsID, proj, "")...)
+			entryTried = true
+			if err := deps.hostApplier.Apply(ctx, terminal.PlanFocus(w)); err != nil {
+				windowWarnings = append(windowWarnings, fmt.Sprintf(
+					"no se pudo ir a la ventana abierta de %s (%s); se abre otra", wsID, formatWorkspaceApplyError(err)))
+			} else {
+				windowWarnings = append(windowWarnings, recordOpenedWarning(deps.hostState, wsID)...)
+				return OpenResult{
+					Workspace: wsID.String(),
+					Target:    ws.Target().String(),
+					Window:    WindowFocused,
+					Warnings:  append([]string{}, windowWarnings...),
+				}, nil
+			}
+		}
+	}
 
 	// 4. La terminal (ANTES que Docker, según specs/workspaces "Comprobaciones antes de abrir").
 	var termChoice terminal.Choice
@@ -388,7 +469,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// 12. Capas de mise (ADR-0014), antes de modificar nada: el perfil no
 	// redeclara herramientas de la experiencia, los lockfiles están al día y,
 	// si el perfil y el proyecto comparten herramientas, se avisa.
-	warnings := []string{}
+	warnings := append([]string{}, windowWarnings...)
 	layerWarnings, err := checkMiseLayers(cat, proj, imageLabels, wsID, upgradeTarget)
 	if err != nil {
 		return OpenResult{}, err
@@ -713,7 +794,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		return OpenResult{
 			Workspace:   wsID.String(),
 			Target:      ws.Target().String(),
-			Container:   OpenContainerResult{ID: ready.ID, State: containerState},
+			Container:   &OpenContainerResult{ID: ready.ID, State: containerState},
 			ClonedRepos: clonedNames,
 			Warnings:    warnings,
 			here:        true,
@@ -724,6 +805,11 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed",
 			fmt.Sprintf("no se pudo determinar la ruta del ejecutable yoby: %v", err), err)
+	}
+	// La entrada de escritorio, antes de lanzar la ventana, para que la barra
+	// ya la encuentre cuando aparece (ADR-0041).
+	if !entryTried {
+		warnings = append(warnings, applyDesktopEntry(ctx, deps, wsID, proj, yobyExec)...)
 	}
 	handoff := ""
 	if agentReady {
@@ -751,11 +837,88 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	return OpenResult{
 		Workspace:   wsID.String(),
 		Target:      ws.Target().String(),
-		Container:   OpenContainerResult{ID: ready.ID, State: containerState},
+		Window:      WindowOpened,
+		Container:   &OpenContainerResult{ID: ready.ID, State: containerState},
 		ClonedRepos: clonedNames,
 		Terminal:    string(termChoice.Name),
 		Warnings:    warnings,
 	}, nil
+}
+
+// findOpenWindow busca la ventana principal de wsID. Sin Hyprland no hay
+// nada que buscar ni que avisar; si la búsqueda falla, se avisa y se abre
+// otra (ADR-0041).
+func findOpenWindow(ctx context.Context, deps openDeps, wsID catalog.ID) (terminal.Window, bool, []string) {
+	if deps.windows == nil {
+		return terminal.Window{}, false, nil
+	}
+	windows, err := deps.windows(ctx)
+	if errors.Is(err, desktop.ErrUnavailable) {
+		return terminal.Window{}, false, nil
+	}
+	if err != nil {
+		return terminal.Window{}, false, []string{fmt.Sprintf(
+			"no se pudo buscar la ventana abierta de %s (%v); se abre otra", wsID, err)}
+	}
+	w, ok := terminal.MainWindow(wsID, windows)
+	return w, ok, nil
+}
+
+// removeDesktopEntry borra de este host la entrada de escritorio de la
+// ventana de wsID y su ícono; si no están, no hay nada que hacer, y si no se
+// pueden borrar, devuelve un aviso (ADR-0041).
+func removeDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID) []string {
+	if deps.dataDir == nil {
+		return nil
+	}
+	fail := func(err error) []string {
+		return []string{fmt.Sprintf("no se pudo quitar el ícono de la ventana de %s en este host: %v", wsID, err)}
+	}
+	dataDir, err := deps.dataDir()
+	if err != nil {
+		return fail(err)
+	}
+	p, err := terminal.PlanRemoveDesktopEntry(wsID, dataDir)
+	if err != nil {
+		return fail(err)
+	}
+	if err := deps.hostApplier.Apply(ctx, p); err != nil {
+		return fail(errors.New(formatWorkspaceApplyError(err)))
+	}
+	return nil
+}
+
+// applyDesktopEntry deja en este host la entrada de escritorio de la ventana
+// de wsID con el ícono de proj, en su propio plan: si falla, devuelve un
+// aviso y open sigue (ADR-0041). yobyExec vacío se pide a deps.
+func applyDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID, proj catalog.Project, yobyExec string) []string {
+	fail := func(err error) []string {
+		return []string{fmt.Sprintf("no se pudo dejar el ícono de la ventana de %s: %v", wsID, err)}
+	}
+	if deps.dataDir == nil {
+		return nil
+	}
+	if yobyExec == "" && deps.executable != nil {
+		// Sin la ruta, la entrada usa `yoby` a secas.
+		yobyExec, _ = deps.executable()
+	}
+	ic := proj.Icon()
+	svg, err := icon.SVG(ic.Style(), ic.Seed(), 256)
+	if err != nil {
+		return fail(err)
+	}
+	dataDir, err := deps.dataDir()
+	if err != nil {
+		return fail(err)
+	}
+	p, err := terminal.PlanDesktopEntry(wsID, svg, yobyExec, dataDir)
+	if err != nil {
+		return fail(err)
+	}
+	if err := deps.hostApplier.Apply(ctx, p); err != nil {
+		return fail(errors.New(formatWorkspaceApplyError(err)))
+	}
+	return nil
 }
 
 func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (_ AttachResult, err error) {

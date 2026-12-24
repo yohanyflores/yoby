@@ -177,7 +177,8 @@ func TestColumnsStayTogether(t *testing.T) {
 	if at < 0 || ago < 0 || ago-at > 24 {
 		t.Fatalf("la última apertura queda a %d columnas del target: %q", ago-at, line)
 	}
-	if strings.Index(line, "landing")-strings.Index(line, " web ") > 32 {
+	// Entre los dos, la columna de la ventana (▣, ADR-0041).
+	if strings.Index(line, "landing")-strings.Index(line, " web ") > 34 {
 		t.Fatalf("el proyecto queda lejos del workspace: %q", line)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,8 @@ func isolated(t *testing.T) (dir, log string) {
 	t.Setenv("FAKE_LOG", log)
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_DIRS", t.TempDir())
-	for _, real := range []string{"xdg-open", "xdg-mime", "gtk-launch", "kitty", "ghostty"} {
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+	for _, real := range []string{"xdg-open", "xdg-mime", "gtk-launch", "kitty", "ghostty", "hyprctl"} {
 		if p, err := exec.LookPath(real); err == nil && filepath.Dir(p) != dir {
 			t.Fatalf("guarda: %s real alcanzable en %s", real, p)
 		}
@@ -262,4 +264,174 @@ func TestOpenAsImageCategoriesRepetida(t *testing.T) {
 	if strings.Contains(readLog(t, log), "gtk-launch") {
 		t.Fatal("lanzó la aplicación")
 	}
+}
+
+func TestWindows(t *testing.T) {
+	ctx := context.Background()
+	t.Run("sin Hyprland", func(t *testing.T) {
+		dir, log := isolated(t)
+		fakeBin(t, dir, "hyprctl", "")
+		if _, err := Windows(ctx); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+		if err := Focus(ctx, "0x1"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := readLog(t, log); got != "" {
+			t.Fatalf("sin Hyprland no se llama a hyprctl:\n%s", got)
+		}
+	})
+	t.Run("sin hyprctl", func(t *testing.T) {
+		_, _ = isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		if _, err := Windows(ctx); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("lista", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", `printf '%s\n' '[{"address":"0x55d3f1a2b3c0","class":"dev.yoby.ws-api-fix","title":"yoby · api-fix","focusHistoryID":3,"pid":7},
+ {"address":"0xabc","class":"kitty","title":"~","focusHistoryID":0},
+ {"address":"$(rm)","class":"dev.yoby.ws-x","title":"yoby · x","focusHistoryID":1}]'`)
+		got, err := Windows(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Window{
+			{Address: "0x55d3f1a2b3c0", Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix", FocusHistoryID: 3},
+			{Address: "0xabc", Class: "kitty", Title: "~", FocusHistoryID: 0},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ventanas = %#v", got)
+		}
+		if l := readLog(t, log); l != "--- hyprctl\nclients\n-j\n" {
+			t.Fatalf("argumentos:\n%s", l)
+		}
+	})
+	t.Run("respuesta inválida", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", "printf 'HYPRLAND_INSTANCE_SIGNATURE invalid\\n'")
+		if _, err := Windows(ctx); err == nil || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("falla", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", "echo roto >&2; exit 1")
+		if _, err := Windows(ctx); err == nil || errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "roto") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("no responde", func(t *testing.T) {
+		dir, _ := isolated(t)
+		if _, err := os.Stat("/bin/sleep"); err != nil {
+			t.Skip("sin /bin/sleep")
+		}
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", "exec /bin/sleep 5")
+		old := hyprctlWait
+		hyprctlWait = 200 * time.Millisecond
+		t.Cleanup(func() { hyprctlWait = old })
+		start := time.Now()
+		if _, err := Windows(ctx); err == nil || errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v", err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("no respetó el plazo: %v", d)
+		}
+	})
+}
+
+func TestFocus(t *testing.T) {
+	ctx := context.Background()
+	// Hyprland 0.57 o posterior: dispatch toma Lua y rechaza la forma de
+	// antes (respuestas copiadas de Hyprland 0.57.2).
+	lua := `case "$2" in
+  'hl.dsp.focus({ window = "address:0x1" })') echo 'warning: =[C]:-1: hl.focus: window not found';;
+  hl.dsp.*) echo ok;;
+  *) echo "error: 3 [string \"return hl.dispatch($2 $3)\"]:1: ')' expected near 'address'"; exit 7;;
+esac`
+	// Antes de 0.57: solo la forma de antes.
+	legacy := `case "$2" in
+  focuswindow) if [ "$3" = address:0x1 ]; then echo 'No such window found'; else echo ok; fi;;
+  *) echo 'Invalid dispatcher';;
+esac`
+	t.Run("enfoca por dirección con Lua", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", lua)
+		if err := Focus(ctx, "0x55d3f1a2b3c0"); err != nil {
+			t.Fatal(err)
+		}
+		if l := readLog(t, log); l != "--- hyprctl\ndispatch\nhl.dsp.focus({ window = \"address:0x55d3f1a2b3c0\" })\n" {
+			t.Fatalf("argumentos:\n%s", l)
+		}
+	})
+	t.Run("enfoca por dirección antes de 0.57", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", legacy)
+		if err := Focus(ctx, "0x55d3f1a2b3c0"); err != nil {
+			t.Fatal(err)
+		}
+		if l := readLog(t, log); !strings.HasSuffix(l, "--- hyprctl\ndispatch\nfocuswindow\naddress:0x55d3f1a2b3c0\n") {
+			t.Fatalf("argumentos:\n%s", l)
+		}
+	})
+	t.Run("ventana inexistente", func(t *testing.T) {
+		for name, body := range map[string]string{"Lua": lua, "antes de 0.57": legacy} {
+			dir, _ := isolated(t)
+			t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+			fakeBin(t, dir, "hyprctl", body)
+			// El error es el de la forma que ese Hyprland entiende.
+			want := "window not found"
+			if name != "Lua" {
+				want = "No such window found"
+			}
+			if err := Focus(ctx, "0x1"); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: err = %v", name, err)
+			}
+		}
+	})
+	t.Run("sin respuesta no reintenta", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		if _, err := os.Stat("/bin/sleep"); err != nil {
+			t.Skip("sin /bin/sleep")
+		}
+		fakeBin(t, dir, "hyprctl", "exec /bin/sleep 5")
+		if err := Focus(ctx, "0x55d3f1a2b3c0"); err == nil || !strings.Contains(err.Error(), "no respondió") {
+			t.Fatalf("err = %v", err)
+		}
+		if n := strings.Count(readLog(t, log), "--- hyprctl"); n != 1 {
+			t.Fatalf("hyprctl corrió %d veces; debía correr una", n)
+		}
+	})
+	t.Run("cancelado no dice plazo vencido", func(t *testing.T) {
+		dir, _ := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", "echo ok")
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		err := Focus(cancelled, "0x55d3f1a2b3c0")
+		if err == nil || !strings.Contains(err.Error(), "cancelado") || strings.Contains(err.Error(), "no respondió") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("dirección inválida", func(t *testing.T) {
+		dir, log := isolated(t)
+		t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "x")
+		fakeBin(t, dir, "hyprctl", "echo ok")
+		for _, a := range []string{"", "0x", "abc", "0x1 class:kitty", "0xg"} {
+			if err := Focus(ctx, a); err == nil {
+				t.Fatalf("%q: debería fallar", a)
+			}
+		}
+		if l := readLog(t, log); l != "" {
+			t.Fatalf("no debería llamar a hyprctl:\n%s", l)
+		}
+	})
 }

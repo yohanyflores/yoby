@@ -219,15 +219,34 @@ func isGuardedTerminal(name string) bool {
 // fakeTerminalScript devuelve un script POSIX mínimo que registra sus
 // argumentos y variables en logFile de forma atómica (tmp + mv) sin abrir ninguna ventana.
 func fakeTerminalScript(name, logFile string) string {
-	script := fmt.Sprintf("#!/bin/sh\ntmp=%q\".tmp.$$\"\n{\n  printf 'TERM=%%s\\n' %q\n  printf 'YOBY_WORKSPACE=%%s\\n' \"$YOBY_WORKSPACE\"\n  if [ -n \"$YOBY_LANE\" ]; then printf 'YOBY_LANE=%%s\\n' \"$YOBY_LANE\"; fi\n  for a in \"$@\"; do\n    printf 'ARG=%%s\\n' \"$a\"\n  done\n} > \"$tmp\"\nmv -f \"$tmp\" %q\n", logFile, name, logFile)
 	// Confirma el traspaso del agente como `yoby attach` (ADR-0035), para que
 	// open no espere su plazo. No lo sostiene: open lo detiene al soltarlo.
-	return script + fmt.Sprintf(`prev=
-for a in "$@"; do
-  if [ "$prev" = --agent-handoff ]; then : > "${YOBY_TEST_LOCK_BASE:-/tmp/yoby-%d}/locks/_agente-traspaso-$a"; fi
-  prev=$a
+	// La marca va en los argumentos (ghostty) o en la sesión de kitty, que
+	// llega por la entrada (ADR-0041) y se anota con IN=.
+	handoff := fmt.Sprintf(`"${YOBY_TEST_LOCK_BASE:-/tmp/yoby-%d}/locks/_agente-traspaso-$m"`, os.Getuid())
+	return fmt.Sprintf(`#!/bin/sh
+tmp=%q".tmp.$$"
+{
+  printf 'TERM=%%s\n' %q
+  printf 'YOBY_WORKSPACE=%%s\n' "$YOBY_WORKSPACE"
+  if [ -n "$YOBY_LANE" ]; then printf 'YOBY_LANE=%%s\n' "$YOBY_LANE"; fi
+  for a in "$@"; do
+    printf 'ARG=%%s\n' "$a"
+  done
+  while IFS= read -r l; do
+    printf 'IN=%%s\n' "$l"
+    case "$l" in *"'--agent-handoff' '"*)
+      m=${l#*"'--agent-handoff' '"}; m=${m%%%%"'"*}; : > %s ;;
+    esac
+  done
+} > "$tmp"
+mv -f "$tmp" %q
+prev=
+for m in "$@"; do
+  if [ "$prev" = --agent-handoff ]; then : > %s; fi
+  prev=$m
 done
-`, os.Getuid())
+`, logFile, name, handoff, logFile, handoff)
 }
 
 func TestIsolatedPathGuard(t *testing.T) {

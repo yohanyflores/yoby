@@ -29,6 +29,10 @@ func setupIsolatedEnv(t *testing.T) (xdgDir string) {
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
 	// El estado del host (ADR-0038), también fuera del HOME del usuario.
 	t.Setenv("XDG_STATE_HOME", filepath.Join(cfgDir, "state"))
+	// Las entradas de escritorio (ADR-0041), también, y sin Hyprland: ningún
+	// test busca ni enfoca las ventanas del usuario.
+	t.Setenv("XDG_DATA_HOME", filepath.Join(cfgDir, "data"))
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
 	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("HOME", cfgDir)

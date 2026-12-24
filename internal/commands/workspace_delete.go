@@ -258,6 +258,8 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 	if err := deps.open.hostState.forgetOpened(c.id); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("no se pudo quitar la última apertura de %s en este host: %v", c.id, err))
 	}
+	// La entrada de escritorio de su ventana, también de este host (ADR-0041).
+	res.Warnings = append(res.Warnings, removeDesktopEntry(ctx, deps.open, c.id)...)
 	return res, nil
 }
 

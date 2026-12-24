@@ -73,6 +73,9 @@ const (
 	KindAgentAccountActivate StepKind = "agent_account_activate"
 	KindAgentAccountSignOut  StepKind = "agent_account_sign_out"
 	KindAgentAccountLabel    StepKind = "agent_account_label"
+
+	// Ir a la ventana abierta de un workspace (ADR-0041).
+	KindWindowFocus StepKind = "window_focus"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -279,11 +282,14 @@ func (s CheckpointStep) Describe() string {
 func (s CheckpointStep) isStep() {}
 
 // TerminalLaunchStep lanza una ventana independiente de terminal gráfica con su
-// binario, argumentos y variables de entorno adicionales.
+// binario, argumentos y variables de entorno adicionales. Stdin, si no es
+// vacía, es lo que la terminal lee de su entrada al arrancar: la sesión de
+// kitty (ADR-0041).
 type TerminalLaunchStep struct {
 	Binary string            `json:"binary"`
 	Args   []string          `json:"args,omitempty"`
 	Env    map[string]string `json:"env,omitempty"`
+	Stdin  string            `json:"stdin,omitempty"`
 }
 
 func (s TerminalLaunchStep) Kind() StepKind { return KindTerminalLaunch }
@@ -291,6 +297,16 @@ func (s TerminalLaunchStep) Describe() string {
 	return fmt.Sprintf("terminal_launch %s", s.Binary)
 }
 func (s TerminalLaunchStep) isStep() {}
+
+// WindowFocusStep enfoca la ventana del escritorio de dirección Address,
+// también en otro escritorio virtual (ADR-0041). No tiene deshacer.
+type WindowFocusStep struct {
+	Address string `json:"address"`
+}
+
+func (s WindowFocusStep) Kind() StepKind   { return KindWindowFocus }
+func (s WindowFocusStep) Describe() string { return fmt.Sprintf("window_focus %s", s.Address) }
+func (s WindowFocusStep) isStep()          {}
 
 // ComposeUpStep levanta el proyecto de compose del workspace con
 // `docker compose up -d --wait`: crea el contenedor si falta, arranca uno
@@ -773,6 +789,8 @@ type stepEnvelope struct {
 	ExpectedRepoIdentity   string            `json:"expected_repo_identity,omitempty"`
 	ExpectedGitDirIdentity string            `json:"expected_git_dir_identity,omitempty"`
 	TreeOID                string            `json:"tree_oid,omitempty"`
+	Address                string            `json:"address,omitempty"`
+	Stdin                  string            `json:"stdin,omitempty"`
 	IgnoreNotEmpty         bool              `json:"ignore_not_empty,omitempty"`
 	LiveOnly               bool              `json:"live_only,omitempty"`
 	Clone                  string            `json:"clone,omitempty"`
@@ -917,7 +935,10 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			Binary: s.Binary,
 			Args:   s.Args,
 			Env:    s.Env,
+			Stdin:  s.Stdin,
 		}, nil
+	case WindowFocusStep:
+		return stepEnvelope{Kind: KindWindowFocus, Address: s.Address}, nil
 	case ComposeUpStep:
 		return stepEnvelope{
 			Kind:       KindComposeUp,
@@ -1075,7 +1096,10 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			Binary: env.Binary,
 			Args:   env.Args,
 			Env:    env.Env,
+			Stdin:  env.Stdin,
 		}, nil
+	case KindWindowFocus:
+		return WindowFocusStep{Address: env.Address}, nil
 	case KindComposeUp:
 		return ComposeUpStep{
 			Project:    env.Project,

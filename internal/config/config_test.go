@@ -47,6 +47,25 @@ func TestDefaultPaths(t *testing.T) {
 	})
 }
 
+func TestDefaultDataDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, tc := range []struct{ xdg, want string }{
+		{"", filepath.Join(home, ".local", "share")},
+		{"/tmp/datos/", "/tmp/datos"},
+		{"relativa", filepath.Join(home, ".local", "share")},
+	} {
+		t.Setenv("XDG_DATA_HOME", tc.xdg)
+		got, err := DefaultDataDir()
+		if err != nil || got != tc.want {
+			t.Errorf("XDG_DATA_HOME=%q: DefaultDataDir() = %q, %v; esperaba %q", tc.xdg, got, err, tc.want)
+		}
+	}
+	if _, err := ResolveDataDir("", " "); err == nil {
+		t.Error("sin XDG_DATA_HOME ni HOME debería fallar")
+	}
+}
+
 func TestPathHelpers(t *testing.T) {
 	cases := []struct {
 		path string

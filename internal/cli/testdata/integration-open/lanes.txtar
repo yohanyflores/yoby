@@ -35,11 +35,9 @@ stdout '"session":"lane--lane-a"'
 stdout '"mode":"create"'
 stdout '"terminal":"kitty"'
 waitfile kitty.log
-grep 'ARG=yoby · ' kitty.log
-grep ARG=yoby.*$IT_WS_LANES.*lane-a kitty.log
-grep ARG=dev\.yoby\.ws-$IT_WS_LANES kitty.log
-grep 'ARG=--lane' kitty.log
-grep 'ARG=lane-a' kitty.log
+grep IN=os_window_title\syoby\s·\s$IT_WS_LANES\s·\slane-a kitty.log
+grep IN=os_window_class\sdev\.yoby\.ws-$IT_WS_LANES\b kitty.log
+grep IN=launch\s.*.--lane.\s.lane-a. kitty.log
 grep 'YOBY_LANE=lane-a' kitty.log
 
 checkmounts $IT_WS_LANES

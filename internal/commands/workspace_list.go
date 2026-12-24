@@ -15,6 +15,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -34,6 +35,9 @@ type WorkspaceListItem struct {
 	// LastOpened es la última vez que yoby lo abrió bien desde este host;
 	// nil si nunca (ADR-0038).
 	LastOpened *time.Time `json:"last_opened"`
+	// Window dice si tiene su ventana principal abierta en este host; nil
+	// fuera de Hyprland o si no se pudo buscar (ADR-0041).
+	Window *bool `json:"window,omitempty"`
 }
 
 // WorkspaceListTargetError es un target que no se pudo consultar: su código
@@ -83,13 +87,27 @@ func (r WorkspaceListResult) Text() string {
 	}
 	var b strings.Builder
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "WORKSPACE\tPROYECTO\tLABELS\tTARGET\tPERFIL\tESTADO\tÚLTIMA APERTURA")
+	// La columna de las ventanas, solo si se pudieron buscar.
+	windows := slices.ContainsFunc(r.Workspaces, func(i WorkspaceListItem) bool { return i.Window != nil })
+	header := "WORKSPACE\tPROYECTO\tLABELS\tTARGET\tPERFIL\tESTADO\tÚLTIMA APERTURA"
+	if windows {
+		header += "\tVENTANA"
+	}
+	fmt.Fprintln(w, header)
 	for _, i := range r.Workspaces {
 		opened := "-"
 		if i.LastOpened != nil {
 			opened = i.LastOpened.Local().Format("2006-01-02 15:04")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", i.Workspace, i.Project, cell(i.Labels), i.Target, i.Identity, stateText[i.State], opened)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s", i.Workspace, i.Project, cell(i.Labels), i.Target, i.Identity, stateText[i.State], opened)
+		if windows {
+			window := "-"
+			if i.Window != nil && *i.Window {
+				window = "abierta"
+			}
+			fmt.Fprintf(w, "\t%s", window)
+		}
+		fmt.Fprintln(w)
 	}
 	_ = w.Flush()
 	for _, warning := range r.Warnings {
@@ -168,6 +186,17 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 		return WorkspaceListResult{}, WrapError(CategoryGeneral, "workspace.list_cancelled", "consulta cancelada", err)
 	}
 
+	// Las ventanas de este host, en una sola búsqueda y para todos los
+	// targets. Fuera de Hyprland, o si falla, no se dice nada: el manager
+	// consulta cada pocos segundos (ADR-0041).
+	var windows []terminal.Window
+	haveWindows := false
+	if deps.open.windows != nil && len(labels) > 0 {
+		if found, err := deps.open.windows(ctx); err == nil {
+			windows, haveWindows = found, true
+		}
+	}
+
 	res := WorkspaceListResult{Workspaces: []WorkspaceListItem{}, filter: idStrings(filter), target: opts.Target}
 	state := map[catalog.ID]string{}
 	for i, tgt := range targets {
@@ -195,6 +224,10 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 			item.State = WorkspaceUnchecked
 		case item.State == "":
 			item.State = WorkspaceUnknown
+		}
+		if haveWindows {
+			_, open := terminal.MainWindow(id, windows)
+			item.Window = &open
 		}
 		if t := deps.open.hostState.lastOpened(id); !t.IsZero() {
 			item.LastOpened = &t

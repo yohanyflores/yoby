@@ -37,7 +37,7 @@ var allowedInternalImports = map[string][]string{
 	"internal/target":       {"internal/catalog", "internal/config", "internal/plan"},
 	"internal/terminal":     {"internal/catalog", "internal/config", "internal/plan"},
 	"internal/workspace":    {"internal/agent", "internal/catalog", "internal/config", "internal/experience", "internal/identity", "internal/misetools", "internal/plan", "internal/target"},
-	"internal/sys/local":    {"internal/plan", "internal/sys/docker", "internal/sys/git", "internal/sys/gitrelay", "internal/sys/sshagent", "internal/sys/terminal"},
+	"internal/sys/local":    {"internal/plan", "internal/sys/desktop", "internal/sys/docker", "internal/sys/git", "internal/sys/gitrelay", "internal/sys/sshagent", "internal/sys/terminal"},
 	"internal/sys/docker":   {},
 	"internal/sys/git":      {},
 	"internal/sys/gitrelay": {"internal/sys/git"},
