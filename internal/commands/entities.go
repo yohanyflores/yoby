@@ -91,6 +91,9 @@ type ProjectCreateOptions struct {
 	// defecto.
 	SetIcon bool
 	Icon    string
+	// Check valida como el comando, con los mismos errores, sin escribir ni
+	// commitear: el resultado dice lo que se crearía.
+	Check bool
 }
 
 // ProjectCreateResult describe el resultado de yoby project create.
@@ -358,24 +361,9 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 		}
 	}
 
-	repos := make([]catalog.Repository, 0, len(opts.Repos))
-	repoSummaries := make([]ProjectRepoSummary, 0, len(opts.Repos))
-	seenRepoNames := make(map[string]bool, len(opts.Repos))
-	for _, rawURL := range opts.Repos {
-		repo, err := catalog.ParseRepository("", rawURL)
-		if err != nil {
-			return ProjectCreateResult{}, WrapError(CategoryGeneral, "project.invalid_repo", err.Error(), err)
-		}
-		if seenRepoNames[repo.Name()] {
-			return ProjectCreateResult{}, NewError(CategoryGeneral, "project.invalid_repo",
-				fmt.Sprintf("nombre de repositorio repetido %q", repo.Name()))
-		}
-		seenRepoNames[repo.Name()] = true
-		repos = append(repos, repo)
-		repoSummaries = append(repoSummaries, ProjectRepoSummary{
-			Name: repo.Name(),
-			URL:  repo.URL(),
-		})
+	repos, repoSummaries, err := parseProjectRepos(opts.Repos)
+	if err != nil {
+		return ProjectCreateResult{}, err
 	}
 
 	labels, err := parseProjectLabels(opts.Labels)
@@ -392,11 +380,12 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 	}
 
 	relPath := projectFile(id)
-	content := catalog.FormatProjectTOML(id, identIDs, repos, labels, icon)
-	commitMsg := fmt.Sprintf("feat(catalog): crear proyecto %s", id)
-
-	if err := applyEntityAndLocal(ctx, catalogDir, relPath, content, commitMsg, nil, applier); err != nil {
-		return ProjectCreateResult{}, err
+	if !opts.Check {
+		content := catalog.FormatProjectTOML(id, identIDs, repos, labels, icon)
+		commitMsg := fmt.Sprintf("feat(catalog): crear proyecto %s", id)
+		if err := applyEntityAndLocal(ctx, catalogDir, relPath, content, commitMsg, nil, applier); err != nil {
+			return ProjectCreateResult{}, err
+		}
 	}
 
 	return ProjectCreateResult{
@@ -407,6 +396,35 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 		Labels:       idStrings(labels),
 		Icon:         effectiveIcon(id, icon).String(),
 	}, nil
+}
+
+// CheckProjectRepos valida la lista de repositorios de un proyecto nuevo como
+// `project create`: cada URL y que no se repita un nombre. El manager la usa
+// al agregar uno al formulario.
+func CheckProjectRepos(repos []string) error {
+	_, _, err := parseProjectRepos(repos)
+	return err
+}
+
+// parseProjectRepos lee los repositorios de un proyecto nuevo, en orden.
+func parseProjectRepos(raw []string) ([]catalog.Repository, []ProjectRepoSummary, error) {
+	repos := make([]catalog.Repository, 0, len(raw))
+	summaries := make([]ProjectRepoSummary, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, rawURL := range raw {
+		repo, err := catalog.ParseRepository("", rawURL)
+		if err != nil {
+			return nil, nil, WrapError(CategoryGeneral, "project.invalid_repo", err.Error(), err)
+		}
+		if seen[repo.Name()] {
+			return nil, nil, NewError(CategoryGeneral, "project.invalid_repo",
+				fmt.Sprintf("ya hay un repositorio %q", repo.Name()))
+		}
+		seen[repo.Name()] = true
+		repos = append(repos, repo)
+		summaries = append(summaries, ProjectRepoSummary{Name: repo.Name(), URL: repo.URL()})
+	}
+	return repos, summaries, nil
 }
 
 // orphanTarget dice si un this_target nombra un target que no está en el

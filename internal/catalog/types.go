@@ -34,7 +34,7 @@ type ID struct {
 // dígitos 0-9 y guiones simples entre segmentos) y devuelve un ID válido.
 func ParseID(raw string) (ID, error) {
 	if !isKebabCase(raw) {
-		return ID{}, fmt.Errorf("el identificador %q no está en kebab-case", raw)
+		return ID{}, fmt.Errorf("el identificador %q no está en kebab-case: va en minúsculas, números y guiones", raw)
 	}
 	return ID{value: raw}, nil
 }

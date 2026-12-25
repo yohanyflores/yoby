@@ -152,3 +152,21 @@ func TestMakeHostFolder(t *testing.T) {
 		t.Error("quedó ~/no")
 	}
 }
+
+// HostPath resuelve la ruta escrita sin cambiarla por la carpeta de arriba
+// que exista.
+func TestHostPath(t *testing.T) {
+	home := hostHome(t)
+	for in, want := range map[string]string{
+		"~/src/pagos":       filepath.Join(home, "src", "pagos"),
+		"~":                 home,
+		"src/no-existe":     filepath.Join(home, "src", "no-existe"),
+		"/srv/x/../pagos/":  "/srv/pagos",
+		"~/Descargas/Zeta/": filepath.Join(home, "Descargas", "Zeta"),
+	} {
+		got, err := HostPath(in)
+		if err != nil || got != want {
+			t.Errorf("HostPath(%q) = %q, %v; quiero %q", in, got, err, want)
+		}
+	}
+}

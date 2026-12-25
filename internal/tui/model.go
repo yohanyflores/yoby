@@ -37,6 +37,15 @@ type Commands struct {
 	// Los del selector de carpetas.
 	HostFolder     func(ctx context.Context, dir string) (commands.HostFolderResult, error)
 	MakeHostFolder func(ctx context.Context, dir, name string) (string, error)
+	HostPath       func(dir string) (string, error)
+	// Los de crear y borrar.
+	ProjectCreate   func(ctx context.Context, opts commands.ProjectCreateOptions) (commands.ProjectCreateResult, error)
+	WorkspaceCreate func(ctx context.Context, opts commands.WorkspaceCreateOptions) (commands.WorkspaceCreateResult, error)
+	WorkspaceDelete func(ctx context.Context, opts commands.WorkspaceDeleteOptions) (commands.WorkspaceDeleteResult, error)
+	TargetList      func(ctx context.Context) (commands.TargetListResult, error)
+	IdentityList    func(ctx context.Context) (commands.IdentityListResult, error)
+	IconStyles      func() commands.IconStylesResult
+	CheckRepos      func(repos []string) error
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -61,6 +70,19 @@ func DefaultCommands() Commands {
 		Settings:       commands.WorkspaceSettings,
 		HostFolder:     commands.HostFolder,
 		MakeHostFolder: commands.MakeHostFolder,
+		HostPath:       commands.HostPath,
+
+		ProjectCreate:   commands.ProjectCreate,
+		WorkspaceCreate: commands.WorkspaceCreate,
+		WorkspaceDelete: commands.WorkspaceDelete,
+		TargetList: func(context.Context) (commands.TargetListResult, error) {
+			return commands.TargetList(commands.TargetListOptions{})
+		},
+		IdentityList: func(context.Context) (commands.IdentityListResult, error) {
+			return commands.IdentityList(commands.IdentityListOptions{})
+		},
+		IconStyles: commands.IconStyles,
+		CheckRepos: commands.CheckProjectRepos,
 	}
 }
 
@@ -85,6 +107,8 @@ const (
 	modeQuit
 	modeHelp
 	modeFicha
+	modeForm
+	modeDelete
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -178,6 +202,22 @@ type model struct {
 	// waits son las esperas de un inicio de sesión, una por workspace. Son del
 	// modelo, no de la ficha: salir de ella no las corta.
 	waits map[string]*loginWait
+
+	// form es el formulario abierto; nil, ninguno. knownOpts son las
+	// opciones del catálogo que leyó el último: lo que ocultan sus targets e
+	// identidades tampoco se nombra en un error.
+	form      *form
+	knownOpts *formOptions
+	// del es la ventana del borrado; nil, ninguna.
+	del *deletion
+	// deleted son los workspaces que se borraron, con el número del borrado:
+	// una consulta que empezó antes no los devuelve (design.md, decisión 3).
+	deleted map[string]uint64
+	// winImages son las imágenes de la ventana abierta, en la pantalla que
+	// se está dibujando.
+	winImages []tea.Image
+	// helpTop es la primera fila de la ayuda a la vista, si no entra.
+	helpTop int
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -186,7 +226,7 @@ func newModel(ctx context.Context, cmds Commands) *model {
 		cmds: cmds, ctx: ctx, cancel: cancel, ceding: &ceding{}, inflight: &inflight{},
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
 		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
-		waits: map[string]*loginWait{},
+		waits: map[string]*loginWait{}, deleted: map[string]uint64{},
 	}
 }
 
@@ -266,6 +306,7 @@ func (m *model) load() tea.Cmd {
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	cmd := m.update(msg)
 	m.checkFicha()
+	m.checkDelete()
 	// Otro elegido: su vista previa empieza arriba.
 	if m.selected != m.previewOf {
 		m.previewOf, m.previewTop = m.selected, 0
@@ -315,6 +356,8 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		// Una tecla entre dos clics los separa.
 		m.lastClick.id = ""
 		return m.key(msg)
+	case tea.PasteMsg:
+		return m.paste(msg)
 	case tea.MouseClickMsg, tea.MouseWheelMsg:
 		return m.mouse(msg)
 	case pickReadMsg:
@@ -336,15 +379,32 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		}
 	case loginDoneMsg:
 		return m.loginDone(msg)
+	case formLoadedMsg:
+		return m.formLoaded(msg)
+	case formCheckedMsg:
+		return m.formChecked(msg)
+	case projectCreatedMsg:
+		return m.projectCreated(msg)
+	case createdMsg:
+		return m.created(msg)
+	case reviewedMsg:
+		m.reviewed(msg)
+	case deletedMsg:
+		m.deletedDone(msg)
+	case secondMsg:
+		if m.ticking() {
+			return m.secondTick()
+		}
 	}
 	return nil
 }
 
-// busy dice si hay alguna acción en curso: una apertura, un apagado o la
-// espera de un inicio de sesión.
+// busy dice si hay alguna acción en curso: una apertura, un apagado, una
+// creación, un borrado o la espera de un inicio de sesión.
 func (m *model) busy() bool { return m.opening() > 0 }
 
-// opening cuenta lo que está en curso: aperturas, apagados y esperas.
+// opening cuenta lo que está en curso: aperturas, apagados, creaciones,
+// borrados y esperas.
 func (m *model) opening() int {
 	n := len(m.waits)
 	for _, e := range m.entries {
@@ -371,7 +431,12 @@ func (m *model) cancelAll() {
 // home es el modo al que se vuelve al cerrar una ventana: la ficha, si sigue
 // abierta, o la lista.
 func (m *model) home() mode {
-	if m.ficha != nil {
+	switch {
+	case m.form != nil:
+		return modeForm
+	case m.del != nil:
+		return modeDelete
+	case m.ficha != nil:
 		return modeFicha
 	}
 	return modeList
@@ -510,6 +575,14 @@ func (m *model) applyTarget(msg targetMsg) {
 	returned := map[string]bool{}
 	for _, item := range msg.res.Workspaces {
 		e := m.entries[item.Workspace]
+		if at, gone := m.deleted[item.Workspace]; gone {
+			// Borrado desde el manager: solo una consulta que empezó después
+			// lo devuelve, si lo volvieron a crear.
+			if msg.seq < at {
+				continue
+			}
+			delete(m.deleted, item.Workspace)
+		}
 		if e == nil && item.Target == msg.target && m.projects[item.Project] != nil {
 			// Creado fuera del manager.
 			e = &entry{id: item.Workspace, project: item.Project, target: item.Target, identity: item.Identity, state: commands.WorkspaceUnchecked}
@@ -518,6 +591,11 @@ func (m *model) applyTarget(msg targetMsg) {
 		}
 		if e == nil || e.target != msg.target {
 			continue
+		}
+		if e.pending != nil && e.action == nil {
+			// Una creación fallida que sí quedó en el catálogo: desde ahora
+			// es una fila del catálogo, con su error.
+			e.pending = nil
 		}
 		returned[e.id] = true
 		if e.changed <= msg.seq {
@@ -533,12 +611,21 @@ func (m *model) applyTarget(msg targetMsg) {
 			e.lastOpened, e.estimated = *item.LastOpened, false
 		}
 	}
+	// Una creación fallida de registro incierto que el catálogo no trae: no
+	// quedó registrada.
+	if msg.err == nil {
+		for id, e := range m.entries {
+			if e.target == msg.target && !returned[id] && e.pending != nil && e.pending.unknown {
+				e.pending.unknown = false
+			}
+		}
+	}
 	// Lo que el target ya no devuelve se borró fuera del manager. Solo si
 	// respondió entero, con el mismo filtro, y nada lo tocó desde entonces.
 	if !failed {
 		for id, e := range m.entries {
 			p := m.projects[e.project]
-			if e.target == msg.target && !returned[id] && e.action == nil && e.changed <= msg.seq && inFilter(p, msg.labels) && inFilter(p, m.filter) {
+			if e.target == msg.target && !returned[id] && e.action == nil && e.pending == nil && e.changed <= msg.seq && inFilter(p, msg.labels) && inFilter(p, m.filter) {
 				delete(m.entries, id)
 			}
 		}
@@ -718,20 +805,31 @@ func newFailure(kind string, err error, canceled bool, act *action) *failure {
 		f.message = e.Message
 		// La configuración local (local.toml) también nombra workspaces y
 		// proyectos, también de lo agregado después de leer la lista.
-		f.catalog = e.Category == commands.CategoryCatalogInvalid || strings.HasPrefix(e.Code, "config.")
+		f.catalog = catalogError(e)
 	}
 	f.cancelled = canceled || errors.Is(err, context.Canceled)
 	return f
 }
 
+// catalogError dice si el detalle de e viene del catálogo o de local.toml,
+// que pueden nombrar lo que el filtro oculta, también lo que el manager no
+// conoce (decisión 8).
+func catalogError(e *commands.Error) bool {
+	return e.Category == commands.CategoryCatalogInvalid || strings.HasPrefix(e.Code, "config.") || strings.HasPrefix(e.Code, "catalog.")
+}
+
 // canRetryInTerminal dice si t sirve para e: lo último que falló fue la
 // conexión SSH, al abrir o al consultar su target.
 func (m *model) canRetryInTerminal(e *entry) bool {
-	if e == nil || e.action != nil {
+	if e == nil || e.action != nil || e.pending != nil && e.pending.unknown {
 		return false
 	}
 	if e.failure != nil && e.failure.code == "target.ssh_failed" {
 		return true
+	}
+	// Una fila sin registrar no consulta su target.
+	if e.pending != nil {
+		return false
 	}
 	st := m.targets[e.target]
 	return st != nil && !st.querying && st.err != nil && st.err.Code == "target.ssh_failed"
@@ -742,6 +840,10 @@ func (m *model) retryInTerminal(e *entry) tea.Cmd {
 	if !m.canRetryInTerminal(e) {
 		return nil
 	}
+	// Una creación sin registrar se repite con la terminal.
+	if failedCreate(e) && e.failure.code == "target.ssh_failed" {
+		return m.runCreate(e, true)
+	}
 	// Solo una apertura se repite: después de un apagado que falló, t
 	// conecta con el target, nunca abre.
 	if e.failure != nil && e.failure.code == "target.ssh_failed" && e.failure.kind == actionOpen {
@@ -750,9 +852,9 @@ func (m *model) retryInTerminal(e *entry) tea.Cmd {
 	return m.queryTarget(e.target, true)
 }
 
-func (m *model) canOpen(e *entry) bool { return e != nil && e.action == nil }
+func (m *model) canOpen(e *entry) bool { return e != nil && e.action == nil && e.pending == nil }
 func (m *model) canStop(e *entry) bool {
-	return e != nil && e.action == nil && e.state == commands.WorkspaceRunning
+	return e != nil && e.action == nil && e.pending == nil && e.state == commands.WorkspaceRunning
 }
 
 // canFilter: con labels en el catálogo, o con un filtro que quitar.

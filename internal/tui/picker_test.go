@@ -394,3 +394,38 @@ func TestPickerClosesWithFicha(t *testing.T) {
 		t.Fatal("el selector siguió abierto sin su ficha")
 	}
 }
+
+// Para un repositorio, el selector da la ruta absoluta, sin `~`, también la
+// escrita a mano aunque no exista; para las descargas sigue la forma corta.
+func TestPickerAbsolute(t *testing.T) {
+	h := newHarness(t, dayFake(), 120, 36)
+	home := os.Getenv("HOME")
+	if err := os.MkdirAll(filepath.Join(home, "Descargas"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	pick := func(m *model, path string) tea.Cmd {
+		got = append(got, path)
+		return nil
+	}
+	open := func(absolute bool) {
+		h.do(h.m.openPicker("prueba", "~/Descargas", pick))
+		h.m.picker.absolute = absolute
+		h.settle()
+	}
+	open(true)
+	h.keys("enter")
+	open(true)
+	h.keys("e")
+	for range 20 {
+		h.keys("backspace")
+	}
+	h.typeText("~/Descargas/no-existe")
+	h.keys("enter")
+	open(false)
+	h.keys("enter")
+	want := []string{filepath.Join(home, "Descargas"), filepath.Join(home, "Descargas", "no-existe"), "~/Descargas"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("elegidas = %v, quiero %v", got, want)
+	}
+}

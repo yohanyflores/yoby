@@ -112,17 +112,38 @@ func TestScreensWithoutList(t *testing.T) {
 		name := fmt.Sprintf("%dx%d", size[0], size[1])
 		t.Run(name+"/catálogo vacío", func(t *testing.T) {
 			h := newHarness(t, newFake(), size[0], size[1])
-			h.mustShow("yoby project create", "yoby workspace create")
-			if bottom := lastLine(h.screen()); bottom != " q salir " {
-				t.Errorf("la barra de abajo = %q, quiero solo q salir", bottom)
+			h.mustShow("todavía no tiene proyectos", "Pulsa n para crear el primero")
+			h.mustNotShow("yoby project create", "yoby workspace create")
+			if bottom := lastLine(h.screen()); !strings.HasPrefix(bottom, " n crear q salir ") || !strings.Contains(bottom, "espacio más") {
+				t.Errorf("la barra de abajo = %q", bottom)
+			}
+			h.keys("space")
+			h.mustShow("nuevo proyecto", "nuevo workspace")
+			h.keys("esc", "n")
+			if h.m.form == nil || h.m.form.kind != formProject {
+				t.Fatalf("n no abrió el formulario de proyecto")
 			}
 		})
 		t.Run(name+"/proyecto sin workspaces", func(t *testing.T) {
 			f := newFake()
 			f.project("pagos")
 			h := newHarness(t, f, size[0], size[1])
-			h.mustShow("yoby workspace create")
-			h.mustNotShow("yoby project create")
+			h.mustShow("todavía no tiene workspaces", "Pulsa n para crear el primero", "nuevo.")
+			h.keys("n")
+			if h.m.form == nil || h.m.form.kind != formWorkspace || h.m.form.get("proyecto") != "pagos" {
+				t.Fatalf("n no abrió el de workspace con pagos: %+v", h.m.form)
+			}
+			h.keys("esc", "space")
+			h.mustShow("nuevo proyecto")
+		})
+		t.Run(name+"/con filtro", func(t *testing.T) {
+			f := newFake()
+			f.project("pagos", "acme")
+			f.remembered = []string{"acme"}
+			h := newHarness(t, f, size[0], size[1])
+			if bottom := lastLine(h.screen()); !strings.Contains(bottom, "f labels") || !strings.Contains(bottom, "n crear") {
+				t.Errorf("la barra de abajo = %q", bottom)
+			}
 		})
 		t.Run(name+"/sin catálogo", func(t *testing.T) {
 			f := newFake()
@@ -216,5 +237,57 @@ func TestPrototypeDetails(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Al borrar el último workspace a la vista con un filtro puesto, f sigue
+// disponible y n también.
+func TestDeleteLastShown(t *testing.T) {
+	f := newFake()
+	f.project("pagos", "acme")
+	f.project("infra", "globex")
+	f.workspace("api", "pagos", "laptop", commands.WorkspaceRunning, hoursAgo(1))
+	f.workspace("infra", "infra", "laptop", commands.WorkspaceRunning, hoursAgo(2))
+	f.remembered = []string{"acme"}
+	h := newHarness(t, f, 120, 36)
+	h.choose("api")
+	h.menuDo("borrar")
+	h.keys("right", "enter")
+	if h.m.entries["api"] != nil {
+		t.Fatal("api sigue")
+	}
+	bottom := lastLine(h.screen())
+	if !strings.Contains(bottom, "f labels") || !strings.Contains(bottom, "n crear") {
+		t.Fatalf("la barra de abajo = %q", bottom)
+	}
+	h.mustNotShow("infra", "globex")
+	h.keys("n")
+	if h.m.form == nil {
+		t.Fatal("n no abrió el formulario")
+	}
+}
+
+// Con una ventana abierta, lo de atrás se apaga: sin estilos propios, en el
+// color de los bordes, salvo la barra de abajo.
+func TestDimBehindWindows(t *testing.T) {
+	h := newHarness(t, dayFake(), 120, 36)
+	open, _ := h.m.render()
+	h.keys("n")
+	dimmed, _ := h.m.render()
+	lines := strings.Split(dimmed, "\n")
+	border := "38;2;69;71;90"
+	if !strings.Contains(lines[0], border) {
+		t.Fatalf("la barra de arriba no se apagó: %q", lines[0])
+	}
+	// La fila de api, fuera de la ventana a la izquierda, también.
+	if row := lines[3]; !strings.HasPrefix(row, "\x1b[38;2;69;71;90m") {
+		t.Fatalf("la lista no se apagó: %q", row)
+	}
+	if strings.Contains(lines[len(lines)-1], border+"m NUEVO") {
+		t.Fatal("la barra de abajo se apagó")
+	}
+	h.keys("esc")
+	if again, _ := h.m.render(); again != open {
+		t.Fatal("al cerrar, la pantalla no vuelve a ser la de antes")
 	}
 }

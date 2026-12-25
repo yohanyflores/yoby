@@ -38,11 +38,27 @@ type entry struct {
 	// failure es lo último que falló en él; nil si lo último salió bien.
 	failure  *failure
 	warnings []string
+	// pending son los datos de una creación que todavía no está en el
+	// catálogo, en curso o fallida; nil en una fila del catálogo (design.md,
+	// decisión 3).
+	pending *pendingCreate
 }
 
-// action es una apertura o un apagado en curso.
+// pendingCreate es una creación sin registrar: con qué se pidió y los datos
+// del formulario, para volver a él.
+type pendingCreate struct {
+	opts   commands.WorkspaceCreateOptions
+	values map[string]string
+	named  bool
+	// unknown dice que, después del fallo, no se pudo leer el catálogo para
+	// saber si quedó registrada: hasta que una consulta lo diga, no se
+	// repite ni se quita.
+	unknown bool
+}
+
+// action es una apertura, un apagado, una creación o un borrado en curso.
 type action struct {
-	kind     string // actionOpen o actionStop
+	kind     string // actionOpen, actionStop, actionCreate o actionDelete
 	cancel   context.CancelFunc
 	progress []string
 	// ceded dice si corre con la terminal cedida.
@@ -57,8 +73,10 @@ type action struct {
 }
 
 const (
-	actionOpen = "open"
-	actionStop = "stop"
+	actionOpen   = "open"
+	actionStop   = "stop"
+	actionCreate = "create"
+	actionDelete = "delete"
 )
 
 // failure es una acción que falló.
@@ -144,11 +162,40 @@ func matches(e *entry, query string) bool {
 func (m *model) shown() []*entry {
 	var out []*entry
 	for _, e := range m.entries {
-		if inFilter(m.projects[e.project], m.filter) {
+		if m.isShown(e) {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+// isShown dice si e está dentro del filtro. Una fila sin registrar, además,
+// solo si su target se puede mostrar (design.md, decisión 3).
+func (m *model) isShown(e *entry) bool {
+	if !inFilter(m.projects[e.project], m.filter) {
+		return false
+	}
+	return e.pending == nil || m.targetShown(e.target)
+}
+
+// targetShown dice si el target t se puede nombrar con el filtro: si tiene un
+// workspace del catálogo a la vista, o ninguno. Las filas sin registrar no
+// cuentan.
+func (m *model) targetShown(t string) bool {
+	if len(m.filter) == 0 {
+		return true
+	}
+	used := false
+	for _, e := range m.entries {
+		if e.pending != nil || e.target != t {
+			continue
+		}
+		if inFilter(m.projects[e.project], m.filter) {
+			return true
+		}
+		used = true
+	}
+	return !used
 }
 
 // groups son los dos grupos a la vista, con la búsqueda si hay una: se
@@ -229,16 +276,22 @@ func (m *model) fixSelection() {
 		if m.mode != modeMenu {
 			return
 		}
+		gone := ""
+		if before != "" {
+			gone = before + " ya no está"
+		}
 		switch {
 		case len(rows) == 0 || m.selectedEntry() == nil:
 			m.mode, m.menuText, m.menuSel = modeList, "", ""
-			m.notice = before + " ya no está"
+			m.notice = gone
 		case m.selected != before:
 			m.menuSel = ""
-			m.notice = before + " ya no está"
+			m.notice = gone
 		}
 	}()
 	if len(rows) == 0 {
+		// Sin filas no queda nada elegido: lo de antes puede estar oculto.
+		m.selected, m.chosen = "", false
 		return
 	}
 	if !m.chosen {

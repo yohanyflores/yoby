@@ -13,10 +13,22 @@ type menuItem struct {
 	id, key, name string
 }
 
+// primary es lo que hace ⏎ o un doble clic sobre lo elegido: volver al
+// formulario de una creación fallida, o abrir.
+func (m *model) primary() tea.Cmd {
+	if failedCreate(m.selectedEntry()) {
+		return m.do("act:reform")
+	}
+	return m.do("act:open")
+}
+
 // actions son las acciones que se pueden hacer ahora, con su tecla.
 func (m *model) actions() []menuItem {
 	var out []menuItem
 	e := m.selectedEntry()
+	if failedCreate(e) {
+		out = append(out, menuItem{id: "act:reform", key: "enter", name: "volver al formulario de " + e.id})
+	}
 	if m.canOpen(e) {
 		name := "abrir " + e.id
 		if m.openRetry(e) {
@@ -31,6 +43,13 @@ func (m *model) actions() []menuItem {
 	if m.canStop(e) {
 		out = append(out, menuItem{id: "act:stop", key: "x", name: "apagar " + e.id})
 	}
+	if m.canDelete(e) {
+		out = append(out, menuItem{id: "act:delete", key: "d", name: "borrar " + e.id})
+	}
+	if failedCreate(e) {
+		out = append(out, menuItem{id: "act:dismiss", name: "quitar " + e.id + " de la lista"})
+	}
+	out = append(out, menuItem{id: "act:new", key: "n", name: "nuevo workspace"}, menuItem{id: "act:new-project", name: "nuevo proyecto"})
 	if m.hasRows() || m.search != "" {
 		out = append(out, menuItem{id: "act:search", key: "/", name: "buscar"})
 	}
@@ -40,7 +59,7 @@ func (m *model) actions() []menuItem {
 	if m.canRefresh() {
 		out = append(out, menuItem{id: "act:refresh", key: "r", name: "actualizar los estados"})
 	}
-	if e != nil {
+	if e != nil && e.pending == nil {
 		if m.canAccounts(e) {
 			out = append(out, menuItem{id: "act:accounts", key: "c", name: "cuentas de " + e.id})
 		}
@@ -121,7 +140,7 @@ func (m *model) menuReset() {
 }
 
 func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
-	if !m.listReady() || m.tooSmall() || m.empty || len(m.forgotten) > 0 {
+	if !m.listReady() || m.tooSmall() || len(m.forgotten) > 0 {
 		// Sin lista no hay nada elegido: solo salir y, si el filtro
 		// recordado ya no existe, elegir otro.
 		switch s := k.String(); {
@@ -152,12 +171,25 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 	case modeQuit:
 		return m.keyQuit(k)
 	case modeHelp:
-		if s := k.String(); s == "esc" || s == "?" || s == "q" {
+		switch s := k.String(); s {
+		case "esc", "?", "q":
 			m.mode = m.home()
+		case "up", "k":
+			m.helpTop = max(0, m.helpTop-1)
+		case "down", "j":
+			m.helpTop++
+		case "pgup":
+			m.helpTop = max(0, m.helpTop-max(1, m.height/2))
+		case "pgdown":
+			m.helpTop += max(1, m.height/2)
 		}
 		return nil
 	case modeFicha:
 		return m.keyFicha(k)
+	case modeForm:
+		return m.keyForm(k)
+	case modeDelete:
+		return m.keyDelete(k)
 	}
 	return m.keyList(k)
 }
@@ -193,7 +225,9 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 	case "c":
 		return m.do("act:accounts")
 	case "enter":
-		return m.do("act:open")
+		return m.primary()
+	case "n":
+		return m.do("act:new")
 	case "o":
 		return m.do("act:open-new")
 	case "t":
@@ -210,6 +244,10 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 		// Lo que corta no está a un toque.
 		if m.canStop(m.selectedEntry()) {
 			m.notice = "para apagar: espacio x enter"
+		}
+	case "d":
+		if m.canDelete(m.selectedEntry()) {
+			m.notice = "para borrar: espacio d enter"
 		}
 	case "q", "ctrl+c":
 		return m.askQuit()
@@ -234,6 +272,16 @@ func (m *model) do(id string) tea.Cmd {
 		return m.retryInTerminal(e)
 	case "act:stop":
 		m.mode, m.confirm = modeConfirmStop, e.id
+	case "act:delete":
+		return m.startReview(e)
+	case "act:reform":
+		return m.reform(e)
+	case "act:dismiss":
+		m.dismiss(e)
+	case "act:new":
+		return m.newWorkspaceForm(nil, false, "")
+	case "act:new-project":
+		return m.newProjectForm()
 	case "act:accounts":
 		return m.openFicha(tabAccounts)
 	case "act:inbox":
@@ -259,7 +307,7 @@ func (m *model) do(id string) tea.Cmd {
 	case "act:refresh":
 		return m.queryAll()
 	case "act:help":
-		m.mode = modeHelp
+		m.mode, m.helpTop = modeHelp, 0
 	case "act:quit":
 		return m.askQuit()
 	}
@@ -278,10 +326,11 @@ func (m *model) keySearch(k tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		m.fixSelection()
-		cmd := m.do("act:open")
+		// La búsqueda se quita antes: la acción puede abrir otro modo,
+		// como el formulario de una creación fallida.
 		m.mode, m.search = modeList, ""
 		m.fixSelection()
-		return cmd
+		return m.primary()
 	case "up", "ctrl+p", "down", "ctrl+n":
 		// Moverse deja de escribir: la lista sigue reducida y vuelven
 		// todas las teclas.
@@ -352,7 +401,7 @@ func (m *model) keyFilter(k tea.KeyPressMsg) tea.Cmd {
 		m.labelAt = max(0, min(m.labelAt+1, len(labels)-1))
 	case "k", "up":
 		m.labelAt = max(m.labelAt-1, 0)
-	case "space":
+	case "space", "x":
 		if m.labelAt >= 0 && m.labelAt < len(labels) {
 			l := labels[m.labelAt]
 			m.marked[l] = !m.marked[l]

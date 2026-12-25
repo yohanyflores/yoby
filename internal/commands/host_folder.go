@@ -85,6 +85,17 @@ func HostFolder(ctx context.Context, dir string) (HostFolderResult, error) {
 	return res, nil
 }
 
+// HostPath es la ruta dir de este host, absoluta y limpia, con `~` resuelto
+// y una relativa contra el home. No sube a la carpeta de arriba si dir no
+// existe: es la ruta tal como se escribió.
+func HostPath(dir string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", NewError(CategoryGeneral, "host.folder_failed", "no se pudo saber el home: "+err.Error())
+	}
+	return hostPath(home, dir), nil
+}
+
 // MakeHostFolder crea la carpeta name dentro de dir, de un solo nivel y sin
 // pisar una que exista, y devuelve su ruta.
 func MakeHostFolder(ctx context.Context, dir, name string) (string, error) {

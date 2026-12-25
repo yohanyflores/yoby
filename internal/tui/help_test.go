@@ -15,14 +15,29 @@ func TestHelp(t *testing.T) {
 		if h.m.mode != modeHelp {
 			t.Fatalf("? no abrió la ayuda: modo %v", h.m.mode)
 		}
-		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda", "→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas")
-		if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
+		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda", "→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas", "n nuevo workspace")
+		// A 80×24 no entra entera: ↑↓ la recorren.
+		if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar ↑↓ recorrer " {
 			t.Fatalf("barra de abajo = %q", bottom)
 		}
+		for range 20 {
+			h.keys("down")
+		}
+		h.mustShow("en un formulario:", "tab", "campo siguiente", "↑↓", "moverse entre las opciones", "← →", "cambiar una opción", "espacio x", "ctrl+f", "cancelar sin crear", "↑ vuelve arriba")
 		h.keys(closeKey)
 		if h.m.mode != modeList || h.quit {
 			t.Fatalf("%s: modo %v, salió %v", closeKey, h.m.mode, h.quit)
 		}
+	}
+}
+
+// A 120×36 la ayuda entra entera, con las teclas de los formularios.
+func TestHelpFits(t *testing.T) {
+	h := newHarness(t, dayFake(), 120, 36)
+	h.keys("?")
+	h.mustShow("n nuevo workspace", "q salir", "en un formulario:", "cancelar sin crear")
+	if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
+		t.Fatalf("barra de abajo = %q", bottom)
 	}
 }
 

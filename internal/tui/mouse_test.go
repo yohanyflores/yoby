@@ -206,3 +206,92 @@ func TestMouseFicha(t *testing.T) {
 		}
 	}
 }
+
+// Un clic en un campo del formulario lo elige; en uno fijo, no.
+func TestMouseFormField(t *testing.T) {
+	for _, size := range sizes {
+		h := newHarness(t, dayFake(), size[0], size[1])
+		h.keys("n")
+		h.clickOn("ffield", "4")
+		if got := h.fieldAt(); got != "nombre" {
+			t.Fatalf("%v: clic en nombre eligió %s", size, got)
+		}
+		// identidad es fija: el clic no la elige.
+		h.clickOn("ffield", "2")
+		if got := h.fieldAt(); got != "nombre" {
+			t.Fatalf("%v: clic en un campo fijo eligió %s", size, got)
+		}
+		h.clickOn("ffield", "5")
+		if got := h.fieldAt(); got != "crear" {
+			t.Fatalf("%v: clic en crear eligió %s", size, got)
+		}
+		if h.m.mode != modeForm {
+			t.Fatalf("%v: el clic cerró el formulario", size)
+		}
+	}
+}
+
+// «borrar» desde el menú con un clic abre la revisión; un clic en la ventana
+// no borra, y uno afuera la cierra: se confirma solo con el teclado.
+func TestMouseDeleteAsks(t *testing.T) {
+	for _, size := range sizes {
+		f := dayFake()
+		h := newHarness(t, f, size[0], size[1])
+		h.choose("api")
+		h.keys("space")
+		h.clickOn("menu", "act:delete")
+		if h.m.mode != modeDelete {
+			t.Fatalf("%v: el clic no abrió la revisión: modo %v", size, h.m.mode)
+		}
+		h.mustShow("No hay trabajo en riesgo.")
+		h.click(h.m.cover.x0+2, h.m.cover.y0+2)
+		if h.m.mode != modeDelete {
+			t.Fatalf("%v: un clic en la ventana la cerró", size)
+		}
+		h.click(0, h.m.height-2)
+		if h.m.mode != modeList {
+			t.Fatalf("%v: un clic afuera no la cerró: modo %v", size, h.m.mode)
+		}
+		if got := f.list(&f.deletes); !slices.Equal(got, []string{"review:api"}) {
+			t.Fatalf("%v: llamadas = %v", size, got)
+		}
+		// Las teclas de la barra no confirman; esc sí cierra.
+		h.keys("space")
+		h.clickOn("menu", "act:delete")
+		h.clickOn("key", "→")
+		h.clickOn("key", "enter")
+		if h.m.del == nil || h.m.del.yes || h.m.entries["api"].action != nil {
+			t.Fatalf("%v: la barra confirmó con el mouse", size)
+		}
+		h.clickOn("key", "esc")
+		if h.m.mode != modeList {
+			t.Fatalf("%v: esc de la barra no cerró", size)
+		}
+		h.keys("space")
+		h.clickOn("menu", "act:delete")
+		h.keys("right", "enter")
+		if h.m.entries["api"] != nil {
+			t.Fatalf("%v: el teclado no borró", size)
+		}
+	}
+}
+
+// 2.ª ronda: un clic en «espacio x» de la barra marca, en el filtro y en un
+// formulario.
+func TestMouseFooterMark(t *testing.T) {
+	f := dayFake()
+	h := newHarness(t, f, 120, 36)
+	h.keys("f")
+	h.clickOn("key", "espacio x")
+	if !h.m.marked["acme"] {
+		t.Fatalf("el clic no marcó en el filtro: %v", h.m.marked)
+	}
+	h.keys("esc")
+	h.menuDo("nuevo proy")
+	h.typeText("cobros")
+	h.keys("tab")
+	h.clickOn("key", "espacio x")
+	if got := h.m.form.field("labels").items; !slices.Equal(got, []string{"acme"}) {
+		t.Fatalf("el clic no marcó en el formulario: %v", got)
+	}
+}

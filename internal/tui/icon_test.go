@@ -142,7 +142,7 @@ func underWindow(h *harness) []tea.Image {
 }
 
 // Con una ventana del manager encima, ninguna imagen queda debajo de ella,
-// y las que no tapa siguen.
+// y al cerrarla vuelven todas.
 func TestIconsNotUnderWindows(t *testing.T) {
 	f := dayFake()
 	f.icon = testIcon()
@@ -161,16 +161,11 @@ func TestIconsNotUnderWindows(t *testing.T) {
 			h.keys("esc")
 		}
 	}
-	// El menú no tapa los íconos de la lista: siguen siendo imágenes.
+	// Con una ventana, el fondo se apaga y sus íconos se quitan, como en el
+	// prototipo: también los que la ventana no tapa.
 	h.keys("space")
-	small := 0
-	for _, img := range images(h) {
-		if img.Width == smallW {
-			small++
-		}
-	}
-	if small != len(h.rowIDs()) {
-		t.Errorf("con el menú hay %d íconos chicos, filas = %d", small, len(h.rowIDs()))
+	if got := images(h); len(got) != 0 {
+		t.Errorf("con el menú quedan %d imágenes detrás", len(got))
 	}
 	h.keys("esc")
 	f.gate("open:notas")
@@ -364,5 +359,30 @@ func TestIconsInsideZellij(t *testing.T) {
 	c.restored()
 	if sent, _ := kittyIDs(c.p.raw()); len(sent) > 0 {
 		t.Fatalf("dentro de zellij se mandaron imágenes de kitty: %v", sent)
+	}
+}
+
+// La cabecera del formulario lleva el ícono como imagen, encima de la
+// ventana; el fondo se queda sin las suyas.
+func TestIconsInFormHeader(t *testing.T) {
+	f := dayFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 120, 36)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	h.keys("n")
+	imgs := images(h)
+	if len(imgs) != 1 || imgs[0].Key != "form-pagos" || imgs[0].Width != bigW {
+		t.Fatalf("imágenes = %+v", imgs)
+	}
+	c := h.m.cover
+	if img := imgs[0]; img.X < c.x0 || img.X+img.Width > c.x1 || img.Y < c.y0 || img.Y+img.Height > c.y1 {
+		t.Fatalf("el ícono %+v no está dentro de la ventana %+v", img, c)
+	}
+	h.keys("esc")
+	h.menuDo("nuevo proy")
+	h.settle()
+	imgs = images(h)
+	if len(imgs) != 1 || imgs[0].Key != "form-raw:shapes:proyecto" {
+		t.Fatalf("imágenes del de proyecto = %+v", imgs)
 	}
 }

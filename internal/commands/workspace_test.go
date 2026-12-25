@@ -573,6 +573,79 @@ func TestWorkspaceCreateRejectsInvalidBranchBeforeTouchingDisk(t *testing.T) {
 	}
 }
 
+// Con Check, workspace create da los errores de sus comprobaciones previas sin
+// conectarse al target ni escribir nada.
+func TestWorkspaceCreateCheck(t *testing.T) {
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t)
+	// Un servidor que no existe: conectarse fallaría.
+	if _, err := TargetAdd(ctx, TargetAddOptions{ID: "vps", SSH: "no-existe.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "personal"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "docs"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(catDir, "workspaces"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "workspaces", "api-fix.toml"), []byte("id = \"api-fix\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, catDir, "add", "-A")
+	runGit(t, catDir, "commit", "-q", "-m", "api-fix")
+	head := runGit(t, catDir, "rev-parse", "HEAD")
+
+	for code, opts := range map[string]WorkspaceCreateOptions{
+		"workspace.invalid":        {ID: "Mi API", Project: "api"},
+		"workspace.exists":         {ID: "api-fix", Project: "api"},
+		"workspace.invalid_branch": {ID: "api-x", Project: "api", Branch: "rama..mala"},
+		"project.not_found":        {ID: "api-x", Project: "otro"},
+		"target.not_found":         {ID: "api-x", Project: "api", Target: "otro"},
+		"identity.not_found":       {ID: "api-x", Project: "api", Identity: "nadie"},
+		"identity.not_allowed":     {ID: "api-x", Project: "api", Identity: "personal"},
+		"identity.none_allowed":    {ID: "api-x", Project: "docs"},
+	} {
+		opts.Check = true
+		rec := &recordingApplier{real: local.NewExecutor()}
+		if _, err := workspaceCreateAt(ctx, catDir, localFile, opts, rec); !isCode(err, code) {
+			t.Errorf("%s: error = %v", code, err)
+		}
+		if len(rec.plans) != 0 {
+			t.Errorf("%s: se aplicaron %d planes", code, len(rec.plans))
+		}
+	}
+
+	// Lo válido, en esta máquina y en el servidor, sin tocar nada.
+	for _, tgt := range []string{"", "vps"} {
+		rec := &recordingApplier{real: local.NewExecutor()}
+		res, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-login", Project: "api", Target: tgt, Branch: "login", Check: true}, rec)
+		if err != nil {
+			t.Fatalf("target %q: %v", tgt, err)
+		}
+		want := tgt
+		if want == "" {
+			want = "laptop"
+		}
+		if res.Workspace != "api-login" || res.Target != want || res.Identity != "cliente" {
+			t.Errorf("target %q: resultado = %+v", tgt, res)
+		}
+		if len(rec.plans) != 0 {
+			t.Errorf("target %q: se aplicaron %d planes", tgt, len(rec.plans))
+		}
+	}
+	if _, err := os.Stat(targetRoot); !os.IsNotExist(err) {
+		t.Errorf("se creó la raíz del target %s", targetRoot)
+	}
+	if got := runGit(t, catDir, "rev-parse", "HEAD"); got != head {
+		t.Error("el catálogo tiene un commit nuevo")
+	}
+	if status := runGit(t, catDir, "status", "--porcelain"); status != "" {
+		t.Errorf("el catálogo cambió:\n%s", status)
+	}
+}
+
 // createOriginEnv prepara catálogo, target, identidad y un proyecto `api` con
 // los repos indicados.
 func createOriginEnv(t *testing.T, repos ...string) (ctx context.Context, catDir, localFile, targetRoot string) {

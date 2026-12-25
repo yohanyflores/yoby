@@ -170,7 +170,7 @@ func (m *model) canAccounts(e *entry) bool {
 // de pestaña.
 func (m *model) openFicha(tab fichaTab) tea.Cmd {
 	e := m.selectedEntry()
-	if e == nil {
+	if e == nil || e.pending != nil {
 		return nil
 	}
 	m.mode, m.notice = modeFicha, ""

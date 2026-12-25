@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"image/color"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -101,6 +102,16 @@ func over(base, top string, x, y, w int) string {
 	return strings.Join(lines, "\n")
 }
 
+// dim apaga todo menos la barra de abajo: el texto, sin estilos, en el color
+// de los bordes.
+func dim(screen string, w int) string {
+	lines := strings.Split(screen, "\n")
+	for i := range lines[:len(lines)-1] {
+		lines[i] = fg(cBorder).Render(col(ansi.Strip(lines[i]), w))
+	}
+	return strings.Join(lines, "\n")
+}
+
 // wrap parte s en filas de w celdas: por palabras y, si una no entra, dentro
 // de ella (un URL largo no se pierde en «…»).
 func wrap(s string, w int) []string { return strings.Split(ansi.Wrap(s, max(1, w), ""), "\n") }
@@ -108,10 +119,18 @@ func wrap(s string, w int) []string { return strings.Split(ansi.Wrap(s, max(1, w
 // stateLook es cómo se ve un estado: su marca, su texto y su color.
 func (m *model) stateLook(e *entry) (mark, text string, st lipgloss.Style) {
 	if e.action != nil {
-		if e.action.kind == actionStop {
+		switch e.action.kind {
+		case actionStop:
 			return "◑", "apagando…", sWarn
+		case actionCreate:
+			return "◐", "creándose…", sInfo
+		case actionDelete:
+			return "◑", "borrándose…", sDanger
 		}
 		return "◐", "abriéndose…", sInfo
+	}
+	if e.pending != nil {
+		return "✕", "sin crear", sDanger
 	}
 	switch e.state {
 	case commands.WorkspaceRunning:
@@ -189,7 +208,7 @@ func (m *model) View() tea.View {
 // render es la pantalla y las imágenes que van encima.
 func (m *model) render() (string, []tea.Image) {
 	w, h := m.width, m.height
-	m.hits, m.footY, m.cover = m.hits[:0], h-1, rect{}
+	m.hits, m.footY, m.cover, m.winImages = m.hits[:0], h-1, rect{}, nil
 	if w == 0 || h == 0 {
 		return "", nil
 	}
@@ -240,8 +259,13 @@ func (m *model) render() (string, []tea.Image) {
 	}
 	screen := head + "\n" + body + "\n" + foot
 	if top != "" {
-		screen = over(screen, top, ox, oy, w)
+		// Lo de atrás se apaga para no competir con la ventana, y sus
+		// íconos se quitan, como en el prototipo.
+		screen = over(dim(screen, w), top, ox, oy, w)
+		images = nil
 	}
+	// Las de la ventana van encima de lo que tapa.
+	images = append(images, m.winImages...)
 	for i := range images {
 		images[i].Y++ // por la barra de arriba
 	}
@@ -294,18 +318,19 @@ func (m *model) loadDetails(msg string, w int) []string {
 }
 
 func (m *model) emptyCatalog() []string {
+	more := sSub.Render("Con ") + keycap("espacio") + sSub.Render(" se crea también un proyecto nuevo.")
 	if len(m.projects) == 0 {
 		return []string{
-			sBold.Render("El catálogo todavía no tiene workspaces."),
+			sBold.Render("El catálogo todavía no tiene proyectos."),
 			"",
-			sSub.Render("Crea un proyecto con ") + sBrand.Render("yoby project create"),
-			sSub.Render("y su primer workspace con ") + sBrand.Render("yoby workspace create") + sSub.Render("."),
+			sSub.Render("Pulsa ") + keycap("n") + sSub.Render(" para crear el primero, y después su primer workspace."),
 		}
 	}
 	return []string{
 		sBold.Render("El catálogo todavía no tiene workspaces."),
 		"",
-		sSub.Render("Crea el primero con ") + sBrand.Render("yoby workspace create") + sSub.Render("."),
+		sSub.Render("Pulsa ") + keycap("n") + sSub.Render(" para crear el primero."),
+		more,
 	}
 }
 
@@ -359,6 +384,10 @@ func (m *model) modeName() (string, color.Color) {
 		return "AYUDA", cInfo
 	case modeFicha:
 		return "FICHA", cInfo
+	case modeForm:
+		return "NUEVO", cBrand
+	case modeDelete:
+		return "BORRAR", cDanger
 	}
 	// Con la búsqueda puesta sigue siendo BUSCAR hasta que esc la quite.
 	if m.search != "" {
@@ -382,7 +411,7 @@ func (m *model) footer(w int) string {
 	var keys []k
 	var lead []seg
 	more := false
-	if m.listReady() && !m.empty && len(m.forgotten) == 0 {
+	if m.listReady() && (!m.empty || m.mode != modeList) && len(m.forgotten) == 0 {
 		name, c := m.modeName()
 		lead = []seg{{" " + name + " ", lipgloss.NewStyle().Background(c).Foreground(cDark).Bold(true)}, {" ", sText}}
 	}
@@ -390,8 +419,15 @@ func (m *model) footer(w int) string {
 	case m.mode == modeFilter && len(m.catalogLabels()) == 0:
 		keys = append(keys, k{"enter", "quitar filtro"}, k{"esc", "volver"})
 	case m.mode == modeFilter:
-		keys = append(keys, k{"espacio", "marcar"}, k{"enter", "aplicar"}, k{"esc", "descartar"}, k{"↑↓", "mover"})
-	case !m.listReady() || m.empty || len(m.forgotten) > 0:
+		keys = append(keys, k{"espacio x", "marcar"}, k{"enter", "aplicar"}, k{"esc", "descartar"}, k{"↑↓", "mover"})
+	case m.listReady() && m.empty && len(m.forgotten) == 0 && m.mode == modeList && !m.picking():
+		keys = append(keys, k{"n", "crear"})
+		if m.canFilter() {
+			keys = append(keys, k{"f", "labels"})
+		}
+		keys = append(keys, k{"q", "salir"})
+		more = true
+	case !m.listReady() || len(m.forgotten) > 0:
 		if m.listReady() && len(m.forgotten) > 0 && m.canFilter() {
 			keys = append(keys, k{"f", "labels"})
 		}
@@ -420,6 +456,9 @@ func (m *model) footer(w int) string {
 		}
 	case m.mode == modeHelp:
 		keys = append(keys, k{"esc", "cerrar"})
+		if _, _, more := m.helpLines(m.height); more {
+			keys = append(keys, k{"↑↓", "recorrer"})
+		}
 	case m.picking() && m.picker.input != nil:
 		keys = append(keys, k{"enter", "aceptar"}, k{"esc", "cancelar"})
 	case m.picking():
@@ -431,6 +470,28 @@ func (m *model) footer(w int) string {
 			keys = append(keys, k{"enter", what})
 		}
 		keys = append(keys, k{"←", "arriba"}, k{"esc", "cancelar"}, k{"a", "nueva carpeta"}, k{"e", "escribir"}, k{".", "ocultas"}, k{"~", "home"})
+	case m.mode == modeForm:
+		for _, kk := range m.formKeys() {
+			keys = append(keys, k{kk[0], kk[1]})
+		}
+	case m.mode == modeDelete:
+		switch d := m.del; {
+		case d.review == nil && d.err == "":
+			keys = append(keys, k{"esc", "cancelar"})
+		case d.review == nil:
+			keys = append(keys, k{"enter", "cerrar"}, k{"esc", "cerrar"})
+		case !d.review.AtRisk:
+			what := "cancelar"
+			if d.yes {
+				what = "borrar"
+			}
+			keys = append(keys, k{"←→", "elegir"}, k{"enter", what}, k{"esc", "cancelar"})
+		default:
+			keys = append(keys, k{"enter", "borrar con el nombre"}, k{"esc", "cancelar"})
+		}
+		if m.del.more {
+			keys = append(keys, k{"↑↓", "revisión"})
+		}
 	case m.mode == modeFicha && m.ficha.dlg != nil:
 		switch d := m.ficha.dlg; d.kind {
 		case dlgChoice:
@@ -468,9 +529,9 @@ func (m *model) footer(w int) string {
 		more = true
 	default:
 		// Por importancia: si no entran, se caen las últimas.
-		names := map[string]string{"act:open": "abrir ventana", "act:terminal": "terminal", "act:filter": "labels", "act:search": "buscar", "act:quit": "salir", "act:help": "ayuda", "act:refresh": "actualizar", "act:accounts": "cuentas"}
+		names := map[string]string{"act:open": "abrir ventana", "act:reform": "formulario", "act:terminal": "terminal", "act:new": "crear", "act:filter": "labels", "act:search": "buscar", "act:quit": "salir", "act:help": "ayuda", "act:refresh": "actualizar", "act:accounts": "cuentas"}
 		acts := m.actions()
-		for _, id := range []string{"act:open", "act:terminal", "act:filter", "act:search", "act:quit", "act:help", "act:refresh", "act:accounts"} {
+		for _, id := range []string{"act:open", "act:reform", "act:terminal", "act:filter", "act:search", "act:quit", "act:help", "act:refresh", "act:accounts", "act:new"} {
 			for _, a := range acts {
 				if a.id != id {
 					continue
@@ -483,7 +544,7 @@ func (m *model) footer(w int) string {
 			}
 		}
 		// La ficha, después de ⏎ y antes que lo demás.
-		if m.selectedEntry() != nil {
+		if e := m.selectedEntry(); e != nil && e.pending == nil {
 			at := 0
 			if len(keys) > 0 && keys[0].key == "enter" {
 				at = 1
@@ -777,6 +838,17 @@ func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
 	return box("vista previa", "", view, w, h, cInfo), img
 }
 
+// elapsed es cuánto lleva algo en curso, corto.
+func elapsed(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%d s", int(d/time.Second))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min %d s", int(d/time.Minute), int(d%time.Minute/time.Second))
+	}
+	return fmt.Sprintf("%d h %d min", int(d/time.Hour), int(d%time.Hour/time.Minute))
+}
+
 // scrollPreview recorre la vista previa delta filas.
 func (m *model) scrollPreview(delta int) { m.previewTop = max(0, m.previewTop+delta) }
 
@@ -794,11 +866,17 @@ func (m *model) status(e *entry, w int) []string {
 		if m.canOpen(e) && m.openRetry(e) {
 			keys = append(keys, keycap("⏎")+sSub.Render(" reintenta"))
 		}
+		if failedCreate(e) {
+			keys = append(keys, keycap("⏎")+sSub.Render(" vuelve al formulario"))
+		}
 		if m.canRetryInTerminal(e) {
 			keys = append(keys, keycap("t")+sSub.Render(" conecta en la terminal"))
 		}
-		if len(keys) > 0 {
-			out = append(out, strings.Join(keys, "  "))
+		if failedCreate(e) {
+			keys = append(keys, keycap("espacio")+sSub.Render(" la quita de la lista"))
+		}
+		for _, k := range keys {
+			out = append(out, k)
 		}
 	}
 	section := func(name string, st lipgloss.Style) {
@@ -806,6 +884,17 @@ func (m *model) status(e *entry, w int) []string {
 		out = append(out, st.Bold(true).Render(name)+" "+sMuted.Render(strings.Repeat("─", max(0, w-lipgloss.Width(name)-2))))
 	}
 	switch {
+	case e.action != nil && (e.action.kind == actionCreate || e.action.kind == actionDelete):
+		name, what, st := "creando", "Se crea "+e.id, sInfo
+		if e.action.kind == actionDelete {
+			name, what, st = "borrando", "Se borra "+e.id, sDanger
+		}
+		section(name, st)
+		add(sSub, what+"; lleva "+elapsed(m.now().Sub(e.action.started))+".")
+		if e.action.ceded {
+			add(sMuted, "con la terminal cedida")
+		}
+		return out
 	case e.action != nil:
 		if e.action.kind == actionStop {
 			section("apagando", sWarn)
@@ -825,23 +914,43 @@ func (m *model) status(e *entry, w int) []string {
 		}
 		return out
 	case e.failure != nil && e.failure.cancelled:
-		what := "la apertura"
-		if e.failure.kind == actionStop {
+		what, after := "la apertura", e.id+" no cambió."
+		switch e.failure.kind {
+		case actionStop:
 			what = "el apagado"
+		case actionCreate:
+			what, after = "la creación", e.id+" no quedó en el catálogo."
+			if e.pending == nil {
+				after = e.id + " quedó en el catálogo; " + keycap("⏎") + " lo abre y completa."
+			}
+		case actionDelete:
+			what = "el borrado"
 		}
 		section("cancelado", sWarn)
-		add(sSub, "Se canceló "+what+"; "+e.id+" no cambió.")
+		add(sSub, "Se canceló "+what+"; "+after)
 		hint()
 	case e.failure != nil:
 		what, cli := "No se pudo abrir", "yoby open "+e.id
-		if e.failure.kind == actionStop {
+		switch e.failure.kind {
+		case actionStop:
 			what, cli = "No se pudo apagar", "yoby workspace stop "+e.id
+		case actionCreate:
+			what, cli = "No se pudo crear", "yoby workspace create"
+			if e.pending == nil {
+				what, cli = "La creación no terminó", "yoby open "+e.id
+			}
+		case actionDelete:
+			what, cli = "No se pudo borrar", "yoby workspace delete "+e.id
 		}
 		section("error", sDanger)
 		if e.failure.catalog {
 			cli = "yoby catalog validate"
 		}
-		add(sDanger, what+": "+m.private(e.failure.message, e.failure.code, e.failure.catalog, cli))
+		if e.failure.code == "workspace.unsaved_work" {
+			add(sDanger, m.private(e.failure.message, e.failure.code, e.failure.catalog, cli))
+		} else {
+			add(sDanger, what+": "+m.private(e.failure.message, e.failure.code, e.failure.catalog, cli))
+		}
 		hint()
 	}
 	if len(e.warnings) > 0 {
@@ -850,7 +959,7 @@ func (m *model) status(e *entry, w int) []string {
 			add(sWarn, m.private(wn, "", false, "yoby open "+e.id))
 		}
 	}
-	if st := m.targets[e.target]; st != nil && st.err != nil && !st.querying && e.failure == nil {
+	if st := m.targets[e.target]; st != nil && st.err != nil && !st.querying && e.failure == nil && e.pending == nil {
 		section("target", sDanger)
 		add(sDanger, "No se pudo consultar "+e.target+": "+m.private(st.err.Message, st.err.Code, false, "yoby workspace list --target "+e.target))
 		if m.canRetryInTerminal(e) {
@@ -883,6 +992,9 @@ func (m *model) private(msg, code string, catalog bool, cli string) string {
 	visible := map[string]bool{}
 	for _, e := range m.shown() {
 		visible[e.id], visible[e.project], visible[e.target] = true, true, true
+		if e.identity != "" {
+			visible[e.identity] = true
+		}
 	}
 	for _, l := range m.filter {
 		visible[l] = true
@@ -890,6 +1002,9 @@ func (m *model) private(msg, code string, catalog bool, cli string) string {
 	var hidden []string
 	for _, e := range m.entries {
 		hidden = append(hidden, e.id, e.project, e.target)
+		if e.identity != "" {
+			hidden = append(hidden, e.identity)
+		}
 	}
 	for _, p := range m.projects {
 		if !inFilter(p, m.filter) {
@@ -897,13 +1012,46 @@ func (m *model) private(msg, code string, catalog bool, cli string) string {
 		}
 		hidden = append(hidden, p.labels...)
 	}
+	// Lo que leyó un formulario: los targets y las identidades que no
+	// ofreció.
+	if o := m.knownOpts; o != nil {
+		f := &form{opts: *o}
+		targets, _ := m.formTargets(f)
+		idents := m.formIdentities(f)
+		for _, t := range targets {
+			visible[t] = true
+		}
+		for _, i := range idents {
+			visible[i] = true
+		}
+		for _, t := range o.targets {
+			hidden = append(hidden, t.ID)
+		}
+		for _, i := range o.identities {
+			hidden = append(hidden, i.ID)
+		}
+		for _, p := range o.projects {
+			if !inFilter(&project{id: p.ID, labels: p.Labels}, m.filter) {
+				hidden = append(hidden, p.ID)
+				hidden = append(hidden, p.Workspaces...)
+			}
+			hidden = append(hidden, p.Labels...)
+		}
+	}
+	// «yoby» seguido de uno de sus comandos es el programa, no un proyecto o
+	// workspace que se llame así.
+	scan := yobyCommand.ReplaceAllString(msg, "$1$2")
 	for _, name := range hidden {
-		if !visible[name] && names(msg, name) {
+		if !visible[name] && names(scan, name) {
 			return hide("el detalle nombra algo que el filtro oculta")
 		}
 	}
 	return msg
 }
+
+// yobyCommand es la invocación de yoby en un mensaje, como en «repite `yoby
+// workspace create`»: la palabra yoby seguida de uno de sus comandos.
+var yobyCommand = regexp.MustCompile("(^|[^\\p{L}\\p{N}_-])yoby( (?:account|agent|apply|attach|catalog|clean|close|create|delete|diff|edit|experience|forward|identity|import-mise|inbox|init|install|lane|list|lock|open|profile|project|receive|save|send|settings|stop|target|upgrade|use|validate|version|view|workspace)(?:$|[^\\p{L}\\p{N}_-]))")
 
 // names dice si s nombra name como palabra entera, no dentro de otra.
 func names(s, name string) bool {
@@ -937,12 +1085,49 @@ var helpKeys = [][2]string{
 	{"r", "volver a consultar los estados"},
 	{"→  l", "la ficha: cuentas, inbox y ajustes"},
 	{"c", "ir a las cuentas de sus agentes"},
-	{"espacio", "todas las acciones; apagar está ahí"},
+	{"n", "nuevo workspace"},
+	{"espacio", "todas las acciones; apagar y borrar están ahí"},
 	{"avpág repág", "recorrer la vista previa, si no entra"},
 	{"mouse", "clic elige, doble clic abre, la rueda mueve"},
 	{"", "  shift y arrastrar selecciona texto"},
 	{"?", "esta ayuda"},
 	{"q", "salir"},
+	{"", ""},
+	{"", "en un formulario:"},
+	{"tab", "campo siguiente; shift+tab, el anterior"},
+	{"↑↓", "moverse entre las opciones de una lista"},
+	{"← →", "cambiar una opción de una línea"},
+	{"espacio x", "marcar o desmarcar una opción"},
+	{"⏎", "seguir; agregar a una lista; en «crear», crear"},
+	{"ctrl+f", "una carpeta de este host como repositorio"},
+	{"⌫", "sin texto, quitar el último de una lista"},
+	{"esc", "cancelar sin crear"},
+}
+
+// helpLines son las filas de la ayuda, y si se recorre, desde helpTop.
+func (m *model) helpLines(h int) (title string, lines []string, more bool) {
+	title = "ayuda"
+	keys := helpKeys
+	if m.ficha != nil {
+		title, keys = "ayuda de la ficha", fichaHelpKeys
+	}
+	for _, kk := range keys {
+		lines = append(lines, sBrand.Render(col(kk[0], 12))+sText.Render(kk[1]))
+	}
+	room := max(3, h-4)
+	if len(lines) <= room {
+		m.helpTop = 0
+		return title, lines, false
+	}
+	inner := room - 1
+	m.helpTop = min(max(m.helpTop, 0), len(lines)-inner)
+	view := append([]string{}, lines[m.helpTop:m.helpTop+inner]...)
+	rest := len(lines) - m.helpTop - inner
+	tail := "  ↑ vuelve arriba"
+	if rest > 0 {
+		tail = fmt.Sprintf("  ↓ %d más", rest)
+	}
+	return title, append(view, sMuted.Render(tail)), true
 }
 
 // scroll es la parte de una lista de n filas que entra en room, con la fila
@@ -1032,14 +1217,12 @@ func (m *model) window(w, h int) (top string, x, y int) {
 			lines = append(lines, sSub.Render(l))
 		}
 	case modeHelp:
-		title = "ayuda"
-		keys := helpKeys
-		if m.ficha != nil {
-			title, keys = "ayuda de la ficha", fichaHelpKeys
-		}
-		for _, kk := range keys {
-			lines = append(lines, sBrand.Render(col(kk[0], 12))+sText.Render(kk[1]))
-		}
+		bw = min(64, w-8)
+		title, lines, _ = m.helpLines(h)
+	case modeForm:
+		return m.formWindow(w, h)
+	case modeDelete:
+		return m.deleteWindow(w, h)
 	case modeFicha:
 		if m.ficha.dlg == nil {
 			return "", 0, 0

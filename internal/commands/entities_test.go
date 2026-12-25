@@ -403,6 +403,80 @@ func TestProjectCreate(t *testing.T) {
 	}
 }
 
+// Con Check, ProjectCreate da los mismos errores sin escribir ni commitear, y
+// la validación de los repositorios es la misma que usa el comando.
+func TestProjectCreateCheck(t *testing.T) {
+	xdg := setupIsolatedEnv(t)
+	ctx := context.Background()
+	if _, err := InitCatalog(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	catDir := filepath.Join(xdg, "yoby", "catalog")
+	if _, err := IdentityAdd(ctx, IdentityAddOptions{ID: "cliente"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "api", Identities: []string{"cliente"}}); err != nil {
+		t.Fatal(err)
+	}
+	var commits string
+	unchanged := func(what string) {
+		t.Helper()
+		if status := runGit(t, catDir, "status", "--porcelain"); status != "" {
+			t.Errorf("%s: el catálogo cambió:\n%s", what, status)
+		}
+		if n := runGit(t, catDir, "rev-list", "--count", "HEAD"); n != commits {
+			t.Errorf("%s: commits = %s, quiero %s", what, n, commits)
+		}
+		if _, err := os.Stat(filepath.Join(catDir, "projects", "pagos")); !os.IsNotExist(err) {
+			t.Errorf("%s: se creó projects/pagos", what)
+		}
+	}
+	commits = runGit(t, catDir, "rev-list", "--count", "HEAD")
+
+	for code, opts := range map[string]ProjectCreateOptions{
+		"project.exists":           {ID: "api", Identities: []string{"cliente"}},
+		"project.invalid":          {ID: "Mi API"},
+		"project.invalid_identity": {ID: "pagos", Identities: []string{"inexistente"}},
+		"project.invalid_repo":     {ID: "pagos", Repos: []string{"git@host:org/api.git", "https://otro/api"}},
+		"project.invalid_label":    {ID: "pagos", Labels: []string{"Acme SA"}},
+		"project.invalid_icon":     {ID: "pagos", SetIcon: true, Icon: "no-existe:pagos"},
+	} {
+		opts.Check = true
+		if _, err := ProjectCreate(ctx, opts); !isCode(err, code) {
+			t.Errorf("%s: error = %v", code, err)
+		}
+		unchanged(code)
+	}
+	// Una URL que no sirve.
+	if _, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "pagos", Repos: []string{"no es una url"}, Check: true}); !isCode(err, "project.invalid_repo") {
+		t.Errorf("url no válida: error = %v", err)
+	}
+
+	// Lo válido dice lo que se crearía, sin crearlo.
+	res, err := ProjectCreate(ctx, ProjectCreateOptions{ID: "pagos", Identities: []string{"cliente"}, Labels: []string{"acme"}, Repos: []string{"git@host:org/pagos.git"}, SetIcon: true, Icon: "rings:pagos", Check: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != "pagos" || res.Icon != "rings:pagos" || len(res.Repositories) != 1 || res.Repositories[0].Name != "pagos" {
+		t.Errorf("resultado = %+v", res)
+	}
+	unchanged("válido")
+
+	// CheckProjectRepos: la misma regla que el comando.
+	if err := CheckProjectRepos([]string{"git@host:org/api.git", "https://otro/api"}); !isCode(err, "project.invalid_repo") || !strings.Contains(err.Error(), `ya hay un repositorio "api"`) {
+		t.Errorf("repetido: %v", err)
+	}
+	if err := CheckProjectRepos([]string{"no es una url"}); !isCode(err, "project.invalid_repo") {
+		t.Errorf("url no válida: %v", err)
+	}
+	if err := CheckProjectRepos([]string{"git@host:org/api.git", "/srv/src/web"}); err != nil {
+		t.Errorf("válidos: %v", err)
+	}
+	if err := CheckProjectRepos(nil); err != nil {
+		t.Errorf("sin repositorios: %v", err)
+	}
+}
+
 func readProject(t *testing.T, catDir, id string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(catDir, "projects", id, "project.toml"))

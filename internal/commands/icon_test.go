@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"slices"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -20,6 +21,35 @@ func TestCatalogAdmitsEveryIconStyle(t *testing.T) {
 		if _, err := catalog.ParseIcon(style + ":pagos"); err != nil {
 			t.Errorf("%s: %v", style, err)
 		}
+	}
+}
+
+// Los estilos que se ofrecen son los que acepta el catálogo, con el de por
+// defecto entre ellos.
+func TestIconStyles(t *testing.T) {
+	res := IconStyles()
+	if len(res.Styles) == 0 {
+		t.Fatal("sin estilos")
+	}
+	for _, style := range res.Styles {
+		if _, err := catalog.ParseIcon(style + ":pagos"); err != nil {
+			t.Errorf("%s: %v", style, err)
+		}
+	}
+	if !slices.Contains(res.Styles, res.Default) {
+		t.Errorf("el de por defecto %q no está en %v", res.Default, res.Styles)
+	}
+	pagos, _ := catalog.ParseID("pagos")
+	if got := catalog.DefaultIcon(pagos).Style(); got != res.Default {
+		t.Errorf("por defecto = %q, el catálogo usa %q", res.Default, got)
+	}
+	if _, err := catalog.ParseIcon("no-existe:pagos"); err == nil || slices.Contains(res.Styles, "no-existe") {
+		t.Error("un estilo que el catálogo rechaza se ofrece")
+	}
+	// Es una copia: cambiarla no cambia lo que admite el catálogo.
+	res.Styles[0] = "otro"
+	if IconStyles().Styles[0] == "otro" {
+		t.Error("IconStyles devuelve la lista del catálogo, no una copia")
 	}
 }
 

@@ -271,3 +271,17 @@ func TestSearchThenAct(t *testing.T) {
 		t.Fatalf("aperturas = %v", got)
 	}
 }
+
+// x marca una label del filtro igual que espacio, y la barra lo dice.
+func TestFilterMarkWithX(t *testing.T) {
+	f := dayFake()
+	h := newHarness(t, f, 120, 30)
+	h.keys("f")
+	if bottom := lastLine(h.screen()); !strings.Contains(bottom, "espacio x marcar") {
+		t.Fatalf("barra del filtro = %q", bottom)
+	}
+	h.keys("x", "enter")
+	if len(h.m.filter) != 1 || h.m.filter[0] != "acme" {
+		t.Fatalf("filtro = %v", h.m.filter)
+	}
+}

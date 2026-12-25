@@ -91,6 +91,10 @@ func (m *model) click(x, y int) tea.Cmd {
 	m.render()
 	if h, ok := m.hitAt(x, y, "key"); ok {
 		m.lastClick.id = ""
+		// Borrar se confirma con el teclado: de su barra, solo esc.
+		if m.mode == modeDelete && h.id != "esc" {
+			return nil
+		}
 		if k, ok := pressOf(h.id); ok {
 			return m.key(k)
 		}
@@ -105,7 +109,16 @@ func (m *model) click(x, y int) tea.Cmd {
 		}
 	}
 	switch m.mode {
-	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp:
+	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete:
+		// Un clic en un campo del formulario lo elige.
+		if h, ok := m.hitAt(x, y, "ffield"); ok && m.mode == modeForm {
+			if f := m.form; f != nil && f.loaded && !f.busy {
+				if i, err := strconv.Atoi(h.id); err == nil && (i == len(f.fields) || i < len(f.fields) && !f.fields[i].fixed) {
+					f.at = i
+				}
+			}
+			return nil
+		}
 		if h, ok := m.hitAt(x, y, "menu"); ok && m.mode == modeMenu {
 			m.menuSel = h.id
 			return m.keyMenu(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -140,7 +153,7 @@ func (m *model) click(x, y int) tea.Cmd {
 	m.fixSelection()
 	if double {
 		m.lastClick.id = ""
-		return m.do("act:open")
+		return m.primary()
 	}
 	return nil
 }
@@ -152,7 +165,7 @@ func pressOf(key string) (tea.KeyPressMsg, bool) {
 		return tea.KeyPressMsg{Code: tea.KeyEnter}, true
 	case "esc":
 		return tea.KeyPressMsg{Code: tea.KeyEscape}, true
-	case "espacio", "space":
+	case "espacio", "space", "espacio x":
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, true
 	case "↑":
 		return tea.KeyPressMsg{Code: tea.KeyUp}, true
@@ -164,6 +177,12 @@ func pressOf(key string) (tea.KeyPressMsg, bool) {
 		return tea.KeyPressMsg{Code: tea.KeyRight}, true
 	case "avpág":
 		return tea.KeyPressMsg{Code: tea.KeyPgDown}, true
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}, true
+	case "⌫":
+		return tea.KeyPressMsg{Code: tea.KeyBackspace}, true
+	case "ctrl+f":
+		return tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl}, true
 	}
 	if r := []rune(key); len(r) == 1 && !strings.ContainsAny(key, "↑↓←→") {
 		return tea.KeyPressMsg{Code: r[0], Text: key}, true

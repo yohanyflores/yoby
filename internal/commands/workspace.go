@@ -25,6 +25,9 @@ type WorkspaceCreateOptions struct {
 	Target   string
 	Identity string
 	Branch   string
+	// Check corre las comprobaciones previas del comando, con sus errores,
+	// sin conectarse al target ni escribir nada.
+	Check bool
 }
 
 // WorkspaceRepoResult describe un repositorio clonado dentro del workspace.
@@ -165,6 +168,9 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		if err := rejectRelativeOrigins(clones); err != nil {
 			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
+	}
+	if opts.Check {
+		return WorkspaceCreateResult{Workspace: wsID.String(), Project: projID.String(), Target: tgtID.String(), Identity: identID.String()}, nil
 	}
 
 	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, localTarget{

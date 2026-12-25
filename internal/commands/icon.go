@@ -46,3 +46,16 @@ func projectIcon(ctx context.Context, raw string, pixels int, toPNG func(context
 	}
 	return res
 }
+
+// IconStylesResult son los estilos del ícono de un proyecto que admite el
+// catálogo (ADR-0037): los que ofrece el formulario de proyecto del manager.
+type IconStylesResult struct {
+	Styles []string `json:"styles"`
+	// Default es el del proyecto que no declara un ícono.
+	Default string `json:"default"`
+}
+
+// IconStyles da los estilos del ícono que admite el catálogo.
+func IconStyles() IconStylesResult {
+	return IconStylesResult{Styles: catalog.IconStyles(), Default: catalog.DefaultIconStyle()}
+}

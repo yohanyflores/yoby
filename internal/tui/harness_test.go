@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"image"
 	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +22,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/commands"
 )
 
@@ -82,6 +88,34 @@ type fake struct {
 	// reads anota cada consulta de la ficha; readsNoMark, las que corrieron
 	// con la terminal cedida.
 	reads, readsNoMark []string
+	// Lo de crear y borrar. extraTargets son los targets sin workspaces;
+	// thisMachine, el de esta máquina; idents, las identidades del catálogo.
+	extraTargets []string
+	thisMachine  string
+	idents       []string
+	// projCalls anota cada ProjectCreate: «check:<id>» o «create:<id>».
+	projCalls []string
+	// projOpts son las opciones de cada proyecto creado.
+	projOpts []commands.ProjectCreateOptions
+	// creates anota cada WorkspaceCreate real, con « ceded» si corrió con la
+	// terminal; checks, cada uno con Check.
+	creates, checks []string
+	// createErr falla la creación; createErrOnce, solo la primera;
+	// registerOnErr la deja registrada aunque falle.
+	createErr, createErrOnce map[string]error
+	registerOnErr            map[string]bool
+	// checkErr falla toda validación con Check, de proyecto o de workspace.
+	checkErr error
+	// rereadErr falla la lectura del catálogo sin estados (NoState).
+	rereadErr error
+	// review es la revisión de cada workspace al borrarlo; reviewLater, la
+	// que la reemplaza después de la primera revisión (trabajo que aparece
+	// antes de borrar), y afterStop, la que ve el comando después de apagar.
+	review, reviewLater, afterStop map[string]commands.WorkspaceDeleteResult
+	deleteErr                      map[string]error
+	// deletes anota cada WorkspaceDelete: «review:<ws>» o «delete:<ws>», con
+	// « discard» si descarta el trabajo.
+	deletes []string
 	// used anota los cambios de cuenta: «ws agente cuenta», con «+» si es
 	// nueva; saved, las sesiones guardadas; cleaned, cada selección borrada;
 	// changed, cada ajuste.
@@ -95,12 +129,16 @@ func newFake() *fake {
 		windows:  map[string]bool{},
 		accounts: map[string][]commands.AgentAccounts{}, sharedWith: map[string][]string{}, inbox: map[string][]commands.InboxFile{},
 		settings: map[string]commands.WorkspaceSettingsResult{}, readErr: map[string]error{}, useErr: map[string]error{},
+		thisMachine: "laptop", idents: []string{"trabajo"},
+		createErr: map[string]error{}, createErrOnce: map[string]error{}, registerOnErr: map[string]bool{},
+		review: map[string]commands.WorkspaceDeleteResult{}, reviewLater: map[string]commands.WorkspaceDeleteResult{}, afterStop: map[string]commands.WorkspaceDeleteResult{},
+		deleteErr: map[string]error{},
 	}
 }
 
 func (f *fake) project(id string, labels ...string) {
 	f.projects = append(f.projects, commands.ProjectListItem{
-		ID: id, Labels: labels, Icon: "shapes",
+		ID: id, Labels: labels, Icon: "shapes", Identities: []string{"trabajo"},
 		Repositories: []commands.ProjectRepoSummary{{Name: id + "-repo", URL: "git@example.com:" + id + ".git"}},
 	})
 }
@@ -202,7 +240,9 @@ func (f *fake) commands() Commands {
 			if f.loadErr != nil {
 				return commands.ProjectListResult{}, f.loadErr
 			}
-			return commands.ProjectListResult{Projects: f.projects}, nil
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return commands.ProjectListResult{Projects: f.projectsLocked()}, nil
 		},
 		Workspaces: func(ctx context.Context, opts commands.WorkspaceListOptions) (commands.WorkspaceListResult, error) {
 			keep := func(it commands.WorkspaceListItem) bool {
@@ -221,6 +261,11 @@ func (f *fake) commands() Commands {
 			}
 			if opts.NoState {
 				f.mu.Lock()
+				if f.rereadErr != nil {
+					err := f.rereadErr
+					f.mu.Unlock()
+					return res, err
+				}
 				for _, it := range f.items {
 					if keep(it) {
 						res.Workspaces = append(res.Workspaces, withWindow(it))
@@ -371,7 +416,292 @@ func (f *fake) commands() Commands {
 		// El selector de carpetas lee de verdad: los tests fijan HOME.
 		HostFolder:     commands.HostFolder,
 		MakeHostFolder: commands.MakeHostFolder,
+		HostPath:       commands.HostPath,
+
+		ProjectCreate:   f.projectCreate,
+		WorkspaceCreate: f.workspaceCreate,
+		WorkspaceDelete: f.workspaceDelete,
+		TargetList:      f.targetList,
+		IdentityList:    f.identityList,
+		IconStyles:      commands.IconStyles,
+		CheckRepos:      commands.CheckProjectRepos,
 	}
+}
+
+var slugRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// projectsLocked son los proyectos con sus workspaces; con f.mu tomado.
+func (f *fake) projectsLocked() []commands.ProjectListItem {
+	out := slices.Clone(f.projects)
+	for i := range out {
+		out[i].Workspaces = nil
+		for _, it := range f.items {
+			if it.Project == out[i].ID {
+				out[i].Workspaces = append(out[i].Workspaces, it.Workspace)
+			}
+		}
+	}
+	return out
+}
+
+func (f *fake) targetList(context.Context) (commands.TargetListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var res commands.TargetListResult
+	seen := map[string]bool{}
+	add := func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		t := commands.TargetListItem{ID: id, ThisMachine: id == f.thisMachine, Workspaces: []string{}}
+		for _, it := range f.items {
+			if it.Target == id {
+				t.Workspaces = append(t.Workspaces, it.Workspace)
+			}
+		}
+		res.Targets = append(res.Targets, t)
+	}
+	for _, it := range f.items {
+		add(it.Target)
+	}
+	for _, id := range f.extraTargets {
+		add(id)
+	}
+	slices.SortFunc(res.Targets, func(a, b commands.TargetListItem) int { return strings.Compare(a.ID, b.ID) })
+	return res, nil
+}
+
+func (f *fake) identityList(context.Context) (commands.IdentityListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var res commands.IdentityListResult
+	for _, id := range f.idents {
+		item := commands.IdentityListItem{ID: id, Projects: []string{}, Workspaces: []string{}}
+		for _, p := range f.projects {
+			if slices.Contains(p.Identities, id) {
+				item.Projects = append(item.Projects, p.ID)
+			}
+		}
+		res.Identities = append(res.Identities, item)
+	}
+	return res, nil
+}
+
+func (f *fake) projectCreate(ctx context.Context, opts commands.ProjectCreateOptions) (commands.ProjectCreateResult, error) {
+	what := "create:"
+	if opts.Check {
+		what = "check:"
+	}
+	f.note(&f.projCalls, what+opts.ID)
+	if opts.Check && f.checkErr != nil {
+		return commands.ProjectCreateResult{}, f.checkErr
+	}
+	f.mu.Lock()
+	switch {
+	case !slugRe.MatchString(opts.ID):
+		f.mu.Unlock()
+		_, perr := catalog.ParseID(opts.ID)
+		return commands.ProjectCreateResult{}, cmdErr("project.invalid", perr.Error())
+	case slices.ContainsFunc(f.projects, func(p commands.ProjectListItem) bool { return p.ID == opts.ID }):
+		f.mu.Unlock()
+		return commands.ProjectCreateResult{}, cmdErr("project.exists", "el proyecto "+opts.ID+" ya existe en el catálogo")
+	}
+	for _, id := range opts.Identities {
+		if !slices.Contains(f.idents, id) {
+			f.mu.Unlock()
+			return commands.ProjectCreateResult{}, cmdErr("project.invalid_identity", "la identidad "+id+" no existe en el catálogo")
+		}
+	}
+	for _, l := range opts.Labels {
+		if !slugRe.MatchString(l) {
+			f.mu.Unlock()
+			return commands.ProjectCreateResult{}, cmdErr("project.invalid_label", "la label "+l+" va en minúsculas, números y guiones")
+		}
+	}
+	f.mu.Unlock()
+	if err := commands.CheckProjectRepos(opts.Repos); err != nil {
+		return commands.ProjectCreateResult{}, err
+	}
+	icon := "shapes:" + opts.ID
+	if opts.SetIcon {
+		style, _, _ := strings.Cut(opts.Icon, ":")
+		if !slices.Contains(commands.IconStyles().Styles, style) {
+			return commands.ProjectCreateResult{}, cmdErr("project.invalid_icon", "el estilo de ícono "+style+" no se admite")
+		}
+		icon = opts.Icon
+	}
+	res := commands.ProjectCreateResult{ID: opts.ID, Identities: opts.Identities, Labels: opts.Labels, Icon: icon}
+	for _, r := range opts.Repos {
+		name := strings.TrimSuffix(r[strings.LastIndexAny(r, "/:")+1:], ".git")
+		res.Repositories = append(res.Repositories, commands.ProjectRepoSummary{Name: name, URL: r})
+	}
+	if opts.Check {
+		return res, nil
+	}
+	if err := f.wait(ctx, "project:"+opts.ID); err != nil {
+		return commands.ProjectCreateResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.projOpts = append(f.projOpts, opts)
+	f.projects = append(f.projects, commands.ProjectListItem{ID: opts.ID, Labels: opts.Labels, Icon: icon, Identities: opts.Identities, Repositories: res.Repositories})
+	return res, nil
+}
+
+func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreateOptions) (commands.WorkspaceCreateResult, error) {
+	id := opts.ID
+	f.mu.Lock()
+	target := opts.Target
+	if target == "" {
+		target = f.thisMachine
+	}
+	var proj *commands.ProjectListItem
+	for i := range f.projects {
+		if f.projects[i].ID == opts.Project {
+			proj = &f.projects[i]
+		}
+	}
+	targets := map[string]bool{}
+	for _, it := range f.items {
+		targets[it.Target] = true
+	}
+	for _, t := range f.extraTargets {
+		targets[t] = true
+	}
+	var err error
+	switch {
+	case !slugRe.MatchString(id):
+		_, perr := catalog.ParseID(id)
+		err = cmdErr("workspace.invalid", perr.Error())
+	case slices.ContainsFunc(f.items, func(it commands.WorkspaceListItem) bool { return it.Workspace == id }):
+		err = cmdErr("workspace.exists", "el workspace "+id+" ya existe en el catálogo (workspaces/"+id+".toml)")
+	case strings.Contains(opts.Branch, "..") || strings.Contains(opts.Branch, " "):
+		err = cmdErr("workspace.invalid_branch", "la rama "+opts.Branch+" no es válida")
+	case proj == nil:
+		err = cmdErr("project.not_found", "el proyecto "+opts.Project+" no existe en el catálogo")
+	case !targets[target]:
+		err = cmdErr("target.not_found", "el target "+target+" no existe en el catálogo")
+	case len(proj.Identities) == 0:
+		err = cmdErr("identity.none_allowed", "el proyecto "+proj.ID+" no permite ninguna identidad")
+	case opts.Identity != "" && !slices.Contains(proj.Identities, opts.Identity):
+		err = cmdErr("identity.not_allowed", "la identidad "+opts.Identity+" no está permitida por el proyecto "+proj.ID)
+	}
+	ident := opts.Identity
+	if ident == "" && proj != nil && len(proj.Identities) > 0 {
+		ident = proj.Identities[0]
+	}
+	f.mu.Unlock()
+	if opts.Check {
+		f.note(&f.checks, id)
+		if err := f.wait(ctx, "check:"+id); err != nil {
+			return commands.WorkspaceCreateResult{}, err
+		}
+		if f.checkErr != nil {
+			return commands.WorkspaceCreateResult{}, f.checkErr
+		}
+		if err != nil {
+			return commands.WorkspaceCreateResult{}, err
+		}
+		return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident}, nil
+	}
+	mark := ""
+	if !commands.PromptsDisabled(ctx) {
+		mark = " ceded"
+	}
+	f.note(&f.creates, id+mark)
+	if err != nil {
+		return commands.WorkspaceCreateResult{}, err
+	}
+	if err := f.wait(ctx, "create:"+id); err != nil {
+		return commands.WorkspaceCreateResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	register := func() {
+		var labels []string
+		if proj != nil {
+			labels = proj.Labels
+		}
+		f.items = append(f.items, commands.WorkspaceListItem{Workspace: id, Project: opts.Project, Labels: labels, Target: target, Identity: ident, State: commands.WorkspaceUnchecked})
+		f.state[id] = commands.WorkspaceStopped
+	}
+	if err := f.createErrOnce[id]; err != nil {
+		delete(f.createErrOnce, id)
+		if f.registerOnErr[id] {
+			register()
+		}
+		return commands.WorkspaceCreateResult{}, err
+	}
+	if err := f.createErr[id]; err != nil {
+		if f.registerOnErr[id] {
+			register()
+		}
+		return commands.WorkspaceCreateResult{}, err
+	}
+	register()
+	return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident}, nil
+}
+
+func (f *fake) workspaceDelete(ctx context.Context, opts commands.WorkspaceDeleteOptions) (commands.WorkspaceDeleteResult, error) {
+	id := opts.Workspace
+	if !opts.JSON || !commands.PromptsDisabled(ctx) {
+		return commands.WorkspaceDeleteResult{}, errors.New("el manager borra con JSON y sin preguntas")
+	}
+	key := "review:" + id
+	if opts.Yes {
+		key = "delete:" + id
+		if opts.Discard {
+			if opts.DiscardWork != id {
+				return commands.WorkspaceDeleteResult{}, errors.New("descartar el trabajo pide el nombre del workspace")
+			}
+			key += " discard"
+		}
+	}
+	f.note(&f.deletes, key)
+	if err := f.wait(ctx, strings.Fields(key)[0]); err != nil {
+		return commands.WorkspaceDeleteResult{}, commands.WrapError(commands.CategoryGeneral, "workspace.delete_cancelled", "borrado cancelado: "+id+" no cambió", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.deleteErr[id]; err != nil {
+		return commands.WorkspaceDeleteResult{}, err
+	}
+	i := slices.IndexFunc(f.items, func(it commands.WorkspaceListItem) bool { return it.Workspace == id })
+	if i < 0 {
+		return commands.WorkspaceDeleteResult{}, cmdErr("workspace.not_found", "el workspace "+id+" no existe en el catálogo")
+	}
+	res := f.review[id]
+	res.Workspace, res.Project, res.Target = id, f.items[i].Project, f.items[i].Target
+	if res.Container == "" {
+		res.Container = commands.WorkspaceStopped
+		if f.state[id] == commands.WorkspaceRunning {
+			res.Container = commands.WorkspaceRunning
+		}
+	}
+	res.AtRisk = res.WorkReview.AtRisk()
+	if later, ok := f.reviewLater[id]; ok {
+		// Lo que aparece después de la primera revisión.
+		f.review[id] = later
+	}
+	if !opts.Yes {
+		return res, nil
+	}
+	if res.AtRisk && !opts.Discard {
+		return commands.WorkspaceDeleteResult{}, (&commands.Error{Category: commands.CategoryGeneral, Code: "workspace.unsaved_work", Message: id + " tiene trabajo que se perdería y no se borró"}).WithDetails(res)
+	}
+	if res.Container == commands.WorkspaceRunning {
+		res.Container = commands.WorkspaceStopped
+		f.state[id] = commands.WorkspaceStopped
+	}
+	if after, ok := f.afterStop[id]; ok && !opts.Discard && after.WorkReview.AtRisk() {
+		res.WorkReview, res.AtRisk = after.WorkReview, true
+		return commands.WorkspaceDeleteResult{}, (&commands.Error{Category: commands.CategoryGeneral, Code: "workspace.unsaved_work", Message: id + " cambió después de confirmar y no se borró nada: su contenedor queda apagado"}).WithDetails(res)
+	}
+	f.items = slices.Delete(f.items, i, i+1)
+	delete(f.state, id)
+	res.Deleted = true
+	return res, nil
 }
 
 // read anota una consulta de la ficha, la retiene si hay una compuerta y la
@@ -688,6 +1018,10 @@ func keyMsg(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
 	case "space":
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "shift+tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}
 	case "up":
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
@@ -795,3 +1129,40 @@ func (h *harness) rowIDs() []string {
 }
 
 var errBoom = errors.New("boom")
+
+// La TUI llama solo a internal/commands (ADR-0038), y DefaultCommands conecta
+// cada caso de uso, también los de crear y borrar.
+func TestCommandsWiring(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range file.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(path, "/yoby/internal/") && path != "github.com/yohanyflores/yoby/internal/commands" {
+				t.Errorf("%s importa %s", name, path)
+			}
+		}
+	}
+	v := reflect.ValueOf(DefaultCommands())
+	for i := range v.NumField() {
+		if v.Field(i).IsNil() {
+			t.Errorf("DefaultCommands no conecta %s", v.Type().Field(i).Name)
+		}
+	}
+	v = reflect.ValueOf(newFake().commands())
+	for i := range v.NumField() {
+		if v.Field(i).IsNil() {
+			t.Errorf("el fake no conecta %s", v.Type().Field(i).Name)
+		}
+	}
+}

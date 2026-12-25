@@ -34,6 +34,10 @@ type picker struct {
 	pick    func(m *model, path string) tea.Cmd
 	// ficha dice que lo abrió la ficha: se cierra con ella.
 	ficha bool
+	// absolute dice que la carpeta se da como ruta absoluta, sin `~`: la de
+	// un repositorio de origen local (design.md, decisión 6). Si no, en la
+	// forma de un ajuste.
+	absolute bool
 }
 
 // pickRow es una fila del selector: «usar esta carpeta» o una carpeta.
@@ -239,6 +243,9 @@ func (m *model) pickEnter(enter bool) tea.Cmd {
 			return nil
 		}
 		m.picker = nil
+		if p.absolute {
+			return p.pick(m, p.dir.Path)
+		}
 		return p.pick(m, p.dir.Short)
 	}
 	return m.readPicker(filepath.Join(p.dir.Path, r.name), "")
@@ -256,6 +263,16 @@ func (m *model) pickSubmit() tea.Cmd {
 		return nil
 	}
 	if p.input.path {
+		if p.absolute {
+			// La ruta escrita, resuelta tal cual: nunca la carpeta de arriba
+			// que exista.
+			abs, err := m.cmds.HostPath(text)
+			if err != nil {
+				p.err = errorText(err)
+				return nil
+			}
+			text = abs
+		}
 		m.picker = nil
 		return p.pick(m, text)
 	}

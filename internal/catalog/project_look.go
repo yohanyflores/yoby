@@ -67,6 +67,12 @@ var iconStyles = []string{
 	"waves", "weave",
 }
 
+// IconStyles devuelve los estilos de ícono que admite el catálogo, en orden.
+func IconStyles() []string { return slices.Clone(iconStyles) }
+
+// DefaultIconStyle es el estilo del ícono de un proyecto que no declara uno.
+func DefaultIconStyle() string { return defaultIconStyle }
+
 // ParseIcon lee un ícono con la forma "<estilo>:<semilla>".
 func ParseIcon(raw string) (Icon, error) {
 	style, seed, ok := strings.Cut(raw, ":")
