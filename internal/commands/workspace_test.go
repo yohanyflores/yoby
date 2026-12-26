@@ -1895,3 +1895,108 @@ func TestWorkspaceCreateTemporaryAgent(t *testing.T) {
 		})
 	}
 }
+
+// El ícono de workspace create (ADR-0042): se valida antes de crear nada, Check
+// devuelve el resuelto y la ficha solo lo declara si no es el de por defecto.
+func TestWorkspaceCreateIcon(t *testing.T) {
+	ctx, catDir, localFile, targetRoot := createOriginEnv(t)
+	writeProjectTOML(t, catDir, "id = \"api\"\nidentities = [\"cliente\"]\nicon = \"dogs:api\"\n")
+	runGit(t, catDir, "commit", "-q", "-am", "ícono del proyecto")
+	head := runGit(t, catDir, "rev-parse", "HEAD")
+
+	for name, raw := range map[string]string{"estilo no admitido": "acuarela:web", "vacío": "", "semilla inválida": "rings:Mi Semilla"} {
+		for _, check := range []bool{true, false} {
+			rec := &recordingApplier{real: local.NewExecutor()}
+			_, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "web", Project: "api", SetIcon: true, Icon: raw, Check: check}, rec)
+			requireCode(t, err, "workspace.invalid_icon", CategoryGeneral)
+			if name == "estilo no admitido" && !strings.Contains(err.Error(), "shapes, ") {
+				t.Errorf("%s: el error no lista los estilos: %v", name, err)
+			}
+			if len(rec.plans) != 0 {
+				t.Errorf("%s: se aplicaron %d planes", name, len(rec.plans))
+			}
+		}
+	}
+	if _, err := os.Stat(targetRoot); !os.IsNotExist(err) {
+		t.Errorf("se creó la raíz del target %s", targetRoot)
+	}
+	if got := runGit(t, catDir, "rev-parse", "HEAD"); got != head {
+		t.Error("el catálogo tiene un commit nuevo")
+	}
+
+	for _, c := range []struct {
+		name, id string
+		setIcon  bool
+		icon     string
+		want     string
+		declared bool
+	}{
+		{name: "sin --icon", id: "api-srv", want: "dogs:api-srv"},
+		{name: "el de por defecto", id: "api-def", setIcon: true, icon: "dogs:api-def", want: "dogs:api-def"},
+		{name: "uno propio", id: "api-otro", setIcon: true, icon: "rings:remoto", want: "rings:remoto", declared: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			opts := WorkspaceCreateOptions{ID: c.id, Project: "api", SetIcon: c.setIcon, Icon: c.icon}
+			opts.Check = true
+			res, err := workspaceCreateAt(ctx, catDir, localFile, opts, &recordingApplier{real: local.NewExecutor()})
+			if err != nil || res.Icon != c.want {
+				t.Fatalf("Check: %+v, %v", res, err)
+			}
+			opts.Check = false
+			if res, err = workspaceCreateAt(ctx, catDir, localFile, opts, &phaseApplier{real: local.NewExecutor()}); err != nil || res.Icon != c.want {
+				t.Fatalf("create: %+v, %v", res, err)
+			}
+			data, err := os.ReadFile(filepath.Join(catDir, "workspaces", c.id+".toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(data), "icon = "); got != c.declared {
+				t.Errorf("la ficha declara icon = %v, esperaba %v:\n%s", got, c.declared, data)
+			}
+			cat, err := loadValidCatalog(catDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _ := catalog.ParseID(c.id)
+			ws := cat.Workspaces()[id]
+			if got := ws.Icon(cat.Projects()[ws.Project()]).String(); got != c.want {
+				t.Errorf("ícono = %q, esperaba %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Una edición mientras create ya escribió la ficha y no hizo su commit:
+// workspace.busy, y la ficha queda como la escribió create (ADR-0042).
+func TestWorkspaceEditWhileCreating(t *testing.T) {
+	ctx, catDir, localFile, _ := createOriginEnv(t)
+	card := filepath.Join(catDir, "workspaces", "api-fix.toml")
+	var editErr error
+	var written string
+	app := &phaseApplier{real: local.NewExecutor(), host: func(p plan.Plan) error {
+		// La ficha escrita y sin commit: el paso de escritura del plan.
+		for _, s := range p.Steps {
+			if w, ok := s.(plan.WriteFileStep); ok && w.Path == card {
+				written = w.Content
+				writeFixture(t, card, w.Content, 0o644)
+			}
+		}
+		_, editErr = workspaceEditAt(ctx, catDir, WorkspaceEditOptions{ID: "api-fix", SetIcon: true, Icon: "rings:x"}, local.NewExecutor())
+		return nil
+	}}
+	if _, err := workspaceCreateAt(ctx, catDir, localFile, WorkspaceCreateOptions{ID: "api-fix", Project: "api"}, app); err != nil {
+		t.Fatal(err)
+	}
+	requireCode(t, editErr, "workspace.busy", CategoryGeneral)
+	data, err := os.ReadFile(card)
+	if err != nil || written == "" || string(data) != written {
+		t.Errorf("ficha = %q, esperaba %q (%v)", data, written, err)
+	}
+	if status := runGit(t, catDir, "status", "--porcelain"); status != "" {
+		t.Errorf("el catálogo quedó con cambios:\n%s", status)
+	}
+	// Terminada la creación, se edita.
+	if res, err := workspaceEditAt(ctx, catDir, WorkspaceEditOptions{ID: "api-fix", SetIcon: true, Icon: "rings:x"}, local.NewExecutor()); err != nil || !res.Changed {
+		t.Errorf("después de crear: %+v, %v", res, err)
+	}
+}

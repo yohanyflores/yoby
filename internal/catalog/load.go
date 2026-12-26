@@ -44,11 +44,12 @@ type rawProject struct {
 }
 
 type rawWorkspace struct {
-	ID       string `toml:"id"`
-	Project  string `toml:"project"`
-	Target   string `toml:"target"`
-	Identity string `toml:"identity"`
-	Branch   string `toml:"branch"`
+	ID       string  `toml:"id"`
+	Project  string  `toml:"project"`
+	Target   string  `toml:"target"`
+	Identity string  `toml:"identity"`
+	Branch   string  `toml:"branch"`
+	Icon     *string `toml:"icon"`
 }
 
 type parsedTarget struct {
@@ -76,6 +77,7 @@ type parsedWorkspace struct {
 	target   string
 	identity string
 	branch   string
+	icon     *string
 }
 
 // Load lee el catálogo desde dir y devuelve un Catalog válido por construcción,
@@ -311,6 +313,14 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 			hasIdent = true
 		}
 
+		var icon Icon
+		if rw.icon != nil {
+			var err error
+			if icon, err = ParseIcon(*rw.icon); err != nil {
+				problems = append(problems, Problem{File: rw.file, Field: "icon", Message: err.Error()})
+			}
+		}
+
 		if hasProj && hasIdent && !proj.AllowsIdentity(identID) {
 			problems = append(problems, Problem{
 				File:    rw.file,
@@ -326,6 +336,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 				target:   targetID,
 				identity: identID,
 				branch:   rw.branch,
+				icon:     icon,
 			}
 		}
 	}
@@ -639,6 +650,7 @@ func loadWorkspaces(root string) ([]parsedWorkspace, []Problem) {
 				target:   raw.Target,
 				identity: raw.Identity,
 				branch:   raw.Branch,
+				icon:     raw.Icon,
 			})
 		}
 	}
@@ -665,6 +677,13 @@ func ParseWorkspaceFile(id ID, data []byte) (Workspace, error) {
 			return Workspace{}, &ValidationError{Problems: []Problem{{File: file, Field: ref.field, Message: err.Error()}}}
 		}
 		*ref.dst = parsed
+	}
+	if raw.Icon != nil {
+		icon, err := ParseIcon(*raw.Icon)
+		if err != nil {
+			return Workspace{}, &ValidationError{Problems: []Problem{{File: file, Field: "icon", Message: err.Error()}}}
+		}
+		ws.icon = icon
 	}
 	return ws, nil
 }

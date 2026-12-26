@@ -25,7 +25,19 @@ func (h *harness) createWS(branch, name string) {
 		}
 		h.typeText(name)
 	}
-	h.keys("tab", "enter")
+	h.acceptForm()
+}
+
+// acceptForm va a «crear», pasando por el ícono y la semilla, y acepta.
+func (h *harness) acceptForm() {
+	h.t.Helper()
+	for i := 0; h.fieldAt() != "crear"; i++ {
+		if i > 20 {
+			h.t.Fatal("no se llega a crear")
+		}
+		h.keys("tab")
+	}
+	h.keys("enter")
 }
 
 func actionIDs(m *model) []string {
@@ -257,7 +269,7 @@ func (h *harness) createOn(target, name string) {
 		h.keys("backspace")
 	}
 	h.typeText(name)
-	h.keys("tab", "enter")
+	h.acceptForm()
 	if h.m.entries[name] == nil {
 		h.t.Fatalf("no empezó la creación de %s", name)
 	}
@@ -522,7 +534,7 @@ func TestCreateCtrlCInForm(t *testing.T) {
 	f.gate("check:pagos-otra")
 	h.keys("n", "tab", "tab")
 	h.typeText("otra")
-	h.keys("tab", "tab", "enter")
+	h.acceptForm()
 	if got := f.list(&f.checks); !slices.Contains(got, "pagos-otra") || !h.m.form.busy {
 		t.Fatalf("no se validó: %v", got)
 	}
@@ -684,4 +696,48 @@ func TestCreateFailedFromSearch(t *testing.T) {
 		t.Fatalf("formulario %v, modo %v, búsqueda %q", h.m.form != nil, h.m.mode, h.m.search)
 	}
 	h.mustShow("nuevo workspace")
+}
+
+// La fila que se crea muestra el ícono que devolvió la validación, y al
+// reintentar una creación fallida se conservan la familia y la semilla
+// elegidas (ADR-0042).
+func TestCreateKeepsChosenIcon(t *testing.T) {
+	f := prFake()
+	f.createErrOnce["pr-32-x"] = cmdErr("workspace.create_failed", "no se pudo clonar")
+	h := newHarness(t, f, 120, 36)
+	h.keys("n")
+	fm := h.m.form
+	for h.fieldAt() != "nombre" {
+		h.keys("tab")
+	}
+	for range len(fm.get("nombre")) {
+		h.keys("backspace")
+	}
+	h.typeText("pr-32-x")
+	h.keys("tab", "right")
+	style := fm.get("icono")
+	h.keys("tab")
+	for range len(fm.get("semilla")) {
+		h.keys("backspace")
+	}
+	h.typeText("remoto")
+	h.acceptForm()
+	h.settle()
+	e := h.m.entries["pr-32-x"]
+	if !failedCreate(e) || e.icon != style+":remoto" {
+		t.Fatalf("fila = %+v", e)
+	}
+	// Reintentar vuelve al formulario con lo elegido.
+	if cmd := h.m.reform(e); cmd != nil {
+		h.do(cmd)
+	}
+	h.settle()
+	fm = h.m.form
+	if fm == nil || fm.get("icono") != style || fm.get("semilla") != "remoto" || !fm.styled || !fm.seeded {
+		t.Fatalf("formulario = %+v", fm)
+	}
+	h.keys("right")
+	if fm.get("icono") != style {
+		t.Fatal("la familia elegida siguió al proyecto")
+	}
 }

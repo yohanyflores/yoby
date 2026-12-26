@@ -1,0 +1,74 @@
+# yoby workspace create --icon y yoby workspace edit: el ícono propio de un
+# workspace (ADR-0042).
+exec yoby init
+exec yoby target add laptop --root $YOBY_TEST_ROOT --this-machine
+mkdir $HOME/.ssh
+exec ssh-keygen -t ed25519 -N '' -C cliente -f $HOME/.ssh/cliente
+exec yoby identity add cliente --key ~/.ssh/cliente
+exec yoby project create pr-32 --identity cliente --icon dogs:pr-32
+
+exec yoby workspace create --help
+stdout '--icon'
+
+# Escenario: Ícono inválido al crear: código 1, los estilos y nada creado.
+exitcode 1 yoby workspace create web --project pr-32 --icon acuarela:web
+stderr 'shapes, '
+! exists $XDG_CONFIG_HOME/yoby/catalog/workspaces/web.toml
+! exists $YOBY_TEST_ROOT/workspaces/web
+exitcode 1 yoby workspace create web --project pr-32 --icon ''
+
+# Escenario: El de por defecto no se declara; uno propio, sí.
+exec yoby workspace create pr-32-srv --project pr-32 --icon dogs:pr-32-srv --json
+stdout '"icon":"dogs:pr-32-srv"'
+! grep icon $XDG_CONFIG_HOME/yoby/catalog/workspaces/pr-32-srv.toml
+exec yoby workspace create otro --project pr-32 --icon rings:remoto
+grep '^icon = "rings:remoto"$' $XDG_CONFIG_HOME/yoby/catalog/workspaces/otro.toml
+
+exec yoby workspace edit --help
+stdout 'yoby workspace edit <id>'
+stdout '--icon'
+stdout '--no-icon'
+
+# Escenario: Cambiar el ícono, en un commit con solo esa ficha.
+exec yoby workspace edit pr-32-srv --icon rings:remoto
+stdout 'Ícono: rings:remoto'
+grep '^icon = "rings:remoto"$' $XDG_CONFIG_HOME/yoby/catalog/workspaces/pr-32-srv.toml
+grep '^project = "pr-32"$' $XDG_CONFIG_HOME/yoby/catalog/workspaces/pr-32-srv.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format:%s --name-only HEAD
+stdout '^feat\(catalog\): editar workspace pr-32-srv$'
+stdout '^workspaces/pr-32-srv.toml$'
+
+# Escenario: Sin cambios.
+exec yoby workspace edit pr-32-srv --icon rings:remoto --json
+stdout '"changed":false'
+stdout '"icon":"rings:remoto"'
+
+# Escenario: Volver al de por defecto, con --no-icon o eligiéndolo.
+exec yoby workspace edit pr-32-srv --no-icon --json
+stdout '"icon":"dogs:pr-32-srv"'
+stdout '"declared":false'
+! grep icon $XDG_CONFIG_HOME/yoby/catalog/workspaces/pr-32-srv.toml
+exec yoby workspace edit otro --icon dogs:otro
+! grep icon $XDG_CONFIG_HOME/yoby/catalog/workspaces/otro.toml
+exec yoby catalog validate
+
+# Escenario: El ícono en workspace list --json, no en el texto.
+exec yoby workspace edit otro --icon rings:remoto
+exec yoby workspace list --json --no-state
+stdout '"workspace":"pr-32-srv"[^}]*"icon":"dogs:pr-32-srv"'
+stdout '"workspace":"otro"[^}]*"icon":"rings:remoto"'
+exec yoby workspace list --no-state
+! stdout 'rings:remoto'
+
+# Rechazos: el uso nombra las opciones (código 2); el resto, código 1.
+exitcode 2 yoby workspace edit pr-32-srv
+stderr '--icon'
+stderr '--no-icon'
+exitcode 2 yoby workspace edit pr-32-srv --icon rings:x --no-icon
+exitcode 2 yoby workspace edit
+exitcode 1 yoby workspace edit nada --icon rings:x
+stderr 'workspace.not_found|nada'
+exitcode 1 yoby workspace edit pr-32-srv --icon acuarela:x
+stderr 'shapes, '
+exitcode 1 yoby workspace edit pr-32-srv --icon ''
+! grep icon $XDG_CONFIG_HOME/yoby/catalog/workspaces/pr-32-srv.toml

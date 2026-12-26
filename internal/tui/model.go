@@ -325,8 +325,12 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		m.imageProto, m.imagesKnow = msg.Protocol, true
 	case loadedMsg:
 		return m.applyLoaded(msg)
+	case projectsMsg:
+		return m.applyProjects(msg)
 	case targetMsg:
 		m.applyTarget(msg)
+		// Un ícono que cambió fuera del manager.
+		return m.loadIcons()
 	case progressMsg:
 		if e := m.entries[msg.ws]; e != nil && e.action == msg.act {
 			e.action.progress = append(e.action.progress, msg.line)
@@ -336,7 +340,7 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 	case stoppedMsg:
 		m.stopped(msg)
 	case iconMsg:
-		if st := m.icons[msg.project]; st != nil {
+		if st := m.icons[msg.key]; st != nil {
 			st.res, st.done = msg.res, true
 		}
 	case interruptedMsg:
@@ -442,6 +446,36 @@ func (m *model) home() mode {
 	return modeList
 }
 
+// projectsMsg es el catálogo de proyectos releído al actualizar.
+type projectsMsg struct {
+	res commands.ProjectListResult
+	err error
+}
+
+// reloadProjects relee los proyectos: su ícono y sus labels pueden cambiar
+// fuera del manager (project edit). Al llegar, consulta los targets.
+func (m *model) reloadProjects() tea.Cmd {
+	ctx, cmds := m.ctx, m.cmds
+	return m.background(func() tea.Msg {
+		res, err := cmds.Projects(ctx)
+		return projectsMsg{res: res, err: err}
+	})
+}
+
+// applyProjects pone al día los proyectos que se conocen y agrega los nuevos;
+// uno que ya no está se deja, para no perder filas que todavía lo nombran.
+// Si falla, se queda lo que se sabía. Después consulta los targets: con las
+// labels nuevas, el filtro puede mostrar otros (como applyFilter).
+func (m *model) applyProjects(msg projectsMsg) tea.Cmd {
+	if msg.err == nil {
+		for _, p := range msg.res.Projects {
+			m.projects[p.ID] = &project{id: p.ID, labels: p.Labels, icon: p.Icon, repos: p.Repositories}
+		}
+		m.fixSelection()
+	}
+	return tea.Batch(m.queryAll(), m.loadIcons())
+}
+
 func (m *model) applyLoaded(msg loadedMsg) tea.Cmd {
 	m.loaded = true
 	if msg.err != nil {
@@ -457,7 +491,7 @@ func (m *model) applyLoaded(msg loadedMsg) tea.Cmd {
 		m.projects[p.ID] = &project{id: p.ID, labels: p.Labels, icon: p.Icon, repos: p.Repositories}
 	}
 	for _, w := range msg.list.Workspaces {
-		e := &entry{id: w.Workspace, project: w.Project, target: w.Target, identity: w.Identity, state: w.State, window: w.Window != nil && *w.Window}
+		e := &entry{id: w.Workspace, project: w.Project, icon: w.Icon, target: w.Target, identity: w.Identity, state: w.State, window: w.Window != nil && *w.Window}
 		if w.LastOpened != nil {
 			e.lastOpened = *w.LastOpened
 		}
@@ -585,7 +619,7 @@ func (m *model) applyTarget(msg targetMsg) {
 		}
 		if e == nil && item.Target == msg.target && m.projects[item.Project] != nil {
 			// Creado fuera del manager.
-			e = &entry{id: item.Workspace, project: item.Project, target: item.Target, identity: item.Identity, state: commands.WorkspaceUnchecked}
+			e = &entry{id: item.Workspace, project: item.Project, icon: item.Icon, target: item.Target, identity: item.Identity, state: commands.WorkspaceUnchecked}
 			e.window = item.Window != nil && *item.Window
 			m.entries[e.id] = e
 		}
@@ -598,6 +632,11 @@ func (m *model) applyTarget(msg targetMsg) {
 			e.pending = nil
 		}
 		returned[e.id] = true
+		// El ícono puede cambiar fuera del manager (workspace edit, o el
+		// estilo de su proyecto).
+		if item.Icon != "" {
+			e.icon = item.Icon
+		}
 		if e.changed <= msg.seq {
 			e.state = item.State
 			// Sin respuesta sobre las ventanas, se queda lo que se sabía.

@@ -1586,9 +1586,14 @@ func TestValidateProjectLabelsAndIcon(t *testing.T) {
 		}
 	})
 
-	t.Run("semilla de 64 caracteres", func(t *testing.T) {
-		if _, err := load(t, "icon = \"shapes:"+strings.Repeat("a", 64)+"\"\n"); err != nil {
-			t.Error(err)
+	t.Run("semilla de 100 caracteres", func(t *testing.T) {
+		seed := strings.Repeat("ab-", 33) + "c"
+		cat, err := load(t, "icon = \"rings:"+seed+"\"\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cat.Projects()[mustID(t, "pagos")].Icon().Seed(); got != seed {
+			t.Errorf("semilla = %q", got)
 		}
 	})
 
@@ -1601,7 +1606,7 @@ func TestValidateProjectLabelsAndIcon(t *testing.T) {
 		"ícono vacío":                {`icon = ""`, "icon", "<estilo>:<semilla>"},
 		"semilla vacía":              {`icon = "shapes:"`, "icon", `""`},
 		"semilla inválida":           {`icon = "shapes:Mi Proyecto"`, "icon", `"Mi Proyecto"`},
-		"semilla de 65 caracteres":   {`icon = "shapes:` + strings.Repeat("a", 65) + `"`, "icon", "64"},
+		"semilla larga inválida":     {`icon = "shapes:` + strings.Repeat("a", 99) + `-"`, "icon", "kebab-case"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := load(t, c.project+"\n")
@@ -1615,4 +1620,110 @@ func TestValidateProjectLabelsAndIcon(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateWorkspaceIcon(t *testing.T) {
+	load := func(t *testing.T, projectIcon string, workspaces map[string]string) (Catalog, error) {
+		t.Helper()
+		root := t.TempDir()
+		files := map[string]string{
+			"yoby.toml":                   "format = 1\n",
+			"identities/personal.toml":    "",
+			"targets/srv.toml":            "",
+			"projects/pr-32/project.toml": "identities = [\"personal\"]\n" + projectIcon,
+		}
+		for id, extra := range workspaces {
+			files["workspaces/"+id+".toml"] = "project = \"pr-32\"\ntarget = \"srv\"\nidentity = \"personal\"\n" + extra
+		}
+		writeCatalogFiles(t, root, files)
+		return Load(root)
+	}
+	icon := func(t *testing.T, cat Catalog, ws string) string {
+		t.Helper()
+		w := cat.Workspaces()[mustID(t, ws)]
+		return w.Icon(cat.Projects()[w.Project()]).String()
+	}
+	long := strings.Repeat("ab-", 33) + "c"
+
+	t.Run("sin declarar toma el estilo del proyecto y su nombre", func(t *testing.T) {
+		cat, err := load(t, "icon = \"dogs:pr-32\"\n", map[string]string{"pr-32": "", "pr-32-srv": "", long: ""})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ws, want := range map[string]string{"pr-32": "dogs:pr-32", "pr-32-srv": "dogs:pr-32-srv", long: "dogs:" + long} {
+			if got := icon(t, cat, ws); got != want {
+				t.Errorf("ícono de %s = %q, esperaba %q", ws, got, want)
+			}
+			if _, ok := cat.Workspaces()[mustID(t, ws)].DeclaredIcon(); ok {
+				t.Errorf("%s no declara ícono", ws)
+			}
+		}
+	})
+
+	t.Run("sigue al proyecto si cambia de estilo", func(t *testing.T) {
+		cat, err := load(t, "icon = \"cats:pr-32\"\n", map[string]string{"pr-32-srv": ""})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := icon(t, cat, "pr-32-srv"); got != "cats:pr-32-srv" {
+			t.Errorf("ícono = %q", got)
+		}
+	})
+
+	t.Run("proyecto sin ícono", func(t *testing.T) {
+		cat, err := load(t, "", map[string]string{"pr-32-srv": ""})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := icon(t, cat, "pr-32-srv"); got != "shapes:pr-32-srv" {
+			t.Errorf("ícono = %q", got)
+		}
+	})
+
+	t.Run("declarado no sigue al proyecto, aunque coincida con el de por defecto", func(t *testing.T) {
+		cat, err := load(t, "icon = \"cats:pr-32\"\n", map[string]string{
+			"otro":      "icon = \"rings:remoto\"\n",
+			"pr-32-srv": "icon = \"dogs:pr-32-srv\"\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := icon(t, cat, "otro"); got != "rings:remoto" {
+			t.Errorf("ícono de otro = %q", got)
+		}
+		if got := icon(t, cat, "pr-32-srv"); got != "dogs:pr-32-srv" {
+			t.Errorf("ícono de pr-32-srv = %q", got)
+		}
+		if d, ok := cat.Workspaces()[mustID(t, "pr-32-srv")].DeclaredIcon(); !ok || d.String() != "dogs:pr-32-srv" {
+			t.Errorf("DeclaredIcon() = %v, %v", d, ok)
+		}
+	})
+
+	for name, c := range map[string]struct{ icon, want string }{
+		"estilo no admitido": {`icon = "acuarela:api"`, "shapes, "},
+		"sin semilla":        {`icon = "rings"`, "<estilo>:<semilla>"},
+		"semilla inválida":   {`icon = "rings:Mi Semilla"`, "kebab-case"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, "", map[string]string{"pr-32-srv": c.icon + "\n"})
+			ve := requireValidationError(t, err)
+			if len(ve.Problems) != 1 {
+				t.Fatalf("problemas = %+v", ve.Problems)
+			}
+			p := ve.Problems[0]
+			if p.File != "workspaces/pr-32-srv.toml" || p.Field != "icon" || !strings.Contains(p.Message, c.want) {
+				t.Errorf("problema = %+v, esperaba %q", p, c.want)
+			}
+		})
+	}
+
+	t.Run("ParseWorkspaceFile lee el ícono", func(t *testing.T) {
+		ws, err := ParseWorkspaceFile(mustID(t, "otro"), []byte("project = \"pr-32\"\ntarget = \"srv\"\nidentity = \"personal\"\nicon = \"rings:remoto\"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := ws.DeclaredIcon(); !ok || d.String() != "rings:remoto" {
+			t.Errorf("DeclaredIcon() = %v, %v", d, ok)
+		}
+	})
 }

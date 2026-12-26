@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"errors"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -457,27 +458,41 @@ func TestPlanDesktopEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []plan.Step{
+		plan.RemoveStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg"},
+		plan.RemoveStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix", Recursive: true},
 		plan.MkdirStep{Path: "/home/ana/.local/share/yoby/icons", Perm: 0o755},
-		plan.WriteFileStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg", Content: "<svg/>", Perm: 0o644, Atomic: true},
+		plan.MkdirStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix", Perm: 0o755},
+		plan.WriteFileStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix/d4dc56669143034f.svg", Content: "<svg/>", Perm: 0o644, Atomic: true},
 		plan.MkdirStep{Path: "/home/ana/.local/share/applications", Perm: 0o755},
 		plan.WriteFileStep{Path: "/home/ana/.local/share/applications/dev.yoby.ws-api-fix.desktop", Perm: 0o644, Atomic: true, Content: "[Desktop Entry]\n" +
 			"Type=Application\n" +
 			"Name=yoby · api-fix\n" +
 			"NoDisplay=true\n" +
 			"StartupWMClass=dev.yoby.ws-api-fix\n" +
-			"Icon=/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg\n" +
+			"Icon=/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix/d4dc56669143034f.svg\n" +
 			"Exec=/home/ana/.local/bin/yoby open api-fix\n"},
 	}
 	if !slices.Equal(p.Steps, want) {
 		t.Fatalf("plan:\n%#v", p.Steps)
 	}
 
+	t.Run("otro ícono, otra ruta", func(t *testing.T) {
+		other, err := PlanDesktopEntry(ws, "<svg id=\"x\"/>", "/home/ana/.local/bin/yoby", "/home/ana/.local/share")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := p.Steps[4].(plan.WriteFileStep).Path, other.Steps[4].(plan.WriteFileStep).Path
+		if a == b || filepath.Dir(a) != filepath.Dir(b) {
+			t.Fatalf("rutas %q y %q", a, b)
+		}
+	})
+
 	t.Run("binario con una ruta insegura", func(t *testing.T) {
 		p, err := PlanDesktopEntry(ws, "<svg/>", "/home/ana/mis bin/yoby", "/d")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c := p.Steps[3].(plan.WriteFileStep).Content; !strings.Contains(c, "\nExec=yoby open api-fix\n") {
+		if c := p.Steps[len(p.Steps)-1].(plan.WriteFileStep).Content; !strings.Contains(c, "\nExec=yoby open api-fix\n") {
 			t.Fatalf("Exec:\n%s", c)
 		}
 	})
@@ -500,6 +515,7 @@ func TestPlanDesktopEntry(t *testing.T) {
 		}
 		want := []plan.Step{
 			plan.RemoveStep{Path: "/home/ana/.local/share/applications/dev.yoby.ws-api-fix.desktop"},
+			plan.RemoveStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix", Recursive: true},
 			plan.RemoveStep{Path: "/home/ana/.local/share/yoby/icons/dev.yoby.ws-api-fix.svg"},
 		}
 		if !slices.Equal(p.Steps, want) {

@@ -22,6 +22,8 @@ type project struct {
 // guarda, pero no se muestra (design.md, decisión 3).
 type entry struct {
 	id, project, target, identity string
+	// icon es el ícono del workspace (<estilo>:<semilla>, ADR-0042).
+	icon string
 	// state es el último que dio su target: running, stopped, not_created,
 	// foreign, unknown o unchecked.
 	state      string
@@ -50,6 +52,9 @@ type pendingCreate struct {
 	opts   commands.WorkspaceCreateOptions
 	values map[string]string
 	named  bool
+	// styled y seeded dicen que el usuario eligió la familia y escribió la
+	// semilla del ícono: al reintentar no siguen al proyecto ni al nombre.
+	styled, seeded bool
 	// unknown dice que, después del fallo, no se pudo leer el catálogo para
 	// saber si quedó registrada: hasta que una consulta lo diga, no se
 	// repite ni se quita.

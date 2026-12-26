@@ -269,7 +269,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		w, found, searchWarnings := findOpenWindow(ctx, deps, wsID)
 		windowWarnings = append(windowWarnings, searchWarnings...)
 		if found {
-			windowWarnings = append(windowWarnings, applyDesktopEntry(ctx, deps, wsID, proj, "")...)
+			windowWarnings = append(windowWarnings, applyDesktopEntry(ctx, deps, wsID, ws.Icon(proj), "")...)
 			entryTried = true
 			if err := deps.hostApplier.Apply(ctx, terminal.PlanFocus(w)); err != nil {
 				windowWarnings = append(windowWarnings, fmt.Sprintf(
@@ -809,7 +809,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// La entrada de escritorio, antes de lanzar la ventana, para que la barra
 	// ya la encuentre cuando aparece (ADR-0041).
 	if !entryTried {
-		warnings = append(warnings, applyDesktopEntry(ctx, deps, wsID, proj, yobyExec)...)
+		warnings = append(warnings, applyDesktopEntry(ctx, deps, wsID, ws.Icon(proj), yobyExec)...)
 	}
 	handoff := ""
 	if agentReady {
@@ -889,9 +889,9 @@ func removeDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID) []s
 }
 
 // applyDesktopEntry deja en este host la entrada de escritorio de la ventana
-// de wsID con el ícono de proj, en su propio plan: si falla, devuelve un
+// de wsID con su ícono ic (el del workspace, ADR-0042), en su propio plan: si falla, devuelve un
 // aviso y open sigue (ADR-0041). yobyExec vacío se pide a deps.
-func applyDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID, proj catalog.Project, yobyExec string) []string {
+func applyDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID, ic catalog.Icon, yobyExec string) []string {
 	fail := func(err error) []string {
 		return []string{fmt.Sprintf("no se pudo dejar el ícono de la ventana de %s: %v", wsID, err)}
 	}
@@ -902,7 +902,6 @@ func applyDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID, proj
 		// Sin la ruta, la entrada usa `yoby` a secas.
 		yobyExec, _ = deps.executable()
 	}
-	ic := proj.Icon()
 	svg, err := icon.SVG(ic.Style(), ic.Seed(), 256)
 	if err != nil {
 		return fail(err)

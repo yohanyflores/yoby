@@ -26,6 +26,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/icon"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
@@ -5406,13 +5407,16 @@ func TestOpenGoesToWindow(t *testing.T) {
 			t.Fatalf("plan del foco: %#v", focus.Steps)
 		}
 		data := os.Getenv("XDG_DATA_HOME")
-		entry := hostApp.plans[0].Steps[3].(plan.WriteFileStep)
+		steps := hostApp.plans[0].Steps
+		entry := steps[len(steps)-1].(plan.WriteFileStep)
+		svg := steps[len(steps)-3].(plan.WriteFileStep)
 		if entry.Path != filepath.Join(data, "applications", "dev.yoby.ws-api-fix.desktop") ||
-			!strings.Contains(entry.Content, "\nIcon="+filepath.Join(data, "yoby", "icons", "dev.yoby.ws-api-fix.svg")+"\n") ||
+			filepath.Dir(svg.Path) != filepath.Join(data, "yoby", "icons", "dev.yoby.ws-api-fix") ||
+			!strings.Contains(entry.Content, "\nIcon="+svg.Path+"\n") ||
 			!strings.Contains(entry.Content, "\nExec=/abs/yoby open api-fix\n") {
 			t.Fatalf("entrada: %#v", entry)
 		}
-		if svg := hostApp.plans[0].Steps[1].(plan.WriteFileStep); !strings.HasPrefix(svg.Content, "<svg") {
+		if !strings.HasPrefix(svg.Content, "<svg") {
 			t.Fatalf("ícono: %.40q", svg.Content)
 		}
 		if got := deps.hostState.lastOpened(api); got.Before(before) {
@@ -5579,4 +5583,54 @@ func TestOpenGoesToWindow(t *testing.T) {
 			t.Fatalf("no debía escribir la entrada: %#v", hostApp.plans)
 		}
 	})
+}
+
+// La entrada de escritorio lleva el ícono del workspace (ADR-0042): el estilo
+// de su proyecto con su nombre como semilla, o el que declara.
+func TestOpenDesktopEntryUsesWorkspaceIcon(t *testing.T) {
+	entrySVG := func(t *testing.T, fx openFixture) string {
+		t.Helper()
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		if _, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		for _, p := range entryPlans(hostApp.plans) {
+			for _, s := range p.Steps {
+				if w, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(w.Path, ".svg") {
+					return w.Content
+				}
+			}
+		}
+		t.Fatalf("sin entrada: %#v", hostApp.plans)
+		return ""
+	}
+	want := func(t *testing.T, style, seed string) string {
+		t.Helper()
+		svg, err := icon.SVG(style, seed, 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svg
+	}
+	fx := readyFixture(t)
+	card := "id = \"api-fix\"\nproject = \"api\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n"
+	project, err := os.ReadFile(filepath.Join(fx.catalogDir, "projects", "api", "project.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withIcon := func(icon string) string { return "icon = \"" + icon + "\"\n" + string(project) }
+
+	writeCatalog(t, fx, map[string]string{"projects/api/project.toml": withIcon("dogs:api"), "workspaces/api-fix.toml": card})
+	if got := entrySVG(t, fx); got != want(t, "dogs", "api-fix") || got == want(t, "dogs", "api") {
+		t.Error("sin ícono propio debía ser dogs:api-fix, no el del proyecto")
+	}
+	writeCatalog(t, fx, map[string]string{"projects/api/project.toml": withIcon("cats:api")})
+	if entrySVG(t, fx) != want(t, "cats", "api-fix") {
+		t.Error("debía seguir al estilo del proyecto")
+	}
+	writeCatalog(t, fx, map[string]string{"workspaces/api-fix.toml": card + "icon = \"rings:remoto\"\n"})
+	if entrySVG(t, fx) != want(t, "rings", "remoto") {
+		t.Error("debía usar el ícono declarado")
+	}
 }

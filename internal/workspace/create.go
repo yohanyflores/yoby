@@ -78,6 +78,8 @@ type CreatePlanInput struct {
 	Target      target.Resolved
 	IdentityID  catalog.ID
 	Branch      string
+	// Icon es el ícono que declara la ficha; nil si es el de por defecto.
+	Icon        *catalog.Icon
 	Observation TargetObservation
 	// Origins lleva, por nombre de repo, el origen ya resuelto por
 	// internal/commands (un origen local, absoluto). Sin entrada se usa el del
@@ -230,6 +232,7 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 		in.Target.Target.ID(),
 		in.IdentityID,
 		in.Branch,
+		in.Icon,
 	)
 
 	var host plan.Plan

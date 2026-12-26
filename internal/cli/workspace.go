@@ -17,6 +17,7 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 		target   string
 		identity string
 		branch   string
+		icon     string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create <id>",
@@ -30,6 +31,8 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 					Target:   target,
 					Identity: identity,
 					Branch:   branch,
+					SetIcon:  cmd.Flags().Changed("icon"),
+					Icon:     icon,
 				})
 			})
 		},
@@ -38,10 +41,35 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&target, "target", "", "Target destino (por defecto, this_target de local.toml)")
 	createCmd.Flags().StringVar(&identity, "identity", "", "Identidad a usar (por defecto, la única permitida por el proyecto)")
 	createCmd.Flags().StringVar(&branch, "branch", "", "Rama inicial del repositorio principal")
+	createCmd.Flags().StringVar(&icon, "icon", "", workspaceIconFlagHelp)
 	_ = createCmd.MarkFlagRequired("project")
 
-	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd())
+	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd(), a.newWorkspaceEditCmd())
 	return wsCmd
+}
+
+const workspaceIconFlagHelp = "Ícono del workspace, como <estilo>:<semilla>: un estilo de DiceBear y una semilla en kebab-case (por defecto, el estilo del ícono del proyecto y el id del workspace)"
+
+// newWorkspaceEditCmd cambia el ícono de un workspace en su ficha (ADR-0042).
+func (a *App) newWorkspaceEditCmd() *cobra.Command {
+	var opts commands.WorkspaceEditOptions
+	cmd := &cobra.Command{
+		Use:   "edit <id>",
+		Short: "Cambia el ícono de un workspace",
+		Long: "Cambia el ícono de un workspace sin tocar el resto de workspaces/<id>.toml, y lo registra en un\n" +
+			"commit local. No se conecta a su target. --no-icon, o un --icon igual al de por defecto, vuelve al\n" +
+			"estilo del ícono del proyecto con el id del workspace como semilla.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts.ID, opts.SetIcon = args[0], cmd.Flags().Changed("icon")
+				return commands.WorkspaceEdit(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&opts.Icon, "icon", "", workspaceIconFlagHelp)
+	cmd.Flags().BoolVar(&opts.NoIcon, "no-icon", false, "Volver al ícono por defecto")
+	return cmd
 }
 
 func (a *App) newWorkspaceListCmd() *cobra.Command {

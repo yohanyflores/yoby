@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -290,4 +291,20 @@ func TestDimBehindWindows(t *testing.T) {
 	if again, _ := h.m.render(); again != open {
 		t.Fatal("al cerrar, la pantalla no vuelve a ser la de antes")
 	}
+}
+
+// A 80×24, cada fila lleva el cuadro de su workspace delante del nombre, el
+// nombre entero y el cuadro de su proyecto delante del proyecto (ADR-0042).
+func TestDayViewRowWithTwoIcons(t *testing.T) {
+	h := newHarness(t, prFake(), 80, 24)
+	for _, ws := range []string{"pr-32", "pr-32-srv"} {
+		row := strings.Split(h.screen(), "\n")[h.lineOf(ws+" ")]
+		fields := strings.Fields(row)
+		at := slices.Index(fields, ws)
+		if at < 1 || fields[at-1] != "■" || at+2 >= len(fields) || fields[at+1] != "■" || fields[at+2] != "pr-32" {
+			t.Errorf("fila de %s = %q", ws, row)
+		}
+	}
+	// La vista previa: el cuadro del proyecto delante de su nombre.
+	h.mustShow("■ pr-32 en laptop")
 }

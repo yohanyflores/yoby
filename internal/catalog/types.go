@@ -182,6 +182,7 @@ type Workspace struct {
 	target   ID
 	identity ID
 	branch   string
+	icon     Icon
 }
 
 // ID devuelve el identificador del workspace.

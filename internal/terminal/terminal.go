@@ -1,6 +1,8 @@
 package terminal
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -301,17 +303,25 @@ func PlanFocus(w Window) plan.Plan {
 	return p
 }
 
-// desktopEntryPaths son las rutas de la entrada de escritorio de wsID y de
-// su ícono bajo dataDir (ADR-0041). Una ruta que no es absoluta, o que tiene
-// caracteres de control o `\`, que una entrada de escritorio no admite, es un
-// error.
-func desktopEntryPaths(wsID catalog.ID, dataDir string) (entry, svg string, err error) {
+// desktopEntryPaths son las rutas de la entrada de escritorio de wsID, de la
+// carpeta de sus íconos y del ícono suelto de antes (ADR-0041), bajo dataDir.
+// Una ruta que no es absoluta, o que tiene caracteres de control o `\`, que
+// una entrada de escritorio no admite, es un error.
+func desktopEntryPaths(wsID catalog.ID, dataDir string) (entry, iconDir, legacy string, err error) {
 	if !filepath.IsAbs(dataDir) || config.HasControlChars(dataDir) || strings.Contains(dataDir, `\`) {
-		return "", "", fmt.Errorf("la carpeta de datos %q no sirve para una entrada de escritorio", dataDir)
+		return "", "", "", fmt.Errorf("la carpeta de datos %q no sirve para una entrada de escritorio", dataDir)
 	}
 	name := WindowClass(wsID)
-	return filepath.Join(dataDir, "applications", name+".desktop"),
-		filepath.Join(dataDir, "yoby", "icons", name+".svg"), nil
+	icons := filepath.Join(dataDir, "yoby", "icons")
+	return filepath.Join(dataDir, "applications", name+".desktop"), filepath.Join(icons, name), filepath.Join(icons, name+".svg"), nil
+}
+
+// desktopIconName es el nombre del SVG: sale de su contenido, para que otro
+// ícono sea otra ruta. Un escritorio que guarda la imagen por su ruta (como
+// DMS) no mostraría el cambio si se reescribiera el mismo archivo (ADR-0042).
+func desktopIconName(svg string) string {
+	sum := sha256.Sum256([]byte(svg))
+	return hex.EncodeToString(sum[:8]) + ".svg"
 }
 
 // PlanDesktopEntry arma el plan del host que deja la entrada de escritorio
@@ -319,10 +329,11 @@ func desktopEntryPaths(wsID catalog.ID, dataDir string) (entry, svg string, err 
 // y después la entrada, las dos atómicas. yobyExec va en Exec si es una ruta
 // segura; si no, `yoby` a secas.
 func PlanDesktopEntry(wsID catalog.ID, svg, yobyExec, dataDir string) (plan.Plan, error) {
-	entryPath, svgPath, err := desktopEntryPaths(wsID, dataDir)
+	entryPath, iconDir, legacy, err := desktopEntryPaths(wsID, dataDir)
 	if err != nil {
 		return plan.Plan{}, err
 	}
+	svgPath := filepath.Join(iconDir, desktopIconName(svg))
 	bin := "yoby"
 	if SafeBinaryPath(yobyExec) {
 		bin = yobyExec
@@ -335,8 +346,13 @@ func PlanDesktopEntry(wsID catalog.ID, svg, yobyExec, dataDir string) (plan.Plan
 		"Icon=" + svgPath + "\n" +
 		"Exec=" + bin + " open " + wsID.String() + "\n"
 	var p plan.Plan
+	// La carpeta de los íconos del workspace se vacía antes: así no quedan
+	// los de antes, ni el suelto de versiones anteriores.
 	p.Add(
-		plan.MkdirStep{Path: filepath.Dir(svgPath), Perm: 0o755},
+		plan.RemoveStep{Path: legacy},
+		plan.RemoveStep{Path: iconDir, Recursive: true},
+		plan.MkdirStep{Path: filepath.Dir(iconDir), Perm: 0o755},
+		plan.MkdirStep{Path: iconDir, Perm: 0o755},
 		plan.WriteFileStep{Path: svgPath, Content: svg, Perm: 0o644, Atomic: true},
 		plan.MkdirStep{Path: filepath.Dir(entryPath), Perm: 0o755},
 		plan.WriteFileStep{Path: entryPath, Content: content, Perm: 0o644, Atomic: true},
@@ -345,13 +361,13 @@ func PlanDesktopEntry(wsID catalog.ID, svg, yobyExec, dataDir string) (plan.Plan
 }
 
 // PlanRemoveDesktopEntry arma el plan del host que borra la entrada de
-// escritorio de wsID y su ícono; si no existen, no hay nada que hacer.
+// escritorio de wsID y sus íconos; si no existen, no hay nada que hacer.
 func PlanRemoveDesktopEntry(wsID catalog.ID, dataDir string) (plan.Plan, error) {
-	entryPath, svgPath, err := desktopEntryPaths(wsID, dataDir)
+	entryPath, iconDir, legacy, err := desktopEntryPaths(wsID, dataDir)
 	if err != nil {
 		return plan.Plan{}, err
 	}
 	var p plan.Plan
-	p.Add(plan.RemoveStep{Path: entryPath}, plan.RemoveStep{Path: svgPath})
+	p.Add(plan.RemoveStep{Path: entryPath}, plan.RemoveStep{Path: iconDir, Recursive: true}, plan.RemoveStep{Path: legacy})
 	return p, nil
 }

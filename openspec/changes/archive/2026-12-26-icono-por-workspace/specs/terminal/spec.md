@@ -21,7 +21,7 @@ Cuando `yoby open <ws>` abre una ventana o va a ella, SHALL dejar en este host, 
 
 #### Scenario: Cambia el ícono del workspace
 - **WHEN** el usuario cambia el ícono de `api-fix` con `yoby workspace edit` y vuelve a ejecutar `yoby open api-fix`
-- **THEN** la entrada de escritorio tiene el ícono nuevo
+- **THEN** la entrada de escritorio tiene el ícono nuevo, en un archivo con otra ruta que el anterior, y el anterior ya no está, para que una barra que guarda la imagen según su ruta muestre el nuevo
 
 #### Scenario: Borrar el workspace
 - **WHEN** el usuario borra `api-fix` con `yoby workspace delete api-fix`

@@ -55,6 +55,33 @@ func EditTargetTOML(existing []byte, edit TargetEdit) ([]byte, error) {
 	return out, nil
 }
 
+// EditWorkspaceIconTOML pone icon en un workspaces/<id>.toml válido, o lo quita
+// si icon es nil, sin tocar el resto (comentarios y orden). Relee el resultado:
+// si no declara lo pedido, o cambió otra cosa, devuelve
+// ErrEntityEditUnsupported (ADR-0042).
+func EditWorkspaceIconTOML(existing []byte, icon *Icon) ([]byte, error) {
+	var want rawWorkspace
+	if err := toml.Unmarshal(existing, &want); err != nil {
+		return nil, err
+	}
+	value := ""
+	want.Icon = nil
+	if icon != nil {
+		value = icon.String()
+		want.Icon = &value
+	}
+	lines, ok := setStringRootKey(config.SplitLines(existing), "icon", value, []string{"id", "project", "target", "identity", "branch", "icon"})
+	if !ok {
+		return nil, ErrEntityEditUnsupported
+	}
+	out := []byte(strings.Join(lines, ""))
+	var got rawWorkspace
+	if err := toml.Unmarshal(out, &got); err != nil || !reflect.DeepEqual(got, want) {
+		return nil, ErrEntityEditUnsupported
+	}
+	return out, nil
+}
+
 // EditIdentityGitTOML pone git como la tabla [git] de un identities/<id>.toml
 // válido, o la quita si git es nil, sin tocar el resto. Relee el resultado: si
 // no declara lo pedido, o cambió otra cosa, devuelve ErrEntityEditUnsupported.
@@ -194,7 +221,9 @@ func setStringRootKey(lines []string, key, value string, order []string) (_ []st
 		if k == key {
 			break
 		}
-		if i := find(k); i > after {
+		// Solo detrás de una asignación completa: detrás de la primera línea
+		// de un texto en varias líneas quedaría dentro de él.
+		if i := find(k); i > after && isWholeAssignment(lines[i]) {
 			after = i
 		}
 	}

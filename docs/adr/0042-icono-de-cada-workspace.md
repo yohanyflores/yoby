@@ -1,6 +1,6 @@
 # ADR-0042: Ícono de cada workspace
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-25
 
 ## Contexto
@@ -24,9 +24,10 @@ Elegimos la **opción 2**.
 - **La familia sale siempre del proyecto.** Si más adelante un proyecto puede tener una imagen propia en vez de un ícono de DiceBear, igual declarará un estilo de DiceBear, que es el que heredan sus workspaces. yoby no inventa una familia de reserva.
 - **El ícono del proyecto se queda** para mostrarlo junto al proyecto: en el manager, y en la ventana de nadie.
 - **El color de un workspace** sale de su ícono, con la regla del ADR-0037.
+- **El SVG de la ventana cambia de ruta cuando cambia el ícono.** Va en `$XDG_DATA_HOME/yoby/icons/dev.yoby.ws-<ws>/<hash>.svg`, con un nombre que sale de su contenido, y al dejarlo yoby vacía esa carpeta y quita el `dev.yoby.ws-<ws>.svg` suelto de antes. Un escritorio que guarda la imagen según su ruta (la barra de DMS lo hace) no muestra un ícono nuevo escrito en el mismo archivo, ni al volver a abrir la ventana; con otra ruta, la `.desktop` reescrita lo lleva a leerla.
 - **La versión de formato no cambia.** Un yoby anterior rechaza el workspace que declare `icon`, como con cada campo nuevo.
 
-Esto reemplaza la parte del ADR-0037 que hace heredar el ícono a los workspaces; lo demás sigue vigente. El ADR-0041 no cambia: «su ícono» pasa a ser el del workspace.
+Esto reemplaza la parte del ADR-0037 que hace heredar el ícono a los workspaces y, del ADR-0041, la ruta del SVG de la ventana; lo demás de los dos sigue vigente. En el ADR-0041, «su ícono» pasa a ser el del workspace.
 
 ## Consecuencias
 

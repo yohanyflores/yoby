@@ -12,15 +12,52 @@ import (
 	"github.com/yohanyflores/yoby/internal/commands"
 )
 
-// iconState es el ícono de un proyecto: se pide una vez y llega cuando está.
+// iconState es un ícono: se pide una vez y llega cuando está.
 type iconState struct {
 	res  commands.IconResult
 	done bool
 }
 
+// iconMsg es la imagen de un ícono; key es su clave en m.icons.
 type iconMsg struct {
-	project string
-	res     commands.IconResult
+	key string
+	res commands.IconResult
+}
+
+// iconKey es la clave de un ícono (<estilo>:<semilla>) en m.icons, la única
+// forma de armarla: dos workspaces, o un workspace y su proyecto, con el mismo
+// ícono comparten la imagen (ADR-0042).
+func iconKey(raw string) string { return "raw:" + raw }
+
+// requestIcon pide la imagen de raw si falta. No bloquea: hasta que llega,
+// el cuadro de color.
+func (m *model) requestIcon(raw string) tea.Cmd {
+	if raw == "" || m.icons[iconKey(raw)] != nil {
+		return nil
+	}
+	key := iconKey(raw)
+	m.icons[key] = &iconState{}
+	ctx, icon := m.ctx, m.cmds.Icon
+	return func() tea.Msg {
+		return iconMsg{key: key, res: icon(ctx, raw, iconPixels)}
+	}
+}
+
+// projectIcon es el ícono del proyecto id, o "" si no se conoce.
+func (m *model) projectIcon(id string) string {
+	if p := m.projects[id]; p != nil {
+		return p.icon
+	}
+	return ""
+}
+
+// wsIcon es el ícono del workspace de e: el que dio `workspace list` o la
+// validación al crearlo; sin él, el de su proyecto.
+func (m *model) wsIcon(e *entry) string {
+	if e.icon != "" {
+		return e.icon
+	}
+	return m.projectIcon(e.project)
 }
 
 // Tamaños en celdas: el grande de la vista previa y el chico de la lista.
@@ -29,38 +66,29 @@ const (
 	smallW, smallH = 2, 1
 )
 
-// loadIcons pide los íconos de los proyectos a la vista que faltan. No
-// demoran la lista: mientras no llegan, se ve el cuadro de color.
+// loadIcons pide los íconos que faltan de los workspaces a la vista y de sus
+// proyectos. No demoran la lista: mientras no llegan, se ve el cuadro de
+// color.
 func (m *model) loadIcons() tea.Cmd {
 	var cmds []tea.Cmd
-	seen := map[string]bool{}
 	for _, e := range m.shown() {
-		p := m.projects[e.project]
-		if p == nil || seen[p.id] || m.icons[p.id] != nil {
-			continue
-		}
-		seen[p.id] = true
-		m.icons[p.id] = &iconState{}
-		ctx, raw, id, icon := m.ctx, p.icon, p.id, m.cmds.Icon
-		cmds = append(cmds, func() tea.Msg {
-			return iconMsg{project: id, res: icon(ctx, raw, iconPixels)}
-		})
+		cmds = append(cmds, m.requestIcon(m.wsIcon(e)), m.requestIcon(m.projectIcon(e.project)))
 	}
 	return tea.Batch(cmds...)
 }
 
-// iconOf es el ícono del proyecto, o nada si no llegó.
-func (m *model) iconOf(project string) (commands.IconResult, bool) {
-	st := m.icons[project]
-	if st == nil || !st.done {
+// iconOf es la imagen del ícono raw, o nada si no llegó.
+func (m *model) iconOf(raw string) (commands.IconResult, bool) {
+	st := m.icons[iconKey(raw)]
+	if raw == "" || st == nil || !st.done {
 		return commands.IconResult{}, false
 	}
 	return st.res, true
 }
 
-// iconColor es el color del proyecto: el de su ícono, o el de reserva.
-func (m *model) iconColor(project string) color.Color {
-	if res, ok := m.iconOf(project); ok && res.Color != "" {
+// iconColor es el color de un ícono: el de su imagen, o el de reserva.
+func (m *model) iconColor(raw string) color.Color {
+	if res, ok := m.iconOf(raw); ok && res.Color != "" {
 		return lipgloss.Color(res.Color)
 	}
 	return cSub
@@ -110,12 +138,12 @@ func (m *model) sharpImages() bool {
 	return m.imagesKnow && m.imageProto != tea.ImageProtocolHalfBlocks
 }
 
-// bigIcon son las filas del ícono grande, y la imagen que va encima si la
-// hay. Sin imagen, un bloque del color del proyecto.
-func (m *model) bigIcon(project string, x, y int) ([]string, *tea.Image) {
-	res, ok := m.iconOf(project)
+// bigIcon son las filas del ícono grande raw, y la imagen que va encima si
+// la hay. Sin imagen, un bloque de su color.
+func (m *model) bigIcon(raw string, x, y int) ([]string, *tea.Image) {
+	res, ok := m.iconOf(raw)
 	if ok && res.Image != nil {
-		if img, ok := m.cut(res.Image, "big-"+project, x, y); ok {
+		if img, ok := m.cut(res.Image, "big-"+raw, x, y); ok {
 			rows := make([]string, bigH)
 			for i := range rows {
 				rows[i] = strings.Repeat(" ", bigW)
@@ -123,7 +151,7 @@ func (m *model) bigIcon(project string, x, y int) ([]string, *tea.Image) {
 			return rows, img
 		}
 	}
-	block := fg(m.iconColor(project)).Render(strings.Repeat("█", bigW))
+	block := fg(m.iconColor(raw)).Render(strings.Repeat("█", bigW))
 	rows := make([]string, bigH)
 	for i := range rows {
 		rows[i] = block
@@ -159,12 +187,12 @@ func (m *model) cut(src image.Image, key string, x, y int) (*tea.Image, bool) {
 	return img, true
 }
 
-// smallIcon es el ícono chico de una fila, y la imagen si la terminal la
-// dibuja de verdad. Si no, un cuadro del color del proyecto.
-func (m *model) smallIcon(project string, x, y int) (seg, *tea.Image) {
-	res, ok := m.iconOf(project)
+// smallIcon es el ícono chico raw en una fila, y la imagen si la terminal la
+// dibuja de verdad. Si no, un cuadro de su color.
+func (m *model) smallIcon(raw string, x, y int) (seg, *tea.Image) {
+	res, ok := m.iconOf(raw)
 	if ok && res.Image != nil && m.images(x, y, smallW, smallH) && m.sharpImages() {
-		return seg{strings.Repeat(" ", smallW), sText}, &tea.Image{Image: res.Image, Key: "small-" + project, X: x, Y: y, Width: smallW, Height: smallH}
+		return seg{strings.Repeat(" ", smallW), sText}, &tea.Image{Image: res.Image, Key: "small-" + raw, X: x, Y: y, Width: smallW, Height: smallH}
 	}
-	return seg{"■ ", fg(m.iconColor(project))}, nil
+	return seg{"■ ", fg(m.iconColor(raw))}, nil
 }

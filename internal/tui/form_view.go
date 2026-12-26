@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"image/color"
 	"strconv"
 	"strings"
 
@@ -84,10 +83,10 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 	}
 	top, x, y = m.placeWindow(title, view, marks, bw, w, h)
 	// El ícono de la cabecera, si llegó: empieza en su segunda fila.
-	if key, _ := m.formIcon(f); key != "" && f.loaded {
-		if res, ok := m.iconOf(key); ok && res.Image != nil {
+	if raw := m.formIcon(f); raw != "" && f.loaded {
+		if res, ok := m.iconOf(raw); ok && res.Image != nil {
 			m.winImages = append(m.winImages, tea.Image{
-				Image: res.Image, Key: "form-" + key,
+				Image: res.Image, Key: "form-" + raw,
 				X: x + 2, Y: y + 1, Width: bigW, Height: bigH,
 			})
 		}
@@ -101,13 +100,10 @@ func (m *model) formHeader(f *form, iw int) []string {
 	if !f.loaded {
 		return nil
 	}
-	key, raw := m.formIcon(f)
-	color := cSub
-	if key != "" {
-		color = m.formIconColor(key)
-	}
+	raw := m.formIcon(f)
+	color := m.iconColor(raw)
 	block := fg(color).Render(strings.Repeat("█", bigW))
-	if res, ok := m.iconOf(key); key != "" && ok && res.Image != nil {
+	if res, ok := m.iconOf(raw); ok && res.Image != nil {
 		block = strings.Repeat(" ", bigW)
 	}
 	name := orText(f.get("nombre"), "sin nombre")
@@ -123,6 +119,7 @@ func (m *model) formHeader(f *form, iw int) []string {
 		if t := f.get("target"); t != "" {
 			under += " en " + t
 		}
+		third = raw
 	}
 	sw := iw - bigW - 3
 	side := []string{fg(color).Bold(true).Render(col(name, sw)), sSub.Render(col(under, sw)), sMuted.Render(col(third, sw)), ""}
@@ -251,22 +248,15 @@ func (m *model) formLines(f *form, iw int) (lines []string, owner []int, active 
 	} else {
 		add(create, bar(false)+strings.Repeat(" ", formLabelW+2)+sSub.Render("[ "+btn+" ]"))
 	}
+	// El error general es parte de «crear»: el recorrido lo deja a la vista
+	// junto con el botón, también cuando el formulario no entra entero.
 	if f.err != "" {
-		add(-1, "")
+		add(create, "")
 		for _, l := range wrap(f.err, iw) {
-			add(-1, sDanger.Render(l))
+			add(create, sDanger.Render(l))
 		}
 	}
 	return lines, owner, active
-}
-
-// formIconColor es el color del ícono de la vista previa: el suyo, si ya
-// llegó.
-func (m *model) formIconColor(raw string) color.Color {
-	if res, ok := m.iconOf("raw:" + raw); ok && res.Color != "" {
-		return lipgloss.Color(res.Color)
-	}
-	return cSub
 }
 
 // multiRows son las opciones de uno de varias, una por fila, con las

@@ -311,7 +311,7 @@ func TestWorkspaceListPartial(t *testing.T) {
 		t.Fatalf("--no-state = %q, %d conexiones, %d consultas, %q", got, dials, finds, res.Warnings)
 	}
 	out, _ := json.Marshal(res)
-	if !strings.Contains(string(out), `"workspace":"infra","project":"infra","labels":["globex"],"target":"vps","identity":"cliente","state":"unchecked","last_opened":null`) {
+	if !strings.Contains(string(out), `"workspace":"infra","project":"infra","labels":["globex"],"icon":"shapes:infra","target":"vps","identity":"cliente","state":"unchecked","last_opened":null`) {
 		t.Errorf("json:\n%s", out)
 	}
 	if !strings.Contains(res.Text(), "sin consultar") {
@@ -411,5 +411,32 @@ func TestWorkspaceListWindows(t *testing.T) {
 				t.Fatalf("no debía decir nada de ventanas: %s\n%s", raw, res.Text())
 			}
 		})
+	}
+}
+
+// El ícono de cada workspace, resuelto, en --json y no en el texto (ADR-0042).
+func TestWorkspaceListIcon(t *testing.T) {
+	f := newLifecycleFixture(t, false)
+	writeCatalog(t, f.fx, map[string]string{
+		"projects/pr-32/project.toml": "id = \"pr-32\"\nidentities = [\"cliente\"]\nicon = \"dogs:pr-32\"\n",
+		"workspaces/pr-32-srv.toml":   "id = \"pr-32-srv\"\nproject = \"pr-32\"\ntarget = \"laptop\"\nidentity = \"cliente\"\n",
+		"workspaces/otro.toml":        "id = \"otro\"\nproject = \"pr-32\"\ntarget = \"laptop\"\nidentity = \"cliente\"\nicon = \"rings:remoto\"\n",
+	})
+	res, err := workspaceListAt(context.Background(), f.fx.catalogDir, f.fx.localFile, WorkspaceListOptions{NoState: true}, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, w := range res.Workspaces {
+		got[w.Workspace] = w.Icon
+	}
+	if got["pr-32-srv"] != "dogs:pr-32-srv" || got["otro"] != "rings:remoto" || got["api-fix"] != "shapes:api-fix" {
+		t.Errorf("íconos = %v", got)
+	}
+	if out, _ := json.Marshal(res); !strings.Contains(string(out), `"icon":"rings:remoto"`) {
+		t.Errorf("--json sin el ícono: %s", out)
+	}
+	if strings.Contains(res.Text(), "rings:remoto") || strings.Contains(res.Text(), "dogs:") {
+		t.Errorf("el texto no lleva el ícono:\n%s", res.Text())
 	}
 }

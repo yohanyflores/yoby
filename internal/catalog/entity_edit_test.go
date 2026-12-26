@@ -201,3 +201,77 @@ func TestParseTargetFile(t *testing.T) {
 		}
 	}
 }
+
+func TestEditWorkspaceIconTOML(t *testing.T) {
+	icon := func(raw string) *Icon {
+		i, err := ParseIcon(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &i
+	}
+	const base = "# servidor\nproject = \"pr-32\"\ntarget = \"srv\"\nidentity = \"personal\"\n"
+	cases := []struct {
+		name, in, want string
+		icon           *Icon
+	}{
+		{
+			name: "lo pone al final de los campos, conservando comentarios",
+			in:   base,
+			icon: icon("rings:remoto"),
+			want: base + "icon = \"rings:remoto\"\n",
+		},
+		{
+			name: "va detrás del último campo de yoby, antes de un comentario final",
+			in:   "identity = \"personal\"\nproject = \"pr-32\"\nbranch = \"x\"\ntarget = \"srv\"\n# fin\n",
+			icon: icon("rings:remoto"),
+			want: "identity = \"personal\"\nproject = \"pr-32\"\nbranch = \"x\"\ntarget = \"srv\"\nicon = \"rings:remoto\"\n# fin\n",
+		},
+		{
+			name: "no lo mete dentro de una rama en varias líneas",
+			in:   base + "branch = \"\"\"\nmain\"\"\"\n",
+			icon: icon("rings:remoto"),
+			want: base + "icon = \"rings:remoto\"\nbranch = \"\"\"\nmain\"\"\"\n",
+		},
+		{
+			name: "lo cambia conservando su comentario",
+			in:   base + "icon = \"rings:remoto\" # el del servidor\n",
+			icon: icon("cats:otro"),
+			want: base + "icon = \"cats:otro\" # el del servidor\n",
+		},
+		{
+			name: "lo quita",
+			in:   base + "icon = \"rings:remoto\"\n",
+			want: base,
+		},
+		{
+			name: "quitarlo sin declararlo no cambia nada",
+			in:   base,
+			want: base,
+		},
+		{
+			name: "sin salto final",
+			in:   "project = \"pr-32\"\ntarget = \"srv\"\nidentity = \"personal\"",
+			icon: icon("rings:remoto"),
+			want: "project = \"pr-32\"\ntarget = \"srv\"\nidentity = \"personal\"\nicon = \"rings:remoto\"",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := EditWorkspaceIconTOML([]byte(c.in), c.icon)
+			if err != nil {
+				t.Fatalf("EditWorkspaceIconTOML = %v", err)
+			}
+			if string(got) != c.want {
+				t.Errorf("resultado %q, esperaba %q", got, c.want)
+			}
+		})
+	}
+
+	t.Run("en varias líneas no se sabe editar", func(t *testing.T) {
+		_, err := EditWorkspaceIconTOML([]byte(base+"icon = \"\"\"\nrings:remoto\"\"\"\n"), icon("rings:x"))
+		if !errors.Is(err, ErrEntityEditUnsupported) {
+			t.Errorf("error = %v, esperaba ErrEntityEditUnsupported", err)
+		}
+	})
+}

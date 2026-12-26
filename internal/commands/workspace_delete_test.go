@@ -741,14 +741,17 @@ func TestWorkspaceDeleteRemovesDesktopEntry(t *testing.T) {
 		entry, svg := paths(t, f.ws)
 		writeFixture(t, entry, "[Desktop Entry]\n", 0o644)
 		writeFixture(t, svg, "<svg/>", 0o644)
+		// La carpeta de sus íconos (ADR-0042), además del suelto de antes.
+		dir := strings.TrimSuffix(svg, ".svg")
+		writeFixture(t, filepath.Join(dir, "abc.svg"), "<svg/>", 0o644)
 		other, _ := paths(t, "otro")
 		writeFixture(t, other, "[Desktop Entry]\n", 0o644)
 		res, err := f.delete(WorkspaceDeleteOptions{Yes: true})
 		if err != nil || !res.Deleted || len(res.Warnings) != 0 {
 			t.Fatalf("= %+v, %v", res, err)
 		}
-		if pathExists(entry) || pathExists(svg) {
-			t.Error("debía quitar la entrada y su ícono")
+		if pathExists(entry) || pathExists(svg) || pathExists(dir) {
+			t.Error("debía quitar la entrada y sus íconos")
 		}
 		if !pathExists(other) {
 			t.Error("no debía tocar la entrada de otro workspace")
@@ -801,5 +804,69 @@ func TestWorkspaceDeleteForgetsLastOpened(t *testing.T) {
 			t.Fatalf("= %+v, %v\n%s", res, err, res.Text())
 		}
 		f.requireDeleted(t)
+	})
+}
+
+// beforeApplier corre before antes de aplicar cada plan con el ejecutor real.
+type beforeApplier struct{ before func() }
+
+func (a beforeApplier) Apply(ctx context.Context, p plan.Plan) error {
+	a.before()
+	return local.NewExecutor().Apply(ctx, p)
+}
+
+// delete y workspace edit no se pisan la ficha en este host (ADR-0042): el
+// segundo falla con workspace.busy y no cambia nada.
+func TestWorkspaceDeleteAndEditShareTheCard(t *testing.T) {
+	edit := func(f *deleteFixture, applier planApplier) (WorkspaceEditResult, error) {
+		return workspaceEditAt(context.Background(), f.fx.catalogDir, WorkspaceEditOptions{ID: f.ws, SetIcon: true, Icon: "rings:x"}, applier)
+	}
+
+	t.Run("editar durante la confirmación del borrado", func(t *testing.T) {
+		bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+			f.deps.interactive = func() bool { return true }
+			f.answer = "n"
+			before := readWorkspaceCard(t, f.fx.catalogDir, f.ws)
+			var editErr error
+			f.beforeAnswer = func() { _, editErr = edit(f, local.NewExecutor()) }
+			if _, err := f.delete(WorkspaceDeleteOptions{}); !isCode(err, "workspace.delete_cancelled") {
+				t.Fatalf("delete = %v", err)
+			}
+			requireCode(t, editErr, "workspace.busy", CategoryGeneral)
+			if readWorkspaceCard(t, f.fx.catalogDir, f.ws) != before {
+				t.Error("la ficha no debía cambiar")
+			}
+			if _, clean := f.catalogHead(t); !clean {
+				t.Error("el catálogo quedó con cambios")
+			}
+			f.requireUntouched(t, true)
+			// Terminado el borrado, el candado se soltó.
+			if res, err := edit(f, local.NewExecutor()); err != nil || !res.Changed {
+				t.Errorf("después del borrado cancelado: %+v, %v", res, err)
+			}
+		})
+	})
+
+	t.Run("borrar con una edición en curso", func(t *testing.T) {
+		bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+			f.deps.interactive = func() bool { return true }
+			f.answer = f.ws
+			var deleteErr error
+			res, err := edit(f, beforeApplier{before: func() { _, deleteErr = f.delete(WorkspaceDeleteOptions{Yes: true}) }})
+			if err != nil || !res.Changed {
+				t.Fatalf("edit = %+v, %v", res, err)
+			}
+			requireCode(t, deleteErr, "workspace.busy", CategoryGeneral)
+			if len(f.prompts) != 0 {
+				t.Errorf("delete no debía revisar ni preguntar: %q", f.prompts)
+			}
+			f.requireUntouched(t, true)
+			if len(f.docker.steps) != 0 {
+				t.Errorf("delete no debía tocar el target: %v", f.docker.steps)
+			}
+			if !strings.Contains(readWorkspaceCard(t, f.fx.catalogDir, f.ws), "rings:x") {
+				t.Error("la edición debía quedar")
+			}
+		})
 	})
 }

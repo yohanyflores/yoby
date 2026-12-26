@@ -28,10 +28,13 @@ type WorkspaceListItem struct {
 	Workspace string `json:"workspace"`
 	Project   string `json:"project"`
 	// Labels son las de su proyecto; con un filtro, solo las del filtro.
-	Labels   []string `json:"labels"`
-	Target   string   `json:"target"`
-	Identity string   `json:"identity"`
-	State    string   `json:"state"`
+	Labels []string `json:"labels"`
+	// Icon es el ícono del workspace: el que declara, o el que le toca según
+	// su proyecto (ADR-0042). No va en el texto.
+	Icon     string `json:"icon"`
+	Target   string `json:"target"`
+	Identity string `json:"identity"`
+	State    string `json:"state"`
 	// LastOpened es la última vez que yoby lo abrió bien desde este host;
 	// nil si nunca (ADR-0038).
 	LastOpened *time.Time `json:"last_opened"`
@@ -217,7 +220,7 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	}
 	for _, id := range slices.SortedFunc(maps.Keys(labels), byID) {
 		ws := workspaces[id]
-		item := WorkspaceListItem{Workspace: id.String(), Project: ws.Project().String(), Labels: labels[id], Target: ws.Target().String(),
+		item := WorkspaceListItem{Workspace: id.String(), Project: ws.Project().String(), Labels: labels[id], Icon: ws.Icon(projects[ws.Project()]).String(), Target: ws.Target().String(),
 			Identity: ws.Identity().String(), State: state[id]}
 		switch {
 		case opts.NoState:

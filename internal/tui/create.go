@@ -29,7 +29,9 @@ type secondMsg struct{}
 
 // startCreate pone la fila nueva, elegida, y crea el workspace sin bloquear
 // el manager (decisiones 2 y 3). retry es la fila fallida que reemplaza.
-func (m *model) startCreate(opts commands.WorkspaceCreateOptions, values map[string]string, named bool, retry string) tea.Cmd {
+// icon es el ícono resuelto por la validación (ADR-0042).
+func (m *model) startCreate(pc *pendingCreate, icon, retry string) tea.Cmd {
+	opts := pc.opts
 	// Lo buscado podría dejar fuera la fila nueva.
 	m.search = ""
 	if old := m.entries[retry]; retry != "" && old != nil && old.pending != nil && old.action == nil {
@@ -37,8 +39,8 @@ func (m *model) startCreate(opts commands.WorkspaceCreateOptions, values map[str
 	}
 	ident := opts.Identity
 	e := &entry{
-		id: opts.ID, project: opts.Project, target: opts.Target, identity: ident, state: commands.WorkspaceUnchecked,
-		pending: &pendingCreate{opts: opts, values: values, named: named},
+		id: opts.ID, project: opts.Project, icon: icon, target: opts.Target, identity: ident, state: commands.WorkspaceUnchecked,
+		pending: pc,
 	}
 	m.entries[e.id] = e
 	m.empty = false
@@ -180,7 +182,8 @@ const (
 
 // reform vuelve al formulario con los datos de la creación fallida.
 func (m *model) reform(e *entry) tea.Cmd {
-	return m.newWorkspaceForm(e.pending.values, e.pending.named, e.id)
+	return m.openForm(&form{kind: formWorkspace, want: e.pending.values, named: e.pending.named,
+		styled: e.pending.styled, seeded: e.pending.seeded, retry: e.id})
 }
 
 // dismiss quita de la lista una creación fallida; queda elegido otro.

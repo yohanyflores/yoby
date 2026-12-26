@@ -60,8 +60,9 @@ type form struct {
 	top int
 	// err es un error que no es de ningún campo.
 	err string
-	// named dice que el nombre del workspace lo escribió el usuario.
-	named bool
+	// named dice que el nombre del workspace lo escribió el usuario; styled
+	// y seeded, que eligió la familia y escribió la semilla del ícono.
+	named, styled, seeded bool
 	// busy dice que se está validando o creando: no se acepta otra vez.
 	busy bool
 	// seq numera sus lecturas y validaciones: una respuesta vieja no se usa.
@@ -348,6 +349,8 @@ func (m *model) buildWorkspaceForm(f *form) {
 		{key: "identidad", label: "identidad", kind: fieldChoice},
 		{key: "rama", label: "rama", kind: fieldText, hint: "opcional"},
 		{key: "nombre", label: "nombre", kind: fieldText},
+		{key: "icono", label: "ícono", kind: fieldChoice, opts: f.styles.Styles},
+		{key: "semilla", label: "semilla", kind: fieldText, hint: "minúsculas, números y guiones"},
 	}
 	want := f.want
 	proj := want["proyecto"]
@@ -375,6 +378,12 @@ func (m *model) buildWorkspaceForm(f *form) {
 	f.field("rama").value = want["rama"]
 	if f.named {
 		f.field("nombre").value = want["nombre"]
+	}
+	if f.styled {
+		f.field("icono").value = want["icono"]
+	}
+	if f.seeded {
+		f.field("semilla").value = want["semilla"]
 	}
 	m.suggest(f)
 	if v := want["identidad"]; slices.Contains(f.field("identidad").opts, v) {
@@ -412,6 +421,7 @@ func (m *model) suggest(f *form) {
 	} else {
 		id.fixed, id.value = true, ""
 	}
+	defer m.followIcon(f)
 	if f.named || proj == "" || proj == newProjectOpt {
 		return
 	}
@@ -425,6 +435,24 @@ func (m *model) suggest(f *form) {
 		name = base + "-" + itoa(n)
 	}
 	f.field("nombre").value = name
+}
+
+// followIcon completa el ícono del workspace mientras el usuario no lo tocó:
+// la familia sigue al proyecto, y la semilla, al nombre (ADR-0042).
+func (m *model) followIcon(f *form) {
+	if f.kind != formWorkspace || !f.loaded {
+		return
+	}
+	if !f.styled {
+		style := ""
+		if pi := f.projectItem(f.get("proyecto")); pi != nil {
+			style, _, _ = strings.Cut(pi.Icon, ":")
+		}
+		f.field("icono").value = style
+	}
+	if !f.seeded {
+		f.field("semilla").value = f.get("nombre")
+	}
 }
 
 // branchSlug es la rama como parte de un nombre: minúsculas, números y
@@ -554,6 +582,9 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 				i := slices.Index(x.opts, x.value)
 				x.value = x.opts[((max(i, 0)+delta)%n+n)%n]
 				x.err = ""
+				if x.key == "icono" && f.kind == formWorkspace {
+					f.styled = true
+				}
 				m.suggest(f)
 				return m.loadFormIcon()
 			}
@@ -614,6 +645,9 @@ func (m *model) typed(f *form, x *formField) {
 	switch x.key {
 	case "nombre":
 		f.named = f.kind == formWorkspace
+		m.followIcon(f)
+	case "semilla":
+		f.seeded = true
 	case "rama":
 		m.suggest(f)
 	}
@@ -755,6 +789,8 @@ func (m *model) projectOptions(f *form) commands.ProjectCreateOptions {
 	return opts
 }
 
+// workspaceOptions siempre manda el ícono elegido: WorkspaceCreate lo valida
+// y no lo declara si es el de por defecto (ADR-0042).
 func (m *model) workspaceOptions(f *form) commands.WorkspaceCreateOptions {
 	return commands.WorkspaceCreateOptions{
 		ID:       f.get("nombre"),
@@ -762,6 +798,8 @@ func (m *model) workspaceOptions(f *form) commands.WorkspaceCreateOptions {
 		Target:   f.get("target"),
 		Identity: f.get("identidad"),
 		Branch:   f.get("rama"),
+		SetIcon:  true,
+		Icon:     f.get("icono") + ":" + f.get("semilla"),
 	}
 }
 
@@ -787,6 +825,8 @@ func fieldOf(kind, code string) string {
 			return "nombre"
 		case code == "workspace.invalid_branch":
 			return "rama"
+		case code == "workspace.invalid_icon":
+			return "semilla"
 		case code == "project.not_found":
 			return "proyecto"
 		case strings.HasPrefix(code, "target."):
@@ -843,9 +883,10 @@ func (m *model) formChecked(msg formCheckedMsg) tea.Cmd {
 		})
 	}
 	opts := m.workspaceOptions(f)
-	values, named, retry := f.values(), f.named, f.retry
+	pc := &pendingCreate{opts: opts, values: f.values(), named: f.named, styled: f.styled, seeded: f.seeded}
+	retry := f.retry
 	m.form, m.mode = nil, modeList
-	return m.startCreate(opts, values, named, retry)
+	return m.startCreate(pc, msg.res.Icon, retry)
 }
 
 func (m *model) projectCreated(msg projectCreatedMsg) tea.Cmd {
@@ -899,18 +940,19 @@ func (f *form) iconRaw() string {
 	return f.get("icono") + ":" + name
 }
 
-// formIcon es el ícono de la cabecera del formulario: en el de proyecto, la
-// vista previa del que tendrá; en el de workspace, el de su proyecto. key es
-// donde se guarda en m.icons; vacía si no hay proyecto elegido.
-func (m *model) formIcon(f *form) (key, raw string) {
+// formIcon es el ícono de la cabecera del formulario, la vista previa del
+// que tendrá lo que se crea: en el de proyecto, el estilo elegido con el
+// nombre; en el de workspace, la familia y la semilla de sus campos (ADR-0042).
+// Vacío si todavía no hay familia.
+func (m *model) formIcon(f *form) string {
 	if f.kind == formProject {
-		raw = f.iconRaw()
-		return "raw:" + raw, raw
+		return f.iconRaw()
 	}
-	if p := m.projects[f.get("proyecto")]; p != nil {
-		return p.id, p.icon
+	style := f.get("icono")
+	if style == "" {
+		return ""
 	}
-	return "", ""
+	return style + ":" + orText(f.get("semilla"), "workspace")
 }
 
 // loadFormIcon pide el ícono de la cabecera del formulario, si falta. No
@@ -920,13 +962,5 @@ func (m *model) loadFormIcon() tea.Cmd {
 	if f == nil || !f.loaded {
 		return nil
 	}
-	key, raw := m.formIcon(f)
-	if key == "" || m.icons[key] != nil {
-		return nil
-	}
-	m.icons[key] = &iconState{}
-	ctx, icon := m.ctx, m.cmds.Icon
-	return func() tea.Msg {
-		return iconMsg{project: key, res: icon(ctx, raw, iconPixels)}
-	}
+	return m.requestIcon(m.formIcon(f))
 }

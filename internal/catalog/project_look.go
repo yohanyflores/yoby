@@ -40,17 +40,14 @@ func parseLabels(raw []string) ([]Label, []error) {
 	return labels, errs
 }
 
-// Icon es el ícono de un proyecto: un estilo de DiceBear y la semilla que elige
+// Icon es el ícono de un proyecto o de un workspace: un estilo de DiceBear y la semilla que elige
 // el dibujo (ADR-0037). El catálogo guarda la elección, no la imagen.
 type Icon struct {
 	style string
 	seed  string
 }
 
-const (
-	defaultIconStyle = "shapes"
-	maxIconSeed      = 64
-)
+const defaultIconStyle = "shapes"
 
 // iconStyles son los estilos de github.com/dicebear/styles/v11 v11.2.1. Se
 // pueden agregar; quitar uno invalidaría catálogos que ya lo usan.
@@ -82,8 +79,8 @@ func ParseIcon(raw string) (Icon, error) {
 	if !slices.Contains(iconStyles, style) {
 		return Icon{}, fmt.Errorf("el estilo de ícono %q no se admite; los admitidos son %s", style, strings.Join(iconStyles, ", "))
 	}
-	if !isKebabCase(seed) || len(seed) > maxIconSeed {
-		return Icon{}, fmt.Errorf("la semilla del ícono %q debe estar en kebab-case y tener hasta %d caracteres", seed, maxIconSeed)
+	if !isKebabCase(seed) {
+		return Icon{}, fmt.Errorf("la semilla del ícono %q debe estar en kebab-case (minúsculas, dígitos y guiones)", seed)
 	}
 	return Icon{style: style, seed: seed}, nil
 }
@@ -109,3 +106,23 @@ func (p Project) Icon() Icon {
 	}
 	return p.icon
 }
+
+// DefaultWorkspaceIcon es el ícono de un workspace que no declara uno: el estilo
+// del ícono de su proyecto con el identificador del workspace como semilla
+// (ADR-0042).
+func DefaultWorkspaceIcon(workspace ID, project Project) Icon {
+	return Icon{style: project.Icon().Style(), seed: workspace.String()}
+}
+
+// Icon devuelve el ícono del workspace: el declarado, o el que le toca según su
+// proyecto. project debe ser el proyecto del workspace.
+func (w Workspace) Icon(project Project) Icon {
+	if w.icon == (Icon{}) {
+		return DefaultWorkspaceIcon(w.id, project)
+	}
+	return w.icon
+}
+
+// DeclaredIcon devuelve el ícono que declara el archivo del workspace, y false
+// si no declara ninguno.
+func (w Workspace) DeclaredIcon() (Icon, bool) { return w.icon, w.icon != (Icon{}) }

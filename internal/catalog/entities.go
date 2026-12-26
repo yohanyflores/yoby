@@ -58,8 +58,9 @@ func FormatProjectTOML(id ID, identities []ID, repos []Repository, labels []Labe
 	return b.String()
 }
 
-// FormatWorkspaceTOML genera el contenido TOML de workspaces/<id>.toml.
-func FormatWorkspaceTOML(id, project, target, identity ID, branch string) string {
+// FormatWorkspaceTOML genera el contenido TOML de workspaces/<id>.toml. Un
+// icon nil no se declara: el workspace toma el de por defecto (ADR-0042).
+func FormatWorkspaceTOML(id, project, target, identity ID, branch string, icon *Icon) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "id = %s\n", config.QuoteTOMLString(id.String()))
 	fmt.Fprintf(&b, "project = %s\n", config.QuoteTOMLString(project.String()))
@@ -67,6 +68,9 @@ func FormatWorkspaceTOML(id, project, target, identity ID, branch string) string
 	fmt.Fprintf(&b, "identity = %s\n", config.QuoteTOMLString(identity.String()))
 	if branch != "" {
 		fmt.Fprintf(&b, "branch = %s\n", config.QuoteTOMLString(branch))
+	}
+	if icon != nil {
+		fmt.Fprintf(&b, "icon = %s\n", config.QuoteTOMLString(icon.String()))
 	}
 	return b.String()
 }

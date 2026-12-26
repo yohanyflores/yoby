@@ -273,7 +273,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 	return projectCmd
 }
 
-const iconFlagHelp = "Ícono del proyecto, como <estilo>:<semilla>: un estilo de DiceBear y hasta 64 caracteres en kebab-case (por defecto, shapes:<id>)"
+const iconFlagHelp = "Ícono del proyecto, como <estilo>:<semilla>: un estilo de DiceBear y una semilla en kebab-case (por defecto, shapes:<id>)"
 
 func (a *App) newProjectListCmd() *cobra.Command {
 	var opts commands.ProjectListOptions

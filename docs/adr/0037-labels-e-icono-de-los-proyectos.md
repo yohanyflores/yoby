@@ -1,6 +1,6 @@
 # ADR-0037: Labels e ícono de los proyectos
 
-- **Estado:** Aceptado
+- **Estado:** Reemplazado en parte por [ADR-0042](./0042-icono-de-cada-workspace.md)
 - **Fecha:** 2026-12-23
 
 ## Contexto

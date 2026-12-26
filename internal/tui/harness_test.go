@@ -41,6 +41,10 @@ type fake struct {
 	mu       sync.Mutex
 	projects []commands.ProjectListItem
 	items    []commands.WorkspaceListItem
+	// createIcons son los íconos que pidió cada WorkspaceCreate (<id>=<ícono>).
+	createIcons []string
+	// iconsAsked son los íconos cuya imagen se pidió, en orden.
+	iconsAsked []string
 	// state es lo que responde cada target por cada workspace.
 	state map[string]string
 	// down son los targets que no responden, con el código del fallo.
@@ -138,20 +142,23 @@ func newFake() *fake {
 
 func (f *fake) project(id string, labels ...string) {
 	f.projects = append(f.projects, commands.ProjectListItem{
-		ID: id, Labels: labels, Icon: "shapes", Identities: []string{"trabajo"},
+		ID: id, Labels: labels, Icon: "shapes:" + id, Identities: []string{"trabajo"},
 		Repositories: []commands.ProjectRepoSummary{{Name: id + "-repo", URL: "git@example.com:" + id + ".git"}},
 	})
 }
 
 func (f *fake) workspace(id, project, target, state string, opened *time.Time) {
 	var labels []string
+	icon := "shapes:" + id
 	for _, p := range f.projects {
 		if p.ID == project {
 			labels = p.Labels
+			style, _, _ := strings.Cut(p.Icon, ":")
+			icon = style + ":" + id
 		}
 	}
 	f.items = append(f.items, commands.WorkspaceListItem{
-		Workspace: id, Project: project, Labels: labels, Target: target, Identity: "trabajo",
+		Workspace: id, Project: project, Labels: labels, Icon: icon, Target: target, Identity: "trabajo",
 		State: commands.WorkspaceUnchecked, LastOpened: opened,
 	})
 	f.state[id] = state
@@ -351,7 +358,8 @@ func (f *fake) commands() Commands {
 			f.state[id] = commands.WorkspaceStopped
 			return commands.WorkspaceStopResult{Workspace: id, Previous: commands.WorkspaceRunning, Stopped: true}, nil
 		},
-		Icon: func(ctx context.Context, _ string, _ int) commands.IconResult {
+		Icon: func(ctx context.Context, raw string, _ int) commands.IconResult {
+			f.note(&f.iconsAsked, raw)
 			_ = f.wait(ctx, "icon")
 			return commands.IconResult{Image: f.icon, Color: "#89B4FA"}
 		},
@@ -580,6 +588,9 @@ func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreat
 		err = cmdErr("workspace.invalid_branch", "la rama "+opts.Branch+" no es válida")
 	case proj == nil:
 		err = cmdErr("project.not_found", "el proyecto "+opts.Project+" no existe en el catálogo")
+	case opts.SetIcon && func() bool { _, perr := catalog.ParseIcon(opts.Icon); return perr != nil }():
+		_, perr := catalog.ParseIcon(opts.Icon)
+		err = cmdErr("workspace.invalid_icon", perr.Error())
 	case !targets[target]:
 		err = cmdErr("target.not_found", "el target "+target+" no existe en el catálogo")
 	case len(proj.Identities) == 0:
@@ -591,6 +602,16 @@ func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreat
 	if ident == "" && proj != nil && len(proj.Identities) > 0 {
 		ident = proj.Identities[0]
 	}
+	// El ícono resuelto, como WorkspaceCreate (ADR-0042).
+	icon := ""
+	if proj != nil {
+		style, _, _ := strings.Cut(proj.Icon, ":")
+		icon = style + ":" + id
+	}
+	if opts.SetIcon {
+		icon = opts.Icon
+	}
+	f.createIcons = append(f.createIcons, id+"="+opts.Icon)
 	f.mu.Unlock()
 	if opts.Check {
 		f.note(&f.checks, id)
@@ -603,7 +624,7 @@ func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreat
 		if err != nil {
 			return commands.WorkspaceCreateResult{}, err
 		}
-		return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident}, nil
+		return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident, Icon: icon}, nil
 	}
 	mark := ""
 	if !commands.PromptsDisabled(ctx) {
@@ -623,7 +644,7 @@ func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreat
 		if proj != nil {
 			labels = proj.Labels
 		}
-		f.items = append(f.items, commands.WorkspaceListItem{Workspace: id, Project: opts.Project, Labels: labels, Target: target, Identity: ident, State: commands.WorkspaceUnchecked})
+		f.items = append(f.items, commands.WorkspaceListItem{Workspace: id, Project: opts.Project, Labels: labels, Icon: icon, Target: target, Identity: ident, State: commands.WorkspaceUnchecked})
 		f.state[id] = commands.WorkspaceStopped
 	}
 	if err := f.createErrOnce[id]; err != nil {
@@ -640,7 +661,7 @@ func (f *fake) workspaceCreate(ctx context.Context, opts commands.WorkspaceCreat
 		return commands.WorkspaceCreateResult{}, err
 	}
 	register()
-	return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident}, nil
+	return commands.WorkspaceCreateResult{Workspace: id, Project: opts.Project, Target: target, Identity: ident, Icon: icon}, nil
 }
 
 func (f *fake) workspaceDelete(ctx context.Context, opts commands.WorkspaceDeleteOptions) (commands.WorkspaceDeleteResult, error) {

@@ -221,7 +221,20 @@ func TestMouseFormField(t *testing.T) {
 		if got := h.fieldAt(); got != "nombre" {
 			t.Fatalf("%v: clic en un campo fijo eligió %s", size, got)
 		}
-		h.clickOn("ffield", "5")
+		// A 80×24 el formulario se recorre: bajar con tab deja «crear» a la
+		// vista, y el clic lo elige desde la semilla.
+		for i := 0; !slices.ContainsFunc(h.m.hits, func(z hit) bool { return z.kind == "ffield" && z.id == "7" }); i++ {
+			if i > 10 {
+				t.Fatalf("%v: «crear» nunca queda a la vista", size)
+			}
+			h.keys("tab")
+			h.screen()
+		}
+		if h.fieldAt() == "crear" {
+			h.keys("shift+tab")
+			h.screen()
+		}
+		h.clickOn("ffield", "7")
 		if got := h.fieldAt(); got != "crear" {
 			t.Fatalf("%v: clic en crear eligió %s", size, got)
 		}

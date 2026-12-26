@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -150,6 +151,13 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 	if err := checkGitIdentityIn(ctx, catalogDir); err != nil {
 		return none, err
 	}
+	// La ficha, en este host, durante toda la parte exclusiva: una edición no
+	// la reescribe mientras se revisa, se confirma o se borra (ADR-0042).
+	unlockCard, err := acquireWorkspaceCardLock(ws.ID(), os.Getuid())
+	if err != nil {
+		return none, err
+	}
+	defer unlockCard()
 	c, closeAll, err := connectWorkspace(ctx, deps, ws.ID(), resolved)
 	if err != nil {
 		return none, err

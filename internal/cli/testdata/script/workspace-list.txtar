@@ -16,7 +16,7 @@ stdout '--no-state'
 
 # Sin consultar: ninguna conexión, y nunca se abrió desde este host.
 exec yoby workspace list --no-state --json
-stdout '"workspace":"api-fix","project":"api","labels":\["acme"\],"target":"laptop","identity":"cliente","state":"unchecked","last_opened":null'
+stdout '"workspace":"api-fix","project":"api","labels":\["acme"\],"icon":"shapes:api-fix","target":"laptop","identity":"cliente","state":"unchecked","last_opened":null'
 stdout '"workspace":"infra".*"state":"unchecked","last_opened":null'
 ! stdout 'warnings'
 ! exists $WORK/ssh.log

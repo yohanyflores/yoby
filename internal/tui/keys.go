@@ -305,7 +305,7 @@ func (m *model) do(id string) tea.Cmd {
 			m.marked[l] = true
 		}
 	case "act:refresh":
-		return m.queryAll()
+		return m.reloadProjects()
 	case "act:help":
 		m.mode, m.helpTop = modeHelp, 0
 	case "act:quit":

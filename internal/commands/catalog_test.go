@@ -36,6 +36,25 @@ func setupIsolatedEnv(t *testing.T) (xdgDir string) {
 	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("HOME", cfgDir)
+	// Los candados del host (como el de la ficha de un workspace, ADR-0042),
+	// fuera del XDG_RUNTIME_DIR del usuario. Una carpeta corta, porque ahí
+	// también van sockets (máximo 108 bytes).
+	run, err := os.MkdirTemp("", "yr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(run) })
+	t.Setenv("XDG_RUNTIME_DIR", run)
+	// El candado de la ficha vive en la base estable de los candados del
+	// workspace: en los tests, una propia.
+	cardLocks, err := os.MkdirTemp("", "yc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(cardLocks) })
+	prevCard := workspaceCardLockBase
+	workspaceCardLockBase = func() string { return cardLocks }
+	t.Cleanup(func() { workspaceCardLockBase = prevCard })
 
 	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"} {
 		prev, had := os.LookupEnv(k)

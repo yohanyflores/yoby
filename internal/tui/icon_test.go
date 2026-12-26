@@ -4,12 +4,15 @@ import (
 	"image"
 	"image/color"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/yohanyflores/yoby/internal/commands"
 )
 
 func testIcon() image.Image {
@@ -49,10 +52,12 @@ func TestIconsAsImages(t *testing.T) {
 			small = append(small, img)
 		}
 	}
-	if len(big) != 1 || big[0].Key != "big-pagos" || big[0].Height != bigH {
+	// El del workspace elegido, no el de su proyecto (ADR-0042).
+	if len(big) != 1 || big[0].Key != "big-shapes:api" || big[0].Height != bigH {
 		t.Fatalf("ícono grande = %+v", big)
 	}
-	if len(small) != len(h.rowIDs()) {
+	// Dos por fila (workspace y proyecto) y el del proyecto en la vista previa.
+	if len(small) != 2*len(h.rowIDs())+1 {
 		t.Fatalf("íconos chicos = %d, filas = %d", len(small), len(h.rowIDs()))
 	}
 	// El grande, a la izquierda del nombre del workspace elegido.
@@ -63,14 +68,25 @@ func TestIconsAsImages(t *testing.T) {
 	if got := cells(h, b.Y, b.X+bigW, 6); got != "  api " {
 		t.Fatalf("al lado del ícono grande hay %q", got)
 	}
-	// Cada chico, entre el workspace y su proyecto.
+	// Cada chico, delante del nombre de un workspace o de su proyecto, con
+	// la imagen de su ícono.
+	rows := h.rowIDs()
 	for _, s := range small {
 		if got := cells(h, s.Y, s.X, smallW); got != "  " {
 			t.Fatalf("debajo del ícono chico en %d,%d hay %q", s.X, s.Y, got)
 		}
-		after := strings.TrimSpace(cells(h, s.Y, s.X+smallW, 10))
-		if !strings.HasPrefix(after, "pagos") && !strings.HasPrefix(after, "landing") && !strings.HasPrefix(after, "infra") {
-			t.Fatalf("al lado del ícono chico en %d,%d hay %q", s.X, s.Y, after)
+		after := strings.Fields(cells(h, s.Y, s.X+smallW, 14))
+		if len(after) == 0 {
+			t.Fatalf("al lado del ícono chico en %d,%d no hay nada", s.X, s.Y)
+		}
+		name := after[0]
+		var want []string
+		for _, id := range rows {
+			e := h.m.entries[id]
+			want = append(want, "small-shapes:"+e.id+"="+e.id, "small-"+h.m.projectIcon(e.project)+"="+e.project)
+		}
+		if !slices.Contains(want, s.Key+"="+name) {
+			t.Fatalf("el ícono chico %s está al lado de %q", s.Key, name)
 		}
 	}
 }
@@ -201,14 +217,14 @@ func TestIconsCutByWindow(t *testing.T) {
 	cover := rect{big.X - 3, big.Y + 2, big.X + bigW + 3, big.Y + 10}
 	m.cover = cover
 	m.hits = m.hits[:0]
-	rows, img := m.bigIcon("pagos", big.X, big.Y-1)
+	rows, img := m.bigIcon("shapes:api", big.X, big.Y-1)
 	if img == nil || img.Height != 2 || img.Width != bigW || img.X != big.X || img.Y != big.Y-1 {
 		t.Fatalf("recorte = %+v", img)
 	}
 	if b := img.Image.Bounds(); b.Dy() != 8 || b.Dx() != 16 {
 		t.Fatalf("píxeles del recorte = %v, quiero la mitad de arriba", b)
 	}
-	if img.Key == "big-pagos" {
+	if img.Key == "big-shapes:api" {
 		t.Fatal("el recorte usa la clave del ícono entero")
 	}
 	if strings.Contains(strings.Join(rows, ""), "█") {
@@ -216,12 +232,12 @@ func TestIconsCutByWindow(t *testing.T) {
 	}
 	// Tapado entero: el bloque, debajo de la ventana.
 	m.cover = rect{big.X - 3, big.Y - 3, big.X + bigW + 3, big.Y + 10}
-	if _, img := m.bigIcon("pagos", big.X, big.Y-1); img != nil {
+	if _, img := m.bigIcon("shapes:api", big.X, big.Y-1); img != nil {
 		t.Fatalf("tapado entero, imagen = %+v", img)
 	}
 	// Una esquina tapada no deja un rectángulo: el bloque.
 	m.cover = rect{big.X + 4, big.Y + 2, big.X + 20, big.Y + 10}
-	if _, img := m.bigIcon("pagos", big.X, big.Y-1); img != nil {
+	if _, img := m.bigIcon("shapes:api", big.X, big.Y-1); img != nil {
 		t.Fatalf("esquina tapada, imagen = %+v", img)
 	}
 	m.cover = rect{}
@@ -246,7 +262,7 @@ func TestIconsInFicha(t *testing.T) {
 				big = append(big, img)
 			}
 		}
-		if len(big) != 1 || big[0].Key != "big-pagos" {
+		if len(big) != 1 || big[0].Key != "big-"+h.m.wsIcon(h.m.entries[h.m.ficha.ws]) {
 			t.Fatalf("en la pestaña %v, ícono grande = %+v", h.m.ficha.tab, big)
 		}
 		if got := cells(h, big[0].Y, big[0].X+bigW, 6); got != "  api " {
@@ -371,7 +387,8 @@ func TestIconsInFormHeader(t *testing.T) {
 	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
 	h.keys("n")
 	imgs := images(h)
-	if len(imgs) != 1 || imgs[0].Key != "form-pagos" || imgs[0].Width != bigW {
+	// El ícono que tendrá el workspace: la familia del proyecto y el nombre.
+	if len(imgs) != 1 || imgs[0].Key != "form-shapes:"+h.m.form.get("nombre") || imgs[0].Width != bigW {
 		t.Fatalf("imágenes = %+v", imgs)
 	}
 	c := h.m.cover
@@ -382,7 +399,133 @@ func TestIconsInFormHeader(t *testing.T) {
 	h.menuDo("nuevo proy")
 	h.settle()
 	imgs = images(h)
-	if len(imgs) != 1 || imgs[0].Key != "form-raw:shapes:proyecto" {
+	if len(imgs) != 1 || imgs[0].Key != "form-shapes:proyecto" {
 		t.Fatalf("imágenes del de proyecto = %+v", imgs)
 	}
+}
+
+// prFake tiene dos workspaces del mismo proyecto, dogs:pr-32, sin ícono propio
+// (ADR-0042).
+func prFake() *fake {
+	f := newFake()
+	f.project("pr-32", "acme")
+	f.projects[0].Icon = "dogs:pr-32"
+	f.workspace("pr-32", "pr-32", "laptop", commands.WorkspaceRunning, hoursAgo(1))
+	f.workspace("pr-32-srv", "pr-32", "laptop", commands.WorkspaceStopped, hoursAgo(2))
+	return f
+}
+
+// Cada fila lleva el ícono de su workspace delante de su nombre y el del
+// proyecto junto al nombre del proyecto; la caché comparte la imagen de los
+// íconos iguales (pr-32 y su proyecto) y la pide una vez.
+func TestIconsTwoPerRow(t *testing.T) {
+	f := prFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 80, 24)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	keys := map[string]bool{}
+	for _, img := range images(h) {
+		keys[img.Key] = true
+	}
+	for _, k := range []string{"small-dogs:pr-32", "small-dogs:pr-32-srv", "big-dogs:pr-32"} {
+		if !keys[k] {
+			t.Errorf("falta la imagen %s: %v", k, keys)
+		}
+	}
+	asked := f.list(&f.iconsAsked)
+	slices.Sort(asked)
+	if !slices.Equal(asked, []string{"dogs:pr-32", "dogs:pr-32-srv"}) {
+		t.Errorf("íconos pedidos = %v", asked)
+	}
+	for _, img := range images(h) {
+		if img.Width != smallW || img.Y < 2 {
+			continue
+		}
+		// El del workspace, delante de su nombre; el del proyecto, delante de pr-32.
+		after := strings.Fields(cells(h, img.Y, img.X+smallW, 12))
+		if len(after) == 0 || !strings.HasPrefix(after[0], "pr-32") {
+			t.Errorf("al lado de %s hay %q", img.Key, after)
+		}
+	}
+	// La vista previa cambia de ícono con lo elegido.
+	h.choose("pr-32-srv")
+	for _, img := range images(h) {
+		if img.Width == bigW && img.Key != "big-dogs:pr-32-srv" {
+			t.Errorf("ícono grande de pr-32-srv = %s", img.Key)
+		}
+	}
+}
+
+// Sin imágenes, dos cuadros de color por fila: el del workspace y el de su
+// proyecto.
+func TestIconsTwoSquaresWithoutImages(t *testing.T) {
+	f := prFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 80, 24)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolHalfBlocks})
+	line := h.lineOf("pr-32-srv")
+	row := strings.Split(h.screen(), "\n")[line]
+	if strings.Count(row, "■") < 2 {
+		t.Fatalf("la fila no tiene dos cuadros: %q", row)
+	}
+}
+
+// Un ícono que cambia fuera del manager (workspace edit) se ve en la
+// siguiente consulta.
+func TestIconsFollowRefresh(t *testing.T) {
+	f := prFake()
+	h := newHarness(t, f, 80, 24)
+	f.mu.Lock()
+	f.items[1].Icon = "rings:remoto"
+	// El proyecto cambia de familia (project edit): su ícono y el de pr-32,
+	// que no declara uno propio.
+	f.projects[0].Icon = "cats:pr-32"
+	f.items[0].Icon = "cats:pr-32"
+	f.mu.Unlock()
+	h.keys("r")
+	h.settle()
+	if got := h.m.wsIcon(h.m.entries["pr-32-srv"]); got != "rings:remoto" {
+		t.Fatalf("ícono = %q", got)
+	}
+	if got := h.m.projectIcon("pr-32"); got != "cats:pr-32" {
+		t.Fatalf("ícono del proyecto = %q", got)
+	}
+	if !slices.Contains(f.list(&f.iconsAsked), "cats:pr-32") {
+		t.Errorf("no se pidió la imagen del proyecto: %v", f.list(&f.iconsAsked))
+	}
+	if !slices.Contains(f.list(&f.iconsAsked), "rings:remoto") {
+		t.Errorf("no se pidió la imagen nueva: %v", f.list(&f.iconsAsked))
+	}
+}
+
+// En la vista previa y en la ficha, el ícono chico del proyecto va separado
+// de su nombre por un espacio, como en la fila.
+func TestProjectIconSpacedFromName(t *testing.T) {
+	f := prFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 120, 36)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	check := func(where string) {
+		t.Helper()
+		found := false
+		for _, img := range images(h) {
+			// El de la vista previa o la ficha: el chico de más a la derecha.
+			if img.Width != smallW || img.X < 50 {
+				continue
+			}
+			found = true
+			if got := cells(h, img.Y, img.X+smallW, 6); got != " pr-32" {
+				t.Errorf("%s: al lado del ícono del proyecto hay %q", where, got)
+			}
+		}
+		if !found {
+			t.Fatalf("%s: no está el ícono del proyecto", where)
+		}
+	}
+	check("vista previa")
+	h.keys("right")
+	if h.m.ficha == nil {
+		t.Fatal("no se abrió la ficha")
+	}
+	check("ficha")
 }

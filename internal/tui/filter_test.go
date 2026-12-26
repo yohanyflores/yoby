@@ -285,3 +285,48 @@ func TestFilterMarkWithX(t *testing.T) {
 		t.Fatalf("filtro = %v", h.m.filter)
 	}
 }
+
+// Con un filtro, `r` relee las labels de los proyectos antes de consultar:
+// un proyecto que entra al filtro muestra sus filas con su target consultado,
+// y si lo elegido sale, queda elegido otro a la vista.
+func TestRefreshFollowsProjectLabels(t *testing.T) {
+	f := dayFake()
+	delete(f.down, "vps")
+	f.remembered = []string{"acme"}
+	h := newHarness(t, f, 80, 24)
+	h.choose("api")
+	f.mu.Lock()
+	for i := range f.projects {
+		switch f.projects[i].ID {
+		case "infra":
+			f.projects[i].Labels, f.projects[i].Icon = []string{"acme"}, "cats:infra"
+		case "pagos":
+			f.projects[i].Labels = []string{"globex"}
+		}
+	}
+	// Lo que diría workspace list con el catálogo nuevo.
+	for i := range f.items {
+		switch f.items[i].Project {
+		case "infra":
+			f.items[i].Labels, f.items[i].Icon = []string{"acme"}, "cats:infra"
+		case "pagos":
+			f.items[i].Labels = []string{"globex"}
+		}
+	}
+	f.queried = nil
+	f.mu.Unlock()
+	h.keys("r")
+	h.settle()
+	if got := strings.Join(h.rowIDs(), " "); !strings.Contains(got, "infra") || strings.Contains(got, "api") {
+		t.Fatalf("filas = %q", got)
+	}
+	if !slices.Contains(f.list(&f.queried), "vps") {
+		t.Errorf("no se consultó vps: %v", f.list(&f.queried))
+	}
+	if e := h.m.entries["infra"]; h.m.wsIcon(e) != "cats:infra" {
+		t.Errorf("ícono de infra = %q", h.m.wsIcon(e))
+	}
+	if e := h.m.selectedEntry(); e == nil || e.id == "api" {
+		t.Errorf("elegido = %+v", e)
+	}
+}

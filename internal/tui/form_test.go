@@ -49,7 +49,7 @@ func TestFormKeys(t *testing.T) {
 			if h.m.mode != modeForm || h.m.form.kind != formWorkspace {
 				t.Fatalf("n no abrió el formulario de workspace: modo %v", h.m.mode)
 			}
-			h.mustShow("nuevo workspace", "proyecto", "servidor", "identidad", "rama", "nombre", "crear")
+			h.mustShow("nuevo workspace", "proyecto", "servidor", "identidad", "rama", "nombre")
 			if got := h.fieldAt(); got != "proyecto" {
 				t.Fatalf("campo = %s", got)
 			}
@@ -85,7 +85,7 @@ func TestFormKeys(t *testing.T) {
 				t.Fatalf("barra = %q", bottom)
 			}
 			// ⏎ avanza hasta «crear».
-			for range 5 {
+			for range 8 {
 				h.keys("enter")
 				if h.fieldAt() == "crear" {
 					break
@@ -94,6 +94,7 @@ func TestFormKeys(t *testing.T) {
 			if got := h.fieldAt(); got != "crear" {
 				t.Fatalf("⏎ no llegó a crear: %s", got)
 			}
+			h.mustShow("ícono", "semilla", "crear")
 			if bottom := lastLine(h.screen()); !strings.Contains(bottom, "⏎ crear") {
 				t.Fatalf("barra en crear = %q", bottom)
 			}
@@ -119,7 +120,7 @@ func TestFormInvalidName(t *testing.T) {
 		h.keys("backspace")
 	}
 	h.typeText("Mi API")
-	h.keys("enter", "enter")
+	h.acceptForm()
 	if got := h.fieldAt(); got != "nombre" {
 		t.Fatalf("el error no eligió el nombre: %s", got)
 	}
@@ -195,7 +196,7 @@ func TestFormWithinFilter(t *testing.T) {
 		h.keys("backspace")
 	}
 	h.typeText("infra")
-	h.keys("enter", "enter")
+	h.acceptForm()
 	h.mustShow("Ese nombre no se puede usar.")
 	h.mustNotShow("globex", "laptop")
 	if len(f.list(&f.checks)) != 0 {
@@ -234,7 +235,7 @@ func TestFormNameOfCreatingRow(t *testing.T) {
 		h.keys("backspace")
 	}
 	h.typeText("pagos-2")
-	h.keys("enter", "enter")
+	h.acceptForm()
 	if e := h.m.entries["pagos-2"]; e == nil || e.action == nil || e.action.kind != actionCreate {
 		t.Fatalf("pagos-2 no se está creando: %+v", e)
 	}
@@ -247,7 +248,7 @@ func TestFormNameOfCreatingRow(t *testing.T) {
 		h.keys("backspace")
 	}
 	h.typeText("pagos-2")
-	h.keys("enter", "enter")
+	h.acceptForm()
 	h.mustShow("Ese nombre no se puede usar.")
 	h.keys("esc")
 	f.release("create:pagos-2")
@@ -261,7 +262,10 @@ func TestFormCatalogErrorWhileFiltered(t *testing.T) {
 	f.remembered = []string{"acme"}
 	f.checkErr = &commands.Error{Code: "catalog.invalid", Category: commands.CategoryCatalogInvalid, Message: "projects/secreto/project.toml: label repetida"}
 	h := newHarness(t, f, 120, 36)
-	h.keys("n", "tab", "tab", "tab", "enter")
+	h.keys("n")
+	for h.fieldAt() != "crear" {
+		h.keys("tab")
+	}
 	if got := h.fieldAt(); got != "crear" {
 		t.Fatalf("campo = %s", got)
 	}
@@ -516,4 +520,112 @@ func TestFormFooterFits(t *testing.T) {
 	if bottom := lastLine(h.screen()); !strings.Contains(bottom, "agregar") || !strings.Contains(bottom, "esc") {
 		t.Fatalf("pie a 80×24 = %q", bottom)
 	}
+}
+
+// El ícono del formulario de workspace: la familia sigue al proyecto y la
+// semilla al nombre hasta que el usuario los toca; la cabecera muestra el que
+// tendrá (ADR-0042).
+func TestFormWorkspaceIcon(t *testing.T) {
+	f := prFake()
+	f.project("cobros")
+	f.projects[1].Icon = "cats:cobros"
+	h := newHarness(t, f, 120, 36)
+	h.keys("n")
+	fm := h.m.form
+	if fm.get("proyecto") != "pr-32" || fm.get("icono") != "dogs" || fm.get("semilla") != fm.get("nombre") {
+		t.Fatalf("valores = %v", fm.values())
+	}
+	h.mustShow("dogs:" + fm.get("nombre"))
+	// Otro proyecto: la familia lo sigue.
+	h.keys("left")
+	if fm.get("proyecto") != "cobros" || fm.get("icono") != "cats" || fm.get("semilla") != "cobros" {
+		t.Fatalf("con cobros = %v", fm.values())
+	}
+	h.keys("right")
+	// El nombre: la semilla lo sigue.
+	for h.fieldAt() != "nombre" {
+		h.keys("tab")
+	}
+	for range len(fm.get("nombre")) {
+		h.keys("backspace")
+	}
+	h.typeText("pr-32-srv")
+	if fm.get("semilla") != "pr-32-srv" {
+		t.Fatalf("semilla = %q", fm.get("semilla"))
+	}
+	h.mustShow("dogs:pr-32-srv")
+	// Otra familia con →: ya no sigue al proyecto.
+	h.keys("tab", "right")
+	style := fm.get("icono")
+	if style == "dogs" || !fm.styled {
+		t.Fatalf("→ no cambió la familia: %q", style)
+	}
+	h.keys("shift+tab", "shift+tab", "shift+tab", "shift+tab", "shift+tab")
+	if h.fieldAt() != "proyecto" {
+		t.Fatalf("campo = %s", h.fieldAt())
+	}
+	h.keys("right", "left")
+	if fm.get("icono") != style {
+		t.Fatalf("la familia elegida siguió al proyecto: %q", fm.get("icono"))
+	}
+	// Otra semilla: el nombre ya no la cambia.
+	for h.fieldAt() != "semilla" {
+		h.keys("tab")
+	}
+	for range len(fm.get("semilla")) {
+		h.keys("backspace")
+	}
+	h.typeText("remoto")
+	h.keys("shift+tab", "shift+tab")
+	h.typeText("-2")
+	if fm.get("nombre") != "pr-32-srv-2" || fm.get("semilla") != "remoto" {
+		t.Fatalf("valores = %v", fm.values())
+	}
+	h.mustShow(style + ":remoto")
+	h.acceptForm()
+	if got := f.list(&f.createIcons); !slices.Contains(got, "pr-32-srv-2="+style+":remoto") {
+		t.Fatalf("íconos pedidos = %v", got)
+	}
+	if e := h.m.entries["pr-32-srv-2"]; e == nil || e.icon != style+":remoto" {
+		t.Fatalf("fila = %+v", e)
+	}
+}
+
+// Una semilla inválida o vacía no se acepta: el campo semilla queda elegido
+// con el error, y no se crea nada.
+func TestFormWorkspaceInvalidSeed(t *testing.T) {
+	for _, seed := range []string{"Mi Semilla", ""} {
+		f := prFake()
+		h := newHarness(t, f, 120, 36)
+		h.keys("n")
+		for h.fieldAt() != "semilla" {
+			h.keys("tab")
+		}
+		for range len(h.m.form.get("semilla")) {
+			h.keys("backspace")
+		}
+		h.typeText(seed)
+		h.acceptForm()
+		if got := h.fieldAt(); got != "semilla" || h.m.form.field("semilla").err == "" {
+			t.Fatalf("%q: campo %s, error %q", seed, got, h.m.form.field("semilla").err)
+		}
+		if len(f.list(&f.creates)) != 0 {
+			t.Fatalf("%q: se creó %v", seed, f.list(&f.creates))
+		}
+	}
+}
+
+// A 80×24 el formulario de workspace no entra entero: un error general de la
+// validación queda a la vista junto a «crear».
+func TestFormGeneralErrorVisibleAt80x24(t *testing.T) {
+	f := prFake()
+	f.checkErr = cmdErr("git.check_failed", "no se pudo revisar el catálogo")
+	h := newHarness(t, f, 80, 24)
+	h.keys("n")
+	h.acceptForm()
+	h.settle()
+	if h.fieldAt() != "crear" || h.m.form.err == "" {
+		t.Fatalf("campo %s, error %q", h.fieldAt(), h.m.form.err)
+	}
+	h.mustShow("no se pudo revisar el catálogo")
 }

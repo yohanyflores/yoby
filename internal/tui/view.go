@@ -603,15 +603,13 @@ func (m *model) dayView(w, h int) (string, []tea.Image) {
 	lw := w - pw
 	list, images := m.listBox(lw, h)
 	var preview string
-	var img *tea.Image
+	var more []tea.Image
 	if m.ficha != nil {
-		preview, img = m.fichaBox(pw, h, lw)
+		preview, more = m.fichaBox(pw, h, lw)
 	} else {
-		preview, img = m.previewBox(pw, h, lw)
+		preview, more = m.previewBox(pw, h, lw)
 	}
-	if img != nil {
-		images = append(images, *img)
-	}
+	images = append(images, more...)
 	return lipgloss.JoinHorizontal(lipgloss.Top, list, preview), images
 }
 
@@ -674,12 +672,13 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		}
 	}
 
-	// Lo fijo: marca, estado, espacio, la ventana, ícono y los espacios
-	// entre columnas, y la última apertura.
+	// Lo fijo: marca, estado, espacio, el ícono del workspace y su espacio,
+	// la ventana, el ícono del proyecto y los espacios entre columnas, y la
+	// última apertura.
 	// Las columnas tienen un tope: en una terminal ancha, lo que sobra queda
 	// al final y no separa cada dato del siguiente.
-	avail := inner - 18
-	wsW := min(avail*2/5, 24)
+	avail := inner - 21
+	wsW := min(avail/2, 24)
 	projW := min((avail-wsW)/2, 16)
 	tgtW := min(avail-wsW-projW, 14)
 	var images []tea.Image
@@ -705,10 +704,14 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		if cur {
 			name = sBold
 		}
-		// x: borde, marca, estado, espacio, workspace, espacio, ventana.
-		icon, img := m.smallIcon(e.project, 1+1+1+1+wsW+1+2, i+1)
-		if img != nil {
-			images = append(images, *img)
+		// x: borde, marca, estado y espacio; después el ícono del workspace,
+		// espacio, workspace, espacio y ventana.
+		wsIcon, wsImg := m.smallIcon(m.wsIcon(e), 1+1+1+1, i+1)
+		icon, img := m.smallIcon(m.projectIcon(e.project), 1+1+1+1+smallW+1+wsW+1+2, i+1)
+		for _, im := range []*tea.Image{wsImg, img} {
+			if im != nil {
+				images = append(images, *im)
+			}
 		}
 		tgtSt := sSub
 		if ts := m.targets[e.target]; ts != nil && ts.err != nil {
@@ -716,6 +719,7 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		}
 		lines = append(lines, paint(inner, bg,
 			mark, seg{glyph, st}, seg{" ", sText},
+			wsIcon, seg{" ", sText},
 			seg{col(e.id, wsW) + " ", name},
 			windowMark(e),
 			icon, seg{" " + col(e.project, projW) + " ", sSub},
@@ -750,14 +754,24 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 }
 
 // previewBox es la vista previa del elegido; x0 es su columna en la pantalla.
-func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
+func (m *model) previewBox(w, h, x0 int) (string, []tea.Image) {
 	inner := w - 2
 	e := m.selectedEntry()
 	if e == nil {
 		return box("vista previa", "", nil, w, h, cInfo), nil
 	}
 	p := m.projects[e.project]
-	icon, img := m.bigIcon(e.project, x0+2, 2)
+	var images []tea.Image
+	icon, img := m.bigIcon(m.wsIcon(e), x0+2, 2)
+	if img != nil {
+		images = append(images, *img)
+	}
+	// El ícono chico del proyecto, delante de su nombre: en la tercera fila
+	// junto al grande.
+	projIcon, projImg := m.smallIcon(m.projectIcon(e.project), x0+2+bigW+2, 4)
+	if projImg != nil {
+		images = append(images, *projImg)
+	}
 	glyph, stText, stStyle := m.stateLook(e)
 	stateLine := stStyle.Render(glyph + " " + stText)
 	if e.window {
@@ -770,9 +784,9 @@ func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
 		stateLine += "  " + sInfo.Render(mark)
 	}
 	side := []string{
-		fg(m.iconColor(e.project)).Bold(true).Render(e.id),
+		fg(m.iconColor(m.wsIcon(e))).Bold(true).Render(e.id),
 		stateLine,
-		sText.Render(e.project) + sMuted.Render(" en ") + sText.Render(e.target),
+		projIcon.st.Render(projIcon.t) + " " + sText.Render(e.project) + sMuted.Render(" en ") + sText.Render(e.target),
 		"",
 	}
 	var lines []string
@@ -823,7 +837,7 @@ func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
 	room := max(1, h-2)
 	if len(lines) <= room {
 		m.previewTop = 0
-		return box("vista previa", "", lines, w, h, cInfo), img
+		return box("vista previa", "", lines, w, h, cInfo), images
 	}
 	m.previewTop = min(max(m.previewTop, 0), len(lines)-(room-1))
 	rest := len(lines) - m.previewTop - (room - 1)
@@ -833,9 +847,9 @@ func (m *model) previewBox(w, h, x0 int) (string, *tea.Image) {
 	}
 	view := append(slices.Clone(lines[m.previewTop:m.previewTop+room-1]), sMuted.Render(more))
 	if m.previewTop > 0 {
-		img = nil
+		images = nil
 	}
-	return box("vista previa", "", view, w, h, cInfo), img
+	return box("vista previa", "", view, w, h, cInfo), images
 }
 
 // elapsed es cuánto lleva algo en curso, corto.

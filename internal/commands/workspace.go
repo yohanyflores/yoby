@@ -25,6 +25,10 @@ type WorkspaceCreateOptions struct {
 	Target   string
 	Identity string
 	Branch   string
+	// SetIcon dice si se pidió un ícono con Icon; un Icon igual al de por
+	// defecto no se escribe (ADR-0042).
+	SetIcon bool
+	Icon    string
 	// Check corre las comprobaciones previas del comando, con sus errores,
 	// sin conectarse al target ni escribir nada.
 	Check bool
@@ -43,6 +47,7 @@ type WorkspaceCreateResult struct {
 	Project      string                `json:"project"`
 	Target       string                `json:"target"`
 	Identity     string                `json:"identity"`
+	Icon         string                `json:"icon"`
 	Path         string                `json:"path"`
 	CatalogPath  string                `json:"catalog_path"`
 	Repositories []WorkspaceRepoResult `json:"repositories"`
@@ -123,6 +128,20 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 			fmt.Sprintf("el proyecto %q no existe en el catálogo", opts.Project))
 	}
 
+	// El ícono: uno igual al de por defecto no se declara, para que siga al
+	// proyecto (ADR-0042).
+	icon := catalog.DefaultWorkspaceIcon(wsID, proj)
+	var declaredIcon *catalog.Icon
+	if opts.SetIcon {
+		next, err := catalog.ParseIcon(opts.Icon)
+		if err != nil {
+			return WorkspaceCreateResult{}, WrapError(CategoryGeneral, "workspace.invalid_icon", err.Error(), err)
+		}
+		if next != icon {
+			icon, declaredIcon = next, &next
+		}
+	}
+
 	// Resolver target (flag --target o this_target de local.toml).
 	rawTarget := opts.Target
 	if rawTarget == "" {
@@ -170,7 +189,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		}
 	}
 	if opts.Check {
-		return WorkspaceCreateResult{Workspace: wsID.String(), Project: projID.String(), Target: tgtID.String(), Identity: identID.String()}, nil
+		return WorkspaceCreateResult{Workspace: wsID.String(), Project: projID.String(), Target: tgtID.String(), Identity: identID.String(), Icon: icon.String()}, nil
 	}
 
 	port, resolvedTarget, err := connectAnyTarget(ctx, resolvedTarget, localTarget{
@@ -204,6 +223,15 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		return WorkspaceCreateResult{}, err
 	}
 	defer unlock()
+	// Y la de su ficha en este host, hasta el commit o la reversión: una
+	// edición no puede escribirla a medio crear (ADR-0042, design.md). Se toma
+	// antes de tocar el target, así que si está ocupada no hay nada que
+	// deshacer.
+	unlockCard, err := acquireWorkspaceCardLock(wsID, os.Getuid())
+	if err != nil {
+		return WorkspaceCreateResult{}, err
+	}
+	defer unlockCard()
 
 	// Observar la raíz y la carpeta del workspace en el target.
 	wsDir := resolvedTarget.WorkspaceDir(wsID)
@@ -226,6 +254,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		Target:      resolvedTarget,
 		IdentityID:  identID,
 		Branch:      opts.Branch,
+		Icon:        declaredIcon,
 		Observation: obs,
 		Origins:     origins,
 		CloneNonce:  randomSuffix(),
@@ -361,6 +390,7 @@ func workspaceCreateAt(ctx context.Context, catalogDir, localFile string, opts W
 		Project:      projID.String(),
 		Target:       tgtID.String(),
 		Identity:     identID.String(),
+		Icon:         icon.String(),
 		Path:         planRes.WorkspaceDir,
 		CatalogPath:  planRes.CatalogFile,
 		Repositories: repoResults,

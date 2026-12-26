@@ -50,16 +50,26 @@ func (m *model) identityLine(e *entry, w int) string {
 }
 
 // fichaBox es la ficha en el lugar de la vista previa; x0 es su columna.
-func (m *model) fichaBox(w, h, x0 int) (string, *tea.Image) {
+func (m *model) fichaBox(w, h, x0 int) (string, []tea.Image) {
 	f := m.ficha
 	inner := w - 2
 	e := m.entries[f.ws]
-	icon, img := m.bigIcon(e.project, x0+2, 2)
+	var images []tea.Image
+	icon, img := m.bigIcon(m.wsIcon(e), x0+2, 2)
+	if img != nil {
+		images = append(images, *img)
+	}
+	// El ícono chico del proyecto, delante de su nombre, como en la vista
+	// previa.
+	projIcon, projImg := m.smallIcon(m.projectIcon(e.project), x0+2+bigW+2, 4)
+	if projImg != nil {
+		images = append(images, *projImg)
+	}
 	glyph, stText, stStyle := m.stateLook(e)
 	side := []string{
-		fg(m.iconColor(e.project)).Bold(true).Render(e.id),
+		fg(m.iconColor(m.wsIcon(e))).Bold(true).Render(e.id),
 		stStyle.Render(glyph + " " + stText),
-		sText.Render(e.project) + sMuted.Render(" en ") + sText.Render(e.target),
+		projIcon.st.Render(projIcon.t) + " " + sText.Render(e.project) + sMuted.Render(" en ") + sText.Render(e.target),
 		m.identityLine(e, inner-1-bigW-2),
 	}
 	lines := []string{""}
@@ -107,7 +117,7 @@ func (m *model) fichaBox(w, h, x0 int) (string, *tea.Image) {
 	if m.mode == modeFicha {
 		border = cBrand
 	}
-	return box("ficha", "← lista", lines, w, h, border), img
+	return box("ficha", "← lista", lines, w, h, border), images
 }
 
 // fichaWindow es el tramo del cuerpo a la vista: con follow, el que muestra
