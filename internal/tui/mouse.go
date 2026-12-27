@@ -49,6 +49,15 @@ func (m *model) mouse(msg tea.Msg) tea.Cmd {
 			}
 			return nil
 		}
+		// En lo de a varios, la rueda recorre la ventana.
+		if m.mode == modeBatch {
+			if msg.Button == tea.MouseWheelUp {
+				m.batch.top = max(0, m.batch.top-3)
+			} else {
+				m.batch.top += 3
+			}
+			return nil
+		}
 		// En la ficha, la rueda la recorre.
 		if m.mode == modeFicha {
 			delta := 3
@@ -91,8 +100,12 @@ func (m *model) click(x, y int) tea.Cmd {
 	m.render()
 	if h, ok := m.hitAt(x, y, "key"); ok {
 		m.lastClick.id = ""
-		// Borrar se confirma con el teclado: de su barra, solo esc.
+		// Borrar y lo de a varios se confirman con el teclado: de su
+		// barra, solo esc y las flechas.
 		if m.mode == modeDelete && h.id != "esc" {
+			return nil
+		}
+		if m.mode == modeBatch && h.id != "esc" && h.id != "↑" && h.id != "↓" {
 			return nil
 		}
 		if k, ok := pressOf(h.id); ok {
@@ -109,7 +122,7 @@ func (m *model) click(x, y int) tea.Cmd {
 		}
 	}
 	switch m.mode {
-	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete:
+	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch:
 		// Un clic en un campo del formulario lo elige.
 		if h, ok := m.hitAt(x, y, "ffield"); ok && m.mode == modeForm {
 			if f := m.form; f != nil && f.loaded && !f.busy {

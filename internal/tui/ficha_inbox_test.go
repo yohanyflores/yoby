@@ -16,7 +16,7 @@ func TestFichaInboxList(t *testing.T) {
 	f := fichaFake()
 	f.inbox["api"] = append(f.inbox["api"], commands.InboxFile{Name: "a\nb.txt", Size: 5, ModTime: now.Add(-300 * time.Hour)})
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right")
+	h.keys("right", "right", "right")
 	captura, query, volcado := h.lineOf("captura.png"), h.lineOf("query.sql"), h.lineOf("volcado.csv")
 	if !(captura < query && query < volcado) {
 		t.Fatalf("orden: %d %d %d\n%s", captura, query, volcado, h.screen())
@@ -31,7 +31,7 @@ func TestFichaInboxList(t *testing.T) {
 func TestFichaInboxCleanOld(t *testing.T) {
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "enter")
+	h.keys("right", "right", "right", "enter")
 	h.mustShow("limpiar el inbox", "más de 7 días: 1 archivo (10 B)", "todos: 3 archivos")
 	if h.lineOf("más de 7 días") > h.lineOf("todos:") {
 		t.Fatal("los viejos no van primero")
@@ -57,7 +57,7 @@ func TestFichaInboxCleanOld(t *testing.T) {
 func TestFichaInboxCancel(t *testing.T) {
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "enter", "down", "enter", "esc")
+	h.keys("right", "right", "right", "enter", "down", "enter", "esc")
 	h.keys("enter", "esc")
 	if got := f.list(&f.cleaned); len(got) != 0 || h.m.ficha.dlg != nil {
 		t.Fatalf("borrados = %v, ventana %+v", got, h.m.ficha.dlg)
@@ -85,7 +85,7 @@ func TestFichaInboxArrived(t *testing.T) {
 	f := fichaFake()
 	f.inbox["api"] = f.inbox["api"][:2]
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "enter")
+	h.keys("right", "right", "right", "enter")
 	h.mustShow("todos: 2 archivos")
 	h.keys("enter")
 	f.mu.Lock()
@@ -108,7 +108,7 @@ func TestFichaInboxBalance(t *testing.T) {
 		{Name: "datos.csv", Size: 1, ModTime: now},
 	}
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "enter", "enter")
+	h.keys("right", "right", "right", "enter", "enter")
 	// Reemplazado antes de confirmar.
 	f.mu.Lock()
 	f.inbox["api"][2].ModTime = now.Add(time.Minute)
@@ -125,7 +125,7 @@ func TestFichaInboxManyAt80x24(t *testing.T) {
 		f.inbox["api"] = append(f.inbox["api"], commands.InboxFile{Name: fmt.Sprintf("archivo-%02d.txt", i), Size: 1, ModTime: now.Add(-time.Duration(i) * time.Minute)})
 	}
 	h := newHarness(t, f, 80, 24)
-	h.keys("right", "right", "enter")
+	h.keys("right", "right", "right", "enter")
 	h.mustShow("todos: 30 archivos", "avpág")
 	h.keys("enter")
 	h.mustShow("¿Borrar de inbox/ de api 30 archivos", "archivo-00.txt", "avpág", "⏎ borrar")

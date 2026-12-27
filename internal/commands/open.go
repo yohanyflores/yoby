@@ -1238,7 +1238,7 @@ func openProjectMise(port targetPort, rootDir string, wsID catalog.ID, proj cata
 	}, warnings, nil
 }
 
-type profileExperienceConflicts struct {
+type ProfileExperienceConflicts struct {
 	Tools    []string `json:"tools,omitempty"`
 	Dotfiles []string `json:"dotfiles,omitempty"`
 	// PersistUnsupported son las carpetas persistentes del perfil cuya base
@@ -1260,10 +1260,10 @@ func (c persistConflict) String() string {
 	return fmt.Sprintf("%s (con %s)", c.Dir, strings.Join(c.Defaults, ", "))
 }
 
-func detectProfileExperienceConflicts(profile catalog.Profile, labels map[string]string) profileExperienceConflicts {
+func detectProfileExperienceConflicts(profile catalog.Profile, labels map[string]string) ProfileExperienceConflicts {
 	dotfiles, _ := experience.Dotfiles(labels)
 	unsupported, conflicts := profilePersistConflicts(profile.Persist(), experience.PersistBases(labels), dotfiles)
-	return profileExperienceConflicts{
+	return ProfileExperienceConflicts{
 		Tools:              workspace.ProfileExperienceConflicts(profile.Mise().Config().Tools(), experience.Tools(labels)),
 		Dotfiles:           profileDotfileConflicts(profile.Dotfiles(), dotfiles),
 		PersistUnsupported: unsupported,
@@ -1300,7 +1300,7 @@ func profilePersistConflicts(dirs []catalog.PersistDir, bases, experienceDotfile
 // persistConflictsError convierte los choques de las carpetas persistentes en
 // profile.persist_unsupported o profile.persist_conflict, en ese orden.
 // upgrade es el comando sugerido para actualizar la experiencia.
-func persistConflictsError(conflicts profileExperienceConflicts, upgrade string) *Error {
+func persistConflictsError(conflicts ProfileExperienceConflicts, upgrade string) *Error {
 	file := catalog.ProfileDir + "/" + catalog.ProfileYobyFile
 	if len(conflicts.PersistUnsupported) > 0 {
 		return NewError(CategoryGeneral, "profile.persist_unsupported", fmt.Sprintf(

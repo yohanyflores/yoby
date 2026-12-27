@@ -126,6 +126,8 @@ func (m *model) stateLook(e *entry) (mark, text string, st lipgloss.Style) {
 			return "◐", "creándose…", sInfo
 		case actionDelete:
 			return "◑", "borrándose…", sDanger
+		case actionUpgrade:
+			return "◐", "cambiando su experiencia…", sInfo
 		}
 		return "◐", "abriéndose…", sInfo
 	}
@@ -388,6 +390,8 @@ func (m *model) modeName() (string, color.Color) {
 		return "NUEVO", cBrand
 	case modeDelete:
 		return "BORRAR", cDanger
+	case modeBatch:
+		return "TODOS", cWarn
 	}
 	// Con la búsqueda puesta sigue siendo BUSCAR hasta que esc la quite.
 	if m.search != "" {
@@ -492,6 +496,29 @@ func (m *model) footer(w int) string {
 		if m.del.more {
 			keys = append(keys, k{"↑↓", "revisión"})
 		}
+	case m.mode == modeBatch:
+		switch b := m.batch; b.phase {
+		case phaseConfirm:
+			keys = append(keys, k{"enter", "apagar todos"}, k{"esc", "cancelar"})
+		case phaseReviewing:
+			keys = append(keys, k{"esc", "cancelar"})
+		case phaseReviewed:
+			if len(b.toApply()) > 0 {
+				keys = append(keys, k{"enter", "actualizar"}, k{"esc", "cancelar"})
+			} else {
+				keys = append(keys, k{"enter", "cerrar"}, k{"esc", "cerrar"})
+			}
+		case phaseRunning:
+			keys = append(keys, k{"esc", "ocultar"})
+		case phaseDone:
+			if len(m.retryItems()) > 0 {
+				keys = append(keys, k{"r", "reintentar"})
+			}
+			keys = append(keys, k{"enter", "cerrar"}, k{"esc", "cerrar"})
+		}
+		if m.batch.more {
+			keys = append(keys, k{"↑↓", "recorrer"})
+		}
 	case m.mode == modeFicha && m.ficha.dlg != nil:
 		switch d := m.ficha.dlg; d.kind {
 		case dlgChoice:
@@ -499,9 +526,16 @@ func (m *model) footer(w int) string {
 		case dlgInput:
 			keys = append(keys, k{"enter", "aceptar"}, k{"esc", "cancelar"})
 		case dlgConfirm:
-			keys = append(keys, k{"enter", "borrar"}, k{"esc", "cancelar"})
+			switch d.purpose {
+			case "upgrade":
+				keys = append(keys, k{"enter", "actualizar"}, k{"esc", "cancelar"})
+			case "rollback":
+				keys = append(keys, k{"enter", "volver"}, k{"esc", "cancelar"})
+			default:
+				keys = append(keys, k{"enter", "borrar"}, k{"esc", "cancelar"})
+			}
 		}
-		if d := m.ficha.dlg; d.kind == dlgConfirm || d.purpose == "inbox" {
+		if d := m.ficha.dlg; d.purpose == "confirm" || d.purpose == "inbox" {
 			keys = append(keys, k{"avpág", "archivos"})
 		}
 	case m.mode == modeFicha:
@@ -898,10 +932,13 @@ func (m *model) status(e *entry, w int) []string {
 		out = append(out, st.Bold(true).Render(name)+" "+sMuted.Render(strings.Repeat("─", max(0, w-lipgloss.Width(name)-2))))
 	}
 	switch {
-	case e.action != nil && (e.action.kind == actionCreate || e.action.kind == actionDelete):
+	case e.action != nil && (e.action.kind == actionCreate || e.action.kind == actionDelete || e.action.kind == actionUpgrade):
 		name, what, st := "creando", "Se crea "+e.id, sInfo
-		if e.action.kind == actionDelete {
+		switch e.action.kind {
+		case actionDelete:
 			name, what, st = "borrando", "Se borra "+e.id, sDanger
+		case actionUpgrade:
+			name, what = "experiencia", "Se cambia la experiencia de "+e.id
 		}
 		section(name, st)
 		add(sSub, what+"; lleva "+elapsed(m.now().Sub(e.action.started))+".")
@@ -939,6 +976,8 @@ func (m *model) status(e *entry, w int) []string {
 			}
 		case actionDelete:
 			what = "el borrado"
+		case actionUpgrade:
+			what, after = "el cambio de experiencia", "yoby experience upgrade "+e.id+" dice cómo quedó."
 		}
 		section("cancelado", sWarn)
 		add(sSub, "Se canceló "+what+"; "+after)
@@ -955,6 +994,8 @@ func (m *model) status(e *entry, w int) []string {
 			}
 		case actionDelete:
 			what, cli = "No se pudo borrar", "yoby workspace delete "+e.id
+		case actionUpgrade:
+			what, cli = "No se pudo cambiar la experiencia", "yoby experience upgrade "+e.id
 		}
 		section("error", sDanger)
 		if e.failure.catalog {
@@ -1097,7 +1138,7 @@ var helpKeys = [][2]string{
 	{"esc", "quitar la búsqueda"},
 	{"f", "filtrar por labels"},
 	{"r", "volver a consultar los estados"},
-	{"→  l", "la ficha: cuentas, inbox y ajustes"},
+	{"→  l", "la ficha: cuentas, experiencia, inbox y ajustes"},
 	{"c", "ir a las cuentas de sus agentes"},
 	{"n", "nuevo workspace"},
 	{"espacio", "todas las acciones; apagar y borrar están ahí"},
@@ -1106,6 +1147,10 @@ var helpKeys = [][2]string{
 	{"", "  shift y arrastrar selecciona texto"},
 	{"?", "esta ayuda"},
 	{"q", "salir"},
+	{"", ""},
+	{"", "de a varios, con lo que está a la vista:"},
+	{"espacio X", "apagar todos los encendidos"},
+	{"espacio U", "actualizar la experiencia de todos"},
 	{"", ""},
 	{"", "en un formulario:"},
 	{"tab", "campo siguiente; shift+tab, el anterior"},
@@ -1237,6 +1282,8 @@ func (m *model) window(w, h int) (top string, x, y int) {
 		return m.formWindow(w, h)
 	case modeDelete:
 		return m.deleteWindow(w, h)
+	case modeBatch:
+		return m.batchWindow(w, h)
 	case modeFicha:
 		if m.ficha.dlg == nil {
 			return "", 0, 0

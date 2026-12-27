@@ -53,7 +53,7 @@ func TestExperienceReviewIsReadOnlyAndReportsConflicts(t *testing.T) {
 		t.Fatalf("revisión = %+v, %v", result, err)
 	}
 	item := result.Workspaces[0]
-	if item.Status != experiencePending || item.Source.ID() != testOtherExperienceID ||
+	if item.Status != ExperiencePending || item.Source.ID() != testOtherExperienceID ||
 		item.Destination.ID() != testExperienceID || item.Container.ID != own.ID || !item.Container.Running {
 		t.Fatalf("workspace = %+v", item)
 	}
@@ -87,7 +87,7 @@ func TestExperienceReviewHandlesMissingOrigin(t *testing.T) {
 		t.Fatalf("revisión = %+v, %v", result, err)
 	}
 	item := result.Workspaces[0]
-	if item.Status != experiencePending || item.Diff == nil || item.Diff.SourceToolsKnown || item.Diff.SourceVersionsKnown {
+	if item.Status != ExperiencePending || item.Diff == nil || item.Diff.SourceToolsKnown || item.Diff.SourceVersionsKnown {
 		t.Fatalf("origen ausente = %+v", item)
 	}
 }
@@ -246,9 +246,9 @@ func TestExperienceUpgradePreservesOriginAcrossFailures(t *testing.T) {
 			}
 			inject = false
 			result, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, false, deps)
-			wantStatus := experienceUpdated
+			wantStatus := ExperienceUpdated
 			if tc.wantID == testExperienceID {
-				wantStatus = experienceUpToDate
+				wantStatus = ExperienceUpToDate
 			}
 			record := testExperienceRecord(t, fx.wsDir)
 			if err != nil || present || result.Workspaces[0].Status != wantStatus ||
@@ -358,7 +358,7 @@ func TestExperienceApplyPartialFailureAndRetention(t *testing.T) {
 				ExperienceOptions{Yes: true, Workspaces: []string{"api-fix", "web"}}, false, deps)
 			partial := requireCode(t, err, "experience.upgrade_failed", CategoryGeneral)
 			details, ok := partial.Details.(ExperienceResult)
-			if !ok || details.Workspaces[0].Status != experienceUpdated || details.Workspaces[1].Status != experienceFailed ||
+			if !ok || details.Workspaces[0].Status != ExperienceUpdated || details.Workspaces[1].Status != ExperienceFailed ||
 				testExperienceRecord(t, webDir).Current() != old {
 				t.Fatalf("resultado parcial = %+v, %v", result, err)
 			}
@@ -409,7 +409,7 @@ func TestExperienceApplyRejectsForeignContainerAndInvalidDirectory(t *testing.T)
 			result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
 				ExperienceOptions{Yes: true, Workspaces: []string{"api-fix"}}, false, deps)
 			requireCode(t, err, "experience.upgrade_failed", CategoryGeneral)
-			if item := result.Workspaces[0]; item.Status != experienceFailed || item.Error.Code != tc.code || len(app.plans) != 0 {
+			if item := result.Workspaces[0]; item.Status != ExperienceFailed || item.Error.Code != tc.code || len(app.plans) != 0 {
 				t.Fatalf("workspace rechazado = %+v, planes %+v", item, app.plans)
 			}
 		})
@@ -456,11 +456,11 @@ func TestExperienceRollbackChecksPreviousAndSwapsBothWays(t *testing.T) {
 				return
 			}
 			swapped, _ := record.Rollback()
-			if err != nil || result.Workspaces[0].Status != experienceUpdated || testExperienceRecord(t, fx.wsDir) != swapped {
+			if err != nil || result.Workspaces[0].Status != ExperienceUpdated || testExperienceRecord(t, fx.wsDir) != swapped {
 				t.Fatalf("primer intercambio = %+v, %v", result, err)
 			}
 			result, err = experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile, opts, true, deps)
-			if err != nil || result.Workspaces[0].Status != experienceUpdated || testExperienceRecord(t, fx.wsDir) != record {
+			if err != nil || result.Workspaces[0].Status != ExperienceUpdated || testExperienceRecord(t, fx.wsDir) != record {
 				t.Fatalf("segundo intercambio = %+v, %v", result, err)
 			}
 		})
@@ -624,7 +624,7 @@ func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
 		}
 		res, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
 			ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: true}, true, deps)
-		if err != nil || len(res.Workspaces) != 1 || res.Workspaces[0].Status != experienceUpdated {
+		if err != nil || len(res.Workspaces) != 1 || res.Workspaces[0].Status != ExperienceUpdated {
 			t.Fatalf("rollback sin repos convertidos = %+v, %v", res, err)
 		}
 		if got := testExperienceRecord(t, fx.wsDir).Current().ID(); got != oldImg.ID() {
@@ -759,7 +759,7 @@ func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
 		revRes, revErr := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
 			ExperienceOptions{Workspaces: []string{"api-fix", "web"}, Yes: false}, false, deps)
 		requireCode(t, revErr, "experience.image_incompatible", CategoryGeneral)
-		if len(revRes.Workspaces) != 2 || revRes.Workspaces[0].Status != experienceFailed || revRes.Workspaces[1].Status != experiencePending {
+		if len(revRes.Workspaces) != 2 || revRes.Workspaces[0].Status != ExperienceFailed || revRes.Workspaces[1].Status != ExperiencePending {
 			t.Fatalf("revisión mixta inesperada: %+v", revRes.Workspaces)
 		}
 
@@ -771,11 +771,11 @@ func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
 		if !ok || len(details.Workspaces) != 2 {
 			t.Fatalf("detalles inesperados: %+v", batchErr.Details)
 		}
-		if applyRes.Workspaces[0].Status != experienceFailed || applyRes.Workspaces[0].Error == nil ||
+		if applyRes.Workspaces[0].Status != ExperienceFailed || applyRes.Workspaces[0].Error == nil ||
 			applyRes.Workspaces[0].Error.Code != "experience.image_incompatible" {
 			t.Errorf("api-fix debía quedar failed con experience.image_incompatible: %+v", applyRes.Workspaces[0])
 		}
-		if applyRes.Workspaces[1].Status != experienceUpdated {
+		if applyRes.Workspaces[1].Status != ExperienceUpdated {
 			t.Errorf("web debía quedar updated: %+v", applyRes.Workspaces[1])
 		}
 		if got := testExperienceRecord(t, fx.wsDir); got != recAPI {
@@ -874,7 +874,7 @@ func TestExperienceRemoteTarget(t *testing.T) {
 		res, err := upgrade(t, e)
 		requireCode(t, err, "target.ssh_failed", CategoryGeneral)
 		for _, w := range res.Workspaces {
-			if (w.Workspace == "api-fix" || w.Workspace == "api-dos") && w.Status != experienceUpdated {
+			if (w.Workspace == "api-fix" || w.Workspace == "api-dos") && w.Status != ExperienceUpdated {
 				t.Errorf("el resultado parcial debía decir que %s quedó actualizado: %+v", w.Workspace, w)
 			}
 		}
@@ -1039,9 +1039,9 @@ func TestExperienceUpgradePersistConflict(t *testing.T) {
 		stored string // experiencia registrada; "" sin registro ni contenedor
 		status string
 	}{
-		{"pendiente", testOtherExperienceID, experiencePending},
-		{"al día", testExperienceID, experienceUpToDate},
-		{"sin origen", "", experienceUpToDate},
+		{"pendiente", testOtherExperienceID, ExperiencePending},
+		{"al día", testExperienceID, ExperienceUpToDate},
+		{"sin origen", "", ExperienceUpToDate},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1115,4 +1115,56 @@ func experienceRecordSnapshot(t *testing.T, wsDir string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// El manager muestra la revisión con las mismas funciones que el CLI y arma
+// resultados sin importar internal/experience: el texto y el JSON no cambian.
+func TestExperienceResultDescriptionForManager(t *testing.T) {
+	const v1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const v2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	if NewExperienceImage("v1") != nil {
+		t.Fatal("un ID inválido no da una imagen")
+	}
+	item := ExperienceWorkspaceResult{
+		Workspace: "api", Status: ExperiencePending,
+		Source: NewExperienceImage(v1), Destination: NewExperienceImage(v2),
+		Diff:      NewExperienceDiff("1", "2", []string{"rg"}, []string{"fd"}),
+		Conflicts: ProfileExperienceConflicts{Tools: []string{"node"}},
+		Container: &ExperienceContainer{ID: "c1", Running: true},
+	}
+	if item.SourceText() != v1 || item.DestinationText() != v2 {
+		t.Fatalf("origen y destino = %q, %q", item.SourceText(), item.DestinationText())
+	}
+	if (ExperienceWorkspaceResult{}).SourceText() != "sin experiencia" {
+		t.Fatal("sin origen se dice «sin experiencia»")
+	}
+	wantDiff := []string{"Contrato de 1 a 2.", "Entra rg", "Sale fd"}
+	if got := item.DiffLines(); !slices.Equal(got, wantDiff) {
+		t.Fatalf("DiffLines = %q", got)
+	}
+	if !item.HasConflicts() || (ExperienceWorkspaceResult{}).HasConflicts() {
+		t.Fatal("HasConflicts no distingue los choques")
+	}
+	wantConflicts := []string{"El perfil ya declara node. Quita esas herramientas del perfil."}
+	if got := item.ConflictLines(); !slices.Equal(got, wantConflicts) {
+		t.Fatalf("ConflictLines = %q", got)
+	}
+	result := ExperienceResult{Workspaces: []ExperienceWorkspaceResult{item}, DeletedImages: []string{}, Warnings: []string{}}
+	wantText := "api pasaría de " + v1 + " a " + v2 + "\n" +
+		"  Contrato de 1 a 2.\n  Entra rg\n  Sale fd\n" +
+		"  El perfil ya declara node. Quita esas herramientas del perfil.\n" +
+		"  --yes eliminará el contenedor c1 en marcha y cerrará sus sesiones."
+	if got := result.Text(); got != wantText {
+		t.Fatalf("Text =\n%s\nquiero\n%s", got, wantText)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `{"workspaces":[{"workspace":"api","status":"pending","source":{"id":"` + v1 + `"},"destination":{"id":"` + v2 + `"},` +
+		`"diff":{"contract_before":"1","contract_after":"2","contract_changed":true,"source_tools_known":true,"source_versions_known":true,"destination_versions_known":true,"added":[{"name":"rg"}],"removed":[{"name":"fd"}]},` +
+		`"conflicts":{"tools":["node"]},"container":{"id":"c1","running":true}}],"deleted_images":[],"warnings":[]}`
+	if string(data) != wantJSON {
+		t.Fatalf("JSON =\n%s\nquiero\n%s", data, wantJSON)
+	}
 }

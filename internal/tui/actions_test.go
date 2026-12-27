@@ -172,7 +172,7 @@ func TestMenuOnlyPossibleActions(t *testing.T) {
 	h := newHarness(t, f, 80, 24)
 	h.choose("notas")
 	h.keys("space")
-	h.mustNotShow("apagar")
+	h.mustNotShow("apagar notas")
 	h.keys("esc")
 	f.gate("open:notas")
 	h.keys("enter", "space")

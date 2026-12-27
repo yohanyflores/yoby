@@ -79,15 +79,27 @@ func (m *model) fichaBox(w, h, x0 int) (string, []tea.Image) {
 	lines = append(lines, "")
 	// Las pestañas: debajo de la barra de arriba y del borde, con el margen.
 	y, x := 2+len(lines), x0+2
+	// Si no entran con su margen (80 columnas), van sin él.
+	pad := " "
+	full := 0
+	for _, t := range fichaTabs {
+		full += lipgloss.Width(t.String()) + 3
+	}
+	if full-1 > inner-1 {
+		pad = ""
+	}
 	var tabs []seg
 	for _, t := range fichaTabs {
 		st := sSub
 		if t == f.tab {
 			st = lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true)
 		}
-		label := " " + t.String() + " "
+		label := pad + t.String() + pad
 		m.addHit(x, x+lipgloss.Width(label), y, y, "tab", t.String())
-		tabs = append(tabs, seg{label, st}, seg{" ", sText})
+		tabs = append(tabs, seg{label, st})
+		if t != fichaTabs[len(fichaTabs)-1] {
+			tabs = append(tabs, seg{" ", sText})
+		}
 		x += lipgloss.Width(label) + 1
 	}
 	lines = append(lines, paint(inner-1, nil, tabs...), sMuted.Render(strings.Repeat("─", max(0, inner-2))))
@@ -170,10 +182,13 @@ func (m *model) tabBody(w int) []bline {
 		out = append(out, plain(sText, ""))
 	}
 	switch {
+	case st.loading && !st.loaded && f.tab == tabExperience:
+		return append(out, wrapped(sMuted, "revisando… (puede descargar la experiencia nueva)", w)...)
 	case st.loading && !st.loaded:
 		return append(out, plain(sMuted, "consultando…"))
 	case st.err != nil:
-		what := map[fichaTab]string{tabAccounts: "No se pudieron leer las cuentas: ", tabInbox: "No se pudo leer el inbox: ", tabSettings: "No se pudieron leer los ajustes: "}[f.tab]
+		what := map[fichaTab]string{tabAccounts: "No se pudieron leer las cuentas: ", tabExperience: "No se pudo revisar la experiencia: ",
+			tabInbox: "No se pudo leer el inbox: ", tabSettings: "No se pudieron leer los ajustes: "}[f.tab]
 		cli := cliOf(f.tab, f.ws)
 		if st.err.catalog {
 			cli = "yoby catalog validate"
@@ -194,6 +209,8 @@ func (m *model) tabBody(w int) []bline {
 		out = append(out, m.inboxLines(w)...)
 	case tabSettings:
 		out = append(out, m.settingLines(w)...)
+	case tabExperience:
+		out = append(out, m.experienceLines(w)...)
 	}
 	return out
 }
@@ -359,6 +376,14 @@ func (m *model) dialogLines(bw, h int) (title string, lines []string, marks map[
 	case dlgInput:
 		lines = append(lines, sBrand.Render("› ")+sText.Render(d.text)+sBrand.Render("▏"))
 	case dlgConfirm:
+		if d.purpose == "upgrade" || d.purpose == "rollback" {
+			what := "⏎ actualiza; esc no cambia nada."
+			if d.purpose == "rollback" {
+				what = "⏎ vuelve a la anterior; esc no cambia nada."
+			}
+			lines = append(lines, sMuted.Render(what))
+			break
+		}
 		lines = append(lines, m.fileList(d, d.files, bw-4)...)
 		lines = append(lines, "", sMuted.Render("⏎ los borra; esc no borra nada."))
 	}
@@ -395,6 +420,7 @@ var fichaHelpKeys = [][2]string{
 	{"← → h l", "cambiar de pestaña; ← en la 1.ª vuelve"},
 	{"↑↓  j k", "mover"},
 	{"⏎", "lo que dice la barra para la fila"},
+	{"", "  en experiencia: actualizar o volver, con confirmación"},
 	{"s", "guardar una sesión sin guardar"},
 	{"+", "agregar otra cuenta del agente elegido"},
 	{"esc", "volver a la lista, o dejar de esperar"},

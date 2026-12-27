@@ -57,10 +57,11 @@ func (m *model) secondTick() tea.Cmd {
 	return tea.Tick(time.Second, func(time.Time) tea.Msg { return secondMsg{} })
 }
 
-// ticking dice si hay una creación o un borrado en curso.
+// ticking dice si hay una creación, un borrado o un cambio de experiencia
+// en curso.
 func (m *model) ticking() bool {
 	for _, e := range m.entries {
-		if e.action != nil && (e.action.kind == actionCreate || e.action.kind == actionDelete) {
+		if e.action != nil && (e.action.kind == actionCreate || e.action.kind == actionDelete || e.action.kind == actionUpgrade) {
 			return true
 		}
 	}

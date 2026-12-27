@@ -46,6 +46,9 @@ type Commands struct {
 	IdentityList    func(ctx context.Context) (commands.IdentityListResult, error)
 	IconStyles      func() commands.IconStylesResult
 	CheckRepos      func(repos []string) error
+	// Los de la experiencia: revisan sin Yes y aplican con Yes.
+	ExperienceUpgrade  func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
+	ExperienceRollback func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -83,6 +86,9 @@ func DefaultCommands() Commands {
 		},
 		IconStyles: commands.IconStyles,
 		CheckRepos: commands.CheckProjectRepos,
+
+		ExperienceUpgrade:  commands.ExperienceUpgrade,
+		ExperienceRollback: commands.ExperienceRollback,
 	}
 }
 
@@ -109,6 +115,7 @@ const (
 	modeFicha
 	modeForm
 	modeDelete
+	modeBatch
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -218,6 +225,9 @@ type model struct {
 	winImages []tea.Image
 	// helpTop es la primera fila de la ayuda a la vista, si no entra.
 	helpTop int
+	// batch es la acción de a varios en curso o con un resultado para ver;
+	// nil, ninguna.
+	batch *batch
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -339,6 +349,15 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		return m.opened(msg)
 	case stoppedMsg:
 		m.stopped(msg)
+		return m.batchStopped(msg)
+	case batchReviewedMsg:
+		m.batchReviewed(msg)
+	case batchAppliedMsg:
+		return m.batchApplied(msg)
+	case expReviewedMsg:
+		m.expReviewed(msg)
+	case expAppliedMsg:
+		return m.expApplied(msg)
 	case iconMsg:
 		if st := m.icons[msg.key]; st != nil {
 			st.res, st.done = msg.res, true
@@ -404,7 +423,8 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 }
 
 // busy dice si hay alguna acción en curso: una apertura, un apagado, una
-// creación, un borrado o la espera de un inicio de sesión.
+// creación, un borrado, un cambio de experiencia o la espera de un inicio de
+// sesión. Una acción de a varios queda en curso en sus filas.
 func (m *model) busy() bool { return m.opening() > 0 }
 
 // opening cuenta lo que está en curso: aperturas, apagados, creaciones,
@@ -421,6 +441,7 @@ func (m *model) opening() int {
 
 // cancelAll cancela todo lo que está en curso.
 func (m *model) cancelAll() {
+	m.haltBatch()
 	for _, e := range m.entries {
 		if e.action != nil {
 			e.action.cancel()

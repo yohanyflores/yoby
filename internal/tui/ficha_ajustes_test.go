@@ -12,7 +12,7 @@ import (
 func TestFichaSettingsOpenIn(t *testing.T) {
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.fichaShows("abrir rutas en panel flotante por defecto", "descargas ~/Downloads/yoby/api por defecto")
 	if !h.barHas("⏎", "cambiar…") {
 		t.Fatalf("barra %q", lastLine(h.screen()))
@@ -40,7 +40,7 @@ func TestFichaSettingsOpenIn(t *testing.T) {
 func TestFichaSettingsDownloads(t *testing.T) {
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.choose2("downloads")
 	// Hereda: va directo al selector; e escribe la ruta, vacía cancela.
 	h.keys("enter")
@@ -81,7 +81,7 @@ func TestFichaSettingsPrivateError(t *testing.T) {
 	f.remembered = []string{"acme"}
 	f.readErr["settings:api"] = &commands.Error{Code: "config.local_invalid", Message: "local.toml: [workspaces.infra] tiene una clave desconocida"}
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.fichaShows("No se pudieron leer los ajustes", "config.local_invalid", "yoby catalog validate")
 	h.mustNotShow("infra")
 }

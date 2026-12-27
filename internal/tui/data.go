@@ -61,9 +61,10 @@ type pendingCreate struct {
 	unknown bool
 }
 
-// action es una apertura, un apagado, una creación o un borrado en curso.
+// action es una apertura, un apagado, una creación, un borrado o un cambio de
+// experiencia en curso.
 type action struct {
-	kind     string // actionOpen, actionStop, actionCreate o actionDelete
+	kind     string // actionOpen, actionStop, actionCreate, actionDelete o actionUpgrade
 	cancel   context.CancelFunc
 	progress []string
 	// ceded dice si corre con la terminal cedida.
@@ -82,6 +83,8 @@ const (
 	actionStop   = "stop"
 	actionCreate = "create"
 	actionDelete = "delete"
+	// actionUpgrade cambia la experiencia: actualizar o volver a la anterior.
+	actionUpgrade = "upgrade"
 )
 
 // failure es una acción que falló.

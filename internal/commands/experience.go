@@ -35,7 +35,7 @@ type ExperienceWorkspaceResult struct {
 	Source      *experience.Identity       `json:"source"`
 	Destination *experience.Identity       `json:"destination"`
 	Diff        *experience.Diff           `json:"diff,omitempty"`
-	Conflicts   profileExperienceConflicts `json:"conflicts"`
+	Conflicts   ProfileExperienceConflicts `json:"conflicts"`
 	Container   *ExperienceContainer       `json:"container"`
 	Error       *Error                     `json:"error,omitempty"`
 }
@@ -54,10 +54,10 @@ type ExperienceResult struct {
 }
 
 const (
-	experienceUpToDate = "up_to_date"
-	experiencePending  = "pending"
-	experienceUpdated  = "updated"
-	experienceFailed   = "failed"
+	ExperienceUpToDate = "up_to_date"
+	ExperiencePending  = "pending"
+	ExperienceUpdated  = "updated"
+	ExperienceFailed   = "failed"
 )
 
 type experienceContext struct {
@@ -167,7 +167,7 @@ type workspaceExperienceChange struct {
 }
 
 func (c *workspaceExperienceChange) fail(err error) {
-	c.output.Status = experienceFailed
+	c.output.Status = ExperienceFailed
 	if typed, ok := AsError(err); ok {
 		c.output.Error = typed
 	} else {
@@ -262,7 +262,7 @@ func describeExperienceChange(ctx context.Context, port targetPort, deps imageDe
 	// igual con esa imagen, y con --yes bloquean el lote.
 	change.output.Conflicts = detectProfileExperienceConflicts(cat.Profile(), destination.Labels)
 	if !rollback && (change.output.Source == nil || change.output.Source.ID() == destination.Identity.ID()) {
-		change.output.Status = experienceUpToDate
+		change.output.Status = ExperienceUpToDate
 		return nil
 	}
 	origin, err := observeExperienceOrigin(ctx, deps, change.output.Source.ID())
@@ -271,7 +271,7 @@ func describeExperienceChange(ctx context.Context, port targetPort, deps imageDe
 	}
 	diff := experience.Compare(origin, metadataForDiff(destination.Labels, destination.Versions))
 	change.output.Diff = &diff
-	change.output.Status = experiencePending
+	change.output.Status = ExperiencePending
 	return nil
 }
 
@@ -389,7 +389,7 @@ func collectExperienceChanges(ctx context.Context, scope experienceContext, deps
 	for _, id := range scope.selected {
 		change := workspaceExperienceChange{
 			id: id, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.port().Info().UID, id),
-			output: ExperienceWorkspaceResult{Workspace: id.String(), Status: experiencePending},
+			output: ExperienceWorkspaceResult{Workspace: id.String(), Status: ExperiencePending},
 		}
 		if err := reviewWorkspaceExperience(ctx, deps, &change); err != nil {
 			change.fail(err)

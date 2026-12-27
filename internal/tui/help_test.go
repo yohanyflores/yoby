@@ -15,7 +15,7 @@ func TestHelp(t *testing.T) {
 		if h.m.mode != modeHelp {
 			t.Fatalf("? no abrió la ayuda: modo %v", h.m.mode)
 		}
-		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda", "→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas", "n nuevo workspace")
+		h.mustShow("ayuda", "⏎ ir a su ventana o abrirla", "o abrir otra ventana", "espacio todas las acciones", "/ buscar", "f filtrar por labels", "r volver a consultar", "q salir", "esc quitar la búsqueda", "→ l la ficha: cuentas, experiencia, inbox y ajustes", "c ir a las cuentas", "n nuevo workspace")
 		// A 80×24 no entra entera: ↑↓ la recorren.
 		if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar ↑↓ recorrer " {
 			t.Fatalf("barra de abajo = %q", bottom)
@@ -35,7 +35,8 @@ func TestHelp(t *testing.T) {
 func TestHelpFits(t *testing.T) {
 	h := newHarness(t, dayFake(), 120, 36)
 	h.keys("?")
-	h.mustShow("n nuevo workspace", "q salir", "en un formulario:", "cancelar sin crear")
+	h.mustShow("n nuevo workspace", "q salir", "en un formulario:", "cancelar sin crear",
+		"espacio X apagar todos los encendidos", "espacio U actualizar la experiencia de todos")
 	if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
 		t.Fatalf("barra de abajo = %q", bottom)
 	}
@@ -67,8 +68,8 @@ func TestHelpNamesNoEntity(t *testing.T) {
 func TestHelpFicha(t *testing.T) {
 	h := newHarness(t, fichaFake(), 80, 24)
 	h.keys("?")
-	h.mustShow("→ l la ficha: cuentas, inbox y ajustes", "c ir a las cuentas")
-	h.keys("esc", "right", "right", "?")
+	h.mustShow("→ l la ficha: cuentas, experiencia, inbox y ajustes", "c ir a las cuentas")
+	h.keys("esc", "right", "right", "right", "?")
 	h.mustShow("ayuda de la ficha", "← → h l cambiar de pestaña", "s guardar una sesión sin guardar", "+ agregar otra cuenta", "esc volver a la lista, o dejar de esperar")
 	h.keys("esc")
 	if h.m.mode != modeFicha || h.m.ficha == nil || h.m.ficha.tab != tabInbox {

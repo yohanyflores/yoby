@@ -124,6 +124,24 @@ type fake struct {
 	// nueva; saved, las sesiones guardadas; cleaned, cada selección borrada;
 	// changed, cada ajuste.
 	used, saved2, cleaned, changed []string
+	// Lo de la experiencia. expOf es la de cada workspace y expLatest la de
+	// yoby, como un dígito hexadecimal (expImage); expPrev, la anterior.
+	expOf, expPrev map[string]string
+	expLatest      string
+	// expConflict choca con el perfil; expFail falla al aplicar ese
+	// workspace; expReviewErr falla la revisión de un target («<target>») o
+	// la vuelta de un workspace («back:<ws>»), con el resultado armado;
+	// expBusy falla la aplicación de un target sin resultados; expCut la
+	// corta después de aplicar; expWarn son los avisos de un target.
+	expConflict  map[string]bool
+	expFail      map[string]error
+	expReviewErr map[string]error
+	expBusy      map[string]error
+	expCut       map[string]bool
+	expWarn      map[string][]string
+	// expCalls anota cada llamada: «upgrade <target> <ws,ws>» o «rollback
+	// <ws>», con « yes» si aplica.
+	expCalls []string
 }
 
 func newFake() *fake {
@@ -137,6 +155,9 @@ func newFake() *fake {
 		createErr: map[string]error{}, createErrOnce: map[string]error{}, registerOnErr: map[string]bool{},
 		review: map[string]commands.WorkspaceDeleteResult{}, reviewLater: map[string]commands.WorkspaceDeleteResult{}, afterStop: map[string]commands.WorkspaceDeleteResult{},
 		deleteErr: map[string]error{},
+		expOf:     map[string]string{}, expPrev: map[string]string{}, expLatest: "2",
+		expConflict: map[string]bool{}, expFail: map[string]error{}, expReviewErr: map[string]error{},
+		expBusy: map[string]error{}, expCut: map[string]bool{}, expWarn: map[string][]string{},
 	}
 }
 
@@ -433,7 +454,164 @@ func (f *fake) commands() Commands {
 		IdentityList:    f.identityList,
 		IconStyles:      commands.IconStyles,
 		CheckRepos:      commands.CheckProjectRepos,
+
+		ExperienceUpgrade:  f.experienceUpgrade,
+		ExperienceRollback: f.experienceRollback,
 	}
+}
+
+// expImage es la imagen cuyo ID repite el dígito d: «1» es sha256:111….
+func expImage(d string) string { return "sha256:" + strings.Repeat(d, 64) }
+
+// expShort es como la muestra el manager: los primeros 12 dígitos.
+func expShort(d string) string { return strings.Repeat(d, 12) }
+
+// expItem es la revisión de ws hacia dest; con f.mu tomado.
+func (f *fake) expItem(ws, dest string, rollback bool) commands.ExperienceWorkspaceResult {
+	cur := f.expOf[ws]
+	if cur == "" {
+		cur = "1"
+	}
+	item := commands.ExperienceWorkspaceResult{
+		Workspace: ws, Status: commands.ExperiencePending,
+		Source: commands.NewExperienceImage(expImage(cur)), Destination: commands.NewExperienceImage(expImage(dest)),
+	}
+	if f.expConflict[ws] {
+		item.Conflicts = commands.ProfileExperienceConflicts{Tools: []string{"node"}}
+	}
+	switch f.state[ws] {
+	case commands.WorkspaceRunning:
+		item.Container = &commands.ExperienceContainer{ID: "c-" + ws, Running: true}
+	case commands.WorkspaceStopped:
+		item.Container = &commands.ExperienceContainer{ID: "c-" + ws}
+	}
+	if cur == dest && !rollback {
+		item.Status = commands.ExperienceUpToDate
+		return item
+	}
+	item.Diff = commands.NewExperienceDiff("1", "1", []string{"tool-" + dest}, []string{"tool-" + cur})
+	return item
+}
+
+// expApply aplica item hacia dest; con f.mu tomado.
+func (f *fake) expApply(item *commands.ExperienceWorkspaceResult, dest string) {
+	ws := item.Workspace
+	if err := f.expFail[ws]; err != nil {
+		item.Status, item.Error = commands.ExperienceFailed, &commands.Error{Code: errorCode(err), Message: err.Error()}
+		if ce, ok := commands.AsError(err); ok {
+			item.Error = ce
+		}
+		return
+	}
+	cur := f.expOf[ws]
+	if cur == "" {
+		cur = "1"
+	}
+	f.expPrev[ws], f.expOf[ws] = cur, dest
+	item.Status = commands.ExperienceUpdated
+	if f.state[ws] != commands.WorkspaceNotCreated {
+		f.state[ws] = commands.WorkspaceNotCreated
+	}
+}
+
+func (f *fake) experienceUpgrade(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error) {
+	key := "upgrade " + opts.Target + " " + strings.Join(opts.Workspaces, ",")
+	gate := "exp:" + opts.Target
+	if opts.Yes {
+		key += " yes"
+		gate = "expyes:" + opts.Target
+	}
+	if !commands.PromptsDisabled(ctx) {
+		if opts.Yes {
+			return commands.ExperienceResult{}, errors.New("el manager aplica sin preguntas")
+		}
+		key += " ceded"
+	}
+	f.note(&f.expCalls, key)
+	if err := f.wait(ctx, gate); err != nil {
+		return commands.ExperienceResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if opts.Yes {
+		if err := f.expBusy[opts.Target]; err != nil {
+			return commands.ExperienceResult{}, err
+		}
+	}
+	res := commands.ExperienceResult{DeletedImages: []string{}, Warnings: slices.Clone(f.expWarn[opts.Target])}
+	if res.Warnings == nil {
+		res.Warnings = []string{}
+	}
+	for _, ws := range opts.Workspaces {
+		res.Workspaces = append(res.Workspaces, f.expItem(ws, f.expLatest, false))
+	}
+	if err := f.expReviewErr[opts.Target]; err != nil {
+		return res, err
+	}
+	if !opts.Yes {
+		return res, nil
+	}
+	for _, item := range res.Workspaces {
+		if item.HasConflicts() {
+			return res, cmdErr("profile.experience_tool", item.Workspace+" declara node, que ya fija la experiencia; quítalas del perfil")
+		}
+	}
+	var failed []string
+	for i := range res.Workspaces {
+		if res.Workspaces[i].Status == commands.ExperiencePending {
+			f.expApply(&res.Workspaces[i], f.expLatest)
+			if res.Workspaces[i].Status == commands.ExperienceFailed {
+				failed = append(failed, res.Workspaces[i].Workspace)
+			}
+		}
+	}
+	if f.expCut[opts.Target] {
+		return res, cmdErr("target.ssh_failed", "se cortó la conexión con "+opts.Target)
+	}
+	if len(failed) > 0 {
+		return res, cmdErr("experience.upgrade_failed", "Workspaces fallidos ["+strings.Join(failed, ", ")+"]")
+	}
+	return res, nil
+}
+
+func (f *fake) experienceRollback(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error) {
+	if len(opts.Workspaces) != 1 || !commands.PromptsDisabled(ctx) {
+		return commands.ExperienceResult{}, errors.New("el manager vuelve de a un workspace y sin preguntas")
+	}
+	ws := opts.Workspaces[0]
+	key, gate := "rollback "+ws, "back:"+ws
+	if opts.Yes {
+		key, gate = key+" yes", "backyes:"+ws
+	}
+	f.note(&f.expCalls, key)
+	if err := f.wait(ctx, gate); err != nil {
+		return commands.ExperienceResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	res := commands.ExperienceResult{DeletedImages: []string{}, Warnings: []string{}}
+	prev := f.expPrev[ws]
+	if prev == "" {
+		err := &commands.Error{Code: "experience.no_previous", Message: ws + " no tiene una experiencia anterior"}
+		res.Workspaces = []commands.ExperienceWorkspaceResult{{Workspace: ws, Status: commands.ExperienceFailed, Error: err}}
+		return res, err
+	}
+	item := f.expItem(ws, prev, true)
+	res.Workspaces = []commands.ExperienceWorkspaceResult{item}
+	if err := f.expReviewErr["back:"+ws]; err != nil {
+		return res, err
+	}
+	if !opts.Yes {
+		return res, nil
+	}
+	if item.HasConflicts() {
+		return res, cmdErr("profile.experience_tool", ws+" declara node, que ya fija la experiencia; quítalas del perfil")
+	}
+	f.expApply(&res.Workspaces[0], prev)
+	if res.Workspaces[0].Status == commands.ExperienceFailed {
+		return res, cmdErr("experience.upgrade_failed", "Workspaces fallidos ["+ws+"]")
+	}
+	return res, nil
 }
 
 var slugRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)

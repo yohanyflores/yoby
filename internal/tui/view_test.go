@@ -308,3 +308,78 @@ func TestDayViewRowWithTwoIcons(t *testing.T) {
 	// La vista previa: el cuadro del proyecto delante de su nombre.
 	h.mustShow("■ pr-32 en laptop")
 }
+
+// manyRunning son n workspaces en marcha, con nombres largos, en dos targets.
+func manyRunning(n int) *fake {
+	f := newFake()
+	f.project("pagos")
+	for i := range n {
+		target := "laptop"
+		if i%2 == 1 {
+			target = "servidor-de-integracion"
+		}
+		f.workspace(fmt.Sprintf("workspace-con-nombre-largo-%02d", i), "pagos", target, commands.WorkspaceRunning, hoursAgo(i+1))
+	}
+	return f
+}
+
+// La ventana de lo de a varios entra a 80×24 y 120×36 en cada fase, y si
+// no entra se recorre con ↑↓ sin perder lo de confirmar.
+func TestBatchWindowFits(t *testing.T) {
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			f := manyRunning(30)
+			f.stopErr["workspace-con-nombre-largo-03"] = cmdErr("workspace.busy", "workspace-con-nombre-largo-03 está ocupado por otro comando que lleva mucho tiempo")
+			h := newHarness(t, f, size[0], size[1])
+			h.keys("space", "X", "enter")
+			h.mustShow("¿Apagar los 30 encendidos?", "⏎ los apaga de a uno")
+			h.keys("enter")
+			h.mustShow("⏎ cierra.")
+			if !h.m.batch.more || !h.barHas("↑↓", "recorrer") {
+				t.Fatalf("no ofrece recorrer: %q", lastLine(h.screen()))
+			}
+			for range 40 {
+				h.keys("down")
+			}
+			h.mustShow("vuelve arriba", "r reintenta lo no hecho (1)")
+			h.keys("esc")
+
+			// La revisión de la experiencia de todos, con choques largos.
+			for i := range 30 {
+				ws := fmt.Sprintf("workspace-con-nombre-largo-%02d", i)
+				f.expOf[ws] = "1"
+				f.expConflict[ws] = i%2 == 1
+			}
+			h.keys("space", "U", "enter")
+			h.mustShow("En servidor-de-integracion no se actualiza", "⏎ actualiza 15")
+			h.keys("pgdown", "pgdown")
+			h.screen()
+		})
+	}
+}
+
+// La pestaña experiencia entra a 80×24 y 120×36 con muchos cambios, y la
+// confirmación los acota.
+func TestExperienceTabFits(t *testing.T) {
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			f := fichaFake()
+			h := newHarness(t, f, size[0], size[1])
+			h.keys("right", "right")
+			// Muchas herramientas que entran y salen.
+			var added, removed []string
+			for i := range 25 {
+				added = append(added, fmt.Sprintf("herramienta-nueva-%02d", i))
+				removed = append(removed, fmt.Sprintf("herramienta-vieja-%02d", i))
+			}
+			st := h.m.ficha.cur()
+			st.experience.Workspaces[0].Diff = commands.NewExperienceDiff("1", "2", added, removed)
+			h.mustShow("actualizar a " + expShort("2"))
+			h.keys("pgdown", "pgdown", "pgdown")
+			h.screen()
+			h.choose2("upgrade")
+			h.keys("enter")
+			h.mustShow("cambios más, en la pestaña")
+		})
+	}
+}

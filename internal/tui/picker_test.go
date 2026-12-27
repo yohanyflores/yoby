@@ -32,7 +32,7 @@ func openDownloads(t *testing.T, w, hgt int) (*fake, *harness) {
 	t.Helper()
 	f := fichaFake()
 	h := newHarness(t, f, w, hgt)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.choose2("downloads")
 	h.keys("enter")
 	if h.m.picker == nil || !h.m.picker.loaded {
@@ -242,7 +242,7 @@ func TestPickerFirstReadFails(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(closed, 0o755) })
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.choose2("downloads")
 	h.keys("enter")
 	if h.m.picker == nil || h.m.picker.loaded {
@@ -331,7 +331,7 @@ func TestPickerReadingThenFails(t *testing.T) {
 	pickerHome(t)
 	f := fichaFake()
 	h := newHarness(t, f, 120, 36)
-	h.keys("right", "right", "right")
+	h.keys("right", "right", "right", "right")
 	h.choose2("downloads")
 	h.m.cmds.HostFolder = func(context.Context, string) (commands.HostFolderResult, error) {
 		return commands.HostFolderResult{}, &commands.Error{Code: "host.folder_failed", Message: "no se pudo leer ~/x: sin permiso"}

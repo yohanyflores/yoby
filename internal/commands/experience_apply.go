@@ -43,7 +43,7 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 	var retired []experience.Identity
 	for i := range changes {
 		change := &changes[i]
-		if change.output.Status != experiencePending {
+		if change.output.Status != ExperiencePending {
 			continue
 		}
 		if err := checkExperienceDestinationCompatibility(deps.port(), scope.target.RootDir, change.id, destination); err != nil {
@@ -64,7 +64,7 @@ func applyExperienceChanges(ctx context.Context, deps openDeps, scope experience
 			}
 			continue
 		}
-		change.output.Status = experienceUpdated
+		change.output.Status = ExperienceUpdated
 		if !rollback {
 			retired = append(retired, change.stored.Previous())
 		}
@@ -223,9 +223,9 @@ func experienceBatchError(result ExperienceResult) error {
 	var updated, failed []string
 	for _, item := range result.Workspaces {
 		switch item.Status {
-		case experienceUpdated:
+		case ExperienceUpdated:
 			updated = append(updated, item.Workspace)
-		case experienceFailed:
+		case ExperienceFailed:
 			failed = append(failed, fmt.Sprintf("%s (%s)", item.Workspace, item.Error.Message))
 		}
 	}

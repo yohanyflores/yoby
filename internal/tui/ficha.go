@@ -22,15 +22,16 @@ type fichaTab int
 
 const (
 	tabAccounts fichaTab = iota
+	tabExperience
 	tabInbox
 	tabSettings
 )
 
 // fichaTabs son las pestañas, en orden: las entregas siguientes suman aquí.
-var fichaTabs = []fichaTab{tabAccounts, tabInbox, tabSettings}
+var fichaTabs = []fichaTab{tabAccounts, tabExperience, tabInbox, tabSettings}
 
 func (t fichaTab) String() string {
-	return [...]string{"cuentas", "inbox", "ajustes"}[t]
+	return [...]string{"cuentas", "experiencia", "inbox", "ajustes"}[t]
 }
 
 // ficha es la ficha abierta: de qué workspace, en qué visita, qué pestaña y
@@ -60,6 +61,10 @@ type tabState struct {
 	accounts commands.AgentAccountListResult
 	inbox    commands.InboxListResult
 	settings commands.WorkspaceSettingsResult
+	// experience es la revisión de upgrade del workspace; back, la de
+	// volver a la anterior, que se pide al elegir esa fila.
+	experience commands.ExperienceResult
+	back       *backReview
 	// acting dice que corre una acción de la pestaña.
 	acting bool
 	// notice es lo que dejó la última acción, con textos del manager.
@@ -122,7 +127,9 @@ type (
 		accounts commands.AgentAccountListResult
 		inbox    commands.InboxListResult
 		settings commands.WorkspaceSettingsResult
-		err      error
+		// experience es la revisión de upgrade.
+		experience commands.ExperienceResult
+		err        error
 	}
 	// fichaDoneMsg es el resultado de una acción de una pestaña: notice ya
 	// dice qué pasó.
@@ -230,6 +237,10 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 	m.seq++
 	st.seq, st.loading = m.seq, true
 	ws, visit, seq, cmds := f.ws, f.visit, m.seq, m.cmds
+	target := ""
+	if e := m.entries[ws]; e != nil {
+		target = e.target
+	}
 	read := func(ctx context.Context) fichaReadMsg {
 		msg := fichaReadMsg{ws: ws, visit: visit, tab: tab, seq: seq}
 		switch tab {
@@ -239,6 +250,8 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 			msg.inbox, msg.err = cmds.InboxList(ctx, commands.InboxOptions{Workspace: ws})
 		case tabSettings:
 			msg.settings, msg.err = cmds.Settings(ctx, commands.WorkspaceSettingsOptions{Workspace: ws})
+		case tabExperience:
+			msg.experience, msg.err = cmds.ExperienceUpgrade(ctx, commands.ExperienceOptions{Workspaces: []string{ws}, Target: target})
 		}
 		return msg
 	}
@@ -247,10 +260,6 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 		return m.background(func() tea.Msg { return read(ctx) })
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	target := ""
-	if e := m.entries[ws]; e != nil {
-		target = e.target
-	}
 	run := &cededRun{intro: fmt.Sprintf("yoby: conectando con %s en esta terminal; Ctrl+C lo cancela.\n", target), ceding: m.ceding, cancel: cancel}
 	var msg fichaReadMsg
 	run.run = func(io.Writer) { msg = read(ctx) }
@@ -277,7 +286,7 @@ func (m *model) fichaRead(msg fichaReadMsg) {
 		return
 	}
 	st.err, st.loaded = nil, true
-	st.accounts, st.inbox, st.settings = msg.accounts, msg.inbox, msg.settings
+	st.accounts, st.inbox, st.settings, st.experience = msg.accounts, msg.inbox, msg.settings, msg.experience
 	if msg.tab == f.tab {
 		f.row = min(f.row, max(0, len(m.tabRows())-1))
 	}
@@ -319,6 +328,8 @@ func cliOf(tab fichaTab, ws string) string {
 		return "yoby agent account list --workspace " + ws
 	case tabInbox:
 		return "yoby inbox list " + ws
+	case tabExperience:
+		return "yoby experience upgrade " + ws
 	}
 	return "yoby workspace settings " + ws
 }
@@ -352,7 +363,7 @@ func (m *model) sharedText(ids []string) string {
 
 // frow es una fila elegible de la pestaña.
 type frow struct {
-	kind    string // agent, account, file, openin, downloads
+	kind    string // agent, account, file, openin, downloads, upgrade, rollback
 	agent   *commands.AgentAccounts
 	account *commands.AgentAccountEntry
 	file    *commands.InboxFile
@@ -381,6 +392,8 @@ func (m *model) tabRows() []frow {
 		}
 	case tabSettings:
 		out = append(out, frow{kind: "openin"}, frow{kind: "downloads"})
+	case tabExperience:
+		out = append(out, m.experienceRows()...)
 	}
 	return out
 }
@@ -433,6 +446,10 @@ func (m *model) enterLabel() string {
 		return "limpiar…"
 	case "openin", "downloads":
 		return "cambiar…"
+	case "upgrade":
+		return "actualizar…"
+	case "rollback":
+		return "volver…"
 	}
 	return ""
 }
@@ -551,6 +568,10 @@ func (m *model) fichaEnter() tea.Cmd {
 			d.options = append(d.options, option{id: commands.SettingInherit, name: "heredar"})
 		}
 		f.dlg = d
+	case "upgrade":
+		f.dlg = m.upgradeDialog(false)
+	case "rollback":
+		return m.reviewRollback()
 	case "downloads":
 		if f.cur().settings.Downloads.Origin == "workspace" {
 			f.dlg = &dialog{kind: dlgChoice, purpose: "downloads", title: "descargas", options: []option{
@@ -894,6 +915,12 @@ func (m *model) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 	case dlgConfirm:
 		if k.String() == "enter" {
 			f.dlg = nil
+			switch d.purpose {
+			case "upgrade":
+				return m.applyExperience(false)
+			case "rollback":
+				return m.applyExperience(true)
+			}
 			return m.cleanInbox(d.files)
 		}
 	}

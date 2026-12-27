@@ -31,7 +31,8 @@ func fichaFake() *fake {
 	return f
 }
 
-// Entrar y volver: → abre cuentas, → pasa a inbox, esc vuelve con api.
+// Entrar y volver: → abre cuentas, → pasa a experiencia y después a inbox,
+// esc vuelve con api.
 func TestFichaEnterAndBack(t *testing.T) {
 	for _, size := range sizes {
 		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
@@ -41,7 +42,7 @@ func TestFichaEnterAndBack(t *testing.T) {
 			if h.m.mode != modeFicha || h.m.ficha == nil || h.m.ficha.ws != "api" || h.m.ficha.tab != tabAccounts {
 				t.Fatalf("→ no abrió las cuentas de api: modo %v, ficha %+v", h.m.mode, h.m.ficha)
 			}
-			h.mustShow("ficha", "cuentas", "inbox", "ajustes", "identidad trabajo", "personal", "trabajo", "codex")
+			h.mustShow("ficha", "cuentas", "experiencia", "inbox", "ajustes", "identidad trabajo", "personal", "trabajo", "codex")
 			// El último uso va junto a la identidad, si entra; si no, nada
 			// de él, ni cortado.
 			row := strings.Split(h.screen(), "\n")[h.lineOf("identidad trabajo")]
@@ -57,6 +58,11 @@ func TestFichaEnterAndBack(t *testing.T) {
 				t.Fatalf("barra de abajo = %q", bottom)
 			}
 			h.keys("right")
+			if h.m.ficha.tab != tabExperience {
+				t.Fatalf("→ no pasó a experiencia: %v", h.m.ficha.tab)
+			}
+			h.mustShow("Hay una experiencia nueva")
+			h.keys("right")
 			h.mustShow("captura.png", "query.sql", "volcado.csv")
 			h.keys("l")
 			if h.m.ficha.tab != tabSettings {
@@ -64,7 +70,7 @@ func TestFichaEnterAndBack(t *testing.T) {
 			}
 			h.mustShow("abrir rutas en", "panel flotante", "por defecto")
 			// En la última, → no hace nada; ← y h vuelven.
-			h.keys("right", "left", "h")
+			h.keys("right", "left", "h", "h")
 			if h.m.ficha.tab != tabAccounts {
 				t.Fatalf("← h: pestaña %v", h.m.ficha.tab)
 			}
@@ -101,9 +107,9 @@ func TestFichaFromList(t *testing.T) {
 	if h.m.mode != modeFicha || h.m.ficha.tab != tabAccounts {
 		t.Fatalf("c: modo %v", h.m.mode)
 	}
-	// Desde el menú: cuentas, inbox y ajustes del elegido.
+	// Desde el menú: cuentas, experiencia, inbox y ajustes del elegido.
 	h.keys("esc", "space")
-	h.mustShow("c cuentas de api", "inbox de api", "ajustes de api")
+	h.mustShow("c cuentas de api", "experiencia de api", "inbox de api", "ajustes de api")
 	h.typeText("inbox")
 	h.keys("enter")
 	if h.m.mode != modeFicha || h.m.ficha.tab != tabInbox {
@@ -257,7 +263,7 @@ func TestFichaLateAnswer(t *testing.T) {
 	f.mu.Lock()
 	f.inbox["api"] = []commands.InboxFile{{Name: "viejo.txt", Size: 1, ModTime: now}}
 	f.mu.Unlock()
-	h.keys("right", "right")
+	h.keys("right", "right", "right")
 	h.mustShow("consultando…")
 	// Mientras tanto, las teclas responden.
 	h.keys("esc")
@@ -267,7 +273,7 @@ func TestFichaLateAnswer(t *testing.T) {
 	f.mu.Lock()
 	f.inbox["api"] = []commands.InboxFile{{Name: "nuevo.txt", Size: 1, ModTime: now}}
 	f.mu.Unlock()
-	h.keys("right", "right")
+	h.keys("right", "right", "right")
 	f.release("inbox:api")
 	h.settle()
 	h.mustShow("nuevo.txt")
@@ -293,9 +299,9 @@ func TestFichaServerDown(t *testing.T) {
 	}
 	h.keys("right")
 	h.mustShow("No se pudieron leer las cuentas", "Connection refused", "r vuelve a consultar")
-	h.keys("right", "right")
+	h.keys("right", "right", "right")
 	h.mustShow("panel flotante")
-	h.keys("left", "left")
+	h.keys("left", "left", "left")
 	f.mu.Lock()
 	delete(f.readErr, "accounts:infra")
 	f.mu.Unlock()
@@ -335,7 +341,7 @@ func TestFichaTerminalRetry(t *testing.T) {
 // Filtrar desde la ficha vuelve a la ficha, en la misma pestaña.
 func TestFichaFilter(t *testing.T) {
 	h := newHarness(t, fichaFake(), 120, 36)
-	h.keys("right", "right", "f")
+	h.keys("right", "right", "right", "f")
 	if h.m.mode != modeFilter {
 		t.Fatalf("f: modo %v", h.m.mode)
 	}

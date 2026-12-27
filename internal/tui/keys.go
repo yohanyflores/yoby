@@ -49,6 +49,19 @@ func (m *model) actions() []menuItem {
 	if failedCreate(e) {
 		out = append(out, menuItem{id: "act:dismiss", name: "quitar " + e.id + " de la lista"})
 	}
+	// Lo de a varios: mientras corre, solo ver su progreso; con un resultado,
+	// verlo, hasta cerrarlo o empezar otra.
+	if b := m.batch; b != nil && b.phase == phaseRunning {
+		out = append(out, menuItem{id: "act:batch", name: "ver el progreso de " + b.title()})
+	} else if b != nil && b.phase == phaseDone {
+		out = append(out, menuItem{id: "act:batch", name: "ver el resultado de " + b.title()})
+	}
+	if m.canStopAll() {
+		out = append(out, menuItem{id: "act:stop-all", key: "X", name: "apagar todos los encendidos"})
+	}
+	if m.canUpgradeAll() {
+		out = append(out, menuItem{id: "act:upgrade-all", key: "U", name: "actualizar la experiencia de todos"})
+	}
 	out = append(out, menuItem{id: "act:new", key: "n", name: "nuevo workspace"}, menuItem{id: "act:new-project", name: "nuevo proyecto"})
 	if m.hasRows() || m.search != "" {
 		out = append(out, menuItem{id: "act:search", key: "/", name: "buscar"})
@@ -63,7 +76,8 @@ func (m *model) actions() []menuItem {
 		if m.canAccounts(e) {
 			out = append(out, menuItem{id: "act:accounts", key: "c", name: "cuentas de " + e.id})
 		}
-		out = append(out, menuItem{id: "act:inbox", name: "inbox de " + e.id}, menuItem{id: "act:settings", name: "ajustes de " + e.id})
+		out = append(out, menuItem{id: "act:experience", name: "experiencia de " + e.id},
+			menuItem{id: "act:inbox", name: "inbox de " + e.id}, menuItem{id: "act:settings", name: "ajustes de " + e.id})
 	}
 	out = append(out, menuItem{id: "act:help", key: "?", name: "ayuda"})
 	return append(out, menuItem{id: "act:quit", key: "q", name: "salir"})
@@ -72,7 +86,8 @@ func (m *model) actions() []menuItem {
 // menu son las filas del menú con lo escrito: primero la acción cuya tecla
 // es lo escrito, después las acciones y los workspaces que lo contienen.
 func (m *model) menu() []menuItem {
-	q := strings.ToLower(strings.TrimSpace(m.menuText))
+	typed := strings.TrimSpace(m.menuText)
+	q := strings.ToLower(typed)
 	acts := m.actions()
 	if q == "" {
 		return acts
@@ -90,7 +105,8 @@ func (m *model) menu() []menuItem {
 			name = strings.ReplaceAll(name, strings.ToLower(sel), "")
 		}
 		switch {
-		case a.key == q:
+		// La tecla distingue mayúsculas: x apaga uno, X apaga todos.
+		case a.key == typed:
 			first = append(first, a)
 		case strings.Contains(name, q):
 			rest = append(rest, a)
@@ -190,6 +206,8 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		return m.keyForm(k)
 	case modeDelete:
 		return m.keyDelete(k)
+	case modeBatch:
+		return m.keyBatch(k)
 	}
 	return m.keyList(k)
 }
@@ -249,6 +267,14 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 		if m.canDelete(m.selectedEntry()) {
 			m.notice = "para borrar: espacio d enter"
 		}
+	case "X":
+		if m.canStopAll() {
+			m.notice = "para apagar todos: espacio X enter"
+		}
+	case "U":
+		if m.canUpgradeAll() {
+			m.notice = "para actualizar todos: espacio U enter"
+		}
 	case "q", "ctrl+c":
 		return m.askQuit()
 	}
@@ -282,6 +308,14 @@ func (m *model) do(id string) tea.Cmd {
 		return m.newWorkspaceForm(nil, false, "")
 	case "act:new-project":
 		return m.newProjectForm()
+	case "act:stop-all":
+		m.startStopAll()
+	case "act:upgrade-all":
+		return m.startUpgradeAll()
+	case "act:batch":
+		m.mode = modeBatch
+	case "act:experience":
+		return m.openFicha(tabExperience)
 	case "act:accounts":
 		return m.openFicha(tabAccounts)
 	case "act:inbox":
@@ -453,6 +487,8 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 		m.quitting = true
 	case "c":
 		m.quitting = true
+		// Lo de a varios no empieza nada más.
+		m.haltBatch()
 		for _, e := range m.entries {
 			if e.action != nil {
 				e.action.cancel()
