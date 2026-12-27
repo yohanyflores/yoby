@@ -60,9 +60,11 @@ func (m *model) wsIcon(e *entry) string {
 	return m.projectIcon(e.project)
 }
 
-// Tamaños en celdas: el grande de la vista previa y el chico de la lista.
+// Tamaños en celdas: el grande de la vista previa, el intermedio de las
+// filas de dos líneas y el chico de la lista.
 const (
 	bigW, bigH     = 8, 4
+	midW, midH     = 4, 2
 	smallW, smallH = 2, 1
 )
 
@@ -143,7 +145,7 @@ func (m *model) sharpImages() bool {
 func (m *model) bigIcon(raw string, x, y int) ([]string, *tea.Image) {
 	res, ok := m.iconOf(raw)
 	if ok && res.Image != nil {
-		if img, ok := m.cut(res.Image, "big-"+raw, x, y); ok {
+		if img, ok := m.cut(res.Image, "big-"+raw, x, y, bigW, bigH); ok {
 			rows := make([]string, bigH)
 			for i := range rows {
 				rows[i] = strings.Repeat(" ", bigW)
@@ -159,15 +161,15 @@ func (m *model) bigIcon(raw string, x, y int) ([]string, *tea.Image) {
 	return rows, nil
 }
 
-// cut es la imagen grande en (x, y), o la parte que la ventana del manager
-// deja a la vista.
-func (m *model) cut(src image.Image, key string, x, y int) (*tea.Image, bool) {
-	v, ok := m.visible(x, y, bigW, bigH)
+// cut es la imagen de w×h celdas en (x, y), o la parte que la ventana del
+// manager deja a la vista.
+func (m *model) cut(src image.Image, key string, x, y, w, h int) (*tea.Image, bool) {
+	v, ok := m.visible(x, y, w, h)
 	if !ok {
 		return nil, false
 	}
-	img := &tea.Image{Image: src, Key: key, X: x, Y: y, Width: bigW, Height: bigH}
-	if v == (rect{0, 0, bigW, bigH}) {
+	img := &tea.Image{Image: src, Key: key, X: x, Y: y, Width: w, Height: h}
+	if v == (rect{0, 0, w, h}) {
 		return img, true
 	}
 	sub, ok := src.(interface {
@@ -179,12 +181,27 @@ func (m *model) cut(src image.Image, key string, x, y int) (*tea.Image, bool) {
 	b := src.Bounds()
 	px := func(c, n, size int) int { return c * size / n }
 	part := image.Rect(
-		b.Min.X+px(v.x0, bigW, b.Dx()), b.Min.Y+px(v.y0, bigH, b.Dy()),
-		b.Min.X+px(v.x1, bigW, b.Dx()), b.Min.Y+px(v.y1, bigH, b.Dy()))
+		b.Min.X+px(v.x0, w, b.Dx()), b.Min.Y+px(v.y0, h, b.Dy()),
+		b.Min.X+px(v.x1, w, b.Dx()), b.Min.Y+px(v.y1, h, b.Dy()))
 	img.Image = sub.SubImage(part)
 	img.Key = fmt.Sprintf("%s-%d-%d-%d-%d", key, v.x0, v.y0, v.x1, v.y1)
 	img.X, img.Y, img.Width, img.Height = x+v.x0, y+v.y0, v.x1-v.x0, v.y1-v.y0
 	return img, true
+}
+
+// midIcon es el ícono intermedio raw en las dos líneas de una fila, y la
+// imagen que va encima si la terminal la dibuja de verdad, entera o
+// recortada por la ventana del manager. Si no, un bloque de su color.
+func (m *model) midIcon(raw string, x, y int) ([midH]seg, *tea.Image) {
+	res, ok := m.iconOf(raw)
+	if ok && res.Image != nil && m.sharpImages() {
+		if img, ok := m.cut(res.Image, "mid-"+raw, x, y, midW, midH); ok {
+			blank := seg{strings.Repeat(" ", midW), sText}
+			return [midH]seg{blank, blank}, img
+		}
+	}
+	block := seg{strings.Repeat("█", midW), fg(m.iconColor(raw))}
+	return [midH]seg{block, block}, nil
 }
 
 // smallIcon es el ícono chico raw en una fila, y la imagen si la terminal la

@@ -394,7 +394,7 @@ func TestAdminViewSizes(t *testing.T) {
 			f.extraTargets = []string{"vps-2"}
 			h := newHarness(t, f, size[0], size[1])
 			h.toAdmin(kindWorkspaces)
-			h.mustShow("administrar", "workspaces", "● ■ api", "5 de 5")
+			h.mustShow("administrar", "workspaces", "● api", "pagos · laptop", "5 de 5")
 			h.keys("right")
 			h.mustShow("cuentas")
 			h.keys("esc", "J")

@@ -85,13 +85,14 @@ func TestAdminProjectList(t *testing.T) {
 	if got := h.m.adminRows(kindProjects); !slices.Equal(got, []string{"facturas", "infra", "landing", "pagos", "pr-32"}) {
 		t.Fatalf("proyectos = %v", got)
 	}
-	h.mustShow("facturas acme 0 ws", "pagos 2 workspaces", "5 de 5")
+	// Cinco proyectos en 120×36: dos líneas por fila.
+	h.mustShow("facturas 0 ws", "acme · 1 repo", "pagos 2 ws", "acme, globex · 2 rep", "5 de 5")
 	h.filterTo("acme")
 	if got := h.m.adminRows(kindProjects); !slices.Equal(got, []string{"facturas", "landing", "pagos", "pr-32"}) {
 		t.Fatalf("con acme = %v", got)
 	}
 	h.adminPick("pagos")
-	h.mustShow("pagos acme 2 ws")
+	h.mustShow("pagos 2 ws", "acme · 2 repos")
 	h.keys("right")
 	h.mustShow("acme", "tiene 2 workspaces")
 	h.mustNotShow("globex", "infra")

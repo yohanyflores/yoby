@@ -529,3 +529,74 @@ func TestProjectIconSpacedFromName(t *testing.T) {
 	}
 	check("ficha")
 }
+
+// El ícono intermedio: con imágenes de verdad, la imagen de 4×2 sobre celdas
+// vacías; tapado en parte por una ventana, recortado; tapado entero, el
+// bloque de su color en las dos líneas.
+func TestMidIconAsImage(t *testing.T) {
+	f := dayFake()
+	f.icon = testIcon()
+	h := newHarness(t, f, 120, 36)
+	h.send(tea.ImageSupportMsg{Protocol: tea.ImageProtocolKitty})
+	m := h.m
+	rows, img := m.midIcon("shapes:api", 30, 5)
+	if img == nil || img.Width != midW || img.Height != midH || img.X != 30 || img.Y != 5 || img.Key != "mid-shapes:api" {
+		t.Fatalf("imagen = %+v", img)
+	}
+	for _, r := range rows {
+		if r.t != strings.Repeat(" ", midW) {
+			t.Fatalf("debajo de la imagen hay %q", r.t)
+		}
+	}
+	// Una ventana que tapa la línea de abajo, de lado a lado (la barra de
+	// arriba corre una fila).
+	m.cover = rect{28, 7, 40, 12}
+	rows, img = m.midIcon("shapes:api", 30, 5)
+	if img == nil || img.Width != midW || img.Height != 1 || img.Y != 5 {
+		t.Fatalf("recorte = %+v", img)
+	}
+	if b := img.Image.Bounds(); b.Dy() != 8 || b.Dx() != 16 {
+		t.Fatalf("píxeles del recorte = %v, quiero la mitad de arriba", b)
+	}
+	if img.Key == "mid-shapes:api" || strings.Contains(rows[0].t+rows[1].t, "█") {
+		t.Fatalf("recorte con clave %q y filas %q %q", img.Key, rows[0].t, rows[1].t)
+	}
+	// Tapado entero: el bloque.
+	m.cover = rect{28, 4, 40, 12}
+	rows, img = m.midIcon("shapes:api", 30, 5)
+	if img != nil || rows[0].t != "████" || rows[1].t != "████" {
+		t.Fatalf("tapado entero: filas %q %q, imagen %+v", rows[0].t, rows[1].t, img)
+	}
+	m.cover = rect{}
+}
+
+// Sin imágenes nítidas (medios bloques) o sin rsvg-convert, el intermedio es
+// un bloque de su color en las dos líneas.
+func TestMidIconWithoutImages(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		icon  image.Image
+		proto tea.ImageProtocol
+	}{
+		{"medios bloques", testIcon(), tea.ImageProtocolHalfBlocks},
+		{"sin rsvg-convert", nil, tea.ImageProtocolKitty},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := dayFake()
+			if c.icon != nil {
+				f.icon = c.icon
+			}
+			h := newHarness(t, f, 120, 36)
+			h.send(tea.ImageSupportMsg{Protocol: c.proto})
+			rows, img := h.m.midIcon("shapes:api", 30, 5)
+			if img != nil {
+				t.Fatalf("imagen = %+v", img)
+			}
+			for _, r := range rows {
+				if r.t != "████" || !strings.Contains(r.st.Render(r.t), "38;2;137;180;250") {
+					t.Fatalf("fila = %q, quiero un bloque del color del ícono", r.st.Render(r.t))
+				}
+			}
+		})
+	}
+}

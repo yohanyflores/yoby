@@ -72,8 +72,8 @@ func (m *model) adminPanel(w, h int) string {
 	return box("", "", lines, w, h, m.focusColor(0))
 }
 
-// adminList es la lista de la entidad elegida, una fila por línea como en
-// el prototipo, con cuántos muestra.
+// adminList es la lista de la entidad elegida, con cuántos muestra: una
+// fila por línea como en el prototipo, o en dos líneas (adminPer).
 func (m *model) adminList(w, h, x0 int) (string, []tea.Image) {
 	inner := w - 2
 	a := &m.adm
@@ -108,7 +108,9 @@ func (m *model) adminList(w, h, x0 int) (string, []tea.Image) {
 	}
 	sel := m.adminSel()
 	at := slices.Index(rows, sel)
-	from, to := scroll(len(rows), at, max(1, h-2-len(lines)))
+	room := max(1, h-2-len(lines))
+	per := m.adminPer(a.kind, len(all), room)
+	from, to := scrollRows(len(rows), at, room, per)
 	if from > 0 {
 		lines = append(lines, sMuted.Render(fmt.Sprintf("  ↑ %d más", from)))
 	}
@@ -116,7 +118,16 @@ func (m *model) adminList(w, h, x0 int) (string, []tea.Image) {
 	for _, id := range rows[from:to] {
 		cur := id == sel
 		y := 2 + len(lines)
-		m.addHit(x0, x0+w, y, y, "arow", id)
+		// La zona del mouse abarca las líneas de la fila.
+		m.addHit(x0, x0+w, y, y+per-1, "arow", id)
+		if per == 2 {
+			top, bottom, img := m.adminRowTwo(a.kind, id, cur, inner-1, x0+1+1, len(lines)+1)
+			if img != nil {
+				images = append(images, *img)
+			}
+			lines = append(lines, admLine(inner, cur, focus, top...), admLine(inner, cur, focus, bottom...))
+			continue
+		}
 		segs, img := m.adminRowSegs(a.kind, id, cur, inner-1, x0+1+1, len(lines)+1)
 		if img != nil {
 			images = append(images, *img)
@@ -131,6 +142,105 @@ func (m *model) adminList(w, h, x0 int) (string, []tea.Image) {
 		tag = fmt.Sprintf("%d de %d", len(rows), len(all))
 	}
 	return box(title, tag, lines, w, h, m.focusColor(1)), images
+}
+
+// tallTerm es el alto de terminal desde el que las listas de workspaces y
+// proyectos van en dos líneas aunque no entren enteras.
+const tallTerm = 36
+
+// adminPer son las líneas de cada fila de la lista de k, con n elementos a
+// la vista sin la búsqueda (así buscar no cambia la forma) y room líneas
+// para las filas: dos en workspaces y proyectos si la lista entra entera así
+// o si la terminal es alta; si no, una.
+func (m *model) adminPer(k adminKind, n, room int) int {
+	if (k == kindWorkspaces || k == kindProjects) && (2*n <= room || m.height >= tallTerm) {
+		return 2
+	}
+	return 1
+}
+
+// scrollRows es scroll para filas de per líneas en room líneas: las de
+// «↑/↓ n más» ocupan una línea cada una.
+func scrollRows(n, at, room, per int) (from, to int) {
+	if per == 1 {
+		return scroll(n, at, room)
+	}
+	if n*per <= room {
+		return 0, n
+	}
+	r := max(1, (room-2)/per)
+	at = min(max(at, 0), n-1)
+	from = min(max(0, at-r+1), n-r)
+	return from, from + r
+}
+
+// adminRowTwo son las dos líneas de una fila de workspaces o proyectos: el
+// ícono intermedio, y a su lado, arriba, el estado y el nombre, y abajo, sus
+// datos; lo que no entra se corta con «…». x e y son donde va la fila,
+// después de la marca del elegido.
+func (m *model) adminRowTwo(k adminKind, id string, cur bool, room, x, y int) (top, bottom []seg, _ *tea.Image) {
+	nameSt := sText
+	if cur {
+		nameSt = sBold
+	}
+	var raw string
+	var l1, l2 []seg
+	var right seg
+	switch k {
+	case kindWorkspaces:
+		e := m.entries[id]
+		if e == nil {
+			return []seg{{" " + id, nameSt}}, nil, nil
+		}
+		mark, _, st := m.stateLook(e)
+		raw = m.wsIcon(e)
+		l1 = []seg{{mark + " ", st}, {id, nameSt}}
+		if e.window {
+			l1 = append(l1, seg{" ▣", sInfo})
+		}
+		l2 = []seg{{e.project + " · " + e.target, sMuted}}
+	case kindProjects:
+		p := m.admProjectItem(id)
+		if p == nil {
+			return []seg{{" " + id, nameSt}}, nil, nil
+		}
+		raw = p.Icon
+		visible, _ := split(p.Workspaces, m.admWsShown)
+		l1, right = []seg{{id, nameSt}}, seg{itoa(len(visible)) + " ws", sMuted}
+		repos, sep := reposCount(len(p.Repositories)), ""
+		if labels := m.admLabels(p.Labels); len(labels) > 0 {
+			l2, sep = []seg{{strings.Join(labels, ", "), sInfo}}, " · "
+		}
+		l2 = append(l2, seg{sep + repos, sMuted})
+	default:
+		return []seg{{" " + id, nameSt}}, nil, nil
+	}
+	icon, img := m.midIcon(raw, x+1, y)
+	text := room - midW - 2
+	// La cuenta a la derecha del nombre, o al final de la segunda línea si
+	// no entra junto a él.
+	if right.t != "" {
+		if gap := text - width(l1...) - width(right); gap >= 1 {
+			l1 = append(l1, seg{strings.Repeat(" ", gap), sText}, right)
+		} else {
+			l2 = append(l2, seg{"  ", sMuted}, right)
+		}
+	}
+	top = append([]seg{{" ", sText}, icon[0], {" ", sText}}, l1...)
+	bottom = append([]seg{{" ", sText}, icon[1], {" ", sText}}, l2...)
+	return top, bottom, img
+}
+
+// reposCount es «sin repos», «1 repo» o «N repos»: en 80 columnas
+// «repositorios» no entra.
+func reposCount(n int) string {
+	switch n {
+	case 0:
+		return "sin repos"
+	case 1:
+		return "1 repo"
+	}
+	return itoa(n) + " repos"
 }
 
 // admLine es una fila de una columna, como line en el prototipo: la marca
