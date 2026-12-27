@@ -15,6 +15,7 @@ const (
 	KindWriteFile       StepKind = "write_file"
 	KindSymlink         StepKind = "symlink"
 	KindRemove          StepKind = "remove"
+	KindRename          StepKind = "rename"
 	KindAgentStart      StepKind = "agent_start"
 	KindAgentAddKey     StepKind = "agent_add_key"
 	KindAgentStop       StepKind = "agent_stop"
@@ -156,6 +157,17 @@ type RemoveStep struct {
 func (s RemoveStep) Kind() StepKind   { return KindRemove }
 func (s RemoveStep) Describe() string { return fmt.Sprintf("remove %s", s.Path) }
 func (s RemoveStep) isStep()          {}
+
+// RenameStep mueve From a To, en el mismo sistema de archivos, con lo que
+// tenga adentro. Falla si To ya existe. Al deshacer, lo devuelve a From.
+type RenameStep struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (s RenameStep) Kind() StepKind   { return KindRename }
+func (s RenameStep) Describe() string { return fmt.Sprintf("rename %s -> %s", s.From, s.To) }
+func (s RenameStep) isStep()          {}
 
 // AgentStartStep inicia un ssh-agent dedicado escuchando en SocketPath. Con
 // LifetimeSeconds mayor que 0 sus llaves vencen; con 0, no (ADR-0035).
@@ -743,6 +755,8 @@ type stepEnvelope struct {
 	Atomic                 bool              `json:"atomic,omitempty"`
 	Target                 string            `json:"target,omitempty"`
 	Link                   string            `json:"link,omitempty"`
+	From                   string            `json:"from,omitempty"`
+	To                     string            `json:"to,omitempty"`
 	Recursive              bool              `json:"recursive,omitempty"`
 	SocketPath             string            `json:"socket_path,omitempty"`
 	LifetimeSeconds        int               `json:"lifetime_seconds,omitempty"`
@@ -909,6 +923,8 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindSymlink, Target: s.Target, Link: s.Link, Replace: s.Replace}, nil
 	case RemoveStep:
 		return stepEnvelope{Kind: KindRemove, Path: s.Path, Recursive: s.Recursive}, nil
+	case RenameStep:
+		return stepEnvelope{Kind: KindRename, From: s.From, To: s.To}, nil
 	case AgentStartStep:
 		return stepEnvelope{Kind: KindAgentStart, SocketPath: s.SocketPath, LifetimeSeconds: s.LifetimeSeconds}, nil
 	case AgentAddKeyStep:
@@ -1071,6 +1087,8 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return SymlinkStep{Target: env.Target, Link: env.Link, Replace: env.Replace}, nil
 	case KindRemove:
 		return RemoveStep{Path: env.Path, Recursive: env.Recursive}, nil
+	case KindRename:
+		return RenameStep{From: env.From, To: env.To}, nil
 	case KindAgentStart:
 		return AgentStartStep{SocketPath: env.SocketPath, LifetimeSeconds: env.LifetimeSeconds}, nil
 	case KindAgentAddKey:

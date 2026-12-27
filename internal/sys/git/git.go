@@ -361,6 +361,44 @@ func FileAtHead(ctx context.Context, dir, rel string) (data []byte, ok bool, err
 	return []byte(out), true, nil
 }
 
+// FilesAtHead lista los archivos bajo rel, relativo a dir, en el último
+// commit. Sin commits, la lista está vacía.
+func FilesAtHead(ctx context.Context, dir, rel string) ([]string, error) {
+	if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+		var exit *ExitError
+		if errors.As(err, &exit) && exit.Code == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("git rev-parse HEAD: %w", err)
+	}
+	out, err := runGit(ctx, dir, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", rel)
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree HEAD: %w", err)
+	}
+	return splitNUL(out), nil
+}
+
+// UntrackedFiles lista los archivos sin seguimiento bajo rel, relativo a dir,
+// incluidos los que git ignora.
+func UntrackedFiles(ctx context.Context, dir, rel string) ([]string, error) {
+	out, err := runGit(ctx, dir, "ls-files", "-z", "--others", "--", rel)
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files --others: %w", err)
+	}
+	return splitNUL(out), nil
+}
+
+// splitNUL separa una salida de git con -z; vacía, no hay elementos.
+func splitNUL(out string) []string {
+	var files []string
+	for _, f := range strings.Split(out, "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	return files
+}
+
 // FileDiffersFromHead dice si el archivo rel, relativo a dir, no está en el
 // último commit o su contenido en el árbol es otro según Git, que tiene en
 // cuenta la conversión de saltos de línea. No toca el índice.

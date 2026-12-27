@@ -21,7 +21,7 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 	iw := bw - 4
 	title := "nuevo workspace"
 	switch {
-	case f.kind == formProject:
+	case f.kind == formProject && f.edit == "":
 		title = "nuevo proyecto"
 	case adminForm(f):
 		title = adminFormTitle(f)
@@ -100,7 +100,7 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 // formHeader es la cabecera del formulario, como en el prototipo: el ícono
 // y, a su lado, el nombre y lo que se va a crear.
 func (m *model) formHeader(f *form, iw int) []string {
-	if !f.loaded || adminForm(f) {
+	if !f.loaded || adminForm(f) && f.kind != formProject {
 		return nil
 	}
 	raw := m.formIcon(f)

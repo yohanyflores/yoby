@@ -96,7 +96,7 @@ func TestHelpAdmin(t *testing.T) {
 		if h.m.mode != modeHelp {
 			t.Fatalf("%v: ? no abrió la ayuda", size)
 		}
-		h.mustShow("ayuda de administrar", "tab volver al día a día", "J K cambiar de entidad", "n crear un servidor", "e editar el servidor", "r probar la conexión")
+		h.mustShow("ayuda de administrar", "tab volver al día a día", "J K cambiar de entidad", "n crear un proyecto, un servidor", "e editar el proyecto, el servidor", "r probar la conexión")
 		_, lines, _ := h.m.helpLines(200)
 		text := strings.Join(lines, "\n")
 		for _, name := range []string{"laptop", "vps", "trabajo", "pagos", "acme"} {

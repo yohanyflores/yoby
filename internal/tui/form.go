@@ -108,6 +108,13 @@ type form struct {
 	edit     string
 	orig     map[string]string
 	origKeys []string
+	// repoNames son los nombres de los repositorios que ya tenía el proyecto
+	// que se edita (url → name): se conservan al validar.
+	repoNames map[string]string
+	// Del proyecto que se edita: sus labels, identidades y repositorios al
+	// abrir, y las labels que el filtro oculta, que se conservan.
+	origLabels, origIdents, origRepos []string
+	hiddenLabels                      []string
 }
 
 // formOptions son las opciones del catálogo, sin filtro: el manager filtra
@@ -736,7 +743,7 @@ func (m *model) typed(f *form, x *formField) {
 func (m *model) addItem(f *form, x *formField, text string) {
 	if x.key == "repositorios" {
 		next := append(slices.Clone(x.items), text)
-		if err := m.cmds.CheckRepos(next); err != nil {
+		if err := m.cmds.CheckRepos(next, f.repoNames); err != nil {
 			x.err = errorText(err)
 			return
 		}
@@ -955,6 +962,8 @@ func (m *model) formChecked(msg formCheckedMsg) tea.Cmd {
 	if f.kind == formProject {
 		opts := m.projectOptions(f)
 		seq, ctx, cmds := f.seq, m.ctx, m.cmds
+		// Escribe en el catálogo: salir la espera, como a un guardado.
+		m.admOps++
 		return m.background(func() tea.Msg {
 			res, err := cmds.ProjectCreate(ctx, opts)
 			return projectCreatedMsg{seq: seq, res: res, err: err}
@@ -969,6 +978,7 @@ func (m *model) formChecked(msg formCheckedMsg) tea.Cmd {
 }
 
 func (m *model) projectCreated(msg projectCreatedMsg) tea.Cmd {
+	m.admOps--
 	f := m.form
 	if msg.err == nil {
 		// El proyecto existe, se vea o no el formulario.
@@ -1006,12 +1016,20 @@ func (m *model) projectCreated(msg projectCreatedMsg) tea.Cmd {
 	}
 	m.form = nil
 	m.mode = m.home()
+	// En administrar, queda elegido en proyectos cuando se relea.
+	if m.adminOn {
+		m.adm.pick = &adminPick{kind: kindProjects, id: r.ID}
+	}
 	return m.loadIcons()
 }
 
 // formIconRaw es el ícono que tendrá el proyecto del formulario: el estilo
 // elegido con el nombre como semilla.
 func (f *form) iconRaw() string {
+	// Al editar, la semilla de su ícono no cambia.
+	if f.edit != "" && f.orig["semilla"] != "" {
+		return f.get("icono") + ":" + f.orig["semilla"]
+	}
 	name := f.get("nombre")
 	if name == "" {
 		name = "proyecto"

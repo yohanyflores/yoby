@@ -553,6 +553,66 @@ func TestExecutorGitCommitCompletesIfCancelledMidCommit(t *testing.T) {
 	}
 }
 
+// Un RenameStep se deshace si falla el commit que lo sigue: la carpeta vuelve
+// con todo lo que tenía, también un enlace. Un destino que ya existe no se
+// pisa.
+func TestExecutorRenameUndoneWhenCommitFails(t *testing.T) {
+	setupIsolatedGit(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{plan.MkdirStep{Path: repo}, plan.GitInitStep{Dir: repo}}}); err != nil {
+		t.Fatal(err)
+	}
+	from, to := filepath.Join(repo, "projects", "viejo"), filepath.Join(repo, "projects", ".borrado-viejo")
+	if err := os.MkdirAll(filepath.Join(from, "mise"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range map[string]string{"project.toml": "id = \"viejo\"\n", "mise/años.toml": "x\n"} {
+		if err := os.WriteFile(filepath.Join(from, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("project.toml", filepath.Join(from, "enlace")); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("add", ".")
+	git("commit", "-m", "viejo")
+	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var p plan.Plan
+	p.Add(plan.RenameStep{From: from, To: to},
+		plan.GitCommitStep{Dir: repo, Files: []string{"projects/viejo/project.toml", "projects/viejo/mise/años.toml", "projects/viejo/enlace"}, Message: "borrar viejo"})
+	if err := NewExecutor().Apply(context.Background(), p); err == nil {
+		t.Fatal("el commit debía fallar")
+	}
+	if _, err := os.Lstat(to); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("quedó %s: %v", to, err)
+	}
+	if target, err := os.Readlink(filepath.Join(from, "enlace")); err != nil || target != "project.toml" {
+		t.Errorf("el enlace no volvió: %q, %v", target, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(from, "mise", "años.toml")); err != nil || string(data) != "x\n" {
+		t.Errorf("mise/años.toml = %q, %v", data, err)
+	}
+
+	if err := os.Mkdir(to, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{plan.RenameStep{From: from, To: to}}}); err == nil {
+		t.Error("no debía mover sobre un destino que existe")
+	}
+	if _, err := os.Stat(filepath.Join(from, "project.toml")); err != nil {
+		t.Errorf("la carpeta debía seguir: %v", err)
+	}
+}
+
 func TestExecutorAtomicWriteLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "local.toml")

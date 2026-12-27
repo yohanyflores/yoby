@@ -532,9 +532,11 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 		for _, w := range m.waits {
 			w.stop()
 		}
-		// Las pruebas de conexión se cortan; un guardado o un borrado
-		// del catálogo no se corta a medias: se espera.
+		// Las pruebas de conexión y lo de los agentes se cortan; un
+		// guardado o un borrado del catálogo no se corta a medias: se
+		// espera.
 		m.cancelChecks()
+		m.cancelAgents()
 	}
 	return nil
 }

@@ -463,16 +463,16 @@ func TestProjectCreateCheck(t *testing.T) {
 	unchanged("válido")
 
 	// CheckProjectRepos: la misma regla que el comando.
-	if err := CheckProjectRepos([]string{"git@host:org/api.git", "https://otro/api"}); !isCode(err, "project.invalid_repo") || !strings.Contains(err.Error(), `ya hay un repositorio "api"`) {
+	if err := CheckProjectRepos([]string{"git@host:org/api.git", "https://otro/api"}, nil); !isCode(err, "project.invalid_repo") || !strings.Contains(err.Error(), `ya hay un repositorio "api"`) {
 		t.Errorf("repetido: %v", err)
 	}
-	if err := CheckProjectRepos([]string{"no es una url"}); !isCode(err, "project.invalid_repo") {
+	if err := CheckProjectRepos([]string{"no es una url"}, nil); !isCode(err, "project.invalid_repo") {
 		t.Errorf("url no válida: %v", err)
 	}
-	if err := CheckProjectRepos([]string{"git@host:org/api.git", "/srv/src/web"}); err != nil {
+	if err := CheckProjectRepos([]string{"git@host:org/api.git", "/srv/src/web"}, nil); err != nil {
 		t.Errorf("válidos: %v", err)
 	}
-	if err := CheckProjectRepos(nil); err != nil {
+	if err := CheckProjectRepos(nil, nil); err != nil {
 		t.Errorf("sin repositorios: %v", err)
 	}
 }

@@ -361,7 +361,7 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 		}
 	}
 
-	repos, repoSummaries, err := parseProjectRepos(opts.Repos)
+	repos, repoSummaries, err := parseProjectRepos(opts.Repos, nil)
 	if err != nil {
 		return ProjectCreateResult{}, err
 	}
@@ -398,27 +398,31 @@ func projectCreateAt(ctx context.Context, catalogDir string, opts ProjectCreateO
 	}, nil
 }
 
-// CheckProjectRepos valida la lista de repositorios de un proyecto nuevo como
-// `project create`: cada URL y que no se repita un nombre. El manager la usa
-// al agregar uno al formulario.
-func CheckProjectRepos(repos []string) error {
-	_, _, err := parseProjectRepos(repos)
+// CheckProjectRepos valida la lista de repositorios de un proyecto como
+// `project create` y `project edit`: cada URL y que no se repita un nombre.
+// existing son los nombres de las URLs que ya tenía el proyecto (url → name),
+// que se conservan; vacío para uno nuevo. El manager la usa al agregar uno al
+// formulario.
+func CheckProjectRepos(repos []string, existing map[string]string) error {
+	_, _, err := parseProjectRepos(repos, existing)
 	return err
 }
 
-// parseProjectRepos lee los repositorios de un proyecto nuevo, en orden.
-func parseProjectRepos(raw []string) ([]catalog.Repository, []ProjectRepoSummary, error) {
+// parseProjectRepos lee los repositorios de un proyecto, en orden. Una URL que
+// está en existing conserva su nombre; las demás toman el que se deduce. La
+// unicidad se comprueba después de resolver los nombres.
+func parseProjectRepos(raw []string, existing map[string]string) ([]catalog.Repository, []ProjectRepoSummary, error) {
 	repos := make([]catalog.Repository, 0, len(raw))
 	summaries := make([]ProjectRepoSummary, 0, len(raw))
 	seen := make(map[string]bool, len(raw))
 	for _, rawURL := range raw {
-		repo, err := catalog.ParseRepository("", rawURL)
+		repo, err := catalog.ParseRepository(existing[rawURL], rawURL)
 		if err != nil {
-			return nil, nil, WrapError(CategoryGeneral, "project.invalid_repo", err.Error(), err)
+			return nil, nil, WrapError(CategoryGeneral, "project.invalid_repo", err.Error(), err).WithDetails(fieldDetails("repositories"))
 		}
 		if seen[repo.Name()] {
 			return nil, nil, NewError(CategoryGeneral, "project.invalid_repo",
-				fmt.Sprintf("ya hay un repositorio %q", repo.Name()))
+				fmt.Sprintf("ya hay un repositorio %q", repo.Name())).WithDetails(fieldDetails("repositories"))
 		}
 		seen[repo.Name()] = true
 		repos = append(repos, repo)

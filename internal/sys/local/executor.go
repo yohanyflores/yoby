@@ -498,6 +498,21 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		}
 		return nil
 
+	case plan.RenameStep:
+		if _, err := os.Lstat(s.To); err == nil {
+			return fmt.Errorf("%s ya existe", s.To)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(s.From, s.To); err != nil {
+			return err
+		}
+		if recordUndo {
+			from, to := s.From, s.To
+			state.undo = append(state.undo, undoAction{path: from, fn: func() error { return os.Rename(to, from) }})
+		}
+		return nil
+
 	case plan.RemoveStep:
 		if s.Recursive {
 			return os.RemoveAll(s.Path)
@@ -857,6 +872,8 @@ func stepPath(step plan.Step) string {
 		return s.Link
 	case plan.RemoveStep:
 		return s.Path
+	case plan.RenameStep:
+		return s.From
 	case plan.AgentStartStep:
 		return s.SocketPath
 	case plan.AgentStopStep:

@@ -3,11 +3,15 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 )
 
@@ -22,6 +26,7 @@ func projectCatalog(t *testing.T) string {
 	catDir := filepath.Join(xdg, "yoby", "catalog")
 	for rel, content := range map[string]string{
 		"identities/cliente.toml":        "id = \"cliente\"\n",
+		"identities/personal.toml":       "id = \"personal\"\n",
 		"targets/vps.toml":               "id = \"vps\"\nssh = \"vps\"\n",
 		"projects/pagos/project.toml":    "id = \"pagos\"\nidentities = [\"cliente\"]\nlabels = [\"acme\", \"interno\"]\n\n# El principal va primero.\n[[repositories]]\nurl = \"git@h:o/api.git\"\n\n[[repositories]]\nurl = \"git@h:o/sdk.git\"\n",
 		"projects/facturas/project.toml": "id = \"facturas\"\nlabels = [\"acme\"]\nicon = \"rings:fact\"\n",
@@ -141,6 +146,7 @@ func TestProjectEditRejected(t *testing.T) {
 	}{
 		"nada que editar":        {ProjectEditOptions{ID: "pagos"}, CategoryUsage, "cli.usage"},
 		"label y no-labels":      {ProjectEditOptions{ID: "pagos", Labels: []string{"a"}, NoLabels: true}, CategoryUsage, "cli.usage"},
+		"repo y no-repos":        {ProjectEditOptions{ID: "pagos", Repos: []string{"git@h:o/a.git"}, NoRepos: true}, CategoryUsage, "cli.usage"},
 		"no existe":              {ProjectEditOptions{ID: "nada", NoLabels: true}, CategoryGeneral, "project.not_found"},
 		"id inválido":            {ProjectEditOptions{ID: "../pagos", NoLabels: true}, CategoryGeneral, "project.not_found"},
 		"label inválida":         {ProjectEditOptions{ID: "pagos", Labels: []string{"Acme SA"}}, CategoryGeneral, "project.invalid_label"},
@@ -153,8 +159,22 @@ func TestProjectEditRejected(t *testing.T) {
 			if !isCode(err, c.code) || !IsCategory(err, c.category) {
 				t.Fatalf("error = %v", err)
 			}
+			if name == "nada que editar" {
+				for _, flag := range []string{"--label", "--no-labels", "--icon", "--identity", "--repo", "--no-repos"} {
+					if !strings.Contains(err.Error(), flag) {
+						t.Errorf("no nombra %s: %v", flag, err)
+					}
+				}
+			}
+			if e, _ := AsError(err); strings.HasPrefix(c.code, "project.invalid_") && !hasField(e, map[string]string{"project.invalid_label": "labels", "project.invalid_icon": "icon"}[c.code]) {
+				t.Errorf("sin details.field: %v", err)
+			}
 			if c.code == "project.edit_unsupported" && !strings.Contains(err.Error(), filepath.Join(catDir, "projects", "infra", "project.toml")) {
 				t.Errorf("debía indicar el archivo: %v", err)
+			}
+			// Se pidió cambiar un solo campo: el error es de ese campo.
+			if e, _ := AsError(err); name == "labels en varias filas" && !hasField(e, "labels") {
+				t.Errorf("sin details.field: %v", err)
 			}
 		})
 	}
@@ -217,6 +237,146 @@ func TestProjectEditRemovesEmptyList(t *testing.T) {
 	if got := readProject(t, catDir, "notas"); got != "id = \"notas\"\n" {
 		t.Errorf("quedó:\n%s", got)
 	}
+}
+
+func TestProjectEditIdentities(t *testing.T) {
+	catDir := projectCatalog(t)
+	ctx := context.Background()
+	head := runGit(t, catDir, "rev-parse", "HEAD")
+
+	// pagos tiene dos workspaces con cliente: no se puede dejar fuera.
+	_, err := ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Identities: []string{"personal"}})
+	e, ok := AsError(err)
+	if !ok || e.Code != "project.identity_in_use" {
+		t.Fatalf("error = %v", err)
+	}
+	out, _ := json.Marshal(e.Details)
+	if string(out) != `{"field":"identities","workspaces":["api-pagos","pagos-local"]}` {
+		t.Errorf("details = %s", out)
+	}
+	_, err = ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Identities: []string{"nadie"}})
+	if e, ok := AsError(err); !ok || e.Code != "project.invalid_identity" || !hasField(e, "identities") {
+		t.Errorf("identidad que no existe = %v", err)
+	}
+	if runGit(t, catDir, "rev-parse", "HEAD") != head || runGit(t, catDir, "status", "--porcelain") != "" {
+		t.Fatal("un rechazo no debía cambiar nada")
+	}
+
+	// Sumar una identidad sí, y dejar fuera una que nadie usa.
+	res, err := ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Identities: []string{"cliente", "personal", "cliente"}})
+	if err != nil || !res.Changed || strings.Join(res.Identities, " ") != "cliente personal" {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if got := readProject(t, catDir, "pagos"); !strings.Contains(got, "identities = [\"cliente\", \"personal\"]\n") || !strings.Contains(got, "# El principal va primero.") {
+		t.Errorf("project.toml =\n%s", got)
+	}
+	if files := runGit(t, catDir, "show", "--pretty=format:", "--name-only", "HEAD"); files != "projects/pagos/project.toml" {
+		t.Errorf("archivos del commit = %q", files)
+	}
+	if res, err := ProjectEdit(ctx, ProjectEditOptions{ID: "notas", Identities: []string{"personal"}}); err != nil || !res.Changed || len(res.Notices) > 0 {
+		t.Errorf("proyecto sin identidades = %+v, %v", res, err)
+	}
+}
+
+func TestProjectEditRepos(t *testing.T) {
+	catDir := projectCatalog(t)
+	ctx := context.Background()
+
+	// pagos tiene api y sdk, y dos workspaces.
+	res, err := ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Repos: []string{"git@h:o/api.git", "git@h:o/shared.git"}})
+	if err != nil || !res.Changed {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	out, _ := json.Marshal(res)
+	for _, s := range []string{`"repos_added":["shared"]`, `"repos_removed":["sdk"]`, `"workspaces":["api-pagos","pagos-local"]`, `"repositories":[{"name":"api","url":"git@h:o/api.git"},{"name":"shared","url":"git@h:o/shared.git"}]`} {
+		if !strings.Contains(string(out), s) {
+			t.Errorf("falta %s en %s", s, out)
+		}
+	}
+	if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], "shared se clona al abrir api-pagos y pagos-local") || !strings.Contains(res.Notices[0], "sdk sigue en repositories/") {
+		t.Errorf("avisos = %q", res.Notices)
+	}
+	if !strings.Contains(res.Text(), res.Notices[0]) {
+		t.Errorf("el texto no tiene el aviso:\n%s", res.Text())
+	}
+	if got := readProject(t, catDir, "pagos"); !strings.HasSuffix(got, "# El principal va primero.\n[[repositories]]\nurl = \"git@h:o/api.git\"\n\n[[repositories]]\nurl = \"git@h:o/shared.git\"\n") {
+		t.Errorf("project.toml =\n%s", got)
+	}
+
+	// Una URL nueva con el mismo nombre conserva el clon anterior.
+	res, err = ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Repos: []string{"git@h:nueva/api.git", "git@h:o/shared.git"}})
+	if err != nil || len(res.Notices) != 1 || !strings.Contains(res.Notices[0], "api-pagos y pagos-local conserva su carpeta api con el clon anterior") {
+		t.Errorf("url cambiada = %+v, %v", res, err)
+	}
+
+	// Solo reordenarlos no cambia ninguna carpeta de los workspaces: sin aviso.
+	res, err = ProjectEdit(ctx, ProjectEditOptions{ID: "pagos", Repos: []string{"git@h:o/shared.git", "git@h:nueva/api.git"}})
+	if err != nil || !res.Changed || len(res.Notices) != 0 || len(res.Workspaces) != 0 || res.Repositories[0].Name != "shared" {
+		t.Errorf("reordenar = %+v, %v", res, err)
+	}
+
+	// El nombre propio se conserva, y un nombre nuevo igual a otro que se deduce
+	// no choca con él.
+	if err := os.WriteFile(filepath.Join(catDir, "projects", "facturas", "project.toml"),
+		[]byte("id = \"facturas\"\nlabels = [\"acme\"]\n\n[[repositories]]\nname = \"backend\" # el viejo\nurl = \"git@h:o/api.git\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, catDir, "commit", "-am", "nombre propio")
+	res, err = ProjectEdit(ctx, ProjectEditOptions{ID: "facturas", Repos: []string{"git@h:o/api.git", "git@h:otro/api.git"}})
+	if err != nil || len(res.Repositories) != 2 || res.Repositories[0].Name != "backend" || res.Repositories[1].Name != "api" {
+		t.Fatalf("nombre propio = %+v, %v", res, err)
+	}
+	if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], "comentarios") || !res.LostComments || len(res.Workspaces) > 0 {
+		t.Errorf("sin workspaces solo se avisa de los comentarios: %q", res.Notices)
+	}
+	if got := readProject(t, catDir, "facturas"); !strings.Contains(got, "url = \"git@h:o/api.git\"\nname = \"backend\"\n\n[[repositories]]\nurl = \"git@h:otro/api.git\"\n") {
+		t.Errorf("project.toml =\n%s", got)
+	}
+
+	// Rechazos, sin cambiar nada.
+	head := runGit(t, catDir, "rev-parse", "HEAD")
+	for name, c := range map[string]struct {
+		opts ProjectEditOptions
+		code string
+	}{
+		"url inválida":          {ProjectEditOptions{ID: "facturas", Repos: []string{"no es una url"}}, "project.invalid_repo"},
+		"colisión real":         {ProjectEditOptions{ID: "facturas", Repos: []string{"git@h:o/web.git", "git@h:otro/web.git"}}, "project.invalid_repo"},
+		"colisión con el viejo": {ProjectEditOptions{ID: "facturas", Repos: []string{"git@h:o/api.git", "git@h:x/backend.git"}}, "project.invalid_repo"},
+	} {
+		_, err := ProjectEdit(ctx, c.opts)
+		if e, ok := AsError(err); !ok || e.Code != c.code || !hasField(e, "repositories") {
+			t.Errorf("%s = %v", name, err)
+		}
+	}
+	if runGit(t, catDir, "rev-parse", "HEAD") != head || runGit(t, catDir, "status", "--porcelain") != "" {
+		t.Fatal("un rechazo de los repositorios no debía cambiar nada")
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "projects", "notas", "project.toml"),
+		[]byte("id = \"notas\"\n\n[[repositories]]\nurl = \"git@h:o/a.git\"\n\n[[repositories]]\nname = \"b\"\nurl = \"git@h:o/a.git\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, catDir, "commit", "-am", "url repetida")
+	head = runGit(t, catDir, "rev-parse", "HEAD")
+	if _, err := ProjectEdit(ctx, ProjectEditOptions{ID: "notas", NoRepos: true}); !isCode(err, "project.edit_unsupported") {
+		t.Errorf("url repetida = %v", err)
+	}
+	if runGit(t, catDir, "rev-parse", "HEAD") != head || runGit(t, catDir, "status", "--porcelain") != "" {
+		t.Fatal("un rechazo no debía cambiar nada")
+	}
+
+	// Quitarlos todos.
+	res, err = ProjectEdit(ctx, ProjectEditOptions{ID: "facturas", NoRepos: true})
+	if err != nil || !res.Changed || len(res.Repositories) != 0 {
+		t.Fatalf("sin repositorios = %+v, %v", res, err)
+	}
+	if got := readProject(t, catDir, "facturas"); got != "id = \"facturas\"\nlabels = [\"acme\"]\n" {
+		t.Errorf("project.toml = %q", got)
+	}
+}
+
+func hasField(e *Error, field string) bool {
+	out, _ := json.Marshal(e.Details)
+	return strings.Contains(string(out), `"field":"`+field+`"`)
 }
 
 func TestListRejectsInvalidLabel(t *testing.T) {
@@ -297,4 +457,194 @@ func TestListErrorsHideFiltered(t *testing.T) {
 	}
 	check("project list", "catalog.invalid", CategoryCatalogInvalid, "globex", projects)
 	check("workspace list", "catalog.invalid", CategoryCatalogInvalid, "globex", workspaces)
+}
+
+// failingCleanup aplica el primer plan y hace fallar los siguientes: la
+// limpieza de la carpeta oculta.
+type failingCleanup struct{ calls int }
+
+func (f *failingCleanup) Apply(ctx context.Context, p plan.Plan) error {
+	f.calls++
+	if f.calls > 1 {
+		return errors.New("disco de solo lectura")
+	}
+	return local.NewExecutor().Apply(ctx, p)
+}
+
+func TestProjectDelete(t *testing.T) {
+	catDir := projectCatalog(t)
+	ctx := context.Background()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(catDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(rel string) bool {
+		_, err := os.Lstat(filepath.Join(catDir, filepath.FromSlash(rel)))
+		return err == nil
+	}
+	write("projects/facturas/mise/años.toml", "[tools]\n")
+	runGit(t, catDir, "add", ".")
+	runGit(t, catDir, "commit", "-m", "capa con tilde")
+
+	res, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: "facturas"})
+	if err != nil || !res.Deleted || res.Leftover != "" || res.Text() != "Proyecto facturas borrado del catálogo." {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if exists("projects/facturas") || exists("projects/.borrado-facturas") {
+		t.Error("quedó la carpeta")
+	}
+	if files := runGit(t, catDir, "show", "--pretty=format:", "--name-only", "-z", "HEAD"); files != "projects/facturas/mise/años.toml\x00projects/facturas/project.toml\x00" {
+		t.Errorf("archivos del commit = %q", files)
+	}
+	if runGit(t, catDir, "status", "--porcelain") != "" {
+		t.Errorf("quedó algo pendiente: %s", runGit(t, catDir, "status", "--porcelain"))
+	}
+
+	// Rechazos sin cambiar nada.
+	head := runGit(t, catDir, "rev-parse", "HEAD")
+	_, err = ProjectDelete(ctx, ProjectDeleteOptions{ID: "pagos"})
+	if e, ok := AsError(err); !ok || e.Code != "project.in_use" || !strings.Contains(fmt.Sprint(e.Details), "api-pagos pagos-local") {
+		t.Errorf("en uso = %v", err)
+	}
+	for _, raw := range []string{"facturas", "nada", "../pagos"} {
+		if _, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: raw}); !isCode(err, "project.not_found") {
+			t.Errorf("%s = %v", raw, err)
+		}
+	}
+	for name, c := range map[string]struct {
+		prepare, undo func()
+	}{
+		"archivo sin registrar": {func() { write("projects/notas/notas.md", "x") }, func() { os.Remove(filepath.Join(catDir, "projects/notas/notas.md")) }},
+		"archivo ignorado": {func() { write(".git/info/exclude", "*.env\n"); write("projects/notas/privado.env", "s") },
+			func() { os.Remove(filepath.Join(catDir, "projects/notas/privado.env")) }},
+		"cambio sin registrar": {func() { write("projects/notas/project.toml", "id = \"notas\"\nlabels = [\"x\"]\n") },
+			func() { runGit(t, catDir, "checkout", "--", "projects/notas/project.toml") }},
+		"workspace sin registrar": {func() {
+			write("workspaces/notas-a.toml", "id = \"notas-a\"\nproject = \"pagos\"\ntarget = \"vps\"\nidentity = \"cliente\"\n")
+		},
+			func() { os.Remove(filepath.Join(catDir, "workspaces/notas-a.toml")) }},
+		"proyecto sin commit": {func() { write("projects/nuevo/project.toml", "id = \"nuevo\"\n") }, func() { os.RemoveAll(filepath.Join(catDir, "projects/nuevo")) }},
+	} {
+		c.prepare()
+		id := "notas"
+		if name == "proyecto sin commit" {
+			id = "nuevo"
+		}
+		if _, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: id}); !isCode(err, "catalog.uncommitted") {
+			t.Errorf("%s = %v", name, err)
+		}
+		if !exists("projects/"+id+"/project.toml") || exists("projects/.borrado-"+id) {
+			t.Errorf("%s: la carpeta cambió", name)
+		}
+		c.undo()
+	}
+	if runGit(t, catDir, "rev-parse", "HEAD") != head || runGit(t, catDir, "status", "--porcelain") != "" {
+		t.Errorf("un rechazo no debía cambiar nada: %s", runGit(t, catDir, "status", "--porcelain"))
+	}
+}
+
+// Un borrado cortado se termina repitiéndolo, sin dejar el catálogo inválido
+// en ningún momento.
+func TestProjectDeleteInterrupted(t *testing.T) {
+	catDir := projectCatalog(t)
+	ctx := context.Background()
+	aside := filepath.Join(catDir, "projects", ".borrado-notas")
+	commits := func() string { return runGit(t, catDir, "rev-list", "--count", "HEAD") }
+
+	// Cortado entre mover y commitear: el catálogo carga, y repetirlo registra
+	// el borrado y limpia.
+	if err := os.Rename(filepath.Join(catDir, "projects", "notas"), aside); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadValidCatalog(catDir); err != nil {
+		t.Fatalf("el catálogo no carga con la carpeta movida: %v", err)
+	}
+	before := commits()
+	if res, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: "notas"}); err != nil || !res.Deleted {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if _, err := os.Lstat(aside); !os.IsNotExist(err) || commits() == before {
+		t.Errorf("debía commitear y limpiar: %v", err)
+	}
+
+	// Cortado después del commit: repetirlo da project.not_found y borra lo que
+	// quedó.
+	if err := os.MkdirAll(aside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aside, "project.toml"), []byte("id = \"notas\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadValidCatalog(catDir); err != nil {
+		t.Fatalf("el catálogo no carga con la carpeta oculta: %v", err)
+	}
+	if _, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: "notas"}); !isCode(err, "project.not_found") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := os.Lstat(aside); !os.IsNotExist(err) {
+		t.Error("debía borrar la carpeta oculta")
+	}
+
+	// Cortado antes del commit, y un workspace quitado a mano sin commit.
+	if err := os.Remove(filepath.Join(catDir, "workspaces", "api-pagos.toml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(catDir, "workspaces", "pagos-local.toml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(catDir, "projects", "pagos"), filepath.Join(catDir, "projects", ".borrado-pagos")); err != nil {
+		t.Fatal(err)
+	}
+	before = commits()
+	if _, err := ProjectDelete(ctx, ProjectDeleteOptions{ID: "pagos"}); !isCode(err, "catalog.uncommitted") || commits() != before {
+		t.Errorf("error = %v", err)
+	}
+}
+
+// Si la limpieza falla o se cancela después del commit, el borrado queda
+// registrado, el comando termina bien y dice lo que quedó.
+func TestProjectDeleteCleanupFails(t *testing.T) {
+	catDir := projectCatalog(t)
+	aside := filepath.Join(catDir, "projects", ".borrado-notas")
+	res, err := projectDeleteAt(context.Background(), catDir, ProjectDeleteOptions{ID: "notas"}, &failingCleanup{})
+	if err != nil || !res.Deleted || res.Leftover != aside || !strings.Contains(res.Text(), "yoby project delete notas") {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(aside, "project.toml")); err != nil {
+		t.Errorf("la carpeta oculta debía quedar: %v", err)
+	}
+	if strings.Contains(runGit(t, catDir, "ls-files"), "projects/notas") {
+		t.Error("el borrado debía quedar registrado")
+	}
+
+	// Cancelado durante el commit: el commit termina y la limpieza no corre.
+	marker := filepath.Join(t.TempDir(), "empezó")
+	hook := filepath.Join(catDir, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch '"+marker+"'\nsleep 0.3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for range 300 {
+			if _, err := os.Stat(marker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	res, err = ProjectDelete(ctx, ProjectDeleteOptions{ID: "infra"})
+	if err != nil || !res.Deleted || res.Leftover == "" {
+		t.Fatalf("cancelado = %+v, %v", res, err)
+	}
+	if strings.Contains(runGit(t, catDir, "ls-files"), "projects/infra") {
+		t.Error("el commit debía terminar")
+	}
 }

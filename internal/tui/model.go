@@ -45,7 +45,7 @@ type Commands struct {
 	TargetList      func(ctx context.Context) (commands.TargetListResult, error)
 	IdentityList    func(ctx context.Context) (commands.IdentityListResult, error)
 	IconStyles      func() commands.IconStylesResult
-	CheckRepos      func(repos []string) error
+	CheckRepos      func(repos []string, existing map[string]string) error
 	// Los de la experiencia: revisan sin Yes y aplican con Yes.
 	ExperienceUpgrade  func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
 	ExperienceRollback func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
@@ -58,6 +58,12 @@ type Commands struct {
 	IdentityEdit   func(ctx context.Context, opts commands.IdentityEditOptions) (commands.IdentityEditResult, error)
 	IdentityDelete func(ctx context.Context, opts commands.IdentityDeleteOptions) (commands.IdentityDeleteResult, error)
 	SSHHosts       func() []string
+	// Los de administrar proyectos y agentes.
+	ProjectEdit   func(ctx context.Context, opts commands.ProjectEditOptions) (commands.ProjectEditResult, error)
+	ProjectDelete func(ctx context.Context, opts commands.ProjectDeleteOptions) (commands.ProjectDeleteResult, error)
+	AgentList     func(ctx context.Context, opts commands.AgentListOptions) (commands.AgentListResult, error)
+	AgentInstall  func(ctx context.Context, opts commands.AgentInstallOptions) (commands.AgentResult, error)
+	AgentUpgrade  func(ctx context.Context, opts commands.AgentUpgradeOptions) (commands.AgentResult, error)
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -107,6 +113,12 @@ func DefaultCommands() Commands {
 		IdentityEdit:   commands.IdentityEdit,
 		IdentityDelete: commands.IdentityDelete,
 		SSHHosts:       commands.SSHHosts,
+
+		ProjectEdit:   commands.ProjectEdit,
+		ProjectDelete: commands.ProjectDelete,
+		AgentList:     commands.AgentList,
+		AgentInstall:  commands.AgentInstall,
+		AgentUpgrade:  commands.AgentUpgrade,
 	}
 }
 
@@ -264,6 +276,10 @@ type model struct {
 	ad      adminData
 	// checks son las pruebas de conexión de esta sesión, por servidor.
 	checks map[string]*targetCheck
+	// agentQ son las consultas de agentes por servidor; agentOps, las
+	// instalaciones y actualizaciones por agente@servidor.
+	agentQ   map[string]*agentQuery
+	agentOps map[string]*agentOp
 	// admConfirm es el borrado de un servidor o una identidad que se
 	// confirma; info, lo que dejó una acción de administrar.
 	admConfirm *adminConfirm
@@ -282,6 +298,7 @@ func newModel(ctx context.Context, cmds Commands) *model {
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
 		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
 		waits: map[string]*loginWait{}, deleted: map[string]uint64{}, checks: map[string]*targetCheck{},
+		agentQ: map[string]*agentQuery{}, agentOps: map[string]*agentOp{},
 	}
 }
 
@@ -468,7 +485,11 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 			return m.secondTick()
 		}
 	case adminLoadedMsg:
-		m.adminLoaded(msg)
+		return m.adminLoaded(msg)
+	case agentsListedMsg:
+		return m.agentsListed(msg)
+	case agentDoneMsg:
+		return m.agentDone(msg)
 	case checkedMsg:
 		m.checked(msg)
 	case adminSavedMsg:
@@ -487,7 +508,7 @@ func (m *model) busy() bool { return m.opening() > 0 }
 // opening cuenta lo que está en curso: aperturas, apagados, creaciones,
 // borrados y esperas.
 func (m *model) opening() int {
-	n := len(m.waits) + m.admOps
+	n := len(m.waits) + m.admOps + m.agentsBusy()
 	for _, c := range m.checks {
 		if c.running {
 			n++
@@ -513,6 +534,7 @@ func (m *model) cancelAll() {
 		w.stop()
 	}
 	m.cancelChecks()
+	m.cancelAgents()
 	m.cancel()
 }
 
@@ -1007,5 +1029,14 @@ func (m *model) applyFilter(labels []string) tea.Cmd {
 		m.notice = "no se pudo recordar el filtro: " + err.Error()
 	}
 	m.fixSelection()
-	return tea.Batch(m.queryAll(), m.loadIcons())
+	cmds := []tea.Cmd{m.queryAll(), m.loadIcons()}
+	// Administrar muestra también proyectos sin workspaces.
+	if m.adminOn {
+		cmds = append(cmds, m.loadProjectIcons())
+	}
+	// En agentes, los servidores que el filtro deja a la vista se consultan.
+	if m.adminOn && m.adm.kind == kindAgents {
+		cmds = append(cmds, m.queryAgents(false))
+	}
+	return tea.Batch(cmds...)
 }

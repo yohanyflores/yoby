@@ -468,6 +468,12 @@ func (f *fake) commands() Commands {
 		IdentityEdit:   f.identityEdit,
 		IdentityDelete: f.identityDelete,
 		SSHHosts:       f.sshHosts,
+
+		ProjectEdit:   f.projectEdit,
+		ProjectDelete: f.projectDelete,
+		AgentList:     f.agentList,
+		AgentInstall:  f.agentInstall,
+		AgentUpgrade:  f.agentUpgrade,
 	}
 }
 
@@ -732,7 +738,7 @@ func (f *fake) projectCreate(ctx context.Context, opts commands.ProjectCreateOpt
 		}
 	}
 	f.mu.Unlock()
-	if err := commands.CheckProjectRepos(opts.Repos); err != nil {
+	if err := commands.CheckProjectRepos(opts.Repos, nil); err != nil {
 		return commands.ProjectCreateResult{}, err
 	}
 	icon := "shapes:" + opts.ID

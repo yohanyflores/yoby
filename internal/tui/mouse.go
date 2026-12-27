@@ -133,6 +133,15 @@ func (m *model) click(x, y int) tea.Cmd {
 		}
 		return nil
 	}
+	// Los modos de la barra de arriba, donde tab cambia de modo.
+	// Con una ventana abierta, el clic sigue al trato de las ventanas.
+	if h, ok := m.hitAt(x, y, "mode"); ok && (m.mode == modeList || m.mode == modeAdmin || m.mode == modeFicha) {
+		m.lastClick.id = ""
+		if h.id == "tab" || (h.id == "admin") != m.adminOn {
+			return m.toggleAdmin()
+		}
+		return nil
+	}
 	if m.picking() {
 		return m.clickPicker(x, y)
 	}

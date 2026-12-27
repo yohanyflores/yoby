@@ -187,3 +187,73 @@ func TestQuitAdminSaveCheckLater(t *testing.T) {
 		t.Fatalf("pruebas al desistir = %v", got)
 	}
 }
+
+// Una actualización de un agente en curso: cancelar corta su contexto y
+// termina; una consulta de agentes también se corta.
+func TestQuitAgentCancel(t *testing.T) {
+	f := agentsFake()
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindAgents)
+	h.settle()
+	h.agentRow("laptop")
+	f.gate("upgrade:claude@laptop")
+	h.keys("space")
+	h.pickMenu("adm:agent-upgrade")
+	h.keys("q")
+	if h.m.mode != modeQuit || h.quit {
+		t.Fatalf("q: modo %v, salió %v", h.m.mode, h.quit)
+	}
+	h.mustShow("Hay 1 en curso.")
+	h.keys("c")
+	h.until("salir", func() bool { return h.quit })
+	if n := f.blocked.Load(); n != 0 {
+		t.Fatalf("la actualización no se cortó: %d esperando", n)
+	}
+
+	f = agentsFake()
+	f.gate("agents:laptop")
+	h = newHarness(t, f, 80, 24)
+	h.toAdmin(kindAgents)
+	h.keys("q")
+	if h.m.mode != modeQuit {
+		t.Fatalf("q con una consulta en curso: modo %v", h.m.mode)
+	}
+	h.keys("c")
+	h.until("salir", func() bool { return h.quit })
+}
+
+// Guardar o borrar un proyecto en curso: salir pregunta y espera.
+func TestQuitProjectSaveWait(t *testing.T) {
+	f := projsFake()
+	f.gate("save:pagos")
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindProjects)
+	h.adminPick("pagos")
+	h.keys("e")
+	h.toggle("identidades", "personal")
+	h.acceptForm()
+	h.keys("ctrl+c")
+	if h.m.mode != modeQuit || h.quit {
+		t.Fatalf("ctrl+c: modo %v, salió %v", h.m.mode, h.quit)
+	}
+	h.keys("c")
+	if h.quit {
+		t.Fatal("salió con un guardado en curso")
+	}
+	f.release("save:pagos")
+	h.until("salir", func() bool { return h.quit })
+
+	f = projsFake()
+	f.gate("delete:facturas")
+	h = newHarness(t, f, 80, 24)
+	h.toAdmin(kindProjects)
+	h.adminPick("facturas")
+	h.keys("space", "d", "enter", "right", "enter", "q")
+	h.mustShow("Hay 1 en curso.")
+	h.keys("e")
+	if h.quit {
+		t.Fatal("salió con un borrado en curso")
+	}
+	f.release("delete:facturas")
+	h.until("salir", func() bool { return h.quit })
+}

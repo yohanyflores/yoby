@@ -213,6 +213,31 @@ func TestAgentList(t *testing.T) {
 		_, err := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "", fx.deps)
 		requireCode(t, err, "target.not_declared", CategoryGeneral)
 	})
+	// Sin estado: las definiciones, sin máquina actual ni conexión.
+	t.Run("sin estado", func(t *testing.T) {
+		fx := newAgentFixture(t, map[string]string{"agents/mi-agente.toml": "install = \"i\"\nbin = \"b\"\n"})
+		if err := os.WriteFile(fx.localFile, []byte("this_target = \"nadie\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.versions["claude"] = []string{"2.1.0"}
+		res, err := agentDefinitionsAt(fx.catalogDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, a := range res.Agents {
+			ids = append(ids, a.ID+":"+string(a.Origin))
+			if a.Installed || a.Version != "" {
+				t.Errorf("sin estado no hay versión: %+v", a)
+			}
+		}
+		if !slices.Equal(ids, []string{"claude:yoby", "codex:yoby", "agy:yoby", "opencode:yoby", "pi:yoby", "mi-agente:" + string(agent.OriginCatalog)}) || res.Agents[0].Name != "Claude Code" {
+			t.Errorf("agentes = %v", res.Agents)
+		}
+		if fx.docker != 0 || len(fx.installs) != 0 {
+			t.Error("sin estado no usa Docker")
+		}
+	})
 }
 
 // Spec agentes: instalar, ya instalado, primera instalación en la máquina.
@@ -546,6 +571,108 @@ func TestAgentUpgrade(t *testing.T) {
 		if after, _ := os.ReadFile(fx.layout().Wrapper("claude")); string(after) != string(wrapper) {
 			t.Error("el envoltorio no debía cambiar")
 		}
+	})
+}
+
+// cancelAt envuelve el aplicador del fixture: cancel corre antes del primer
+// plan para el que before dice que sí, o después del primero para el que
+// after dice que sí, como un `q` → cancelar del manager en ese momento.
+func cancelAt(fx *agentFixture, cancel context.CancelFunc, before, after func(plan.Plan) bool) {
+	inner := fx.deps.applier
+	fx.deps.applier = &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+		if before != nil && before(p) {
+			cancel()
+		}
+		err := inner.Apply(ctx, p)
+		if after != nil && after(p) {
+			cancel()
+		}
+		return err
+	}}
+}
+
+// activates dice si p activa una versión: cambia el enlace current.
+func activates(p plan.Plan) bool {
+	return slices.ContainsFunc(p.Steps, func(s plan.Step) bool {
+		l, ok := s.(plan.SymlinkStep)
+		return ok && filepath.Base(l.Link) == "current"
+	})
+}
+
+// installs dice si p corre un instalador.
+func installs(p plan.Plan) bool {
+	return slices.ContainsFunc(p.Steps, func(s plan.Step) bool { _, ok := s.(plan.AgentInstallStep); return ok })
+}
+
+// Cancelar una actualización deja el agente usable: con la versión que estaba
+// en uso si se cancela antes de que termine la activación, o con la nueva si
+// ya había terminado. Una primera instalación cancelada se puede repetir.
+func TestAgentCancelled(t *testing.T) {
+	usable := func(t *testing.T, fx *agentFixture, current string) {
+		t.Helper()
+		if fx.current(t, "claude") != current {
+			t.Errorf("current → %q, quiero %q", fx.current(t, "claude"), current)
+		}
+		if _, err := os.Stat(filepath.Join(fx.layout().Current("claude"), "instalado")); err != nil {
+			t.Errorf("la versión en uso no sirve: %v", err)
+		}
+		if _, err := os.Stat(fx.layout().Wrapper("claude")); err != nil {
+			t.Errorf("falta el envoltorio: %v", err)
+		}
+	}
+	setup := func(t *testing.T) *agentFixture {
+		fx := newAgentFixture(t, nil)
+		fx.versions["claude"] = []string{"2.1.0", "2.2.0"}
+		if _, err := fx.install(t, "claude"); err != nil {
+			t.Fatal(err)
+		}
+		return fx
+	}
+
+	t.Run("antes de activar", func(t *testing.T) {
+		fx := setup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelAt(fx, cancel, activates, nil)
+		_, err := agentInstallAt(ctx, fx.catalogDir, fx.localFile, "", []string{"claude"}, true, fx.deps)
+		if err == nil {
+			t.Fatal("la actualización cancelada no debía terminar bien")
+		}
+		usable(t, fx, "releases/1")
+		if entries, _ := os.ReadDir(fx.layout().ReleasesDir("claude")); len(entries) != 1 {
+			t.Errorf("la versión a medias debía borrarse: %v", entries)
+		}
+	})
+
+	t.Run("después de activar", func(t *testing.T) {
+		fx := setup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelAt(fx, cancel, nil, activates)
+		res, err := agentInstallAt(ctx, fx.catalogDir, fx.localFile, "", []string{"claude"}, true, fx.deps)
+		if err != nil || outcome(t, res, "claude").Version != "2.2.0" {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		usable(t, fx, "releases/2")
+	})
+
+	t.Run("primera instalación", func(t *testing.T) {
+		fx := newAgentFixture(t, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		inner := fx.deps.applier
+		cancelAt(fx, cancel, nil, installs)
+		if _, err := agentInstallAt(ctx, fx.catalogDir, fx.localFile, "", []string{"claude"}, false, fx.deps); err == nil {
+			t.Fatal("la instalación cancelada no debía terminar bien")
+		}
+		if fx.current(t, "claude") != "" {
+			t.Errorf("no debía quedar activa: %q", fx.current(t, "claude"))
+		}
+		fx.deps.applier = inner
+		if res, err := fx.install(t, "claude"); err != nil || outcome(t, res, "claude").Status != agent.StatusInstalled {
+			t.Fatalf("repetirla = %+v, %v", res, err)
+		}
+		usable(t, fx, "releases/1")
 	})
 }
 
@@ -884,4 +1011,21 @@ func TestAgentRemoteTarget(t *testing.T) {
 			t.Errorf("esperaba dos conexiones, hubo %d", fx.dials.Load())
 		}
 	})
+}
+
+// agent list espera a un servidor lo mismo que workspace list: el manager lo
+// consulta en segundo plano.
+func TestAgentListConnectTimeout(t *testing.T) {
+	fx := newRemoteAgentFixture(t)
+	fx.down = true
+	var got time.Duration
+	remoteDial = func(ctx context.Context, _ target.Resolved) (*remoteTarget, error) {
+		got = connectTimeout(ctx)
+		return nil, NewError(CategoryGeneral, "target.ssh_failed", "ssh: connect to host srv: Connection timed out")
+	}
+	_, err := agentListAt(context.Background(), fx.catalogDir, fx.localFile, "server", fx.deps)
+	requireCode(t, err, "target.ssh_failed", CategoryGeneral)
+	if got != listConnectTimeout {
+		t.Fatalf("plazo de conexión = %v", got)
+	}
 }

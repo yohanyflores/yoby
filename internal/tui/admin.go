@@ -16,20 +16,22 @@ import (
 // adminKind es una entidad de administrar.
 type adminKind int
 
+// Las entidades van en el orden del panel: J K las recorren así.
 const (
 	kindWorkspaces adminKind = iota
+	kindProjects
 	kindTargets
+	kindAgents
 	kindIdentities
 )
 
-// adminGroups son los grupos del panel, en orden: proyectos y agentes se
-// suman aquí con sus cambios.
+// adminGroups son los grupos del panel, en orden.
 var adminGroups = []struct {
 	name  string
 	kinds []adminKind
 }{
-	{"trabajo", []adminKind{kindWorkspaces}},
-	{"máquinas", []adminKind{kindTargets}},
+	{"trabajo", []adminKind{kindWorkspaces, kindProjects}},
+	{"máquinas", []adminKind{kindTargets, kindAgents}},
 	{"tuyo", []adminKind{kindIdentities}},
 }
 
@@ -43,23 +45,34 @@ func adminKinds() []adminKind {
 }
 
 func (k adminKind) String() string {
-	return [...]string{"workspaces", "servidores", "identidades"}[k]
+	return [...]string{"workspaces", "proyectos", "servidores", "agentes", "identidades"}[k]
 }
 
 // singular es el nombre de una fila de la entidad.
 func (k adminKind) singular() string {
-	return [...]string{"workspace", "servidor", "identidad"}[k]
+	return [...]string{"workspace", "proyecto", "servidor", "agente", "identidad"}[k]
 }
 
-// adminTabs son las pestañas de la ficha de un servidor o una identidad.
+// adminTabs son las pestañas de la ficha de un proyecto, un servidor, un
+// agente o una identidad.
 func (k adminKind) tabs() []string {
 	switch k {
+	case kindProjects:
+		return []string{"repositorios", "identidades", "workspaces"}
 	case kindTargets:
 		return []string{"conexión", "workspaces"}
+	case kindAgents:
+		return []string{"servidores"}
 	case kindIdentities:
 		return []string{"llaves", "proyectos"}
 	}
 	return nil
+}
+
+// rowTab dice si la pestaña tab de la ficha elige filas con ↑↓: los
+// workspaces de un servidor o de un proyecto, y los servidores de un agente.
+func (k adminKind) rowTab(tab int) bool {
+	return k == kindTargets && tab == 1 || k == kindProjects && tab == 2 || k == kindAgents && tab == 0
 }
 
 // adminState es lo de administrar: la entidad, la columna, lo elegido y la
@@ -86,7 +99,12 @@ type adminState struct {
 	pick *adminPick
 }
 
-type adminJump struct{ ws, from string }
+// adminJump es el workspace abierto desde la ficha de from, de la entidad
+// kind: esc vuelve a ella.
+type adminJump struct {
+	ws, from string
+	kind     adminKind
+}
 
 type adminPick struct {
 	kind adminKind
@@ -102,13 +120,16 @@ type adminData struct {
 	// filtro de ese momento.
 	err  error
 	opts formOptions
+	// agents son los agentes definidos, de yoby y del catálogo.
+	agents []commands.AgentListEntry
 }
 
 // adminLoadedMsg es la lectura de los datos de administrar.
 type adminLoadedMsg struct {
-	seq  uint64
-	opts formOptions
-	err  error
+	seq    uint64
+	opts   formOptions
+	agents []commands.AgentListEntry
+	err    error
 }
 
 // toggleAdmin pasa del día a día a administrar y vuelve, conservando en
@@ -130,7 +151,7 @@ func (m *model) toggleAdmin() tea.Cmd {
 	}
 	m.mode = modeAdmin
 	m.adminFix()
-	return m.loadAdmin()
+	return tea.Batch(m.loadAdmin(), m.enterKind())
 }
 
 // loadAdmin lee los servidores, las identidades y los proyectos en segundo
@@ -153,8 +174,13 @@ func (m *model) loadAdmin() tea.Cmd {
 		if err != nil {
 			return adminLoadedMsg{seq: seq, err: err}
 		}
+		// Los agentes definidos, sin conectarse a ningún servidor.
+		agents, err := cmds.AgentList(ctx, commands.AgentListOptions{NoState: true})
+		if err != nil {
+			return adminLoadedMsg{seq: seq, err: err}
+		}
 		o.projects, o.targets, o.identities = projects.Projects, targets.Targets, idents.Identities
-		return adminLoadedMsg{seq: seq, opts: o}
+		return adminLoadedMsg{seq: seq, opts: o, agents: agents.Agents}
 	})
 }
 
@@ -176,16 +202,16 @@ func (m *model) reloadAdmin() tea.Cmd {
 	return m.loadAdmin()
 }
 
-func (m *model) adminLoaded(msg adminLoadedMsg) {
+func (m *model) adminLoaded(msg adminLoadedMsg) tea.Cmd {
 	if msg.seq != m.ad.seq {
-		return
+		return nil
 	}
 	m.ad.loading = false
 	if msg.err != nil {
 		m.ad.err = msg.err
-		return
+		return nil
 	}
-	m.ad.loaded, m.ad.err, m.ad.opts = true, nil, msg.opts
+	m.ad.loaded, m.ad.err, m.ad.opts, m.ad.agents = true, nil, msg.opts, msg.agents
 	if p := m.adm.pick; p != nil {
 		m.adm.pick = nil
 		if slices.Contains(m.adminRows(p.kind), p.id) {
@@ -196,6 +222,13 @@ func (m *model) adminLoaded(msg adminLoadedMsg) {
 		}
 	}
 	m.adminFix()
+	// Los íconos de los proyectos sin workspaces, y las versiones de los
+	// agentes en los servidores que todavía no se consultaron.
+	cmds := []tea.Cmd{m.loadProjectIcons()}
+	if m.adm.kind == kindAgents {
+		cmds = append(cmds, m.queryAgents(false))
+	}
+	return tea.Batch(cmds...)
 }
 
 // Visibilidad de administrar (decisión 8): la regla de --label, sin la
@@ -375,6 +408,17 @@ func (m *model) adminAll(k adminKind) []string {
 				out = append(out, i.ID)
 			}
 		}
+	case kindProjects:
+		for _, p := range m.ad.opts.projects {
+			if m.admProjectShown(p.ID) {
+				out = append(out, p.ID)
+			}
+		}
+	case kindAgents:
+		// Son definiciones: el filtro no las oculta.
+		for _, a := range m.ad.agents {
+			out = append(out, a.ID)
+		}
 	}
 	slices.Sort(out)
 	return out
@@ -428,7 +472,13 @@ func (m *model) adminFix() {
 			m.adm.sel[k] = rows[0]
 		}
 	}
-	if j := m.adm.jump; j != nil && (!m.admTargetShown(j.from) || !m.admWsShown(j.ws)) {
+	// Una pestaña que elige filas no queda con la elegida fuera de su lista.
+	if m.adm.kind.rowTab(m.adm.tab) {
+		if n := len(m.adminFichaRows()); n > 0 && m.adm.row >= n {
+			m.adm.row = n - 1
+		}
+	}
+	if j := m.adm.jump; j != nil && (!m.adminShown(j.kind, j.from) || !m.admWsShown(j.ws)) {
 		m.adm.jump = nil
 	}
 	if m.adm.col == 2 && m.adm.kind != kindWorkspaces && m.adminSel() == "" {
@@ -454,22 +504,32 @@ func (m *model) adminMove(delta int) {
 
 // adminTurn cambia a la entidad delta más abajo en el panel, con la primera
 // fila elegida.
-func (m *model) adminTurn(delta int) {
+func (m *model) adminTurn(delta int) tea.Cmd {
 	kinds := adminKinds()
 	i := min(max(slices.Index(kinds, m.adm.kind)+delta, 0), len(kinds)-1)
-	m.adminKind(kinds[i])
+	return m.adminKind(kinds[i])
 }
 
 // adminKind elige la entidad k: su lista empieza en la primera fila.
-func (m *model) adminKind(k adminKind) {
+func (m *model) adminKind(k adminKind) tea.Cmd {
 	if k == m.adm.kind {
-		return
+		return nil
 	}
 	m.closeFicha()
 	m.adm.kind, m.adm.query, m.adm.searching, m.adm.top, m.adm.tab, m.adm.row = k, "", false, 0, 0, 0
 	if rows := m.adminRows(k); len(rows) > 0 {
 		m.adm.sel[k] = rows[0]
 	}
+	return m.enterKind()
+}
+
+// enterKind es lo que se hace al entrar en la entidad elegida: en agentes,
+// consultar los servidores a la vista.
+func (m *model) enterKind() tea.Cmd {
+	if m.adm.kind == kindAgents {
+		return m.queryAgents(true)
+	}
+	return nil
 }
 
 // keyAdmin atiende las teclas de administrar, sin ventana abierta.
@@ -496,26 +556,33 @@ func (m *model) keyAdmin(k tea.KeyPressMsg) tea.Cmd {
 	case "/":
 		return m.do("act:search")
 	case "J":
-		m.adminTurn(1)
 		a.col = 1
-		return nil
+		return m.adminTurn(1)
 	case "K":
-		m.adminTurn(-1)
 		a.col = 1
-		return nil
+		return m.adminTurn(-1)
 	case "n":
-		if a.kind == kindWorkspaces {
+		switch a.kind {
+		case kindWorkspaces:
 			return m.do("act:new")
+		case kindProjects:
+			return m.do("adm:new-project")
 		}
 		return m.do("adm:new")
 	case "e":
 		return m.do("adm:edit")
 	case "r":
-		if a.kind == kindTargets {
+		switch a.kind {
+		case kindTargets:
 			return m.do("adm:check")
+		case kindAgents:
+			return m.doAgent("adm:agents")
 		}
 		return m.do("act:refresh")
 	case "t":
+		if a.kind == kindAgents {
+			return m.doAgent("adm:agent-term")
+		}
 		return m.do("adm:check-term")
 	case "x":
 		if a.kind == kindWorkspaces && m.canStop(m.selectedEntry()) {
@@ -532,9 +599,9 @@ func (m *model) keyAdmin(k tea.KeyPressMsg) tea.Cmd {
 	case 0:
 		switch s {
 		case "j", "down":
-			m.adminTurn(1)
+			return m.adminTurn(1)
 		case "k", "up":
-			m.adminTurn(-1)
+			return m.adminTurn(-1)
 		case "enter", "l", "right":
 			a.col = 1
 		case "esc":
@@ -580,7 +647,7 @@ func (m *model) keyAdmin(k tea.KeyPressMsg) tea.Cmd {
 		case "j", "down":
 			if n := len(m.adminFichaRows()); n > 0 {
 				a.row = min(a.row+1, n-1)
-			} else if !(a.kind == kindTargets && a.tab == 1) {
+			} else if !a.kind.rowTab(a.tab) {
 				// Recorre la pestaña; la vista no pasa de la última fila.
 				a.row++
 			}
@@ -607,18 +674,35 @@ func (m *model) adminOpenFicha() tea.Cmd {
 	return nil
 }
 
-// adminFichaRows son los workspaces de la pestaña `workspaces` de un
-// servidor, a la vista: las filas que elige ⏎.
+// adminFichaRows son las filas a la vista de una pestaña que las elige: los
+// workspaces de un servidor o de un proyecto, que abre ⏎, o los servidores
+// de un agente.
 func (m *model) adminFichaRows() []string {
-	if m.adm.kind != kindTargets || m.adm.tab != 1 {
+	if !m.adm.kind.rowTab(m.adm.tab) {
 		return nil
 	}
-	t := m.admTarget(m.adminSel())
-	if t == nil {
-		return nil
+	var all []string
+	shown := m.admWsShown
+	switch m.adm.kind {
+	case kindTargets:
+		t := m.admTarget(m.adminSel())
+		if t == nil {
+			return nil
+		}
+		all = t.Workspaces
+	case kindProjects:
+		p := m.admProjectItem(m.adminSel())
+		if p == nil {
+			return nil
+		}
+		all = p.Workspaces
+	case kindAgents:
+		for _, t := range m.ad.opts.targets {
+			all = append(all, t.ID)
+		}
+		shown = m.admTargetShown
 	}
-	visible, _ := split(t.Workspaces, m.admWsShown)
-	slices.Sort(visible)
+	visible, _ := split(all, shown)
 	return visible
 }
 
@@ -629,11 +713,14 @@ func (m *model) adminFichaEnter() tea.Cmd {
 	if m.adm.row >= len(rows) {
 		return nil
 	}
+	if m.adm.kind == kindAgents {
+		return nil
+	}
 	ws := rows[m.adm.row]
 	if e := m.entries[ws]; e == nil || e.pending != nil {
 		return nil
 	}
-	m.adm.jump = &adminJump{ws: ws, from: m.adminSel()}
+	m.adm.jump = &adminJump{ws: ws, from: m.adminSel(), kind: m.adm.kind}
 	return m.openFicha(tabAccounts)
 }
 
@@ -723,6 +810,16 @@ func (m *model) adminActions() []menuItem {
 			}
 		}
 		out = append(out, menuItem{id: "adm:new", key: "n", name: "nueva identidad"})
+	case kindProjects:
+		if id != "" {
+			out = append(out, menuItem{id: "adm:edit", key: "e", name: "editar " + id})
+			if m.canAdminDelete() {
+				out = append(out, menuItem{id: "adm:delete", key: "d", name: "borrar " + id})
+			}
+		}
+		out = append(out, menuItem{id: "adm:new-project", key: "n", name: "nuevo proyecto"})
+	case kindAgents:
+		out = append(out, m.agentActions()...)
 	}
 	if len(m.adminAll(a.kind)) > 0 || a.query != "" {
 		out = append(out, menuItem{id: "act:search", key: "/", name: "buscar"})
@@ -749,6 +846,10 @@ func (m *model) canAdminDelete() bool {
 	case kindIdentities:
 		i := m.admIdentity(id)
 		return i != nil && len(i.Projects) == 0 && len(i.Workspaces) == 0
+	case kindProjects:
+		// Los workspaces ocultos también cuentan.
+		p := m.admProjectItem(id)
+		return p != nil && len(p.Workspaces) == 0
 	}
 	return false
 }
@@ -763,10 +864,17 @@ func (m *model) doAdmin(id string) tea.Cmd {
 		return m.startCheck(sel, true)
 	case "adm:new":
 		return m.openAdminForm(m.adm.kind, "")
+	case "adm:new-project":
+		return m.newProjectForm()
+	case "adm:agents", "adm:agent-install", "adm:agent-upgrade", "adm:agent-term":
+		return m.doAgent(id)
 	case "adm:edit":
 		return m.openAdminForm(m.adm.kind, sel)
 	case "adm:delete":
 		m.admConfirm = &adminConfirm{kind: m.adm.kind, id: sel, filter: m.filterKey()}
+		if p := m.admProjectItem(sel); p != nil && m.adm.kind == kindProjects {
+			m.admConfirm.labels = slices.Clone(p.Labels)
+		}
 		m.mode = modeAdminConfirm
 	}
 	return nil
@@ -784,10 +892,10 @@ var adminHelpKeys = [][2]string{
 	{"J K", "cambiar de entidad sin salir de la lista"},
 	{"/", "buscar en la lista por el identificador"},
 	{"esc", "volver a la columna anterior; desde el panel, al día a día"},
-	{"n", "crear un servidor o una identidad"},
-	{"e", "editar el servidor o la identidad elegida"},
-	{"r", "probar la conexión del servidor elegido"},
-	{"t", "repetir la prueba con la terminal, si pidió algo"},
+	{"n", "crear un proyecto, un servidor o una identidad"},
+	{"e", "editar el proyecto, el servidor o la identidad elegida"},
+	{"r", "probar la conexión del servidor elegido; en agentes, volver a consultar"},
+	{"t", "repetir con la terminal, si la conexión pidió algo"},
 	{"espacio", "las acciones de lo elegido; borrar está ahí"},
 	{"f", "filtrar por labels"},
 	{"mouse", "clic elige; la rueda recorre la lista"},

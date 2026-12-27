@@ -20,8 +20,11 @@ const (
 	maxSuggest = 5
 )
 
-// adminForm dice si f es un formulario de administrar.
-func adminForm(f *form) bool { return f.kind == formTarget || f.kind == formIdentity }
+// adminForm dice si f es un formulario de administrar: el de un servidor,
+// una identidad o un proyecto que se edita.
+func adminForm(f *form) bool {
+	return f.kind == formTarget || f.kind == formIdentity || f.kind == formProject && f.edit != ""
+}
 
 // openAdminForm abre el formulario de un servidor o una identidad: nuevo si
 // id es vacío, o con los valores de id. Sus opciones ya están en los datos
@@ -40,12 +43,15 @@ func (m *model) openAdminForm(k adminKind, id string) tea.Cmd {
 	case kindIdentities:
 		f.kind = formIdentity
 		m.buildIdentityForm(f)
+	case kindProjects:
+		f.kind, f.opts, f.styles = formProject, m.ad.opts, m.cmds.IconStyles()
+		m.buildProjectEditForm(f)
 	default:
 		return nil
 	}
 	m.form, m.mode = f, modeForm
 	f.first()
-	return nil
+	return m.loadFormIcon()
 }
 
 func (m *model) buildTargetForm(f *form) {
@@ -203,6 +209,22 @@ func (m *model) acceptAdminForm(f *form) tea.Cmd {
 			msg.notices = res.Notices
 			return msg
 		}
+	case formProject:
+		msg.kind, msg.id = kindProjects, f.edit
+		opts, key, text := m.projectEditOptions(f)
+		if key != "" {
+			x := f.field(key)
+			x.err = text
+			f.at = slices.Index(f.fields, x)
+			return nil
+		}
+		if !projectEditChanges(opts) {
+			return m.nothingChanged(f)
+		}
+		run = func() adminSavedMsg {
+			msg.project, msg.err = cmds.ProjectEdit(ctx, opts)
+			return msg
+		}
 	}
 	f.busy = true
 	m.admOps++
@@ -268,12 +290,21 @@ func (m *model) adminFormError(f *form, err error) {
 	if catalog {
 		cli = "yoby catalog validate"
 	}
-	if uses, ok := m.inUseParts(kind, err); ok {
+	key := adminFieldOf(f, err)
+	if f.kind == formProject {
+		cli, key = "yoby project edit "+f.edit, projectFieldOf(err)
+		if catalog {
+			cli = "yoby catalog validate"
+		}
+	}
+	if inUse, ok := m.identityInUse(err); ok {
+		text = inUse
+	} else if uses, ok := m.inUseParts(kind, err); ok {
 		text = "No se puede cambiar mientras tenga workspaces: " + strings.TrimPrefix(strings.Join(uses, "; "), "tiene los workspaces ") + "."
 	} else {
 		text = m.adminPrivate(text, code, catalog, cli)
 	}
-	if key := adminFieldOf(f, err); key != "" {
+	if key != "" {
 		if x := f.field(key); x != nil {
 			x.err = text
 			f.at = slices.Index(f.fields, x)

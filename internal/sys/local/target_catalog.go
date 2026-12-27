@@ -34,6 +34,18 @@ func CatalogPathsUncommitted(ctx context.Context, dir string, rels ...string) (b
 	return git.PathsDifferFromHead(git.AllowTargetExecution(ctx), dir, rels...)
 }
 
+// CatalogFilesAtHead lista los archivos bajo rel del catálogo en el último
+// commit; vacía sin commits.
+func CatalogFilesAtHead(ctx context.Context, dir, rel string) ([]string, error) {
+	return git.FilesAtHead(git.AllowTargetExecution(ctx), dir, rel)
+}
+
+// CatalogUntracked lista los archivos sin seguimiento bajo rel del catálogo,
+// también los que git ignora.
+func CatalogUntracked(ctx context.Context, dir, rel string) ([]string, error) {
+	return git.UntrackedFiles(git.AllowTargetExecution(ctx), dir, rel)
+}
+
 // CatalogFileUncommitted dice si el archivo rel del catálogo tiene algo que no
 // está en el último commit.
 func CatalogFileUncommitted(ctx context.Context, dir, rel string) (bool, error) {

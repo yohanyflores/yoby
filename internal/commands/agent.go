@@ -160,6 +160,10 @@ func AgentUpgrade(ctx context.Context, opts AgentUpgradeOptions) (AgentResult, e
 type AgentListOptions struct {
 	// Target es el target de --target; vacío, la máquina actual.
 	Target string
+	// NoState devuelve las definiciones del catálogo y de yoby sin conectarse
+	// a ningún target, con Installed en falso. No es una opción del CLI: la usa
+	// el manager para listar los agentes sin depender de un servidor.
+	NoState bool
 }
 
 // AgentList lista los agentes definidos y su versión en el target, sin Docker.
@@ -168,7 +172,23 @@ func AgentList(ctx context.Context, opts AgentListOptions) (AgentListResult, err
 	if err != nil {
 		return AgentListResult{}, WrapError(CategoryGeneral, "config.paths_error", err.Error(), err)
 	}
+	if opts.NoState {
+		return agentDefinitionsAt(paths.CatalogDir)
+	}
 	return agentListAt(ctx, paths.CatalogDir, paths.LocalFile, opts.Target, defaultAgentDeps())
+}
+
+// agentDefinitionsAt lista los agentes definidos, sin conectarse.
+func agentDefinitionsAt(catalogDir string) (AgentListResult, error) {
+	cat, err := loadValidCatalog(catalogDir)
+	if err != nil {
+		return AgentListResult{}, err
+	}
+	res := AgentListResult{Agents: []AgentListEntry{}}
+	for _, d := range agent.Definitions(cat) {
+		res.Agents = append(res.Agents, AgentListEntry{ID: d.ID, Name: d.Name, Origin: d.Origin})
+	}
+	return res, nil
 }
 
 // agentContext es lo que comparten los tres comandos: el catálogo, local.toml,
@@ -224,6 +244,8 @@ func loadAgentContext(ctx context.Context, catalogDir, localFile, rawTarget stri
 
 func agentListAt(ctx context.Context, catalogDir, localFile, rawTarget string, deps agentDeps) (res AgentListResult, err error) {
 	defer func() { err = preferTransport(err) }()
+	// Una consulta: espera a un target remoto lo mismo que `workspace list`.
+	ctx = withConnectTimeout(ctx, listConnectTimeout)
 	ac, err := loadAgentContext(ctx, catalogDir, localFile, rawTarget, deps, nil)
 	if err != nil {
 		return AgentListResult{}, err

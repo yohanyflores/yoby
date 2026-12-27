@@ -112,25 +112,56 @@ type ProjectEditOptions struct {
 	// SetIcon dice si se pidió cambiar el ícono por Icon.
 	SetIcon bool
 	Icon    string
+	// Identities reemplaza todas las identidades permitidas.
+	Identities []string
+	// Repos reemplaza todos los repositorios, en orden, el primero como
+	// principal; NoRepos los quita.
+	Repos   []string
+	NoRepos bool
 }
 
 // ProjectEditResult es el resultado de `yoby project edit`.
 type ProjectEditResult struct {
-	ID      string   `json:"id"`
-	Path    string   `json:"path"`
-	Labels  []string `json:"labels"`
-	Icon    string   `json:"icon"`
-	Changed bool     `json:"changed"`
+	ID           string               `json:"id"`
+	Path         string               `json:"path"`
+	Labels       []string             `json:"labels"`
+	Icon         string               `json:"icon"`
+	Identities   []string             `json:"identities"`
+	Repositories []ProjectRepoSummary `json:"repositories"`
+	Changed      bool                 `json:"changed"`
+	// Si cambiaron los repositorios de un proyecto con workspaces: los nombres
+	// que se clonan al abrir cada workspace, los que siguen en ellos aunque se
+	// quitaron y los que conservan el clon anterior aunque cambió su URL.
+	ReposAdded      []string `json:"repos_added,omitempty"`
+	ReposRemoved    []string `json:"repos_removed,omitempty"`
+	ReposURLChanged []string `json:"repos_url_changed,omitempty"`
+	// Workspaces son los del proyecto, cuando cambian sus repositorios.
+	Workspaces []string `json:"workspaces,omitempty"`
+	// LostComments dice que se perdieron los comentarios que había entre las
+	// tablas de repositorios.
+	LostComments bool `json:"lost_comments,omitempty"`
+	// Notices son los avisos del resultado.
+	Notices []string `json:"notices,omitempty"`
 }
 
 func (r ProjectEditResult) Text() string {
 	if !r.Changed {
 		return fmt.Sprintf("El proyecto %s ya estaba así: no había nada que cambiar.", r.ID)
 	}
-	return fmt.Sprintf("Proyecto %s actualizado en %s\n  Labels: %s\n  Ícono: %s", r.ID, r.Path, cell(r.Labels), r.Icon)
+	var repos []string
+	for _, repo := range r.Repositories {
+		repos = append(repos, repo.Name)
+	}
+	text := fmt.Sprintf("Proyecto %s actualizado en %s\n  Labels: %s\n  Ícono: %s\n  Identidades: %s\n  Repositorios: %s",
+		r.ID, r.Path, cell(r.Labels), r.Icon, cell(r.Identities), cell(repos))
+	for _, n := range r.Notices {
+		text += "\n\n" + n
+	}
+	return text
 }
 
-// ProjectEdit cambia las labels o el ícono de un proyecto.
+// ProjectEdit cambia las labels, el ícono, las identidades o los repositorios
+// de un proyecto, sin conectarse a ningún target.
 func ProjectEdit(ctx context.Context, opts ProjectEditOptions) (ProjectEditResult, error) {
 	paths, err := config.DefaultPaths()
 	if err != nil {
@@ -141,10 +172,12 @@ func ProjectEdit(ctx context.Context, opts ProjectEditOptions) (ProjectEditResul
 
 func projectEditAt(ctx context.Context, catalogDir string, opts ProjectEditOptions, applier planApplier) (ProjectEditResult, error) {
 	switch {
-	case len(opts.Labels) == 0 && !opts.NoLabels && !opts.SetIcon:
-		return ProjectEditResult{}, NewError(CategoryUsage, "cli.usage", "indica qué cambiar: --label, --no-labels o --icon")
+	case len(opts.Labels) == 0 && !opts.NoLabels && !opts.SetIcon && len(opts.Identities) == 0 && len(opts.Repos) == 0 && !opts.NoRepos:
+		return ProjectEditResult{}, NewError(CategoryUsage, "cli.usage", "indica qué cambiar: --label, --no-labels, --icon, --identity, --repo o --no-repos")
 	case len(opts.Labels) > 0 && opts.NoLabels:
 		return ProjectEditResult{}, NewError(CategoryUsage, "cli.usage", "--label y --no-labels no se pueden usar juntos")
+	case len(opts.Repos) > 0 && opts.NoRepos:
+		return ProjectEditResult{}, NewError(CategoryUsage, "cli.usage", "--repo y --no-repos no se pueden usar juntos")
 	}
 	cat, err := preflightCatalogMutation(ctx, catalogDir)
 	if err != nil {
@@ -155,15 +188,21 @@ func projectEditAt(ctx context.Context, catalogDir string, opts ProjectEditOptio
 	if err != nil || !exists {
 		return ProjectEditResult{}, NewError(CategoryGeneral, "project.not_found", fmt.Sprintf("el proyecto %q no existe en el catálogo", opts.ID))
 	}
+	var workspaces []catalog.Workspace
+	for _, wsID := range slices.SortedFunc(maps.Keys(cat.Workspaces()), func(a, b catalog.ID) int { return strings.Compare(a.String(), b.String()) }) {
+		if ws := cat.Workspaces()[wsID]; ws.Project() == id {
+			workspaces = append(workspaces, ws)
+		}
+	}
 
 	// Solo se edita lo que de verdad cambia. Quitar las labels también borra una
 	// lista vacía declarada.
-	labels, icon := project.Labels(), project.Icon()
+	labels, icon, identities, repos := project.Labels(), project.Icon(), project.Identities(), project.Repositories()
 	var edit catalog.ProjectEdit
 	if len(opts.Labels) > 0 || opts.NoLabels {
 		next, err := parseProjectLabels(opts.Labels)
 		if err != nil {
-			return ProjectEditResult{}, err
+			return ProjectEditResult{}, withField(err, "labels")
 		}
 		if opts.NoLabels || !slices.Equal(next, labels) {
 			labels, edit.Labels = next, &next
@@ -172,24 +211,73 @@ func projectEditAt(ctx context.Context, catalogDir string, opts ProjectEditOptio
 	if opts.SetIcon {
 		next, err := parseProjectIcon(opts.Icon)
 		if err != nil {
-			return ProjectEditResult{}, err
+			return ProjectEditResult{}, withField(err, "icon")
 		}
 		if next != icon {
 			icon, edit.Icon = next, &next
 		}
 	}
+	if len(opts.Identities) > 0 {
+		next, err := parseProjectIdentities(cat, opts.Identities)
+		if err != nil {
+			return ProjectEditResult{}, err
+		}
+		var inUse []string
+		for _, ws := range workspaces {
+			if !slices.Contains(next, ws.Identity()) {
+				inUse = append(inUse, ws.ID().String())
+			}
+		}
+		if len(inUse) > 0 {
+			return ProjectEditResult{}, NewError(CategoryGeneral, "project.identity_in_use", fmt.Sprintf(
+				"no se puede dejar fuera una identidad que usan workspaces de %s (%s): bórralos antes, o cámbiales la identidad", id, strings.Join(inUse, ", "))).
+				WithDetails(map[string]any{"field": "identities", "workspaces": inUse})
+		}
+		if !slices.Equal(next, identities) {
+			identities, edit.Identities = next, &next
+		}
+	}
+	var added, removed, moved []string
+	if len(opts.Repos) > 0 || opts.NoRepos {
+		existing := map[string]string{}
+		for _, r := range repos {
+			if _, dup := existing[r.URL()]; dup {
+				return ProjectEditResult{}, NewError(CategoryGeneral, "project.edit_unsupported", fmt.Sprintf(
+					"%s declara la URL %s más de una vez: yoby no sabe qué nombre conservar; edítalo a mano",
+					filepath.Join(catalogDir, filepath.FromSlash(projectFile(id))), r.URL())).WithDetails(fieldDetails("repositories"))
+			}
+			existing[r.URL()] = r.Name()
+		}
+		next, _, err := parseProjectRepos(opts.Repos, existing)
+		if err != nil {
+			return ProjectEditResult{}, err
+		}
+		if !slices.Equal(next, repos) {
+			added, removed, moved = repoChanges(repos, next)
+			repos, edit.Repositories = next, &next
+		}
+	}
 
 	relPath := projectFile(id)
 	path := filepath.Join(catalogDir, filepath.FromSlash(relPath))
-	res := ProjectEditResult{ID: id.String(), Path: path, Labels: idStrings(labels), Icon: icon.String()}
+	res := ProjectEditResult{ID: id.String(), Path: path, Labels: idStrings(labels), Icon: icon.String(), Identities: idStrings(identities),
+		Repositories: []ProjectRepoSummary{}}
+	for _, r := range repos {
+		res.Repositories = append(res.Repositories, ProjectRepoSummary{Name: r.Name(), URL: r.URL()})
+	}
 	existing, err := os.ReadFile(path)
 	if err != nil {
 		return ProjectEditResult{}, WrapError(CategoryGeneral, "catalog.load_failed", err.Error(), err)
 	}
-	content, err := catalog.EditProjectTOML(existing, edit)
+	content, lostComments, err := catalog.EditProjectTOMLReport(existing, edit)
 	if errors.Is(err, catalog.ErrProjectEditUnsupported) {
-		return ProjectEditResult{}, WrapError(CategoryGeneral, "project.edit_unsupported", fmt.Sprintf(
-			"%s declara las labels o el ícono de una forma que yoby no sabe editar: ponlos en una sola línea, como `labels = [\"acme\"]`, o edítalo a mano", path), err)
+		e := WrapError(CategoryGeneral, "project.edit_unsupported", fmt.Sprintf(
+			"%s declara un campo que se pidió cambiar de una forma que yoby no sabe editar: pon las labels, el ícono y las identidades en una sola línea, como `labels = [\"acme\"]`, y los repositorios como tablas `[[repositories]]`, o edítalo a mano", path), err)
+		// Si se pidió cambiar un solo campo, el error es de ese campo.
+		if f := editedField(edit); f != "" {
+			e = e.WithDetails(fieldDetails(f))
+		}
+		return ProjectEditResult{}, e
 	}
 	if err != nil {
 		return ProjectEditResult{}, WrapError(CategoryGeneral, "catalog.load_failed", err.Error(), err)
@@ -209,7 +297,135 @@ func projectEditAt(ctx context.Context, catalogDir string, opts ProjectEditOptio
 		return ProjectEditResult{}, err
 	}
 	res.Changed = true
+	if lostComments {
+		res.LostComments = true
+		res.Notices = append(res.Notices, ProjectCommentsNotice(path))
+	}
+	// Solo reordenarlos no cambia ninguna carpeta de los workspaces: sin aviso.
+	if edit.Repositories != nil && len(workspaces) > 0 && len(added)+len(removed)+len(moved) > 0 {
+		for _, ws := range workspaces {
+			res.Workspaces = append(res.Workspaces, ws.ID().String())
+		}
+		res.ReposAdded, res.ReposRemoved, res.ReposURLChanged = added, removed, moved
+		res.Notices = append(res.Notices, ProjectReposNotice(added, removed, moved, res.Workspaces, 0))
+	}
 	return res, nil
+}
+
+// editedField es el campo que cambia edit, si cambia uno solo.
+func editedField(edit catalog.ProjectEdit) string {
+	var fields []string
+	if edit.Labels != nil {
+		fields = append(fields, "labels")
+	}
+	if edit.Icon != nil {
+		fields = append(fields, "icon")
+	}
+	if edit.Identities != nil {
+		fields = append(fields, "identities")
+	}
+	if edit.Repositories != nil {
+		fields = append(fields, "repositories")
+	}
+	if len(fields) != 1 {
+		return ""
+	}
+	return fields[0]
+}
+
+// ProjectCommentsNotice es el aviso de los comentarios perdidos al reemplazar
+// los repositorios de path.
+func ProjectCommentsNotice(path string) string {
+	return "Se perdieron los comentarios que había entre las tablas de repositorios de " + path + "."
+}
+
+// repoChanges compara los repositorios por nombre, que es la carpeta de cada
+// workspace: los nuevos, los quitados y los que cambiaron de URL.
+func repoChanges(before, after []catalog.Repository) (added, removed, moved []string) {
+	url := func(repos []catalog.Repository, name string) (string, bool) {
+		i := slices.IndexFunc(repos, func(r catalog.Repository) bool { return r.Name() == name })
+		if i < 0 {
+			return "", false
+		}
+		return repos[i].URL(), true
+	}
+	for _, r := range after {
+		switch old, ok := url(before, r.Name()); {
+		case !ok:
+			added = append(added, r.Name())
+		case old != r.URL():
+			moved = append(moved, r.Name())
+		}
+	}
+	for _, r := range before {
+		if _, ok := url(after, r.Name()); !ok {
+			removed = append(removed, r.Name())
+		}
+	}
+	return added, removed, moved
+}
+
+// ProjectReposNotice es el aviso de los repositorios que cambiaron en un
+// proyecto con workspaces: yoby no toca los workspaces al editar. workspaces
+// son los que se nombran, y hidden, cuántos más hay sin nombrar (el manager
+// cuenta los que quedan fuera de su filtro).
+func ProjectReposNotice(added, removed, moved, workspaces []string, hidden int) string {
+	where := joinNames(workspaces)
+	if hidden > 0 {
+		more := fmt.Sprintf("%d más fuera del filtro", hidden)
+		if where == "" {
+			where = more
+		} else {
+			where += " y " + more
+		}
+	}
+	var parts []string
+	if len(added) > 0 {
+		parts = append(parts, fmt.Sprintf("%s se clona al abrir %s.", joinNames(added), where))
+	}
+	if len(removed) > 0 {
+		parts = append(parts, fmt.Sprintf("%s sigue en repositories/ de %s: bórralo a mano si ya no lo quieres.", joinNames(removed), where))
+	}
+	if len(moved) > 0 {
+		parts = append(parts, fmt.Sprintf("%s conserva su carpeta %s con el clon anterior, aunque cambió la URL.", where, joinNames(moved)))
+	}
+	return "Los workspaces no cambian al editar el proyecto. " + strings.Join(parts, " ")
+}
+
+// joinNames une nombres como «a, b y c».
+func joinNames(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " y " + names[len(names)-1]
+}
+
+// parseProjectIdentities valida las identidades de una opción contra el
+// catálogo y quita las repetidas.
+func parseProjectIdentities(cat catalog.Catalog, raw []string) ([]catalog.ID, error) {
+	var out []catalog.ID
+	for _, r := range raw {
+		id, err := catalog.ParseID(r)
+		if _, ok := cat.Identities()[id]; err != nil || !ok {
+			return nil, NewError(CategoryGeneral, "project.invalid_identity",
+				fmt.Sprintf("la identidad %q no existe en el catálogo", r)).WithDetails(fieldDetails("identities"))
+		}
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// withField agrega `details.field` a un error de valor.
+func withField(err error, field string) error {
+	if e, ok := AsError(err); ok && e.Details == nil {
+		return e.WithDetails(fieldDetails(field))
+	}
+	return err
 }
 
 func projectFile(id catalog.ID) string { return fmt.Sprintf("projects/%s/project.toml", id) }

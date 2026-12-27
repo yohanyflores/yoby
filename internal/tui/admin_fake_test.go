@@ -41,12 +41,22 @@ type adminFake struct {
 	// identNotices son los avisos del resultado de identity edit.
 	identNotices []string
 	hosts        []string
+	// Agentes: los del catálogo, además de los de yoby; la versión en cada
+	// servidor («servidor» → «agente» → versión); la última de cada uno; los
+	// servidores que no responden, con su código; y los fallos de una
+	// instalación («install claude@vps»).
+	catalogAgents []string
+	agentVers     map[string]map[string]string
+	latest        map[string]string
+	agentDown     map[string]string
+	agentErr      map[string]error
 }
 
 func (f *fake) admin() *adminFake {
 	if f.adm == nil {
 		f.adm = &adminFake{targetInfo: map[string]*fakeTarget{}, identInfo: map[string]*fakeIdent{}, identProjects: map[string][]string{},
-			checkRes: map[string]commands.TargetCheckResult{}, checkErrs: map[string]error{}, admErr: map[string]error{}}
+			checkRes: map[string]commands.TargetCheckResult{}, checkErrs: map[string]error{}, admErr: map[string]error{},
+			agentVers: map[string]map[string]string{}, latest: map[string]string{}, agentDown: map[string]string{}, agentErr: map[string]error{}}
 	}
 	return f.adm
 }
@@ -309,3 +319,220 @@ func (f *fake) sshHosts() []string {
 	defer f.mu.Unlock()
 	return slices.Clone(f.admin().hosts)
 }
+
+func (f *fake) projectEdit(ctx context.Context, opts commands.ProjectEditOptions) (commands.ProjectEditResult, error) {
+	a := f.admin()
+	call := "project edit " + opts.ID
+	if len(opts.Labels) > 0 {
+		call += " labels=" + strings.Join(opts.Labels, ",")
+	}
+	if opts.NoLabels {
+		call += " no-labels"
+	}
+	if opts.SetIcon {
+		call += " icon=" + opts.Icon
+	}
+	if len(opts.Identities) > 0 {
+		call += " identities=" + strings.Join(opts.Identities, ",")
+	}
+	if len(opts.Repos) > 0 {
+		call += " repos=" + strings.Join(opts.Repos, ",")
+	}
+	if opts.NoRepos {
+		call += " no-repos"
+	}
+	f.note(&a.admCalls, call)
+	if err := f.wait(ctx, "save:"+opts.ID); err != nil {
+		return commands.ProjectEditResult{}, err
+	}
+	if err := f.admFail("project edit"); err != nil {
+		return commands.ProjectEditResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := slices.IndexFunc(f.projects, func(p commands.ProjectListItem) bool { return p.ID == opts.ID })
+	if i < 0 {
+		return commands.ProjectEditResult{}, cmdErr("project.not_found", "el proyecto "+opts.ID+" no existe en el catálogo")
+	}
+	p := &f.projects[i]
+	var ws []string
+	for _, it := range f.items {
+		if it.Project == opts.ID {
+			ws = append(ws, it.Workspace)
+		}
+	}
+	slices.Sort(ws)
+	if len(opts.Identities) > 0 {
+		for _, id := range opts.Identities {
+			if !slices.Contains(f.idents, id) {
+				return commands.ProjectEditResult{}, cmdErrWith("project.invalid_identity", "la identidad "+id+" no existe en el catálogo", map[string]string{"field": "identities"})
+			}
+		}
+		var inUse []string
+		for _, it := range f.items {
+			if it.Project == opts.ID && !slices.Contains(opts.Identities, it.Identity) {
+				inUse = append(inUse, it.Workspace)
+			}
+		}
+		if len(inUse) > 0 {
+			slices.Sort(inUse)
+			return commands.ProjectEditResult{}, cmdErrWith("project.identity_in_use",
+				"no se puede dejar fuera una identidad que usan workspaces de "+opts.ID+" ("+strings.Join(inUse, ", ")+")",
+				map[string]any{"field": "identities", "workspaces": inUse})
+		}
+	}
+	// Como el comando: cada URL que ya estaba conserva su nombre.
+	existing := map[string]string{}
+	for _, r := range p.Repositories {
+		existing[r.URL] = r.Name
+	}
+	if err := commands.CheckProjectRepos(opts.Repos, existing); err != nil {
+		return commands.ProjectEditResult{}, err
+	}
+	res := commands.ProjectEditResult{ID: opts.ID, Changed: true}
+	if len(opts.Labels) > 0 || opts.NoLabels {
+		p.Labels = slices.Clone(opts.Labels)
+	}
+	if opts.SetIcon {
+		p.Icon = opts.Icon
+	}
+	if len(opts.Identities) > 0 {
+		p.Identities = slices.Clone(opts.Identities)
+	}
+	if len(opts.Repos) > 0 || opts.NoRepos {
+		var next []commands.ProjectRepoSummary
+		for _, r := range opts.Repos {
+			name, ok := existing[r]
+			if !ok {
+				name = strings.TrimSuffix(r[strings.LastIndexAny(r, "/:")+1:], ".git")
+			}
+			next = append(next, commands.ProjectRepoSummary{Name: name, URL: r})
+		}
+		for _, r := range next {
+			if !slices.ContainsFunc(p.Repositories, func(o commands.ProjectRepoSummary) bool { return o.Name == r.Name }) {
+				res.ReposAdded = append(res.ReposAdded, r.Name)
+			}
+		}
+		for _, r := range p.Repositories {
+			if !slices.ContainsFunc(next, func(o commands.ProjectRepoSummary) bool { return o.Name == r.Name }) {
+				res.ReposRemoved = append(res.ReposRemoved, r.Name)
+			}
+		}
+		p.Repositories = next
+		if len(ws) > 0 {
+			res.Workspaces = ws
+			res.Notices = []string{commands.ProjectReposNotice(res.ReposAdded, res.ReposRemoved, nil, ws, 0)}
+		}
+	}
+	res.Labels, res.Icon, res.Identities, res.Repositories = p.Labels, p.Icon, p.Identities, p.Repositories
+	return res, nil
+}
+
+func (f *fake) projectDelete(ctx context.Context, opts commands.ProjectDeleteOptions) (commands.ProjectDeleteResult, error) {
+	a := f.admin()
+	f.note(&a.admCalls, "project delete "+opts.ID)
+	if err := f.wait(ctx, "delete:"+opts.ID); err != nil {
+		return commands.ProjectDeleteResult{}, err
+	}
+	if err := f.admFail("project delete"); err != nil {
+		return commands.ProjectDeleteResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ws []string
+	for _, it := range f.items {
+		if it.Project == opts.ID {
+			ws = append(ws, it.Workspace)
+		}
+	}
+	if len(ws) > 0 {
+		slices.Sort(ws)
+		return commands.ProjectDeleteResult{}, cmdErrWith("project.in_use", "no se puede borrar "+opts.ID+": tiene workspaces ("+strings.Join(ws, ", ")+")",
+			map[string][]string{"workspaces": ws})
+	}
+	f.projects = slices.DeleteFunc(f.projects, func(p commands.ProjectListItem) bool { return p.ID == opts.ID })
+	return commands.ProjectDeleteResult{ID: opts.ID, Deleted: true}, nil
+}
+
+// fakeAgents son los agentes de yoby del fake, en el orden de yoby.
+var fakeAgents = []commands.AgentListEntry{{ID: "claude", Name: "Claude Code", Origin: "yoby"}, {ID: "codex", Name: "Codex CLI", Origin: "yoby"}}
+
+func (f *fake) agentList(ctx context.Context, opts commands.AgentListOptions) (commands.AgentListResult, error) {
+	a := f.admin()
+	if !opts.NoState {
+		f.note(&a.admCalls, "agent list "+opts.Target)
+		if err := f.wait(ctx, "agents:"+opts.Target); err != nil {
+			return commands.AgentListResult{}, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	res := commands.AgentListResult{Agents: slices.Clone(fakeAgents)}
+	for _, id := range a.catalogAgents {
+		res.Agents = append(res.Agents, commands.AgentListEntry{ID: id, Origin: "catálogo"})
+	}
+	if opts.NoState {
+		return res, nil
+	}
+	if code := a.agentDown[opts.Target]; code != "" {
+		return commands.AgentListResult{}, cmdErr(code, "falló la conexión SSH con el target "+opts.Target)
+	}
+	for i := range res.Agents {
+		if v := a.agentVers[opts.Target][res.Agents[i].ID]; v != "" {
+			res.Agents[i].Installed, res.Agents[i].Version = true, v
+		}
+	}
+	return res, nil
+}
+
+func (f *fake) agentInstall(ctx context.Context, opts commands.AgentInstallOptions) (commands.AgentResult, error) {
+	return f.agentRun(ctx, "install", opts.Agents, opts.Target)
+}
+
+func (f *fake) agentUpgrade(ctx context.Context, opts commands.AgentUpgradeOptions) (commands.AgentResult, error) {
+	return f.agentRun(ctx, "upgrade", opts.Agents, opts.Target)
+}
+
+// agentRun instala o actualiza el único agente pedido en target, a su última
+// versión (por defecto 1.0.0).
+func (f *fake) agentRun(ctx context.Context, verb string, agents []string, target string) (commands.AgentResult, error) {
+	a := f.admin()
+	key := verb + " " + strings.Join(agents, ",") + "@" + target
+	if !hasPrompts(ctx) {
+		key += " sin preguntas"
+	}
+	f.note(&a.admCalls, key)
+	if err := f.wait(ctx, verb+":"+strings.Join(agents, ",")+"@"+target); err != nil {
+		return commands.AgentResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := a.agentErr[verb+" "+strings.Join(agents, ",")+"@"+target]; err != nil {
+		if errorCode(err) != "target.ssh_failed" || !hasPrompts(ctx) {
+			return commands.AgentResult{}, err
+		}
+	}
+	id := agents[0]
+	latest := a.latest[id]
+	if latest == "" {
+		latest = "1.0.0"
+	}
+	if a.agentVers[target] == nil {
+		a.agentVers[target] = map[string]string{}
+	}
+	prev := a.agentVers[target][id]
+	out := commands.AgentOutcome{ID: id, Version: latest, PreviousVersion: prev}
+	switch {
+	case prev == "":
+		out.Status = "installed"
+	case prev == latest:
+		out.Status = "unchanged"
+	default:
+		out.Status = "updated"
+	}
+	a.agentVers[target][id] = latest
+	return commands.AgentResult{Upgrade: verb == "upgrade", Agents: []commands.AgentOutcome{out}}, nil
+}
+
+// hasPrompts dice si la llamada corre con la terminal cedida.
+func hasPrompts(ctx context.Context) bool { return !commands.PromptsDisabled(ctx) }

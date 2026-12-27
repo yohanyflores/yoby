@@ -104,7 +104,7 @@ func TestAdminKeys(t *testing.T) {
 	h := newHarness(t, dayFake(), 120, 36)
 	h.toAdmin(kindTargets)
 	h.keys("J")
-	if h.m.adm.kind != kindIdentities || h.m.adminSel() != "trabajo" || h.m.adm.col != 1 {
+	if h.m.adm.kind != kindAgents || h.m.adminSel() != "claude" || h.m.adm.col != 1 {
 		t.Fatalf("J: entidad %v, elegido %q, columna %d", h.m.adm.kind, h.m.adminSel(), h.m.adm.col)
 	}
 	h.keys("K")
@@ -116,7 +116,7 @@ func TestAdminKeys(t *testing.T) {
 		t.Fatalf("h: columna %d", h.m.adm.col)
 	}
 	h.keys("j")
-	if h.m.adm.kind != kindIdentities {
+	if h.m.adm.kind != kindAgents {
 		t.Fatalf("j en el panel: entidad %v", h.m.adm.kind)
 	}
 	h.keys("k", "enter")
@@ -350,7 +350,7 @@ func TestAdminWorkspaceDeleteReloads(t *testing.T) {
 	if !slices.Contains(h.m.admTarget("vps").Workspaces, "infra") {
 		t.Fatalf("vps no tiene infra: %v", h.m.admTarget("vps").Workspaces)
 	}
-	h.keys("K")
+	h.toAdmin(kindWorkspaces)
 	h.adminPick("infra")
 	h.keys("space", "d", "enter")
 	h.settle()
@@ -425,5 +425,57 @@ func TestAdminCreateSelects(t *testing.T) {
 	h.settle()
 	if h.m.adminSel() != "pagos-login" {
 		t.Fatalf("elegido %q", h.m.adminSel())
+	}
+}
+
+// Un clic en `administrar` o `día a día` de la barra de arriba pasa a ese
+// modo, como tab; un clic en el modo a la vista no cambia nada, y en tab,
+// pasa al otro.
+func TestAdminModeClick(t *testing.T) {
+	h := newHarness(t, dayFake(), 120, 36)
+	h.choose("web")
+	if z := h.hitOf("mode", "admin"); z.y0 != 0 || !strings.Contains(collapse(h.screen()), "día a día administrar tab") {
+		t.Fatalf("zona de administrar = %+v", z)
+	}
+	h.clickOn("mode", "day")
+	if h.m.adminOn {
+		t.Fatal("un clic en día a día pasó a administrar")
+	}
+	h.clickOn("mode", "admin")
+	if !h.m.adminOn || h.m.mode != modeAdmin {
+		t.Fatalf("clic en administrar: modo %v", h.m.mode)
+	}
+	h.mustShow("ADMIN")
+	h.clickOn("mode", "admin")
+	if !h.m.adminOn {
+		t.Fatal("un clic en administrar volvió al día a día")
+	}
+	h.clickOn("mode", "day")
+	if h.m.adminOn || h.m.mode != modeList || h.m.selected != "web" {
+		t.Fatalf("clic en día a día: modo %v, elegido %q", h.m.mode, h.m.selected)
+	}
+	h.clickOn("mode", "tab")
+	if !h.m.adminOn {
+		t.Fatal("un clic en tab no pasó a administrar")
+	}
+	// Desde la ficha de un workspace en administrar, también.
+	h.toAdmin(kindWorkspaces)
+	h.keys("right")
+	if h.m.ficha == nil {
+		t.Fatal("no abrió la ficha")
+	}
+	h.clickOn("mode", "day")
+	if h.m.adminOn || h.m.ficha != nil {
+		t.Fatalf("clic en día a día desde la ficha: administrar %v, ficha %v", h.m.adminOn, h.m.ficha != nil)
+	}
+	// Con una ventana abierta (el menú), la barra no cambia de modo.
+	h.keys("space")
+	h.clickOn("mode", "admin")
+	if h.m.adminOn {
+		t.Fatal("cambió de modo con el menú abierto")
+	}
+	// Es un clic fuera de la ventana: la cierra, como esc.
+	if h.m.mode == modeMenu {
+		t.Fatal("el clic en la barra no cerró el menú")
 	}
 }

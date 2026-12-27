@@ -285,7 +285,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 	importCmd.Flags().BoolVar(&importClear, "clear", false, "Revisar el retiro de la importación aprobada")
 	importCmd.Flags().BoolVar(&importYes, "yes", false, "Aplicar lo revisado y registrarlo en un commit local")
 
-	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), lockCmd, importCmd)
+	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), a.newProjectDeleteCmd(), lockCmd, importCmd)
 	return projectCmd
 }
 
@@ -309,9 +309,10 @@ func (a *App) newProjectEditCmd() *cobra.Command {
 	var opts commands.ProjectEditOptions
 	cmd := &cobra.Command{
 		Use:   "edit <id>",
-		Short: "Cambia las labels o el ícono de un proyecto",
-		Long: "Cambia las labels o el ícono de un proyecto sin tocar el resto de su project.toml, y lo registra en\n" +
-			"un commit local. --label reemplaza todas las que tenía.",
+		Short: "Cambia las labels, el ícono, las identidades o los repositorios de un proyecto",
+		Long: "Cambia las labels, el ícono, las identidades permitidas o los repositorios de un proyecto sin tocar el\n" +
+			"resto de su project.toml, y lo registra en un commit local. --label, --identity y --repo reemplazan\n" +
+			"todos los que tenía. No toca los workspaces: un repositorio nuevo se clona al abrir cada uno.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
@@ -323,7 +324,25 @@ func (a *App) newProjectEditCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&opts.Labels, "label", nil, "Label del proyecto en kebab-case (repetible); reemplaza todas las que tenía")
 	cmd.Flags().BoolVar(&opts.NoLabels, "no-labels", false, "Quitar todas las labels")
 	cmd.Flags().StringVar(&opts.Icon, "icon", "", iconFlagHelp)
+	cmd.Flags().StringArrayVar(&opts.Identities, "identity", nil, "Identidad permitida por el proyecto (repetible); reemplaza todas las que tenía")
+	cmd.Flags().StringArrayVar(&opts.Repos, "repo", nil, "URL de repositorio del proyecto (repetible; el primero es el principal); reemplaza todos los que tenía")
+	cmd.Flags().BoolVar(&opts.NoRepos, "no-repos", false, "Quitar todos los repositorios")
 	return cmd
+}
+
+func (a *App) newProjectDeleteCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "delete <id>",
+		Short: "Borra del catálogo un proyecto sin workspaces, sin conectarse a ningún target",
+		Long: "Quita projects/<id>/ entero (project.toml, sus capas de mise, su lockfile y lo aprobado de la\n" +
+			"importación) con un commit local. Solo si el proyecto no tiene workspaces.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.ProjectDelete(cmd.Context(), commands.ProjectDeleteOptions{ID: args[0]})
+			})
+		},
+	}
 }
 
 func (a *App) newProfileCmd() *cobra.Command {

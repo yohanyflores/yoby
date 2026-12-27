@@ -34,7 +34,7 @@ func (m *model) adminView(w, h int) (string, []tea.Image) {
 	case m.adm.kind == kindWorkspaces:
 		detail, more = m.previewBox(dw, h, nw+lw)
 	default:
-		detail = m.adminDetail(dw, h, nw+lw)
+		detail, more = m.adminDetail(dw, h, nw+lw)
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, panel, list, detail), append(images, more...)
 }
@@ -98,8 +98,11 @@ func (m *model) adminList(w, h, x0 int) (string, []tea.Image) {
 	case a.kind != kindWorkspaces && m.ad.err != nil:
 		msg(sDanger, m.adminErrText())
 	case len(all) == 0:
-		msg(sSub, map[adminKind]string{kindWorkspaces: "No hay workspaces a la vista.", kindTargets: "No hay servidores a la vista.", kindIdentities: "No hay identidades a la vista."}[a.kind])
-		lines = append(lines, "", "  "+keycap("n")+sSub.Render(map[adminKind]string{kindWorkspaces: " crea uno", kindTargets: " crea el primero", kindIdentities: " crea la primera"}[a.kind]))
+		msg(sSub, map[adminKind]string{kindWorkspaces: "No hay workspaces a la vista.", kindProjects: "No hay proyectos a la vista.", kindTargets: "No hay servidores a la vista.",
+			kindAgents: "No hay agentes definidos.", kindIdentities: "No hay identidades a la vista."}[a.kind])
+		if a.kind != kindAgents {
+			lines = append(lines, "", "  "+keycap("n")+sSub.Render(map[adminKind]string{kindWorkspaces: " crea uno", kindProjects: " crea el primero", kindTargets: " crea el primero", kindIdentities: " crea la primera"}[a.kind]))
+		}
 	case len(rows) == 0:
 		msg(sMuted, "nada coincide")
 	}
@@ -182,6 +185,10 @@ func (m *model) adminRowSegs(k adminKind, id string, cur bool, room, x, y int) (
 			segs = append(segs, where)
 		}
 		return segs, nil
+	case kindProjects:
+		return m.projectRowSegs(id, nameSt, room, x, y)
+	case kindAgents:
+		return m.agentRowSegs(id, nameSt, room), nil
 	case kindIdentities:
 		segs := []seg{{" ", sText}, {id, nameSt}}
 		i := m.admIdentity(id)
@@ -210,13 +217,15 @@ func missingKeys(i *commands.IdentityListItem) bool {
 	return slices.ContainsFunc(i.Keys, func(k commands.IdentityKey) bool { return !k.Exists })
 }
 
-// adminDetail es la ficha de un servidor o una identidad.
-func (m *model) adminDetail(w, h, x0 int) string {
+// adminDetail es la ficha de un proyecto, un servidor, un agente o una
+// identidad, con las imágenes que van encima.
+func (m *model) adminDetail(w, h, x0 int) (string, []tea.Image) {
 	inner := w - 2
 	id := m.adminSel()
 	if id == "" {
-		return box("", "", nil, w, h, m.focusColor(2))
+		return box("", "", nil, w, h, m.focusColor(2)), nil
 	}
+	var images []tea.Image
 	var head []string
 	switch m.adm.kind {
 	case kindTargets:
@@ -237,6 +246,29 @@ func (m *model) adminDetail(w, h, x0 int) string {
 			git = sSub.Render("git: " + i.Git.Name + " <" + i.Git.Email + ">")
 		}
 		head = []string{sBold.Render(id), git}
+	case kindProjects:
+		if p := m.admProjectItem(id); p != nil {
+			head = m.projectHead(p)
+			// El ícono grande, con la cabecera a su lado, como la vista
+			// previa de un workspace.
+			icon, img := m.bigIcon(p.Icon, x0+2, 2)
+			if img != nil {
+				images = append(images, *img)
+			}
+			head[0] = fg(m.iconColor(p.Icon)).Bold(true).Render(p.ID)
+			for len(head) < bigH {
+				head = append(head, "")
+			}
+			for i := range head {
+				if i < bigH {
+					head[i] = icon[i] + "  " + head[i]
+				} else {
+					head[i] = strings.Repeat(" ", bigW+2) + head[i]
+				}
+			}
+		}
+	case kindAgents:
+		head = m.agentHead(id)
 	}
 	lines := []string{""}
 	for _, l := range head {
@@ -246,12 +278,20 @@ func (m *model) adminDetail(w, h, x0 int) string {
 	// Las pestañas.
 	y, x := 2+len(lines), x0+2
 	var tabs []seg
+	// Sin lugar para todas, sin los espacios de cada una.
+	pad, total := " ", 0
+	for _, t := range m.adm.kind.tabs() {
+		total += lipgloss.Width(t) + 3
+	}
+	if total > inner-2 {
+		pad = ""
+	}
 	for i, t := range m.adm.kind.tabs() {
 		st := sSub
 		if i == m.adm.tab {
 			st = lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true)
 		}
-		label := " " + t + " "
+		label := pad + t + pad
 		m.addHit(x, x+lipgloss.Width(label), y, y, "atab", strconv.Itoa(i))
 		tabs = append(tabs, seg{label, st}, seg{" ", sText})
 		x += lipgloss.Width(label) + 1
@@ -261,7 +301,7 @@ func (m *model) adminDetail(w, h, x0 int) string {
 	room := max(1, h-2-len(lines))
 	sel := -1
 	var from, to int
-	if m.adm.kind == kindTargets && m.adm.tab == 1 {
+	if m.adm.kind.rowTab(m.adm.tab) {
 		sel = m.adm.row
 		from, to = scroll(len(body), max(sel, 0), room)
 	} else {
@@ -284,7 +324,7 @@ func (m *model) adminDetail(w, h, x0 int) string {
 	if to < len(body) {
 		lines = append(lines, sMuted.Render(fmt.Sprintf("  ↓ %d más", len(body)-to)))
 	}
-	return box(m.adm.kind.singular(), "", lines, w, h, m.focusColor(2))
+	return box(m.adm.kind.singular(), "", lines, w, h, m.focusColor(2)), images
 }
 
 // adminTabBody son las filas de la pestaña elegida de la ficha.
@@ -297,6 +337,10 @@ func (m *model) adminTabBody(w int) []string {
 		}
 	}
 	switch {
+	case m.adm.kind == kindProjects:
+		return m.projectTabBody(w)
+	case m.adm.kind == kindAgents:
+		return m.agentTabBody(w)
 	case m.adm.kind == kindTargets && m.adm.tab == 0:
 		c := m.checks[id]
 		switch {
@@ -413,8 +457,11 @@ func (m *model) adminFooter() (keys [][2]string) {
 			keys = append(keys, [2]string{"→", "ficha"})
 		}
 	case 2:
-		if len(m.adminFichaRows()) > 0 {
+		if len(m.adminFichaRows()) > 0 && a.kind != kindAgents {
 			keys = append(keys, [2]string{"enter", "ficha del workspace"})
+		}
+		if a.kind == kindAgents && m.agentTargetSel() != "" {
+			keys = append(keys, [2]string{"espacio", "instalar o actualizar"})
 		}
 		keys = append(keys, [2]string{"←→", "pestañas"})
 	}
@@ -429,8 +476,17 @@ func (m *model) adminFooter() (keys [][2]string) {
 	if a.kind == kindTargets && m.canCheckInTerminal(sel) {
 		keys = append(keys, [2]string{"t", "terminal"})
 	}
-	keys = append(keys, [2]string{"f", "labels"}, [2]string{"n", "crear"})
-	if a.kind != kindWorkspaces && sel != "" {
+	if a.kind == kindAgents {
+		keys = append(keys, [2]string{"r", "consultar"})
+		if _, ok := m.canAgentTerm(); ok {
+			keys = append(keys, [2]string{"t", "terminal"})
+		}
+	}
+	keys = append(keys, [2]string{"f", "labels"})
+	if a.kind != kindAgents {
+		keys = append(keys, [2]string{"n", "crear"})
+	}
+	if a.kind != kindWorkspaces && a.kind != kindAgents && sel != "" {
 		keys = append(keys, [2]string{"e", "editar"})
 	}
 	return append(keys, [2]string{"/", "buscar"}, [2]string{"J K", "entidad"}, [2]string{"tab", "día a día"}, [2]string{"?", "ayuda"})
@@ -441,9 +497,9 @@ func (m *model) adminFooter() (keys [][2]string) {
 func (m *model) adminClick(x, y int) (tea.Cmd, bool) {
 	if h, ok := m.hitAt(x, y, "akind"); ok {
 		k, _ := strconv.Atoi(h.id)
-		m.adminKind(adminKind(k))
+		cmd := m.adminKind(adminKind(k))
 		m.adm.col = 1
-		return nil, true
+		return cmd, true
 	}
 	if h, ok := m.hitAt(x, y, "arow"); ok {
 		m.adm.searching = false

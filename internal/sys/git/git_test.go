@@ -2701,3 +2701,37 @@ func TestReviewCheckoutAndRefs(t *testing.T) {
 		}
 	})
 }
+
+// FilesAtHead y UntrackedFiles leen nombres con -z: una tilde no llega
+// entrecomillada, y los archivos ignorados se ven.
+func TestFilesAtHeadAndUntracked(t *testing.T) {
+	isolateGitConfig(t, false)
+	ctx := testTargetCtx()
+	repo := initLaneTestRepo(t, "main")
+
+	if files, err := FilesAtHead(ctx, repo, "projects/viejo"); err != nil || len(files) != 0 {
+		t.Fatalf("sin commits = %q, %v", files, err)
+	}
+	if files, err := UntrackedFiles(ctx, repo, "projects/viejo"); err != nil || len(files) != 0 {
+		t.Fatalf("sin archivos = %q, %v", files, err)
+	}
+	commitFilesMap(t, repo, map[string]string{
+		"projects/viejo/project.toml":   "id = \"viejo\"\n",
+		"projects/viejo/mise/años.toml": "x\n",
+		"projects/viejo2/project.toml":  "id = \"viejo2\"\n",
+		".gitignore":                    "*.env\n",
+	}, "catálogo")
+	writeRepoFiles(t, repo, map[string]string{"projects/viejo/privado.env": "s\n", "projects/viejo/notas ñ.md": "n\n", "projects/otro/x": "x\n"})
+
+	files, err := FilesAtHead(ctx, repo, "projects/viejo")
+	if err != nil || strings.Join(files, "|") != "projects/viejo/mise/años.toml|projects/viejo/project.toml" {
+		t.Errorf("en el último commit = %q, %v", files, err)
+	}
+	untracked, err := UntrackedFiles(ctx, repo, "projects/viejo")
+	if err != nil || strings.Join(untracked, "|") != "projects/viejo/notas ñ.md|projects/viejo/privado.env" {
+		t.Errorf("sin seguimiento = %q, %v", untracked, err)
+	}
+	if files, err := FilesAtHead(ctx, repo, "projects/nada"); err != nil || len(files) != 0 {
+		t.Errorf("ruta que no está = %q, %v", files, err)
+	}
+}

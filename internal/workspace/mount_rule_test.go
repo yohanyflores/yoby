@@ -81,6 +81,9 @@ var byPathWrites = map[plan.StepKind]func(plan.Step) (paths []string, gitDir boo
 	plan.KindWriteFile:  func(s plan.Step) ([]string, bool) { return []string{s.(plan.WriteFileStep).Path}, false },
 	plan.KindWriteBytes: func(s plan.Step) ([]string, bool) { return []string{s.(plan.WriteBytesStep).Path}, false },
 	plan.KindRemove:     func(s plan.Step) ([]string, bool) { return []string{s.(plan.RemoveStep).Path}, false },
+	plan.KindRename: func(s plan.Step) ([]string, bool) {
+		return []string{s.(plan.RenameStep).From, s.(plan.RenameStep).To}, false
+	},
 	plan.KindSymlink:    func(s plan.Step) ([]string, bool) { return []string{s.(plan.SymlinkStep).Link}, false },
 	plan.KindAgentStart: func(s plan.Step) ([]string, bool) { return []string{s.(plan.AgentStartStep).SocketPath}, false },
 	plan.KindAgentStop: func(s plan.Step) ([]string, bool) {

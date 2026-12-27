@@ -351,6 +351,13 @@ func (m *model) header(w int) string {
 		if m.adminOn {
 			day, admin = seg{" día a día ", sMuted}, seg{" administrar ", on}
 		}
+		// Un clic en un modo pasa a él, como tab (y en tab, al otro).
+		x := width(left...)
+		m.addHit(x, x+width(day), 0, 0, "mode", "day")
+		x += width(day)
+		m.addHit(x, x+width(admin), 0, 0, "mode", "admin")
+		x += width(admin)
+		m.addHit(x, x+width(seg{" tab ", sBrand}), 0, 0, "mode", "tab")
 		left = append(left, day, admin, seg{" tab ", sBrand}, seg{" ", sText})
 	}
 	if len(m.filter) > 0 {

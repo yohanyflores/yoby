@@ -669,6 +669,71 @@ func TestImportMiseFlagsResetBetweenExecutions(t *testing.T) {
 	}
 }
 
+// project edit con identidades y repositorios, y project delete, en texto y
+// en --json; las opciones no pasan de una ejecución a la siguiente.
+func TestProjectEditAndDeleteCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"target", "add", "laptop", "--root", t.TempDir(), "--this-machine"},
+		{"identity", "add", "cliente"},
+		{"identity", "add", "personal"},
+		{"project", "create", "api", "--identity", "cliente", "--repo", "git@example.com:org/api.git"},
+		{"project", "create", "viejo"},
+	} {
+		if code, out := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s", args, code, out)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+
+	code, out := run("project", "edit", "api")
+	if code != ExitUsage || !strings.Contains(out, "--identity") || !strings.Contains(out, "--no-repos") {
+		t.Errorf("sin opciones: %d %s", code, out)
+	}
+	if code, out := run("project", "edit", "api", "--repo", "git@example.com:org/a.git", "--no-repos"); code != ExitUsage {
+		t.Errorf("--repo con --no-repos: %d %s", code, out)
+	}
+	code, out = run("project", "edit", "api", "--identity", "personal", "--repo", "git@example.com:org/api.git", "--repo", "git@example.com:org/shared.git", "--json")
+	if code != ExitOK || !strings.Contains(out, `"identities":["personal"]`) || !strings.Contains(out, `{"name":"shared","url":"git@example.com:org/shared.git"}`) {
+		t.Fatalf("editar: %d %s", code, out)
+	}
+	code, out = run("project", "edit", "api", "--no-repos")
+	if code != ExitOK || !strings.Contains(out, "Repositorios: -") || !strings.Contains(out, "Identidades: personal") {
+		t.Errorf("sin repositorios: %d %s", code, out)
+	}
+	// --no-repos no sigue en la ejecución siguiente.
+	if code, out := run("project", "edit", "api", "--label", "acme"); code != ExitOK || strings.Contains(out, "nada que cambiar") {
+		t.Errorf("label: %d %s", code, out)
+	}
+	code, out = run("project", "edit", "api", "--identity", "nadie", "--json")
+	if code != ExitError || !strings.Contains(out, `"code":"project.invalid_identity"`) || !strings.Contains(out, `"field":"identities"`) {
+		t.Errorf("identidad que no existe: %d %s", code, out)
+	}
+
+	if code, out := run("project", "delete", "viejo"); code != ExitOK || !strings.Contains(out, "Proyecto viejo borrado del catálogo.") {
+		t.Errorf("borrar: %d %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(cat, "projects", "viejo")); !os.IsNotExist(err) {
+		t.Errorf("quedó projects/viejo: %v", err)
+	}
+	if code, out := run("project", "delete", "viejo", "--json"); code != ExitError || !strings.Contains(out, `"code":"project.not_found"`) {
+		t.Errorf("borrar otra vez: %d %s", code, out)
+	}
+	if code, out := run("project", "delete", "api", "--json"); code != ExitOK || !strings.Contains(out, `"deleted":true`) {
+		t.Errorf("borrar en --json: %d %s", code, out)
+	}
+}
+
 func TestLaneCLIUsageAndEmptyListJSON(t *testing.T) {
 	xdg := setupIsolatedCLIEnv(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))

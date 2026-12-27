@@ -178,16 +178,21 @@ type adminConfirm struct {
 	id     string
 	filter string
 	yes    bool
+	// labels son las del proyecto que se borra: su resultado se juzga con
+	// ellas, aunque ya no esté en los datos releídos.
+	labels []string
 }
 
 // adminDeletedMsg es el resultado de borrar un servidor o una identidad.
 type adminDeletedMsg struct {
-	kind   adminKind
-	id     string
-	filter string
-	target commands.TargetDeleteResult
-	ident  commands.IdentityDeleteResult
-	err    error
+	kind    adminKind
+	id      string
+	filter  string
+	target  commands.TargetDeleteResult
+	ident   commands.IdentityDeleteResult
+	project commands.ProjectDeleteResult
+	labels  []string
+	err     error
 }
 
 func (m *model) keyAdminConfirm(k tea.KeyPressMsg) tea.Cmd {
@@ -218,10 +223,13 @@ func (m *model) startAdminDelete(c *adminConfirm) tea.Cmd {
 	m.admOps++
 	ctx, cmds := m.ctx, m.cmds
 	return m.background(func() tea.Msg {
-		msg := adminDeletedMsg{kind: c.kind, id: c.id, filter: c.filter}
-		if c.kind == kindTargets {
+		msg := adminDeletedMsg{kind: c.kind, id: c.id, filter: c.filter, labels: c.labels}
+		switch c.kind {
+		case kindTargets:
 			msg.target, msg.err = cmds.TargetDelete(ctx, commands.TargetDeleteOptions{ID: c.id})
-		} else {
+		case kindProjects:
+			msg.project, msg.err = cmds.ProjectDelete(ctx, commands.ProjectDeleteOptions{ID: c.id})
+		default:
 			msg.ident, msg.err = cmds.IdentityDelete(ctx, commands.IdentityDeleteOptions{ID: c.id})
 		}
 		return msg
@@ -242,6 +250,12 @@ func (m *model) adminDeleted(msg adminDeletedMsg) tea.Cmd {
 		m.notice = "identidad borrada"
 	}
 	m.showInfo("borrado", false, func(m *model) []string { return m.deletedLines(msg) })
+	if msg.kind == kindProjects {
+		// No tiene workspaces, así que ninguna fila lo nombra: sus labels ya
+		// no se ofrecen en el filtro.
+		delete(m.projects, msg.id)
+		return tea.Batch(m.loadAdmin(), m.reloadProjects())
+	}
 	return m.loadAdmin()
 }
 
@@ -252,7 +266,11 @@ func (m *model) deletedLines(msg adminDeletedMsg) []string {
 	// Lo borrado se nombra si el filtro es el mismo con que se confirmó, o
 	// si ya no hay filtro.
 	named := msg.filter == m.filterKey() || len(m.filter) == 0
-	article := map[adminKind]string{kindTargets: "un servidor", kindIdentities: "una identidad"}[msg.kind]
+	if msg.kind == kindProjects {
+		// Con las labels que tenía al confirmarlo: ya no está en el catálogo.
+		named = named || inFilter(&project{id: msg.id, labels: msg.labels}, m.filter)
+	}
+	article := map[adminKind]string{kindTargets: "un servidor", kindIdentities: "una identidad", kindProjects: "un proyecto"}[msg.kind]
 	if msg.err != nil {
 		var lines []string
 		if text, ok := m.inUseText(msg.kind, msg.id, msg.err, named); ok {
@@ -262,10 +280,7 @@ func (m *model) deletedLines(msg adminDeletedMsg) []string {
 			if e, ok := commands.AsError(msg.err); ok {
 				catalog = catalogError(e)
 			}
-			cli := "yoby target delete"
-			if msg.kind == kindIdentities {
-				cli = "yoby identity delete"
-			}
+			cli := map[adminKind]string{kindTargets: "yoby target delete", kindIdentities: "yoby identity delete", kindProjects: "yoby project delete"}[msg.kind]
 			if named {
 				lines = append(lines, m.adminPrivate(text, code, catalog, cli+" "+msg.id))
 			} else {
@@ -285,6 +300,17 @@ func (m *model) deletedLines(msg adminDeletedMsg) []string {
 	}
 	var lines []string
 	switch msg.kind {
+	case kindProjects:
+		r := msg.project
+		if !named {
+			lines = append(lines, "Se borró un proyecto fuera del filtro; ninguna máquina se tocó.")
+			if r.Leftover != "" {
+				lines = append(lines, "Quedó en el catálogo una carpeta que no se pudo limpiar: la borra el siguiente borrado de ese proyecto.")
+			}
+			return lines
+		}
+		lines = append(lines, "Proyecto "+r.ID+" borrado del catálogo, con sus capas de mise; ninguna máquina se tocó.")
+		lines = append(lines, r.Notices...)
 	case kindTargets:
 		r := msg.target
 		if !named {
@@ -338,7 +364,7 @@ func (m *model) inUseText(kind adminKind, id string, err error, named bool) (str
 	}
 	subject := id
 	if !named {
-		subject = map[adminKind]string{kindTargets: "ese servidor", kindIdentities: "esa identidad"}[kind]
+		subject = map[adminKind]string{kindTargets: "ese servidor", kindIdentities: "esa identidad", kindProjects: "ese proyecto"}[kind]
 	}
 	return "No se puede borrar " + subject + ": " + strings.Join(uses, " y ") + ".", true
 }
@@ -347,7 +373,7 @@ func (m *model) inUseText(kind adminKind, id string, err error, named bool) (str
 // lo oculto contado.
 func (m *model) inUseParts(kind adminKind, err error) ([]string, bool) {
 	e, ok := commands.AsError(err)
-	if !ok || (e.Code != "target.in_use" && e.Code != "identity.in_use") {
+	if !ok || (e.Code != "target.in_use" && e.Code != "identity.in_use" && e.Code != "project.in_use") {
 		return nil, false
 	}
 	d, _ := e.Details.(map[string][]string)
@@ -446,9 +472,13 @@ func (m *model) confirmLines(bw int) (title string, lines []string) {
 	c := m.admConfirm
 	what := "el servidor"
 	text := "Se borra del catálogo; no toca la máquina: su raíz de yoby y la copia del binario quedan allí."
-	if c.kind == kindIdentities {
+	switch c.kind {
+	case kindIdentities:
 		what = "la identidad"
 		text = "Se borra del catálogo y se quitan sus llaves de local.toml; no toca ninguna máquina: los archivos de las llaves y sus carpetas en cada servidor quedan."
+	case kindProjects:
+		what = "el proyecto"
+		text = "Se borra del catálogo con sus capas de mise; no toca ninguna máquina."
 	}
 	lines = append(lines, sBold.Render("¿Borrar "+what+" "+c.id+"?"), "")
 	for _, l := range wrap(text, bw-4) {
@@ -475,7 +505,18 @@ type adminSavedMsg struct {
 	// prueba anterior ya no vale.
 	changed bool
 	notices []string
+	// project es el resultado de guardar un proyecto: sus avisos se arman al
+	// mostrarlos, con el filtro de ese momento.
+	project commands.ProjectEditResult
 	err     error
+}
+
+// savedNotices son los avisos de lo guardado, con el filtro de ahora.
+func (m *model) savedNotices(msg adminSavedMsg) []string {
+	if msg.kind == kindProjects {
+		return m.projectNotices(msg.project)
+	}
+	return msg.notices
 }
 
 // adminSaved cierra el formulario si se guardó, o deja el error en su
@@ -502,7 +543,7 @@ func (m *model) adminSaved(msg adminSavedMsg) tea.Cmd {
 	}
 	what := msg.kind.singular()
 	cmds := []tea.Cmd{m.loadAdmin()}
-	if m.adminShown(msg.kind, msg.id) || msg.create && len(m.filter) == 0 {
+	if m.savedShown(msg) || msg.create && len(m.filter) == 0 {
 		// Una búsqueda que lo dejaría fuera se quita, para que quede elegido.
 		if q := strings.ToLower(strings.TrimSpace(m.adm.query)); q != "" && msg.kind == m.adm.kind && !strings.Contains(strings.ToLower(msg.id), q) {
 			m.adm.query = ""
@@ -510,7 +551,7 @@ func (m *model) adminSaved(msg adminSavedMsg) tea.Cmd {
 		m.adm.sel[msg.kind] = msg.id
 		m.adm.pick = &adminPick{kind: msg.kind, id: msg.id}
 		m.notice = what + " " + msg.id + " " + savedVerb(msg)
-		if len(msg.notices) > 0 {
+		if len(m.savedNotices(msg)) > 0 {
 			m.showInfo(what+" "+savedVerb(msg), false, func(m *model) []string { return m.savedLines(msg) })
 		}
 		// No se prueba si se está saliendo: la salida no espera una
@@ -525,7 +566,21 @@ func (m *model) adminSaved(msg adminSavedMsg) tea.Cmd {
 	} else {
 		m.showInfo(what+" "+savedVerb(msg), false, func(m *model) []string { return m.savedLines(msg) })
 	}
+	// El día a día muestra su ícono y sus labels.
+	if msg.kind == kindProjects {
+		cmds = append(cmds, m.reloadProjects())
+	}
 	return tea.Batch(cmds...)
+}
+
+// savedShown dice si lo guardado queda a la vista con el filtro de ahora. Un
+// proyecto se juzga con las labels que guardó: los datos de administrar
+// todavía tienen las de antes.
+func (m *model) savedShown(msg adminSavedMsg) bool {
+	if msg.kind == kindProjects && msg.project.ID != "" {
+		return inFilter(&project{id: msg.project.ID, labels: msg.project.Labels}, m.filter)
+	}
+	return m.adminShown(msg.kind, msg.id)
 }
 
 // savedVerb es «creado», «guardado» o su femenino, para una identidad.
@@ -543,8 +598,16 @@ func savedVerb(msg adminSavedMsg) string {
 // adminShown dice si la fila id de la entidad k está a la vista con el
 // filtro.
 func (m *model) adminShown(k adminKind, id string) bool {
-	if k == kindTargets {
+	switch k {
+	case kindWorkspaces:
+		return m.admWsShown(id)
+	case kindProjects:
+		return m.admProjectShown(id)
+	case kindTargets:
 		return m.admTargetShown(id)
+	case kindAgents:
+		// Son definiciones: el filtro no las oculta.
+		return true
 	}
 	return m.admIdentityShown(id)
 }
@@ -555,12 +618,12 @@ func (m *model) adminShown(k adminKind, id string) bool {
 func (m *model) savedLines(msg adminSavedMsg) []string {
 	what, verb := msg.kind.singular(), savedVerb(msg)
 	switch {
-	case m.adminShown(msg.kind, msg.id) || len(m.filter) == 0:
-		return append([]string{strings.ToUpper(what[:1]) + what[1:] + " " + msg.id + " " + verb + "."}, msg.notices...)
+	case m.savedShown(msg) || len(m.filter) == 0:
+		return append([]string{strings.ToUpper(what[:1]) + what[1:] + " " + msg.id + " " + verb + "."}, m.savedNotices(msg)...)
 	case msg.filter == m.filterKey():
 		return []string{fmt.Sprintf("%s %s %s; queda fuera del filtro, así que la lista no lo muestra.", strings.ToUpper(what[:1])+what[1:], msg.id, verb)}
 	}
-	article := map[adminKind]string{kindTargets: "un servidor", kindIdentities: "una identidad"}[msg.kind]
+	article := map[adminKind]string{kindTargets: "un servidor", kindIdentities: "una identidad", kindProjects: "un proyecto"}[msg.kind]
 	return []string{"Se guardó " + article + " que queda fuera del filtro."}
 }
 
