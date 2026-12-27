@@ -8,13 +8,16 @@ import (
 )
 
 // ValidateSSHAlias valida que el alias SSH de un target no contenga caracteres de control
-// ni espacios en blanco.
+// ni espacios en blanco, y que no empiece con «-».
 func ValidateSSHAlias(ssh string) error {
 	if ssh == "" {
 		return nil
 	}
 	if config.HasControlChars(ssh) || strings.ContainsAny(ssh, " \t") {
 		return fmt.Errorf("el alias SSH no puede contener caracteres de control ni espacios")
+	}
+	if strings.HasPrefix(ssh, "-") {
+		return fmt.Errorf("el alias SSH no puede empezar con «-»: ssh lo leería como una opción")
 	}
 	return nil
 }

@@ -295,7 +295,8 @@ func TestIdentityDelete(t *testing.T) {
 	got, _ := json.Marshal(res)
 	const want = `{"id":"cliente","deleted":true,"removed_keys":["~/.ssh/cliente","~/.ssh/vieja"],"remains":[` +
 		`{"target":"laptop","dirs":["~/.local/share/yoby/user/identities/cliente/","~/.local/share/yoby/user/identity-home/cliente/","~/.local/share/yoby/user/agent-accounts/cliente/","~/.local/share/yoby/user/ssh-agents/cliente/"]},` +
-		`{"target":"vps-1","dirs":["/srv/yoby/user/identities/cliente/","/srv/yoby/user/identity-home/cliente/","/srv/yoby/user/agent-accounts/cliente/","/srv/yoby/user/ssh-agents/cliente/"]}]}`
+		`{"target":"vps-1","dirs":["/srv/yoby/user/identities/cliente/","/srv/yoby/user/identity-home/cliente/","/srv/yoby/user/agent-accounts/cliente/","/srv/yoby/user/ssh-agents/cliente/"]}],` +
+		`"notices":["Una identidad nueva que se llame cliente volvería a usarlas."]}`
 	if string(got) != want {
 		t.Errorf("json =\n%s\nesperaba\n%s", got, want)
 	}
@@ -521,5 +522,64 @@ func TestIdentityDeleteUncommitted(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(catDir, "identities", "cliente.toml")); err != nil {
 		t.Errorf("la ficha debía seguir: %v", err)
+	}
+}
+
+func TestIdentityEditNotices(t *testing.T) {
+	catDir, localFile, home := identityCatalog(t)
+	ctx := context.Background()
+	if err := os.WriteFile(filepath.Join(home, ".ssh", "nueva"), []byte("llave"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(opts IdentityEditOptions) IdentityEditResult {
+		t.Helper()
+		res, err := identityEditAt(ctx, catDir, localFile, opts, realApplier())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	notices := func(res IdentityEditResult) []string {
+		var got struct {
+			Notices []string `json:"notices"`
+		}
+		b, _ := json.Marshal(res)
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Notices
+	}
+
+	git := edit(IdentityEditOptions{ID: "personal", GitName: strPtr("Ana Pérez"), GitEmail: strPtr("ana@personal.com")})
+	if n := notices(git); len(n) != 1 || n[0] != identityGitNotice() || !strings.Contains(git.Text(), n[0]) {
+		t.Errorf("aviso de git = %q; texto:\n%s", n, git.Text())
+	}
+	// Sin cambios: sin avisos, y el JSON no trae el campo.
+	same := edit(IdentityEditOptions{ID: "personal", GitName: strPtr("Ana Pérez"), GitEmail: strPtr("ana@personal.com")})
+	if b, _ := json.Marshal(same); strings.Contains(string(b), "notices") {
+		t.Errorf("sin cambios = %s", b)
+	}
+	keys := edit(IdentityEditOptions{ID: "cliente", Keys: []string{"~/.ssh/nueva"}})
+	if n := notices(keys); len(n) != 1 || !strings.Contains(n[0], "agente del perfil vuelve a arrancar") || !strings.Contains(n[0], "usan cliente") {
+		t.Errorf("aviso de llaves = %q", n)
+	}
+	// La salida legible no cambia.
+	const want = "Identidad cliente actualizada.\n  Llaves en esta máquina: ~/.ssh/nueva (en local.toml)\n" +
+		"Las llaves nuevas se usan desde que el agente del perfil vuelve a arrancar: al cerrar todas las ventanas que usan cliente."
+	if keys.Text() != want {
+		t.Errorf("texto =\n%s\nesperaba\n%s", keys.Text(), want)
+	}
+}
+
+func TestIdentityDeleteWithoutTargetsNoNotices(t *testing.T) {
+	catDir, localFile, _ := identityCatalog(t)
+	runGit(t, catDir, "rm", "-q", "workspaces/api-pagos.toml", "workspaces/infra-ws.toml", "targets/laptop.toml", "targets/vps-1.toml")
+	runGit(t, catDir, "commit", "-q", "-m", "sin targets")
+	res, err := identityDeleteAt(context.Background(), catDir, localFile, IdentityDeleteOptions{ID: "libre"}, realApplier())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(res); strings.Contains(string(b), "notices") || strings.Contains(res.Text(), "volvería") {
+		t.Errorf("sin targets = %s\n%s", b, res.Text())
 	}
 }

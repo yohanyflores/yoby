@@ -383,3 +383,40 @@ func TestExperienceTabFits(t *testing.T) {
 		})
 	}
 }
+
+// Administrar a 80×24 y 120×36: las tres columnas, las fichas y los
+// formularios nuevos entran sin cortar las filas elegidas (screen comprueba
+// el tamaño de cada fila).
+func TestAdminViewSizes(t *testing.T) {
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			f := identsFake()
+			f.extraTargets = []string{"vps-2"}
+			h := newHarness(t, f, size[0], size[1])
+			h.toAdmin(kindWorkspaces)
+			h.mustShow("administrar", "workspaces", "● ■ api", "5 de 5")
+			h.keys("right")
+			h.mustShow("cuentas")
+			h.keys("esc", "J")
+			h.mustShow("○ laptop", "responde", "esta máquina", "3 de 3")
+			h.keys("r", "right")
+			h.mustShow("laptop", "raíz ~/yoby", "✓ conexión", "✓ git")
+			h.keys("l")
+			h.mustShow("api", "docs")
+			h.keys("esc", "e")
+			h.mustShow("editar laptop", "alias SSH", "raíz", "esta máquina", "guardar")
+			h.keys("esc", "n")
+			h.mustShow("nuevo servidor", "crear")
+			h.keys("esc", "J")
+			h.mustShow("cliente", "! llaves", "Ana <ana@cliente.test>")
+			h.keys("right")
+			h.mustShow("~/.ssh/cliente", "no existe")
+			h.keys("esc", "e")
+			h.mustShow("editar cliente", "git: nombre", "git: correo", "llaves SSH")
+			h.keys("esc")
+			if h.m.mode != modeAdmin {
+				t.Fatalf("modo %v", h.m.mode)
+			}
+		})
+	}
+}

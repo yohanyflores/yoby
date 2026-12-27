@@ -19,7 +19,7 @@ func (m *model) paste(msg tea.PasteMsg) tea.Cmd {
 	}
 	if m.picking() {
 		if in := m.picker.input; in != nil {
-			in.text += text
+			in.text, in.back = insertText(in.text, in.back, text)
 		}
 		return nil
 	}
@@ -37,27 +37,34 @@ func (m *model) paste(msg tea.PasteMsg) tea.Cmd {
 			// Como al escribir: pasa a la fila de una nueva.
 			x.at = len(x.opts)
 		}
-		x.value += text
+		x.value, x.back = insertText(x.value, x.back, text)
 		x.err = ""
 		m.typed(f, x)
 		return m.loadFormIcon()
 	case modeDelete:
 		if d := m.del; d != nil && d.review != nil && d.review.AtRisk {
-			d.typed += text
+			d.typed, d.typedBack = insertText(d.typed, d.typedBack, text)
 			d.wrong = false
 		}
 	case modeFicha:
 		if f := m.ficha; f != nil && f.dlg != nil && f.dlg.kind == dlgInput {
-			f.dlg.text += text
+			f.dlg.text, f.dlg.back = insertText(f.dlg.text, f.dlg.back, text)
 		}
 	case modeSearch:
-		m.search += text
+		m.search, m.searchBack = insertText(m.search, m.searchBack, text)
 		if rows := m.rows(); len(rows) > 0 {
 			m.selected, m.selectedAt, m.chosen = rows[0].id, 0, true
 		}
 	case modeMenu:
-		m.menuText += text
+		m.menuText, m.menuBack = insertText(m.menuText, m.menuBack, text)
 		m.menuReset()
+	case modeAdmin:
+		if a := &m.adm; a.searching {
+			a.query, a.queryBack = insertText(a.query, a.queryBack, text)
+			if rows := m.adminRows(a.kind); len(rows) > 0 {
+				a.sel[a.kind] = rows[0]
+			}
+		}
 	}
 	return nil
 }

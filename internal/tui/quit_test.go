@@ -85,3 +85,105 @@ func TestQuitUpgradeAll(t *testing.T) {
 	h.keys("c")
 	h.until("salir", func() bool { return h.quit })
 }
+
+// Una prueba de conexión en curso: cancelar la corta y termina.
+func TestQuitTargetCheckCancel(t *testing.T) {
+	f := targetsFake()
+	f.gate("check:vps")
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindTargets)
+	h.adminPick("vps")
+	h.keys("r", "q")
+	if h.m.mode != modeQuit || h.quit {
+		t.Fatalf("q: modo %v, salió %v", h.m.mode, h.quit)
+	}
+	h.mustShow("Hay 1 en curso.")
+	h.keys("c")
+	h.until("salir", func() bool { return h.quit })
+}
+
+// Un guardado en curso se espera, y un borrado también.
+func TestQuitAdminSaveWait(t *testing.T) {
+	f := targetsFake()
+	f.gate("save:vps")
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindTargets)
+	h.adminPick("vps")
+	h.keys("e")
+	h.typeField("ssh", "otro")
+	h.acceptForm()
+	h.keys("ctrl+c")
+	if h.m.mode != modeQuit || h.quit {
+		t.Fatalf("ctrl+c: modo %v, salió %v", h.m.mode, h.quit)
+	}
+	h.keys("e")
+	if h.quit {
+		t.Fatal("salió con un guardado en curso")
+	}
+	f.release("save:vps")
+	h.until("salir", func() bool { return h.quit })
+	if got := admCalls(f, "target edit"); !slices.Equal(got, []string{"target edit vps ssh=otro"}) {
+		t.Fatalf("llamadas = %v", got)
+	}
+
+	f = targetsFake()
+	f.gate("delete:vps-2")
+	h = newHarness(t, f, 80, 24)
+	h.toAdmin(kindTargets)
+	h.adminPick("vps-2")
+	h.keys("space", "d", "enter", "right", "enter", "q")
+	h.mustShow("Hay 1 en curso.")
+	h.keys("e")
+	f.release("delete:vps-2")
+	h.until("salir", func() bool { return h.quit })
+}
+
+// Con un guardado en curso, q también pregunta si salir; y si se crea un
+// servidor con alias mientras se sale, no se prueba su conexión.
+func TestQuitAdminSaveNoCheck(t *testing.T) {
+	f := targetsFake()
+	f.gate("save:vps-3")
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindTargets)
+	h.keys("n")
+	h.typeField("nombre", "vps-3")
+	h.typeField("ssh", "vps-3")
+	h.acceptForm()
+	h.keys("q")
+	if h.m.mode != modeQuit {
+		t.Fatalf("q con un guardado en curso: modo %v", h.m.mode)
+	}
+	h.keys("e")
+	f.release("save:vps-3")
+	h.until("salir", func() bool { return h.quit })
+	if got := admCalls(f, "target check"); len(got) != 0 {
+		t.Fatalf("probó la conexión mientras salía: %v", got)
+	}
+}
+
+// Un servidor creado con alias mientras se pregunta si salir se prueba al
+// desistir.
+func TestQuitAdminSaveCheckLater(t *testing.T) {
+	f := targetsFake()
+	f.gate("save:vps-3")
+	h := newHarness(t, f, 80, 24)
+	h.toAdmin(kindTargets)
+	h.keys("n")
+	h.typeField("nombre", "vps-3")
+	h.typeField("ssh", "vps-3")
+	h.acceptForm()
+	h.keys("q")
+	f.release("save:vps-3")
+	h.settle()
+	if h.m.mode != modeQuit {
+		t.Fatalf("el guardado sacó de la pregunta: modo %v", h.m.mode)
+	}
+	if got := admCalls(f, "target check"); len(got) != 0 {
+		t.Fatalf("probó mientras preguntaba: %v", got)
+	}
+	h.keys("esc")
+	h.settle()
+	if got := admCalls(f, "target check"); !slices.Equal(got, []string{"target check vps-3"}) {
+		t.Fatalf("pruebas al desistir = %v", got)
+	}
+}

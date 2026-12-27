@@ -31,15 +31,18 @@ func TestHelp(t *testing.T) {
 	}
 }
 
-// A 120×36 la ayuda entra entera, con las teclas de los formularios.
+// A 120×36 la ayuda casi entra entera, con `tab` y las teclas de los
+// formularios: la última fila se ve al recorrerla.
 func TestHelpFits(t *testing.T) {
 	h := newHarness(t, dayFake(), 120, 36)
 	h.keys("?")
-	h.mustShow("n nuevo workspace", "q salir", "en un formulario:", "cancelar sin crear",
+	h.mustShow("n nuevo workspace", "tab administrar", "q salir", "en un formulario:",
 		"espacio X apagar todos los encendidos", "espacio U actualizar la experiencia de todos")
-	if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar " {
+	if bottom := lastLine(h.screen()); bottom != " AYUDA esc cerrar ↑↓ recorrer " {
 		t.Fatalf("barra de abajo = %q", bottom)
 	}
+	h.keys("down", "down", "down")
+	h.mustShow("cancelar sin crear", "inicio fin", "↑ vuelve arriba")
 }
 
 // La ayuda nombra solo teclas: nada del catálogo, tampoco con un filtro.
@@ -80,6 +83,30 @@ func TestHelpFicha(t *testing.T) {
 			if strings.Contains(kk[0]+" "+kk[1], name) {
 				t.Errorf("la ayuda nombra %q", name)
 			}
+		}
+	}
+}
+
+// Desde administrar, la ayuda de administrar; esc vuelve a la lista.
+func TestHelpAdmin(t *testing.T) {
+	for _, size := range sizes {
+		h := newHarness(t, targetsFake(), size[0], size[1])
+		h.toAdmin(kindTargets)
+		h.keys("?")
+		if h.m.mode != modeHelp {
+			t.Fatalf("%v: ? no abrió la ayuda", size)
+		}
+		h.mustShow("ayuda de administrar", "tab volver al día a día", "J K cambiar de entidad", "n crear un servidor", "e editar el servidor", "r probar la conexión")
+		_, lines, _ := h.m.helpLines(200)
+		text := strings.Join(lines, "\n")
+		for _, name := range []string{"laptop", "vps", "trabajo", "pagos", "acme"} {
+			if strings.Contains(text, name) {
+				t.Fatalf("%v: la ayuda nombra %s", size, name)
+			}
+		}
+		h.keys("esc")
+		if h.m.mode != modeAdmin || h.m.adm.kind != kindTargets {
+			t.Fatalf("%v: esc: modo %v, entidad %v", size, h.m.mode, h.m.adm.kind)
 		}
 	}
 }

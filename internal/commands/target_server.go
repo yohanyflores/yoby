@@ -28,6 +28,7 @@ const (
 	opApply                = "apply"
 	opDockerCheck          = "docker_check"
 	opDockerCheckCompose   = "docker_check_compose"
+	opGitCheck             = "git_check"
 	opDockerInspectImageID = "docker_inspect_image_id"
 	opDockerImageDetails   = "docker_image_details"
 	opDockerReadImageFile  = "docker_read_image_file"
@@ -490,6 +491,8 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		return nil, p.DockerCheck(ctx)
 	case opDockerCheckCompose:
 		return nil, p.DockerCheckCompose(ctx)
+	case opGitCheck:
+		return nil, p.GitCheck(ctx)
 	case opDockerInspectImageID:
 		return p.DockerInspectImageID(ctx, a.Image)
 	case opDockerImageDetails:

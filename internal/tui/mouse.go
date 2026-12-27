@@ -71,6 +71,26 @@ func (m *model) mouse(msg tea.Msg) tea.Cmd {
 			}
 			return nil
 		}
+		// En administrar, la rueda recorre la lista bajo el puntero.
+		if m.mode == modeAdmin {
+			nw, lw, _ := adminWidths(m.width)
+			if msg.X >= nw && msg.X < nw+lw {
+				m.adm.searching = false
+				if msg.Button == tea.MouseWheelUp {
+					m.adminMove(-1)
+				} else {
+					m.adminMove(1)
+				}
+				m.closeAdminWsFicha()
+			} else if msg.X >= nw+lw && m.adm.kind == kindWorkspaces && m.ficha == nil {
+				if msg.Button == tea.MouseWheelUp {
+					m.scrollPreview(-3)
+				} else {
+					m.scrollPreview(3)
+				}
+			}
+			return nil
+		}
 		// Sobre la vista previa, la recorre.
 		if m.mode == modeList && msg.X >= m.width-m.width*9/20 {
 			switch msg.Button {
@@ -121,8 +141,12 @@ func (m *model) click(x, y int) tea.Cmd {
 			return cmd
 		}
 	}
+	if m.adminOn && (m.mode == modeAdmin || m.mode == modeFicha) {
+		cmd, _ := m.adminClick(x, y)
+		return cmd
+	}
 	switch m.mode {
-	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch:
+	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch, modeAdminConfirm, modeInfo:
 		// Un clic en un campo del formulario lo elige.
 		if h, ok := m.hitAt(x, y, "ffield"); ok && m.mode == modeForm {
 			if f := m.form; f != nil && f.loaded && !f.busy {

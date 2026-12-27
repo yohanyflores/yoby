@@ -307,6 +307,10 @@ func (t *remoteTarget) DockerCheckCompose(ctx context.Context) error {
 	return t.call(ctx, opDockerCheckCompose, targetArgs{}, nil)
 }
 
+func (t *remoteTarget) GitCheck(ctx context.Context) error {
+	return t.call(ctx, opGitCheck, targetArgs{}, nil)
+}
+
 func (t *remoteTarget) DockerInspectImageID(ctx context.Context, imageRef string) (string, error) {
 	var id string
 	err := t.call(ctx, opDockerInspectImageID, targetArgs{Image: imageRef}, &id)

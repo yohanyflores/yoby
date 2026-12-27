@@ -44,8 +44,14 @@ func (m *model) startCreate(pc *pendingCreate, icon, retry string) tea.Cmd {
 	}
 	m.entries[e.id] = e
 	m.empty = false
+	// La creación sin registrar es del día a día: queda elegida allí, y
+	// desde administrar se avisa dónde seguirla.
 	m.selected, m.chosen = e.id, true
 	m.fixSelection()
+	if m.adminOn {
+		pc.fromAdmin, pc.admSel = true, m.adm.sel[kindWorkspaces]
+		m.notice = "creando " + e.id + ": se sigue en el día a día (tab)"
+	}
 	return tea.Batch(m.runCreate(e, false), m.secondTick(), m.loadIcons())
 }
 
@@ -143,8 +149,14 @@ func (m *model) created(msg createdMsg) tea.Cmd {
 		m.fixSelection()
 		return nil
 	}
-	// Quedó en el catálogo: desde ahora es una fila del catálogo.
+	// Quedó en el catálogo: desde ahora es una fila del catálogo, también
+	// de administrar. Si se pidió desde allí y nada se eligió después ni
+	// hay una ficha abierta, queda elegida (lo elegido no cambia solo).
+	pc := e.pending
 	e.pending = nil
+	if m.adminOn && pc.fromAdmin && m.isShown(e) && m.adm.sel[kindWorkspaces] == pc.admSel && m.ficha == nil && m.adm.jump == nil {
+		m.adm.sel[kindWorkspaces] = e.id
+	}
 	if msg.err != nil {
 		e.failure = newFailure(actionCreate, msg.err, canceled, msg.act)
 		m.fixSelection()

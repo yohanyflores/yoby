@@ -176,17 +176,17 @@ func targetAddAt(ctx context.Context, catalogDir, localFile string, opts TargetA
 
 	id, err := catalog.ParseID(opts.ID)
 	if err != nil {
-		return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+		return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err).WithDetails(fieldDetails("id"))
 	}
 	if _, exists := cat.Targets()[id]; exists {
-		return TargetAddResult{}, NewError(CategoryGeneral, "target.exists", fmt.Sprintf("el target %q ya existe en el catálogo", id))
+		return TargetAddResult{}, NewError(CategoryGeneral, "target.exists", fmt.Sprintf("el target %q ya existe en el catálogo", id)).WithDetails(fieldDetails("id"))
 	}
 	if err := catalog.ValidateSSHAlias(opts.SSH); err != nil {
-		return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+		return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err).WithDetails(fieldDetails("ssh"))
 	}
 	if opts.Root != "" {
 		if err := config.ValidateAbsOrHome(opts.Root); err != nil {
-			return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+			return TargetAddResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err).WithDetails(fieldDetails("root"))
 		}
 	}
 
@@ -260,17 +260,17 @@ func identityAddAt(ctx context.Context, catalogDir, localFile string, opts Ident
 
 	id, err := catalog.ParseID(opts.ID)
 	if err != nil {
-		return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err)
+		return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err).WithDetails(fieldDetails("id"))
 	}
 	if _, exists := cat.Identities()[id]; exists {
-		return IdentityAddResult{}, NewError(CategoryGeneral, "identity.exists", fmt.Sprintf("la identidad %q ya existe en el catálogo", id))
+		return IdentityAddResult{}, NewError(CategoryGeneral, "identity.exists", fmt.Sprintf("la identidad %q ya existe en el catálogo", id)).WithDetails(fieldDetails("id"))
 	}
 	content := catalog.FormatIdentityTOML(id)
 	var gitSummary *GitIdentitySummary
 	if opts.GitName != nil {
 		git, err := catalog.ParseGitIdentity(*opts.GitName, *opts.GitEmail)
 		if err != nil {
-			return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err)
+			return IdentityAddResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err).WithDetails(fieldDetails("git"))
 		}
 		content += catalog.FormatIdentityGit(git)
 		gitSummary = &GitIdentitySummary{Name: git.Name(), Email: git.Email()}
@@ -445,6 +445,10 @@ type localFileUpdate struct {
 	path string
 	next []byte
 }
+
+// fieldDetails indica en `error.details.field` qué valor se rechazó, para que
+// el manager muestre el error en su campo.
+func fieldDetails(field string) map[string]string { return map[string]string{"field": field} }
 
 func readOptionalFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)

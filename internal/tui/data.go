@@ -59,6 +59,11 @@ type pendingCreate struct {
 	// saber si quedó registrada: hasta que una consulta lo diga, no se
 	// repite ni se quita.
 	unknown bool
+	// fromAdmin dice que se pidió desde administrar, con admSel elegido en
+	// su lista de workspaces: al registrarse queda elegida allí solo si
+	// esa elección no cambió.
+	fromAdmin bool
+	admSel    string
 }
 
 // action es una apertura, un apagado, una creación, un borrado o un cambio de
@@ -261,8 +266,16 @@ func (m *model) catalogLabels() []string {
 	return out
 }
 
-// selectedEntry es el workspace elegido, si está a la vista.
+// selectedEntry es el workspace elegido según el modo, si está a la vista:
+// en administrar, el de administrar (design.md, decisión 2).
 func (m *model) selectedEntry() *entry {
+	if m.adminOn {
+		e := m.entries[m.adminWs()]
+		if e == nil || e.pending != nil || !m.isShown(e) {
+			return nil
+		}
+		return e
+	}
 	for _, e := range m.rows() {
 		if e.id == m.selected {
 			return e
@@ -281,7 +294,7 @@ func (m *model) fixSelection() {
 		// El menú es de lo elegido: si ya no está, sus acciones no pasan a
 		// otro. Queda sin ninguna elegida, y enter no hace nada hasta que
 		// el usuario elija una; sin filas, se cierra.
-		if m.mode != modeMenu {
+		if m.mode != modeMenu || m.adminOn {
 			return
 		}
 		gone := ""

@@ -247,6 +247,9 @@ func (m *model) render() (string, []tea.Image) {
 		body = m.message(w, bodyH, "", []string{sSub.Render("Leyendo el catálogo…")})
 	case m.loadErr != nil:
 		body = m.message(w, bodyH, "catálogo", m.catalogProblem(w-6))
+	case m.adminOn:
+		// Administrar, también sin proyectos ni workspaces.
+		body, images = m.adminView(w, bodyH)
 	case m.empty:
 		body = m.message(w, bodyH, "workspaces", m.emptyCatalog())
 	case len(m.forgotten) > 0:
@@ -340,6 +343,16 @@ func (m *model) emptyCatalog() []string {
 // Solo nombra lo que queda a la vista.
 func (m *model) header(w int) string {
 	left := []seg{{" yoby ", lipgloss.NewStyle().Background(cBrand).Foreground(cDark).Bold(true)}, {" ", sText}}
+	// Los dos modos, con el que está a la vista resaltado, y la tecla que
+	// pasa de uno al otro, como en el prototipo.
+	if m.listReady() {
+		on := lipgloss.NewStyle().Background(cSel).Foreground(cText).Bold(true)
+		day, admin := seg{" día a día ", on}, seg{" administrar ", sMuted}
+		if m.adminOn {
+			day, admin = seg{" día a día ", sMuted}, seg{" administrar ", on}
+		}
+		left = append(left, day, admin, seg{" tab ", sBrand}, seg{" ", sText})
+	}
 	if len(m.filter) > 0 {
 		left = append(left, seg{"labels: ", sSub}, seg{strings.Join(m.filter, ", "), sBrand})
 	} else if m.listReady() && !m.empty {
@@ -392,6 +405,16 @@ func (m *model) modeName() (string, color.Color) {
 		return "BORRAR", cDanger
 	case modeBatch:
 		return "TODOS", cWarn
+	case modeAdminConfirm:
+		return "BORRAR", cDanger
+	case modeAdmin, modeInfo:
+		if m.adm.searching || m.adm.query != "" {
+			return "BUSCAR", cInfo
+		}
+		return "ADMIN", cBrand
+	}
+	if m.adminOn {
+		return "ADMIN", cBrand
 	}
 	// Con la búsqueda puesta sigue siendo BUSCAR hasta que esc la quite.
 	if m.search != "" {
@@ -468,12 +491,29 @@ func (m *model) footer(w int) string {
 	case m.picking():
 		if p := m.picker; p.loaded && p.at < len(p.rows) {
 			what := "entrar"
-			if p.rows[p.at].use {
+			if r := p.rows[p.at]; r.use || r.file {
 				what = "usar"
 			}
 			keys = append(keys, k{"enter", what})
 		}
-		keys = append(keys, k{"←", "arriba"}, k{"esc", "cancelar"}, k{"a", "nueva carpeta"}, k{"e", "escribir"}, k{".", "ocultas"}, k{"~", "home"})
+		keys = append(keys, k{"←", "arriba"}, k{"esc", "cancelar"})
+		if !m.picker.files {
+			keys = append(keys, k{"a", "nueva carpeta"})
+		}
+		keys = append(keys, k{"e", "escribir"}, k{".", "ocultas"}, k{"~", "home"})
+	case m.mode == modeAdmin:
+		for _, kk := range m.adminFooter() {
+			keys = append(keys, k{kk[0], kk[1]})
+		}
+		more = true
+	case m.mode == modeAdminConfirm:
+		what := "cancelar"
+		if m.admConfirm.yes {
+			what = "borrar"
+		}
+		keys = append(keys, k{"←→", "elegir"}, k{"enter", what}, k{"esc", "cancelar"})
+	case m.mode == modeInfo:
+		keys = append(keys, k{"enter", "cerrar"})
 	case m.mode == modeForm:
 		for _, kk := range m.formKeys() {
 			keys = append(keys, k{kk[0], kk[1]})
@@ -772,13 +812,10 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 	// escribe; la esquina dice cuántos de los del filtro coinciden.
 	name := "workspaces"
 	if m.search != "" || m.mode == modeSearch {
-		q := []rune(m.search)
-		if len(q) > 18 {
-			q = append([]rune("…"), q[len(q)-17:]...)
-		}
-		name += "  ⌕ " + string(q)
 		if m.mode == modeSearch {
-			name += "█"
+			name += "  ⌕ " + textMark(m.search, m.searchBack, 18)
+		} else {
+			name += "  ⌕ " + fitLeft(m.search, 18)
 		}
 		if m.search != "" {
 			tag = fmt.Sprintf("%d de %d", len(m.rows()), len(m.shown()))
@@ -1145,6 +1182,7 @@ var helpKeys = [][2]string{
 	{"avpág repág", "recorrer la vista previa, si no entra"},
 	{"mouse", "clic elige, doble clic abre, la rueda mueve"},
 	{"", "  shift y arrastrar selecciona texto"},
+	{"tab", "administrar: servidores, identidades y workspaces"},
 	{"?", "esta ayuda"},
 	{"q", "salir"},
 	{"", ""},
@@ -1155,10 +1193,11 @@ var helpKeys = [][2]string{
 	{"", "en un formulario:"},
 	{"tab", "campo siguiente; shift+tab, el anterior"},
 	{"↑↓", "moverse entre las opciones de una lista"},
-	{"← →", "cambiar una opción de una línea"},
+	{"← →", "mover el cursor; cambiar una opción"},
+	{"inicio fin", "al principio o al final; supr borra adelante"},
 	{"espacio x", "marcar o desmarcar una opción"},
 	{"⏎", "seguir; agregar a una lista; en «crear», crear"},
-	{"ctrl+f", "una carpeta de este host como repositorio"},
+	{"ctrl+f", "elegir una carpeta o una llave de este host"},
 	{"⌫", "sin texto, quitar el último de una lista"},
 	{"esc", "cancelar sin crear"},
 }
@@ -1167,8 +1206,11 @@ var helpKeys = [][2]string{
 func (m *model) helpLines(h int) (title string, lines []string, more bool) {
 	title = "ayuda"
 	keys := helpKeys
-	if m.ficha != nil {
+	switch {
+	case m.ficha != nil:
 		title, keys = "ayuda de la ficha", fichaHelpKeys
+	case m.adminOn:
+		title, keys = "ayuda de administrar", adminHelpKeys
 	}
 	for _, kk := range keys {
 		lines = append(lines, sBrand.Render(col(kk[0], 12))+sText.Render(kk[1]))
@@ -1216,7 +1258,7 @@ func (m *model) window(w, h int) (top string, x, y int) {
 	switch m.mode {
 	case modeMenu:
 		title = "acciones"
-		lines = append(lines, sBrand.Render("› ")+sText.Render(m.menuText)+sBrand.Render("▏"), "")
+		lines = append(lines, paint(bw-4, nil, append([]seg{{"› ", sBrand}}, textSegs(m.menuText, m.menuBack, bw-7, sText, cBrand)...)...), "")
 		items := m.menu()
 		if len(items) == 0 {
 			lines = append(lines, sMuted.Render("nada coincide"))
@@ -1278,6 +1320,11 @@ func (m *model) window(w, h int) (top string, x, y int) {
 	case modeHelp:
 		bw = min(64, w-8)
 		title, lines, _ = m.helpLines(h)
+	case modeAdminConfirm:
+		title, lines = m.confirmLines(bw)
+	case modeInfo:
+		bw = min(64, w-8)
+		title, lines = m.infoLines(bw, h)
 	case modeForm:
 		return m.formWindow(w, h)
 	case modeDelete:

@@ -374,7 +374,7 @@ func (m *model) dialogLines(bw, h int) (title string, lines []string, marks map[
 			lines = append(lines, m.fileList(d, d.options[d.at].files, bw-4)...)
 		}
 	case dlgInput:
-		lines = append(lines, sBrand.Render("› ")+sText.Render(d.text)+sBrand.Render("▏"))
+		lines = append(lines, paint(bw-4, nil, append([]seg{{"› ", sBrand}}, textSegs(d.text, d.back, bw-7, sText, cBrand)...)...))
 	case dlgConfirm:
 		if d.purpose == "upgrade" || d.purpose == "rollback" {
 			what := "⏎ actualiza; esc no cambia nada."

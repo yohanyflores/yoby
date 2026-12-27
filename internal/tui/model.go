@@ -49,6 +49,15 @@ type Commands struct {
 	// Los de la experiencia: revisan sin Yes y aplican con Yes.
 	ExperienceUpgrade  func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
 	ExperienceRollback func(ctx context.Context, opts commands.ExperienceOptions) (commands.ExperienceResult, error)
+	// Los de administrar servidores e identidades.
+	TargetAdd      func(ctx context.Context, opts commands.TargetAddOptions) (commands.TargetAddResult, error)
+	TargetEdit     func(ctx context.Context, opts commands.TargetEditOptions) (commands.TargetEditResult, error)
+	TargetDelete   func(ctx context.Context, opts commands.TargetDeleteOptions) (commands.TargetDeleteResult, error)
+	TargetCheck    func(ctx context.Context, opts commands.TargetCheckOptions) (commands.TargetCheckResult, error)
+	IdentityAdd    func(ctx context.Context, opts commands.IdentityAddOptions) (commands.IdentityAddResult, error)
+	IdentityEdit   func(ctx context.Context, opts commands.IdentityEditOptions) (commands.IdentityEditResult, error)
+	IdentityDelete func(ctx context.Context, opts commands.IdentityDeleteOptions) (commands.IdentityDeleteResult, error)
+	SSHHosts       func() []string
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -89,6 +98,15 @@ func DefaultCommands() Commands {
 
 		ExperienceUpgrade:  commands.ExperienceUpgrade,
 		ExperienceRollback: commands.ExperienceRollback,
+
+		TargetAdd:      commands.TargetAdd,
+		TargetEdit:     commands.TargetEdit,
+		TargetDelete:   commands.TargetDelete,
+		TargetCheck:    commands.TargetCheck,
+		IdentityAdd:    commands.IdentityAdd,
+		IdentityEdit:   commands.IdentityEdit,
+		IdentityDelete: commands.IdentityDelete,
+		SSHHosts:       commands.SSHHosts,
 	}
 }
 
@@ -116,6 +134,12 @@ const (
 	modeForm
 	modeDelete
 	modeBatch
+	// modeAdmin es administrar sin ventana abierta (design.md, decisión 1).
+	modeAdmin
+	// modeAdminConfirm confirma el borrado de un servidor o una identidad.
+	modeAdminConfirm
+	// modeInfo muestra lo que dejó una acción de administrar.
+	modeInfo
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -162,11 +186,15 @@ type model struct {
 	chosen     bool
 
 	search string
-	before struct {
+	// searchBack es el cursor de search (textedit.go).
+	searchBack int
+	before     struct {
 		selected string
 		chosen   bool
 	}
 	menuText string
+	// menuBack es el cursor de menuText (textedit.go).
+	menuBack int
 	menuSel  string
 	marked   map[string]bool
 	labelAt  int
@@ -228,6 +256,23 @@ type model struct {
 	// batch es la acción de a varios en curso o con un resultado para ver;
 	// nil, ninguna.
 	batch *batch
+
+	// adminOn dice que se administra; adm es lo de administrar y ad, sus
+	// datos del catálogo.
+	adminOn bool
+	adm     adminState
+	ad      adminData
+	// checks son las pruebas de conexión de esta sesión, por servidor.
+	checks map[string]*targetCheck
+	// admConfirm es el borrado de un servidor o una identidad que se
+	// confirma; info, lo que dejó una acción de administrar.
+	admConfirm *adminConfirm
+	info       *infoWindow
+	// admOps cuenta los guardados y borrados de administrar en curso.
+	admOps int
+	// checkLater es el servidor recién creado que se prueba si no se sale:
+	// se guardó mientras se preguntaba si salir.
+	checkLater string
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -236,7 +281,7 @@ func newModel(ctx context.Context, cmds Commands) *model {
 		cmds: cmds, ctx: ctx, cancel: cancel, ceding: &ceding{}, inflight: &inflight{},
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
 		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
-		waits: map[string]*loginWait{}, deleted: map[string]uint64{},
+		waits: map[string]*loginWait{}, deleted: map[string]uint64{}, checks: map[string]*targetCheck{},
 	}
 }
 
@@ -315,6 +360,7 @@ func (m *model) load() tea.Cmd {
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	cmd := m.update(msg)
+	m.adminFix()
 	m.checkFicha()
 	m.checkDelete()
 	// Otro elegido: su vista previa empieza arriba.
@@ -406,18 +452,29 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		return m.formLoaded(msg)
 	case formCheckedMsg:
 		return m.formChecked(msg)
+	// Crear un proyecto o un workspace, o borrar uno, cambia lo que usa cada
+	// servidor e identidad: administrar lo vuelve a leer.
 	case projectCreatedMsg:
-		return m.projectCreated(msg)
+		return tea.Batch(m.projectCreated(msg), m.reloadAdmin())
 	case createdMsg:
-		return m.created(msg)
+		return tea.Batch(m.created(msg), m.reloadAdmin())
 	case reviewedMsg:
 		m.reviewed(msg)
 	case deletedMsg:
 		m.deletedDone(msg)
+		return m.reloadAdmin()
 	case secondMsg:
 		if m.ticking() {
 			return m.secondTick()
 		}
+	case adminLoadedMsg:
+		m.adminLoaded(msg)
+	case checkedMsg:
+		m.checked(msg)
+	case adminSavedMsg:
+		return m.adminSaved(msg)
+	case adminDeletedMsg:
+		return m.adminDeleted(msg)
 	}
 	return nil
 }
@@ -430,7 +487,12 @@ func (m *model) busy() bool { return m.opening() > 0 }
 // opening cuenta lo que está en curso: aperturas, apagados, creaciones,
 // borrados y esperas.
 func (m *model) opening() int {
-	n := len(m.waits)
+	n := len(m.waits) + m.admOps
+	for _, c := range m.checks {
+		if c.running {
+			n++
+		}
+	}
 	for _, e := range m.entries {
 		if e.action != nil {
 			n++
@@ -450,19 +512,25 @@ func (m *model) cancelAll() {
 	for _, w := range m.waits {
 		w.stop()
 	}
+	m.cancelChecks()
 	m.cancel()
 }
 
-// home es el modo al que se vuelve al cerrar una ventana: la ficha, si sigue
-// abierta, o la lista.
+// home es el modo al que se vuelve al cerrar una ventana: el formulario o
+// el borrado abiertos, lo que dejó una acción de administrar, la ficha, o
+// la lista del modo base (el día a día o administrar).
 func (m *model) home() mode {
 	switch {
 	case m.form != nil:
 		return modeForm
 	case m.del != nil:
 		return modeDelete
+	case m.info != nil:
+		return modeInfo
 	case m.ficha != nil:
 		return modeFicha
+	case m.adminOn:
+		return modeAdmin
 	}
 	return modeList
 }
@@ -934,7 +1002,7 @@ func (m *model) applyFilter(labels []string) tea.Cmd {
 	slices.Sort(labels)
 	m.filter, m.forgotten, m.notice = labels, nil, ""
 	// Lo buscado se escribió para la lista de antes.
-	m.search = ""
+	m.search, m.adm.query, m.adm.searching = "", "", false
 	if err := m.cmds.SaveFilter(labels); err != nil {
 		m.notice = "no se pudo recordar el filtro: " + err.Error()
 	}

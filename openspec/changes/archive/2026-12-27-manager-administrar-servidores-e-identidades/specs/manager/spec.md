@@ -174,7 +174,11 @@ Al crear un servidor con alias que queda a la vista, el manager SHALL probar su 
 - **THEN** el manager dice que `vps-3` se creó y queda fuera del filtro, la lista de servidores no lo muestra, y no hubo conexión a `vps-3`
 
 ### Requirement: Formulario de identidad
-En identidades, `n` SHALL abrir el formulario de identidad nueva, con nombre, nombre y correo de git, y llaves SSH de esta máquina, una por fila, y `e`, el mismo formulario con los valores de la elegida y el nombre fijo. Nombre y correo de git SHALL ir juntos. El formulario SHALL validarse con los mismos comandos que el CLI (`identity add` y `identity edit`), y un error SHALL mostrarse en su campo, sin escribir nada. Al guardar, el manager SHALL mostrar los avisos del resultado. Aceptar una edición sin cambios SHALL cerrar el formulario diciendo que no había nada que cambiar.
+En identidades, `n` SHALL abrir el formulario de identidad nueva, con nombre, nombre y correo de git, y llaves SSH de esta máquina, una por fila, y `e`, el mismo formulario con los valores de la elegida y el nombre fijo. Nombre y correo de git SHALL ir juntos. El formulario SHALL validarse con los mismos comandos que el CLI (`identity add` y `identity edit`), y un error SHALL mostrarse en su campo, sin escribir nada. Al guardar, el manager SHALL mostrar los avisos del resultado. Aceptar una edición sin cambios SHALL cerrar el formulario diciendo que no había nada que cambiar. En el campo de llaves, `ctrl+f` SHALL abrir el selector de este host para elegir un archivo, empezando en `~/.ssh`, con las carpetas para recorrer y los archivos sin los `.pub`; elegir un archivo SHALL agregar su ruta a las llaves.
+
+#### Scenario: Elegir la llave con el selector
+- **WHEN** en el campo de llaves el usuario pulsa `ctrl+f`, y `~/.ssh` tiene `id_ed25519` e `id_ed25519.pub`
+- **THEN** el selector muestra `id_ed25519` y no `id_ed25519.pub`, y elegirlo agrega `~/.ssh/id_ed25519` a las llaves
 
 #### Scenario: Cambiar la llave
 - **WHEN** el usuario edita `cliente`, reemplaza su llave por `~/.ssh/nueva`, que existe, y acepta
@@ -220,3 +224,10 @@ En administrar, un clic SHALL elegir una entidad del panel, una fila de la lista
 #### Scenario: Elegir con un clic
 - **WHEN** en administrar el usuario hace clic en `identidades` del panel
 - **THEN** se muestra la lista de identidades
+
+### Requirement: Edición de texto en las entradas
+Toda entrada de texto del manager (campos de los formularios, búsquedas, menú de acciones, selector de carpetas, diálogos y confirmación de un borrado) SHALL mostrar el cursor y permitir moverlo con `←` y `→`, ir al principio o al final con `inicio` y `fin` (también `ctrl+a` y `ctrl+e`), borrar hacia atrás con `⌫` y hacia adelante con `supr`, y escribir o pegar donde está el cursor.
+
+#### Scenario: Corregir el principio de un campo
+- **WHEN** el usuario edita un servidor cuyo alias es `vps`, pulsa `inicio` en ese campo y escribe `mi-`
+- **THEN** el alias queda `mi-vps`, sin haber borrado lo que tenía

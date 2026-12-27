@@ -563,3 +563,71 @@ func TestTargetAddThisMachineRunsSinglePlanThroughExecutor(t *testing.T) {
 		t.Errorf("el plan debe incluir entidad, local.toml y commit (entity=%v local=%v commit=%v)", sawEntity, sawLocal, sawCommit)
 	}
 }
+
+// Los rechazos de un valor dicen en details.field cuál fue, sin cambiar el
+// código: el manager muestra el error en ese campo.
+func TestRejectedValueField(t *testing.T) {
+	catDir, localFile := targetCatalog(t)
+	ctx := context.Background()
+	empty := ""
+	for name, c := range map[string]struct {
+		run         func() error
+		code, field string
+	}{
+		"target add id": {func() error {
+			_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "../x"}, realApplier())
+			return err
+		}, "target.invalid", "id"},
+		"target add repetido": {func() error {
+			_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "vps-1"}, realApplier())
+			return err
+		}, "target.exists", "id"},
+		"target add alias": {func() error {
+			_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "vps-3", SSH: "-oProxyCommand=x"}, realApplier())
+			return err
+		}, "target.invalid", "ssh"},
+		"target add raíz": {func() error {
+			_, err := targetAddAt(ctx, catDir, localFile, TargetAddOptions{ID: "vps-4", Root: "yoby"}, realApplier())
+			return err
+		}, "target.invalid", "root"},
+		"target edit alias vacío": {func() error {
+			_, err := targetEditAt(ctx, catDir, localFile, TargetEditOptions{ID: "vps-1", SetSSH: true}, realApplier())
+			return err
+		}, "target.invalid", "ssh"},
+		"target edit alias": {func() error {
+			_, err := targetEditAt(ctx, catDir, localFile, TargetEditOptions{ID: "vps-1", SetSSH: true, SSH: "a b"}, realApplier())
+			return err
+		}, "target.invalid", "ssh"},
+		"target edit raíz vacía": {func() error {
+			_, err := targetEditAt(ctx, catDir, localFile, TargetEditOptions{ID: "acme-nuevo", SetRoot: true}, realApplier())
+			return err
+		}, "target.invalid", "root"},
+		"identity add id": {func() error {
+			_, err := identityAddAt(ctx, catDir, localFile, IdentityAddOptions{ID: "Mal"}, realApplier())
+			return err
+		}, "identity.invalid", "id"},
+		"identity add repetida": {func() error {
+			_, err := identityAddAt(ctx, catDir, localFile, IdentityAddOptions{ID: "cliente"}, realApplier())
+			return err
+		}, "identity.exists", "id"},
+		"identity add git": {func() error {
+			_, err := identityAddAt(ctx, catDir, localFile, IdentityAddOptions{ID: "nueva", GitName: strPtr("Ana"), GitEmail: &empty}, realApplier())
+			return err
+		}, "identity.invalid", "git"},
+		"identity edit git": {func() error {
+			_, err := identityEditAt(ctx, catDir, localFile, IdentityEditOptions{ID: "cliente", GitName: strPtr("Ana"), GitEmail: &empty}, realApplier())
+			return err
+		}, "identity.invalid", "git"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := c.run()
+			e, ok := AsError(err)
+			if !ok || e.Code != c.code {
+				t.Fatalf("error = %v", err)
+			}
+			if d, ok := e.Details.(map[string]string); !ok || d["field"] != c.field {
+				t.Errorf("details = %#v, esperaba field %q", e.Details, c.field)
+			}
+		})
+	}
+}

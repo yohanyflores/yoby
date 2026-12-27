@@ -35,8 +35,11 @@ func (m *model) pickerLines(bw, h int) (title string, lines []string, marks []ma
 				bg, cursor = cSel, seg{"▌ ", sBrand}
 			}
 			item := seg{"▸ " + commands.HostDisplayName(r.name) + "/", sText}
-			if r.use {
+			switch {
+			case r.use:
 				item = seg{"✓ usar esta carpeta", sOK}
+			case r.file:
+				item = seg{"  " + commands.HostDisplayName(r.name), sBold}
 			}
 			marks = append(marks, mark{len(lines), "prow", strconv.Itoa(i)})
 			lines = append(lines, paint(w, bg, cursor, item))
@@ -44,7 +47,10 @@ func (m *model) pickerLines(bw, h int) (title string, lines []string, marks []ma
 		if to < len(p.rows) {
 			lines = append(lines, sMuted.Render(fmt.Sprintf("  ↓ %d más", len(p.rows)-to)))
 		}
-		if len(p.rows) == 1 {
+		switch {
+		case p.files && len(p.rows) == 0:
+			lines = append(lines, sMuted.Render("  no tiene carpetas ni archivos adentro"))
+		case !p.files && len(p.rows) == 1:
 			lines = append(lines, sMuted.Render("  no tiene carpetas adentro"))
 		}
 		if n := p.hiddenDirs(); n > 0 {
@@ -64,7 +70,7 @@ func (m *model) pickerLines(bw, h int) (title string, lines []string, marks []ma
 		for _, l := range wrap(ask, w) {
 			lines = append(lines, sSub.Render(l))
 		}
-		lines = append(lines, sBrand.Render("› ")+sText.Render(fitLeft(in.text, w-3))+sBrand.Render("▏"))
+		lines = append(lines, paint(w, nil, append([]seg{{"› ", sBrand}}, textSegs(in.text, in.back, w-3, sText, cBrand)...)...))
 	}
 	if p.err != "" {
 		lines = append(lines, "")

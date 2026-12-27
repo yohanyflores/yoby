@@ -2169,3 +2169,28 @@ func TestTargetServerHidesCredentials(t *testing.T) {
 		t.Error("un token salió en un resultado o en un error")
 	}
 }
+
+// GitCheck cruza la conexión: pasa si el git del target responde, y la falta
+// de git llega como local.ErrGitUnavailable, igual que en la máquina actual.
+func TestTargetServerGitCheck(t *testing.T) {
+	ctx := context.Background()
+	ok := connectRemote(t, localTarget{gitCheck: func(context.Context) error { return nil }})
+	if err := ok.port.GitCheck(ctx); err != nil {
+		t.Fatalf("git presente = %v", err)
+	}
+	missing := fmt.Errorf("%w: no está en el PATH", local.ErrGitUnavailable)
+	lt := localTarget{gitCheck: func(context.Context) error { return missing }}
+	conn := connectRemote(t, lt)
+	err := conn.port.GitCheck(ctx)
+	if !errors.Is(err, local.ErrGitUnavailable) || err.Error() != missing.Error() {
+		t.Fatalf("sin git = %v", err)
+	}
+}
+
+// Sin git en el PATH, la comprobación local falla con ErrGitUnavailable.
+func TestLocalGitCheckWithoutGit(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if err := local.GitCheckAvailable(context.Background()); !errors.Is(err, local.ErrGitUnavailable) {
+		t.Fatalf("sin git = %v", err)
+	}
+}

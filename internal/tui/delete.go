@@ -26,8 +26,10 @@ type deletion struct {
 	// typed es el nombre escrito, con trabajo en riesgo; wrong, que no
 	// coincidió.
 	typed string
-	wrong bool
-	top   int
+	// typedBack es el cursor de typed (textedit.go).
+	typedBack int
+	wrong     bool
+	top       int
 	// more dice que la revisión no entra y se recorre.
 	more bool
 }
@@ -172,13 +174,9 @@ func (m *model) keyDelete(k tea.KeyPressMsg) tea.Cmd {
 			return m.confirmDelete(true)
 		}
 		d.wrong = d.typed != ""
-	case "backspace":
-		if r := []rune(d.typed); len(r) > 0 {
-			d.typed, d.wrong = string(r[:len(r)-1]), false
-		}
 	default:
-		if k.Text != "" && !strings.ContainsFunc(k.Text, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-			d.typed += k.Text
+		var changed bool
+		if d.typed, d.typedBack, _, changed = editText(d.typed, d.typedBack, k); changed {
 			d.wrong = false
 		}
 	}
@@ -316,7 +314,7 @@ func (m *model) deleteWindow(w, h int) (top string, x, y int) {
 				tail = append(tail, sWarn.Render(l))
 			}
 			tail = append(tail, "", sSub.Render("Para borrarlo, escribe su nombre ("+d.ws+") y ⏎:"))
-			tail = append(tail, sBrand.Render("› ")+sText.Render(fitLeft(d.typed, iw-3))+sBrand.Render("▏"))
+			tail = append(tail, paint(iw, nil, append([]seg{{"› ", sBrand}}, textSegs(d.typed, d.typedBack, iw-3, sText, cBrand)...)...))
 			if d.wrong {
 				tail = append(tail, sDanger.Render("No coincide: no se borró nada."))
 			}

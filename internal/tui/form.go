@@ -49,6 +49,28 @@ type formField struct {
 	note  string
 	block string
 	err   string
+	// suggest son las sugerencias de donde salen opts en el alias SSH; sat,
+	// la sugerencia elegida con ↑↓, o -1.
+	suggest []string
+	sat     int
+	// back es el cursor de lo escrito: cuántos caracteres quedan después
+	// (textedit.go).
+	back int
+}
+
+// editable dice si en x se escribe con cursor: un texto, la fila de una
+// lista, o la fila de una opción nueva de uno de varias.
+func (x *formField) editable() bool {
+	if x == nil || x.fixed {
+		return false
+	}
+	switch x.kind {
+	case fieldText, fieldList:
+		return true
+	case fieldMulti:
+		return x.open && x.at >= len(x.opts)
+	}
+	return false
 }
 
 // form es un formulario abierto.
@@ -81,6 +103,11 @@ type form struct {
 	want map[string]string
 	// styles son los estilos del ícono, y el de por defecto.
 	styles commands.IconStylesResult
+	// edit es el servidor o la identidad que se edita; vacío, uno nuevo.
+	// orig y origKeys son sus valores al abrir: solo se manda lo que cambió.
+	edit     string
+	orig     map[string]string
+	origKeys []string
 }
 
 // formOptions son las opciones del catálogo, sin filtro: el manager filtra
@@ -509,9 +536,16 @@ func (m *model) namesInUse(f *form) map[string]bool {
 func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 	f := m.form
 	s := k.String()
-	if s == "ctrl+c" {
+	// Mientras valida o guarda no se escribe nada, así que q también
+	// pregunta si salir.
+	if s == "ctrl+c" || s == "q" && f.busy {
 		// Salir deja el formulario entero: lo que valida o crea después
-		// no vuelve a abrirlo.
+		// no vuelve a abrirlo. Un servidor o una identidad que se está
+		// guardando, en cambio, se queda: si no se sale, su resultado o su
+		// error siguen en el formulario.
+		if f.busy && adminForm(f) {
+			return m.askQuit()
+		}
 		m.form = nil
 		m.mode = m.home()
 		return m.askQuit()
@@ -532,6 +566,20 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 	// Una opción de uno de varias bajo el cursor, no la fila donde se
 	// escribe una nueva.
 	onOption := x != nil && x.kind == fieldMulti && x.at < len(x.opts)
+	// El cursor de lo escrito: ← → inicio fin y supr.
+	if x.editable() {
+		switch s {
+		case "left", "right", "home", "end", "ctrl+a", "ctrl+e", "delete", "ctrl+d":
+			var changed bool
+			x.value, x.back, _, changed = editText(x.value, x.back, k)
+			if !changed {
+				return nil
+			}
+			x.err = ""
+			m.typed(f, x)
+			return m.loadFormIcon()
+		}
+	}
 	switch s {
 	case "tab":
 		f.step(1)
@@ -542,6 +590,14 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 	case "up", "down":
 		// Dentro del campo, sin salir de él: como en los formularios de
 		// Charm (huh) y en las interfaces gráficas.
+		if x != nil && x.key == "ssh" && adminForm(f) && len(x.opts) > 0 {
+			if s == "up" {
+				x.sat = max(x.sat-1, -1)
+			} else {
+				x.sat = min(x.sat+1, len(x.opts)-1)
+			}
+			return nil
+		}
 		if x != nil && x.kind == fieldMulti {
 			delta := 1
 			if s == "up" {
@@ -551,8 +607,20 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	case "enter":
+		if x == nil && adminForm(f) {
+			f.err = ""
+			for _, y := range f.fields {
+				y.err = ""
+			}
+			return m.acceptAdminForm(f)
+		}
 		if x == nil {
 			return m.acceptForm()
+		}
+		if x.key == "ssh" && adminForm(f) && x.sat >= 0 && x.sat < len(x.opts) {
+			x.value, x.back, x.err = x.opts[x.sat], 0, ""
+			m.suggestHosts(x)
+			return nil
 		}
 		if x.key == "proyecto" && x.value == newProjectOpt {
 			return m.openForm(&form{kind: formProject, back: f})
@@ -566,6 +634,9 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+f":
 		if x != nil && x.key == "repositorios" {
 			return m.pickRepo(f)
+		}
+		if x != nil && x.key == "llaves" && adminForm(f) {
+			return m.pickKey(f)
 		}
 		return nil
 	case "left", "right":
@@ -609,10 +680,13 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 			x.items, x.err = x.items[:len(x.items)-1], ""
 			return nil
 		}
-		if r := []rune(x.value); x.kind != fieldChoice && len(r) > 0 {
-			x.value, x.err = string(r[:len(r)-1]), ""
-			m.typed(f, x)
-			return m.loadFormIcon()
+		if x.editable() {
+			var changed bool
+			if x.value, x.back, _, changed = editText(x.value, x.back, k); changed {
+				x.err = ""
+				m.typed(f, x)
+				return m.loadFormIcon()
+			}
 		}
 		return nil
 	}
@@ -624,7 +698,7 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 		// Escribir sobre una opción lleva a la fila de una nueva.
 		x.at = len(x.opts)
 	}
-	x.value += k.Text
+	x.value, x.back = insertText(x.value, x.back, k.Text)
 	x.err = ""
 	m.typed(f, x)
 	return m.loadFormIcon()
@@ -650,6 +724,10 @@ func (m *model) typed(f *form, x *formField) {
 		f.seeded = true
 	case "rama":
 		m.suggest(f)
+	case "ssh":
+		if adminForm(f) {
+			m.suggestHosts(x)
+		}
 	}
 }
 
@@ -885,7 +963,8 @@ func (m *model) formChecked(msg formCheckedMsg) tea.Cmd {
 	opts := m.workspaceOptions(f)
 	pc := &pendingCreate{opts: opts, values: f.values(), named: f.named, styled: f.styled, seeded: f.seeded}
 	retry := f.retry
-	m.form, m.mode = nil, modeList
+	m.form = nil
+	m.mode = m.home()
 	return m.startCreate(pc, msg.res.Icon, retry)
 }
 

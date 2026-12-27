@@ -207,10 +207,10 @@ func targetEditAt(ctx context.Context, catalogDir, localFile string, opts Target
 	switch {
 	case opts.SetSSH:
 		if opts.SSH == "" {
-			return TargetEditResult{}, NewError(CategoryGeneral, "target.invalid", "el alias SSH no puede estar vacío: para quitarlo, usa --no-ssh")
+			return TargetEditResult{}, NewError(CategoryGeneral, "target.invalid", "el alias SSH no puede estar vacío: para quitarlo, usa --no-ssh").WithDetails(fieldDetails("ssh"))
 		}
 		if err := catalog.ValidateSSHAlias(opts.SSH); err != nil {
-			return TargetEditResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+			return TargetEditResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err).WithDetails(fieldDetails("ssh"))
 		}
 		if opts.SSH != ssh {
 			ssh, edit.SSH = opts.SSH, &opts.SSH
@@ -222,7 +222,7 @@ func targetEditAt(ctx context.Context, catalogDir, localFile string, opts Target
 	var previousRoot string
 	if opts.SetRoot {
 		if err := config.ValidateAbsOrHome(opts.Root); err != nil {
-			return TargetEditResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err)
+			return TargetEditResult{}, WrapError(CategoryGeneral, "target.invalid", err.Error(), err).WithDetails(fieldDetails("root"))
 		}
 		if in := targetWorkspaces(cat, id); len(in) > 0 {
 			return TargetEditResult{}, NewError(CategoryGeneral, "target.in_use", fmt.Sprintf(

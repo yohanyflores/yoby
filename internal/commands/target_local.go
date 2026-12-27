@@ -51,7 +51,9 @@ type localTarget struct {
 	dockerExecStream    func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
 	// openGitRelay abre el contenedor de Git de ReviewWork; nil es
 	// local.OpenGitRelaySession.
-	openGitRelay      func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	openGitRelay func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	// gitCheck comprueba git en la máquina; nil es local.GitCheckAvailable.
+	gitCheck          func(ctx context.Context) error
 	workspaceLockBase string
 }
 
@@ -426,6 +428,12 @@ func (a *appliedPlan) close() error {
 
 func (t localTarget) DockerCheck(ctx context.Context) error        { return t.dockerCheck(ctx) }
 func (t localTarget) DockerCheckCompose(ctx context.Context) error { return t.dockerCheckCompose(ctx) }
+func (t localTarget) GitCheck(ctx context.Context) error {
+	if t.gitCheck != nil {
+		return t.gitCheck(ctx)
+	}
+	return local.GitCheckAvailable(ctx)
+}
 func (t localTarget) DockerInspectImageID(ctx context.Context, imageRef string) (string, error) {
 	return t.dockerInspectImage(ctx, imageRef)
 }

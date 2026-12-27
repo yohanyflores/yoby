@@ -3,12 +3,14 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/target"
 )
 
 // targetCatalog es un catálogo commiteado con laptop (esta máquina, con
@@ -424,5 +426,121 @@ func TestTargetDeleteUncommitted(t *testing.T) {
 	}
 	if runGit(t, catDir, "rev-parse", "HEAD") != head || readFile(t, localFile) != localBefore {
 		t.Error("un rechazo no debía cambiar nada")
+	}
+}
+
+// checkPort es un puerto del target con las cuatro comprobaciones a elección.
+type checkPort struct {
+	targetPort
+	docker, compose, git error
+	closed               *bool
+}
+
+func (p checkPort) DockerCheck(context.Context) error        { return p.docker }
+func (p checkPort) DockerCheckCompose(context.Context) error { return p.compose }
+func (p checkPort) GitCheck(context.Context) error           { return p.git }
+func (p checkPort) Close() error {
+	if p.closed != nil {
+		*p.closed = true
+	}
+	return nil
+}
+
+func TestTargetCheck(t *testing.T) {
+	catDir, localFile := targetCatalog(t)
+	writeCommitted(t, catDir, map[string]string{"targets/desktop.toml": "id = \"desktop\"\n"})
+	cutErr := NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target vps-1: se cortó")
+	statuses := func(r TargetCheckResult) string {
+		var s []string
+		for _, c := range r.Checks {
+			s = append(s, c.Name+"="+c.Status)
+		}
+		return strings.Join(s, " ")
+	}
+	for name, c := range map[string]struct {
+		id         string
+		connectErr error
+		port       checkPort
+		code       string
+		want       string
+		noConnect  bool
+	}{
+		"listo":                  {id: "vps-1", want: "conexión=ok docker=ok compose=ok git=ok"},
+		"no existe":              {id: "nada", code: "target.not_found", noConnect: true},
+		"otra máquina sin alias": {id: "desktop", code: "target.unreachable", noConnect: true},
+		"apagado": {id: "vps-1", connectErr: NewError(CategoryGeneral, "target.ssh_failed", "falló la conexión SSH con el target vps-1"),
+			code: "target.ssh_failed", want: "conexión=failed docker=skipped compose=skipped git=skipped"},
+		"sin compose": {id: "laptop", port: checkPort{compose: fmt.Errorf("%w: falta", local.ErrDockerComposeUnavailable)},
+			code: "docker.compose_unavailable", want: "conexión=ok docker=ok compose=failed git=ok"},
+		"docker no responde": {id: "vps-1", port: checkPort{docker: fmt.Errorf("%w: no responde", local.ErrDockerUnavailable)},
+			code: "docker.unavailable", want: "conexión=ok docker=failed compose=skipped git=ok"},
+		"sin git": {id: "vps-1", port: checkPort{git: fmt.Errorf("%w: no está en el PATH", local.ErrGitUnavailable)},
+			code: "git.unavailable", want: "conexión=ok docker=ok compose=ok git=failed"},
+		"corte después de docker": {id: "vps-1", port: checkPort{docker: fmt.Errorf("%w: no responde", local.ErrDockerUnavailable), git: cutErr},
+			code: "target.ssh_failed", want: "conexión=failed docker=failed compose=skipped git=skipped"},
+		"corte en compose": {id: "vps-1", port: checkPort{compose: cutErr},
+			code: "target.ssh_failed", want: "conexión=failed docker=ok compose=skipped git=skipped"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			connected, closed := false, false
+			deps := defaultLifecycleDeps()
+			deps.connect = func(ctx context.Context, r target.Resolved, _ localTarget) (targetPort, target.Resolved, error) {
+				connected = true
+				if connectTimeout(ctx) != listConnectTimeout {
+					t.Errorf("plazo de conexión = %v", connectTimeout(ctx))
+				}
+				if c.connectErr != nil {
+					return nil, r, c.connectErr
+				}
+				p := c.port
+				p.closed = &closed
+				return p, r, nil
+			}
+			res, err := targetCheckAt(context.Background(), catDir, localFile, TargetCheckOptions{ID: c.id}, deps)
+			if c.noConnect && connected {
+				t.Error("no debía conectarse")
+			}
+			if connected && c.connectErr == nil && !closed {
+				t.Error("no cerró la conexión")
+			}
+			if c.code == "" {
+				if err != nil || statuses(res) != c.want || !strings.Contains(res.Text(), "git       pasó") {
+					t.Fatalf("resultado = %s, %v\n%s", statuses(res), err, res.Text())
+				}
+				return
+			}
+			if !isCode(err, c.code) {
+				t.Fatalf("error = %v", err)
+			}
+			if c.want == "" {
+				return
+			}
+			e, _ := AsError(err)
+			details, ok := e.Details.(TargetCheckResult)
+			if !ok || statuses(details) != c.want || statuses(res) != c.want {
+				t.Fatalf("detalles = %#v; resultado = %s", e.Details, statuses(res))
+			}
+			for _, ch := range details.Checks {
+				if !strings.Contains(err.Error(), ch.Name) {
+					t.Errorf("el mensaje no resume %s:\n%s", ch.Name, err)
+				}
+			}
+		})
+	}
+}
+
+// En la salida legible, el error resume las cuatro comprobaciones, con el
+// mensaje de la que falló.
+func TestTargetCheckSummary(t *testing.T) {
+	res := TargetCheckResult{ID: "laptop", Checks: []TargetCheckItem{
+		{Name: TargetCheckConnection, Status: TargetCheckOK},
+		{Name: TargetCheckDocker, Status: TargetCheckOK},
+		{Name: TargetCheckCompose, Status: TargetCheckFailed, Code: "docker.compose_unavailable", Message: "el plugin de compose de Docker no está disponible"},
+		{Name: TargetCheckGit, Status: TargetCheckOK},
+	}}
+	const want = "El target laptop no tiene todo lo que yoby necesita:\n" +
+		"  conexión  pasó\n  docker    pasó\n  compose   falló: el plugin de compose de Docker no está disponible\n  git       pasó"
+	if err := targetCheckError(res); err == nil || err.Error() != want {
+		t.Errorf("mensaje =\n%v\nesperaba\n%s", err, want)
 	}
 }

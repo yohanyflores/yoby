@@ -38,11 +38,18 @@ type picker struct {
 	// un repositorio de origen local (design.md, decisión 6). Si no, en la
 	// forma de un ajuste.
 	absolute bool
+	// files dice que se elige un archivo, no una carpeta: una llave SSH.
+	// Muestra las carpetas para recorrer y los archivos, sin los `.pub`
+	// (yoby quiere la llave privada), y no tiene «usar esta carpeta» ni
+	// crear carpetas.
+	files bool
 }
 
-// pickRow es una fila del selector: «usar esta carpeta» o una carpeta.
+// pickRow es una fila del selector: «usar esta carpeta», una carpeta o, al
+// elegir un archivo, un archivo.
 type pickRow struct {
 	use  bool
+	file bool
 	name string
 }
 
@@ -50,6 +57,7 @@ type pickRow struct {
 type pickInput struct {
 	path bool // la ruta entera; si no, el nombre de una carpeta nueva
 	text string
+	back int // el cursor (textedit.go)
 }
 
 type (
@@ -135,9 +143,20 @@ func errorText(err error) string {
 // está; si no, la primera.
 func (p *picker) fill(name string) {
 	p.rows = []pickRow{{use: true}}
+	if p.files {
+		p.rows = nil
+	}
+	shown := func(n string) bool { return p.hidden || !strings.HasPrefix(n, ".") }
 	for _, e := range p.dir.Entries {
-		if e.Dir && (p.hidden || !strings.HasPrefix(e.Name, ".")) {
+		if e.Dir && shown(e.Name) {
 			p.rows = append(p.rows, pickRow{name: e.Name})
+		}
+	}
+	if p.files {
+		for _, e := range p.dir.Entries {
+			if !e.Dir && shown(e.Name) && !strings.HasSuffix(e.Name, ".pub") {
+				p.rows = append(p.rows, pickRow{file: true, name: e.Name})
+			}
 		}
 	}
 	p.at = max(0, slices.IndexFunc(p.rows, func(r pickRow) bool { return !r.use && r.name == name }))
@@ -171,14 +190,8 @@ func (m *model) keyPicker(k tea.KeyPressMsg) tea.Cmd {
 			}
 		case "enter":
 			return m.pickSubmit()
-		case "backspace":
-			if r := []rune(in.text); len(r) > 0 {
-				in.text = string(r[:len(r)-1])
-			}
 		default:
-			if k.Text != "" && !strings.ContainsFunc(k.Text, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-				in.text += k.Text
-			}
+			in.text, in.back, _, _ = editText(in.text, in.back, k)
 		}
 		return nil
 	}
@@ -217,7 +230,7 @@ func (m *model) keyPicker(k tea.KeyPressMsg) tea.Cmd {
 		p.hidden = !p.hidden
 		p.fill(name)
 	case "a":
-		if p.loaded {
+		if p.loaded && !p.files {
 			p.input, p.err = &pickInput{}, ""
 		}
 	case "e":
@@ -238,6 +251,17 @@ func (m *model) pickEnter(enter bool) tea.Cmd {
 		return nil
 	}
 	r := p.rows[p.at]
+	if r.file {
+		// Un archivo se elige con ⏎; → no entra en él.
+		if !enter {
+			return nil
+		}
+		m.picker = nil
+		if p.absolute {
+			return p.pick(m, filepath.Join(p.dir.Path, r.name))
+		}
+		return p.pick(m, filepath.Join(p.dir.Short, r.name))
+	}
 	if r.use {
 		if !enter {
 			return nil

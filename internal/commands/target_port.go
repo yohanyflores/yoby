@@ -39,6 +39,9 @@ type targetPort interface {
 
 	DockerCheck(ctx context.Context) error
 	DockerCheckCompose(ctx context.Context) error
+	// GitCheck comprueba que git esté instalado en el target y responda;
+	// falla con local.ErrGitUnavailable si no.
+	GitCheck(ctx context.Context) error
 	DockerInspectImageID(ctx context.Context, imageRef string) (string, error)
 	DockerImageDetails(ctx context.Context, imageRef string) (local.ImageInfo, error)
 	DockerReadImageFile(ctx context.Context, imageRef, file string) ([]byte, error)

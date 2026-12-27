@@ -20,8 +20,11 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 	bw := min(72, w-8)
 	iw := bw - 4
 	title := "nuevo workspace"
-	if f.kind == formProject {
+	switch {
+	case f.kind == formProject:
 		title = "nuevo proyecto"
+	case adminForm(f):
+		title = adminFormTitle(f)
 	}
 	head := m.formHeader(f, iw)
 	lines, owner, active := m.formLines(f, iw)
@@ -97,7 +100,7 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 // formHeader es la cabecera del formulario, como en el prototipo: el ícono
 // y, a su lado, el nombre y lo que se va a crear.
 func (m *model) formHeader(f *form, iw int) []string {
-	if !f.loaded {
+	if !f.loaded || adminForm(f) {
 		return nil
 	}
 	raw := m.formIcon(f)
@@ -207,7 +210,7 @@ func (m *model) formLines(f *form, iw int) (lines []string, owner []int, active 
 				row(l)
 			}
 			if x.open && x.at >= len(x.opts) {
-				row(inputRow(x.value, x.hint, vw, "+ "))
+				row(inputRow(x.value, x.back, x.hint, vw, "+ "))
 			} else if x.open {
 				row(sMuted.Render(fitLeft("+ "+orText(x.value, x.hint), vw)))
 			}
@@ -216,9 +219,17 @@ func (m *model) formLines(f *form, iw int) (lines []string, owner []int, active 
 				row(sText.Render(fitLeft(fmt.Sprintf("%d. %s", n+1, it), vw)))
 			}
 			active = len(lines)
-			row(inputRow(x.value, x.hint, vw, "+ "))
+			row(inputRow(x.value, x.back, x.hint, vw, "+ "))
 		case cur:
-			row(inputRow(x.value, x.hint, vw, ""))
+			row(inputRow(x.value, x.back, x.hint, vw, ""))
+			// Las sugerencias del alias, debajo de lo escrito.
+			for n, o := range x.opts {
+				if n == x.sat {
+					row(paint(vw, cSel, seg{"› " + o, sBold}))
+				} else {
+					row(sMuted.Render(fitLeft("  "+o, vw)))
+				}
+			}
 		default:
 			row(sText.Render(orDash(x.value)))
 		}
@@ -237,6 +248,10 @@ func (m *model) formLines(f *form, iw int) (lines []string, owner []int, active 
 	create := len(f.fields)
 	btn := "crear"
 	switch {
+	case adminForm(f) && f.busy:
+		btn = "guardando…"
+	case adminForm(f) && f.edit != "":
+		btn = "guardar"
 	case f.busy && f.kind == formProject:
 		btn = "creando…"
 	case f.busy:
@@ -282,8 +297,8 @@ func multiRows(x *formField, cur bool, w int) []string {
 
 // inputRow es la línea donde se escribe, con el cursor y la pista si está
 // vacía.
-func inputRow(value, hint string, w int, lead string) string {
-	segs := []seg{{lead, sBrand}, {fitLeft(value, w-len([]rune(lead))-2), sBold}, {"█", sBrand}}
+func inputRow(value string, back int, hint string, w int, lead string) string {
+	segs := append([]seg{{lead, sBrand}}, textSegs(value, back, w-len([]rune(lead))-1, sBold, cBrand)...)
 	if value == "" && hint != "" {
 		segs = append(segs, seg{" " + hint, sMuted})
 	}
@@ -338,8 +353,14 @@ func (m *model) formKeys() [][2]string {
 	switch {
 	case x != nil && x.block != "":
 		// Sin opciones que elegir.
+	case x == nil && adminForm(f) && f.edit != "":
+		keys = append(keys, [2]string{"enter", "guardar"})
 	case x == nil:
 		keys = append(keys, [2]string{"enter", "crear"})
+	case x.key == "ssh" && len(x.opts) > 0:
+		keys = append(keys, [2]string{"↑↓", "sugerencia"}, [2]string{"enter", "usar o seguir"})
+	case x.key == "llaves":
+		keys = append(keys, [2]string{"enter", "agregar"}, [2]string{"ctrl+f", "archivo"}, [2]string{"⌫", "quitar"})
 	case x.key == "proyecto" && x.value == newProjectOpt:
 		keys = append(keys, [2]string{"enter", "nuevo proyecto"}, [2]string{"←→", "elegir"})
 	case x.kind == fieldChoice:

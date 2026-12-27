@@ -14,7 +14,12 @@ var (
 	ErrGitRevisionNotFound = git.ErrRevisionNotFound
 	ErrGitRelay            = git.ErrRelay
 	ErrGitMissingRunner    = git.ErrMissingRunner
+	ErrGitUnavailable      = git.ErrUnavailable
 )
+
+// GitCheckAvailable comprueba que git esté instalado y responda en esta
+// máquina.
+func GitCheckAvailable(ctx context.Context) error { return git.CheckAvailable(ctx) }
 
 type WorktreeEntry = git.WorktreeEntry
 type WorktreeStatus = git.WorktreeStatus

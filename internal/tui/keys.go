@@ -22,8 +22,17 @@ func (m *model) primary() tea.Cmd {
 	return m.do("act:open")
 }
 
-// actions son las acciones que se pueden hacer ahora, con su tecla.
+// actions son las acciones que se pueden hacer ahora, con su tecla: las del
+// modo base.
 func (m *model) actions() []menuItem {
+	if m.adminOn {
+		return m.adminActions()
+	}
+	return m.dayActions()
+}
+
+// dayActions son las acciones del día a día sobre el workspace elegido.
+func (m *model) dayActions() []menuItem {
 	var out []menuItem
 	e := m.selectedEntry()
 	if failedCreate(e) {
@@ -113,6 +122,10 @@ func (m *model) menu() []menuItem {
 		}
 	}
 	for _, e := range m.rows() {
+		// «ir a» elige en la lista del día a día.
+		if m.adminOn {
+			break
+		}
 		if matches(e, q) && !slices.ContainsFunc(acts, func(a menuItem) bool { return a.id == "ws:"+e.id }) {
 			rest = append(rest, menuItem{id: "ws:" + e.id, name: "ir a " + e.id})
 		}
@@ -208,6 +221,12 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		return m.keyDelete(k)
 	case modeBatch:
 		return m.keyBatch(k)
+	case modeAdmin:
+		return m.keyAdmin(k)
+	case modeAdminConfirm:
+		return m.keyAdminConfirm(k)
+	case modeInfo:
+		return m.keyInfo(k)
 	}
 	return m.keyList(k)
 }
@@ -275,16 +294,21 @@ func (m *model) keyList(k tea.KeyPressMsg) tea.Cmd {
 		if m.canUpgradeAll() {
 			m.notice = "para actualizar todos: espacio U enter"
 		}
+	case "tab":
+		return m.toggleAdmin()
 	case "q", "ctrl+c":
 		return m.askQuit()
 	}
 	return nil
 }
 
-// do hace la acción id sobre el workspace elegido, si se puede ahora.
+// do hace la acción id sobre lo elegido, si se puede ahora.
 func (m *model) do(id string) tea.Cmd {
 	if !slices.ContainsFunc(m.actions(), func(a menuItem) bool { return a.id == id }) {
 		return nil
+	}
+	if strings.HasPrefix(id, "adm:") {
+		return m.doAdmin(id)
 	}
 	e := m.selectedEntry()
 	switch id {
@@ -323,6 +347,10 @@ func (m *model) do(id string) tea.Cmd {
 	case "act:settings":
 		return m.openFicha(tabSettings)
 	case "act:search":
+		if m.adminOn {
+			m.adminSearch()
+			return nil
+		}
 		// La búsqueda es de la lista: deja la ficha.
 		m.closeFicha()
 		// Con una búsqueda puesta, se sigue escribiendo en ella.
@@ -339,6 +367,9 @@ func (m *model) do(id string) tea.Cmd {
 			m.marked[l] = true
 		}
 	case "act:refresh":
+		if m.adminOn {
+			return tea.Batch(m.reloadProjects(), m.loadAdmin())
+		}
 		return m.reloadProjects()
 	case "act:help":
 		m.mode, m.helpTop = modeHelp, 0
@@ -350,6 +381,10 @@ func (m *model) do(id string) tea.Cmd {
 
 func (m *model) keySearch(k tea.KeyPressMsg) tea.Cmd {
 	switch k.String() {
+	case "tab":
+		// Deja de escribir, con la búsqueda puesta para la vuelta.
+		m.mode = modeList
+		return m.toggleAdmin()
 	case "esc":
 		m.mode, m.search = modeList, ""
 		m.selected, m.chosen = m.before.selected, m.before.chosen
@@ -375,15 +410,11 @@ func (m *model) keySearch(k tea.KeyPressMsg) tea.Cmd {
 			m.move(1)
 		}
 		return nil
-	case "backspace":
-		if r := []rune(m.search); len(r) > 0 {
-			m.search = string(r[:len(r)-1])
-		}
 	default:
-		if k.Text == "" {
+		var changed bool
+		if m.search, m.searchBack, _, changed = editText(m.search, m.searchBack, k); !changed {
 			return nil
 		}
-		m.search += k.Text
 	}
 	// Lo que se escribe elige el primero que coincide.
 	if rows := m.rows(); len(rows) > 0 {
@@ -406,20 +437,15 @@ func (m *model) keyMenu(k tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		m.mode = m.home()
-		if id, found := strings.CutPrefix(it.id, "ws:"); found {
+		if id, found := strings.CutPrefix(it.id, "ws:"); found && !m.adminOn {
 			m.selected, m.chosen = id, true
 			m.fixSelection()
 			return nil
 		}
 		return m.do(it.id)
-	case "backspace":
-		if r := []rune(m.menuText); len(r) > 0 {
-			m.menuText = string(r[:len(r)-1])
-			m.menuReset()
-		}
 	default:
-		if k.Text != "" {
-			m.menuText += k.Text
+		var changed bool
+		if m.menuText, m.menuBack, _, changed = editText(m.menuText, m.menuBack, k); changed {
 			m.menuReset()
 		}
 	}
@@ -460,7 +486,8 @@ func (m *model) keyConfirm(k tea.KeyPressMsg) tea.Cmd {
 	case "enter":
 		e := m.entries[m.confirm]
 		m.mode, m.confirm = m.home(), ""
-		if m.canStop(e) && e.id == m.selected {
+		// Lo elegido en el modo desde el que se pidió, no en el otro.
+		if sel := m.selectedEntry(); m.canStop(e) && sel != nil && e.id == sel.id {
 			return m.startStop(e)
 		}
 	}
@@ -482,6 +509,14 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 	case "esc":
 		if !m.quitting {
 			m.mode = m.home()
+			// El servidor creado mientras se preguntaba se prueba ahora,
+			// si sigue a la vista.
+			if id := m.checkLater; id != "" {
+				m.checkLater = ""
+				if m.admTargetShown(id) {
+					return m.startCheck(id, false)
+				}
+			}
 		}
 	case "e", "enter":
 		m.quitting = true
@@ -497,6 +532,9 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 		for _, w := range m.waits {
 			w.stop()
 		}
+		// Las pruebas de conexión se cortan; un guardado o un borrado
+		// del catálogo no se corta a medias: se espera.
+		m.cancelChecks()
 	}
 	return nil
 }

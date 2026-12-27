@@ -168,6 +168,16 @@ type IdentityEditResult struct {
 	// GitChanged y KeysChanged dicen qué cambió.
 	GitChanged  bool `json:"git_changed"`
 	KeysChanged bool `json:"keys_changed"`
+	// Notices son los avisos del resultado: cuándo se aplica lo que cambió.
+	Notices []string `json:"notices,omitempty"`
+}
+
+func identityGitNotice() string {
+	return "La identidad de git se aplica desde el próximo `yoby open` de cada workspace."
+}
+
+func identityKeysNotice(id string) string {
+	return fmt.Sprintf("Las llaves nuevas se usan desde que el agente del perfil vuelve a arrancar: al cerrar todas las ventanas que usan %s.", id)
 }
 
 func (r IdentityEditResult) Text() string {
@@ -175,15 +185,22 @@ func (r IdentityEditResult) Text() string {
 		return fmt.Sprintf("La identidad %s ya estaba así: no había nada que cambiar.", r.ID)
 	}
 	text := fmt.Sprintf("Identidad %s actualizada.", r.ID)
+	gitNotice, keysNotice := identityGitNotice(), identityKeysNotice(r.ID)
 	if r.GitChanged {
 		git := "ninguna"
 		if r.Git != nil {
 			git = fmt.Sprintf("%s <%s>", r.Git.Name, r.Git.Email)
 		}
-		text += fmt.Sprintf("\n  Git: %s (en %s)\nLa identidad de git se aplica desde el próximo `yoby open` de cada workspace.", git, r.Path)
+		text += fmt.Sprintf("\n  Git: %s (en %s)", git, r.Path)
+		if slices.Contains(r.Notices, gitNotice) {
+			text += "\n" + gitNotice
+		}
 	}
 	if r.KeysChanged {
-		text += fmt.Sprintf("\n  Llaves en esta máquina: %s (en local.toml)\nLas llaves nuevas se usan desde que el agente del perfil vuelve a arrancar: al cerrar todas las ventanas que usan %s.", cell(r.Keys), r.ID)
+		text += fmt.Sprintf("\n  Llaves en esta máquina: %s (en local.toml)", cell(r.Keys))
+		if slices.Contains(r.Notices, keysNotice) {
+			text += "\n" + keysNotice
+		}
 	}
 	return text
 }
@@ -236,7 +253,7 @@ func identityEditAt(ctx context.Context, catalogDir, localFile string, opts Iden
 		if setGit {
 			parsed, err := catalog.ParseGitIdentity(*opts.GitName, *opts.GitEmail)
 			if err != nil {
-				return IdentityEditResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err)
+				return IdentityEditResult{}, WrapError(CategoryGeneral, "identity.invalid", err.Error(), err).WithDetails(fieldDetails("git"))
 			}
 			git = &parsed
 		}
@@ -314,6 +331,12 @@ func identityEditAt(ctx context.Context, catalogDir, localFile string, opts Iden
 	if err != nil {
 		return IdentityEditResult{}, err
 	}
+	if res.GitChanged {
+		res.Notices = append(res.Notices, identityGitNotice())
+	}
+	if res.KeysChanged {
+		res.Notices = append(res.Notices, identityKeysNotice(res.ID))
+	}
 	return res, nil
 }
 
@@ -338,6 +361,13 @@ type IdentityDeleteResult struct {
 	// siguen en esta máquina.
 	RemovedKeys []string                `json:"removed_keys"`
 	Remains     []IdentityTargetRemains `json:"remains"`
+	// Notices son los avisos del resultado: la reutilización de las carpetas
+	// que quedan, si hay.
+	Notices []string `json:"notices,omitempty"`
+}
+
+func identityReuseNotice(id string) string {
+	return fmt.Sprintf("Una identidad nueva que se llame %s volvería a usarlas.", id)
 }
 
 func (r IdentityDeleteResult) Text() string {
@@ -351,7 +381,9 @@ func (r IdentityDeleteResult) Text() string {
 		for _, t := range r.Remains {
 			fmt.Fprintf(&b, "\n  %s: %s", t.Target, strings.Join(t.Dirs, ", "))
 		}
-		fmt.Fprintf(&b, "\nUna identidad nueva que se llame %s volvería a usarlas.", r.ID)
+	}
+	for _, n := range r.Notices {
+		b.WriteString("\n" + n)
 	}
 	return b.String()
 }
@@ -448,6 +480,9 @@ func identityDeleteAt(ctx context.Context, catalogDir, localFile string, opts Id
 			dirs = append(dirs, fmt.Sprintf("%s/user/%s/%s/", root, dir, id))
 		}
 		res.Remains = append(res.Remains, IdentityTargetRemains{Target: tid.String(), Dirs: dirs})
+	}
+	if len(res.Remains) > 0 {
+		res.Notices = []string{identityReuseNotice(res.ID)}
 	}
 
 	p, err := catalog.PlanDeleteEntityAndLocal(catalogDir, rel, localPath, localContent, fmt.Sprintf("feat(catalog): borrar identidad %s", id))

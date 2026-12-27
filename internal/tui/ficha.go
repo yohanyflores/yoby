@@ -198,8 +198,17 @@ func (m *model) closeFicha() {
 		m.picker = nil
 	}
 	m.ficha = nil
+	// En administrar, se vuelve a la ficha del servidor desde la que se
+	// abrió, o a la lista.
+	if m.adminOn {
+		if m.adm.jump != nil {
+			m.adm.jump = nil
+		} else if m.adm.kind == kindWorkspaces && m.adm.col == 2 {
+			m.adm.col = 1
+		}
+	}
 	if m.mode == modeFicha {
-		m.mode = modeList
+		m.mode = m.home()
 	}
 }
 
@@ -524,6 +533,8 @@ func (m *model) keyFicha(k tea.KeyPressMsg) tea.Cmd {
 		return m.do("act:filter")
 	case "?":
 		return m.do("act:help")
+	case "tab":
+		return m.toggleAdmin()
 	case "q", "ctrl+c":
 		return m.askQuit()
 	}
@@ -869,6 +880,7 @@ type dialog struct {
 	options []option
 	at      int
 	text    string
+	back    int // el cursor de text (textedit.go)
 	// top es la primera fila a la vista de una lista de archivos.
 	top   int
 	agent string
@@ -903,14 +915,8 @@ func (m *model) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 		switch k.String() {
 		case "enter":
 			return m.submitText()
-		case "backspace":
-			if r := []rune(d.text); len(r) > 0 {
-				d.text = string(r[:len(r)-1])
-			}
 		default:
-			if k.Text != "" && !strings.ContainsFunc(k.Text, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-				d.text += k.Text
-			}
+			d.text, d.back, _, _ = editText(d.text, d.back, k)
 		}
 	case dlgConfirm:
 		if k.String() == "enter" {

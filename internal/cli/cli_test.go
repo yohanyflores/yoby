@@ -944,3 +944,40 @@ func TestTargetHiddenSubcommands(t *testing.T) {
 		}
 	}
 }
+
+// `yoby target check` falla sin conectarse con un target que no existe o que
+// no se puede alcanzar, en texto y en --json.
+func TestTargetCheckCLI(t *testing.T) {
+	setupIsolatedCLIEnv(t)
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr, "dev")
+		return code, stdout.String(), stderr.String()
+	}
+	if code, _, stderr := run("init"); code != ExitOK {
+		t.Fatalf("init = %d: %s", code, stderr)
+	}
+	if code, _, stderr := run("target", "add", "laptop", "--this-machine"); code != ExitOK {
+		t.Fatalf("target add laptop = %d: %s", code, stderr)
+	}
+	if code, _, stderr := run("target", "add", "desktop"); code != ExitOK {
+		t.Fatalf("target add desktop = %d: %s", code, stderr)
+	}
+
+	code, stdout, _ := run("target", "check", "nada", "--json")
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || code != ExitError || env.Error.Code != "target.not_found" {
+		t.Errorf("target check nada = %d, %q", code, stdout)
+	}
+	code, _, stderr := run("target", "check", "desktop")
+	if code != ExitError || !strings.Contains(stderr, "alias") {
+		t.Errorf("target check desktop = %d, %q", code, stderr)
+	}
+	if code, _, _ := run("target", "check"); code != ExitUsage {
+		t.Errorf("target check sin id = %d", code)
+	}
+}

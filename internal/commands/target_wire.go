@@ -38,6 +38,7 @@ var wireSentinels = []struct {
 	{"git.incompatible", local.ErrGitIncompatible},
 	{"git.revision_not_found", local.ErrGitRevisionNotFound},
 	{"git.relay", local.ErrGitRelay},
+	{"git.unavailable", local.ErrGitUnavailable},
 	{"git.identity_missing", local.ErrMissingGitIdentity},
 	{"identity.passphrase_required", local.ErrPassphraseRequired},
 	{"plan.dir_exists", local.ErrDirExists},

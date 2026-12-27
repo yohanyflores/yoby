@@ -36,7 +36,7 @@ func (a *App) newTargetCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&root, "root", "", "Raíz de yoby en esta máquina (absoluta o ~/)")
 	addCmd.Flags().BoolVar(&thisMachine, "this-machine", false, "Declarar este target como la máquina actual en local.toml")
 
-	targetCmd.AddCommand(addCmd, a.newTargetListCmd(), a.newTargetEditCmd(), a.newTargetDeleteCmd())
+	targetCmd.AddCommand(addCmd, a.newTargetListCmd(), a.newTargetEditCmd(), a.newTargetDeleteCmd(), a.newTargetCheckCmd())
 	return targetCmd
 }
 
@@ -76,6 +76,22 @@ func (a *App) newTargetEditCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Root, "root", "", "Raíz de yoby en esta máquina (absoluta o ~/); solo sin workspaces")
 	cmd.Flags().BoolVar(&opts.ThisMachine, "this-machine", false, "Declarar este target como la máquina actual en local.toml")
 	return cmd
+}
+
+func (a *App) newTargetCheckCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "check <id>",
+		Short: "Prueba la conexión con un target y lo que yoby necesita de él: Docker, compose y git",
+		Long: "Comprueba, en orden, la conexión (en un target remoto, SSH con su alias, la copia de yoby y la raíz;\n" +
+			"en esta máquina, la raíz), Docker con un motor soportado, su plugin de compose y git, y dice el\n" +
+			"resultado de cada una. No modifica nada, salvo la copia de yoby en un target remoto.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.TargetCheck(cmd.Context(), commands.TargetCheckOptions{ID: args[0]})
+			})
+		},
+	}
 }
 
 func (a *App) newTargetDeleteCmd() *cobra.Command {

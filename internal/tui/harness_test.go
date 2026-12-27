@@ -142,6 +142,8 @@ type fake struct {
 	// expCalls anota cada llamada: «upgrade <target> <ws,ws>» o «rollback
 	// <ws>», con « yes» si aplica.
 	expCalls []string
+	// adm es lo de administrar (admin_fake_test.go).
+	adm *adminFake
 }
 
 func newFake() *fake {
@@ -457,6 +459,15 @@ func (f *fake) commands() Commands {
 
 		ExperienceUpgrade:  f.experienceUpgrade,
 		ExperienceRollback: f.experienceRollback,
+
+		TargetAdd:      f.targetAdd,
+		TargetEdit:     f.targetEdit,
+		TargetDelete:   f.targetDelete,
+		TargetCheck:    f.targetCheck,
+		IdentityAdd:    f.identityAdd,
+		IdentityEdit:   f.identityEdit,
+		IdentityDelete: f.identityDelete,
+		SSHHosts:       f.sshHosts,
 	}
 }
 
@@ -634,13 +645,19 @@ func (f *fake) targetList(context.Context) (commands.TargetListResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var res commands.TargetListResult
+	if err := f.admin().listErr; err != nil {
+		return res, err
+	}
 	seen := map[string]bool{}
 	add := func(id string) {
 		if seen[id] {
 			return
 		}
 		seen[id] = true
-		t := commands.TargetListItem{ID: id, ThisMachine: id == f.thisMachine, Workspaces: []string{}}
+		t := commands.TargetListItem{ID: id, ThisMachine: id == f.thisMachine, Workspaces: []string{}, Root: "~/yoby"}
+		if info := f.admin().targetInfo[id]; info != nil {
+			t.SSH, t.Root = info.ssh, info.root
+		}
 		for _, it := range f.items {
 			if it.Target == id {
 				t.Workspaces = append(t.Workspaces, it.Workspace)
@@ -668,6 +685,15 @@ func (f *fake) identityList(context.Context) (commands.IdentityListResult, error
 			if slices.Contains(p.Identities, id) {
 				item.Projects = append(item.Projects, p.ID)
 			}
+		}
+		item.Projects = append(item.Projects, f.admin().identProjects[id]...)
+		for _, it := range f.items {
+			if it.Identity == id {
+				item.Workspaces = append(item.Workspaces, it.Workspace)
+			}
+		}
+		if in := f.admin().identInfo[id]; in != nil {
+			item.Git, item.Keys = in.git, in.keys
 		}
 		res.Identities = append(res.Identities, item)
 	}
