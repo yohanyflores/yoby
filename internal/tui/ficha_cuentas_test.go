@@ -139,9 +139,9 @@ func TestFichaAccountsAdd(t *testing.T) {
 		t.Fatalf("barra durante la espera: %q", lastLine(h.screen()))
 	}
 	// Mientras espera, el manager responde.
-	h.keys("right", "right")
+	h.keys("right", "right", "right")
 	h.mustShow("captura.png")
-	h.keys("left", "left")
+	h.keys("left", "left", "left")
 	f.release("login:api")
 	h.settle()
 	if len(h.m.waits) != 0 {

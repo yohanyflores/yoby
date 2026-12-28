@@ -44,7 +44,7 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&icon, "icon", "", workspaceIconFlagHelp)
 	_ = createCmd.MarkFlagRequired("project")
 
-	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd(), a.newWorkspaceEditCmd())
+	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd(), a.newWorkspaceEditCmd(), a.newWorkspacePortCmd())
 	return wsCmd
 }
 
@@ -69,6 +69,44 @@ func (a *App) newWorkspaceEditCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&opts.Icon, "icon", "", workspaceIconFlagHelp)
 	cmd.Flags().BoolVar(&opts.NoIcon, "no-icon", false, "Volver al ícono por defecto")
+	return cmd
+}
+
+// newWorkspacePortCmd cambia lo que un workspace declara de un puerto
+// (ADR-0044).
+func (a *App) newWorkspacePortCmd() *cobra.Command {
+	var label, localPort, onAppear string
+	var reset bool
+	cmd := &cobra.Command{
+		Use:   "port <ws> <puerto>",
+		Short: "Define un puerto del workspace, o cambia su nombre, su puerto local o qué hacer al aparecer",
+		Long: "Guarda en workspaces/<ws>.toml, en la tabla [ports.<puerto>], lo que se indique, y lo registra en un\n" +
+			"commit local. Lo que el workspace declara gana, campo por campo, sobre projects/<proyecto>/ports.toml.\n" +
+			"Sin opciones, define el puerto en el workspace aunque nada escuche: la ficha lo pinta de rojo mientras\n" +
+			"no se reenvía. Un valor vacío (--label \"\") quita ese campo, y el puerto sigue definido; --reset quita el\n" +
+			"puerto del workspace.\n" +
+			"--local fija el puerto local de forward; --on-appear es notify, silent, forward, open o ignore.",
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				opts := commands.WorkspacePortOptions{Workspace: args[0], Port: args[1], Reset: reset}
+				if cmd.Flags().Changed("label") {
+					opts.Label = &label
+				}
+				if cmd.Flags().Changed("local") {
+					opts.Local = &localPort
+				}
+				if cmd.Flags().Changed("on-appear") {
+					opts.OnAppear = &onAppear
+				}
+				return commands.WorkspacePort(cmd.Context(), opts)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&label, "label", "", "Nombre del puerto, hasta 40 caracteres")
+	cmd.Flags().StringVar(&localPort, "local", "", "Puerto local fijo de forward")
+	cmd.Flags().StringVar(&onAppear, "on-appear", "", "Qué hacer cuando aparece: notify, silent, forward, open o ignore")
+	cmd.Flags().BoolVar(&reset, "reset", false, "Quitar todo lo que el workspace declara del puerto")
 	return cmd
 }
 

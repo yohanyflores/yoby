@@ -192,7 +192,7 @@ func TestMouseFicha(t *testing.T) {
 		}
 		// ← de la barra cambia de pestaña.
 		h.clickOn("key", "←")
-		if h.m.ficha.tab != tabExperience {
+		if h.m.ficha.tab != tabNetwork {
 			t.Fatalf("%v: ← de la barra: %v", size, h.m.ficha.tab)
 		}
 		h.clickOn("key", "→")

@@ -33,7 +33,8 @@ func (m *model) actions() []menuItem {
 
 // dayActions son las acciones del día a día sobre el workspace elegido.
 func (m *model) dayActions() []menuItem {
-	var out []menuItem
+	// En la pestaña red, primero lo del puerto elegido.
+	out := m.portActions()
 	e := m.selectedEntry()
 	if failedCreate(e) {
 		out = append(out, menuItem{id: "act:reform", key: "enter", name: "volver al formulario de " + e.id})
@@ -86,6 +87,7 @@ func (m *model) dayActions() []menuItem {
 			out = append(out, menuItem{id: "act:accounts", key: "c", name: "cuentas de " + e.id})
 		}
 		out = append(out, menuItem{id: "act:experience", name: "experiencia de " + e.id},
+			menuItem{id: "act:network", name: "red de " + e.id},
 			menuItem{id: "act:inbox", name: "inbox de " + e.id}, menuItem{id: "act:settings", name: "ajustes de " + e.id})
 	}
 	out = append(out, menuItem{id: "act:help", key: "?", name: "ayuda"})
@@ -227,6 +229,8 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		return m.keyAdminConfirm(k)
 	case modeInfo:
 		return m.keyInfo(k)
+	case modeImport:
+		return m.keyImport(k)
 	}
 	return m.keyList(k)
 }
@@ -310,6 +314,9 @@ func (m *model) do(id string) tea.Cmd {
 	if strings.HasPrefix(id, "adm:") {
 		return m.doAdmin(id)
 	}
+	if strings.HasPrefix(id, "port:") {
+		return m.doPort(id)
+	}
 	e := m.selectedEntry()
 	switch id {
 	case "act:open":
@@ -342,6 +349,8 @@ func (m *model) do(id string) tea.Cmd {
 		return m.openFicha(tabExperience)
 	case "act:accounts":
 		return m.openFicha(tabAccounts)
+	case "act:network":
+		return m.openFicha(tabNetwork)
 	case "act:inbox":
 		return m.openFicha(tabInbox)
 	case "act:settings":
@@ -367,6 +376,9 @@ func (m *model) do(id string) tea.Cmd {
 			m.marked[l] = true
 		}
 	case "act:refresh":
+		if m.adminOn && m.adm.kind == kindProfile {
+			return tea.Batch(m.reloadProjects(), m.loadAdmin(), m.loadProfile())
+		}
 		if m.adminOn {
 			return tea.Batch(m.reloadProjects(), m.loadAdmin())
 		}
@@ -537,6 +549,7 @@ func (m *model) keyQuit(k tea.KeyPressMsg) tea.Cmd {
 		// espera.
 		m.cancelChecks()
 		m.cancelAgents()
+		m.cancelMise()
 	}
 	return nil
 }

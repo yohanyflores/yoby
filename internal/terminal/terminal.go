@@ -96,11 +96,18 @@ func LaneWindowTitle(wsID, laneID catalog.ID) string {
 	return "yoby · " + wsID.String() + " · " + laneID.String()
 }
 
+// ForwardWindowTitle devuelve el título de la ventana de un reenvío
+// (`yoby · <ws> · reenvío <puertos>`).
+func ForwardWindowTitle(wsID catalog.ID, ports []string) string {
+	return "yoby · " + wsID.String() + " · reenvío " + strings.Join(ports, " ")
+}
+
 // ParseWindow reconoce una ventana de yoby por su clase (`dev.yoby.ws-<ws>`)
 // y devuelve su workspace. Una ventana cuyo título no es el de la ventana
-// principal (`yoby · <ws>`) cuenta como una ventana de lane. ok es false si la
-// ventana no es de yoby.
-func ParseWindow(class, title string) (wsID catalog.ID, lane bool, ok bool) {
+// principal (`yoby · <ws>`) es secundaria: la de una lane, la de un reenvío,
+// o una cuyo título cambió un programa. ok es false si la ventana no es de
+// yoby.
+func ParseWindow(class, title string) (wsID catalog.ID, secondary bool, ok bool) {
 	name, found := strings.CutPrefix(class, "dev.yoby.ws-")
 	if !found {
 		return catalog.ID{}, false, false
@@ -118,14 +125,110 @@ func ParseWindow(class, title string) (wsID catalog.ID, lane bool, ok bool) {
 // agentHandoff, si no es vacía, es la marca con que la ventana confirma que ya
 // sostiene el agente SSH (ADR-0035).
 func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey, agentHandoff string) plan.Plan {
+	return PlanLaunchWithSocket(choice, wsID, yobyExecutable, pathKeys, agentHandoff, "")
+}
+
+// PlanLaunchWithSocket es PlanLaunch y, en kitty con socketDir, abre además
+// el control remoto de la ventana en un socket propio de ese proceso, para
+// abrir en ella las pestañas de los reenvíos (ADR-0043). Crea antes la
+// carpeta, solo para el usuario. Una ruta que no entra en un socket Unix se
+// omite: la ventana se abre igual, sin control remoto.
+func PlanLaunchWithSocket(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey, agentHandoff, socketDir string) plan.Plan {
 	attach := []string{yobyExecutable, "attach", wsID.String()}
 	if agentHandoff != "" {
 		attach = append(attach, "--agent-handoff", agentHandoff)
 	}
-	return planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
+	extra := PathKeyMaps(yobyExecutable, pathKeys)
+	var p plan.Plan
+	if spec := kittySocketSpec(socketDir, wsID); choice.Name == config.TerminalKitty && spec != "" {
+		p.Add(plan.MkdirStep{Path: socketDir, Perm: 0o700})
+		extra = append([]string{"--listen-on", "unix:" + spec, "-o", "allow_remote_control=socket-only"}, extra...)
+	}
+	launch := planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
 		attach,
 		map[string]string{"YOBY_WORKSPACE": wsID.String()},
-		PathKeyMaps(yobyExecutable, pathKeys))
+		extra)
+	p.Add(launch.Steps...)
+	return p
+}
+
+// maxSocketPath es lo que admite la ruta de un socket Unix, con margen para
+// el PID que kitty pone en lugar de {kitty_pid}.
+const maxSocketPath = 100
+
+// KittySocketDir es la carpeta de los sockets de control remoto de las
+// ventanas de kitty, en runtimeDir; vacía sin runtimeDir.
+func KittySocketDir(runtimeDir string) string {
+	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
+		return ""
+	}
+	return filepath.Join(runtimeDir, "yoby", "kitty")
+}
+
+// kittySocketSpec es el socket de la ventana de wsID con {kitty_pid}, que
+// kitty reemplaza por su PID: así no choca con un socket viejo ni con otra
+// ventana del mismo workspace. Vacío si no hay carpeta o la ruta no entra.
+func kittySocketSpec(dir string, wsID catalog.ID) string {
+	if dir == "" {
+		return ""
+	}
+	spec := filepath.Join(dir, wsID.String()+"-{kitty_pid}.sock")
+	if len(spec)-len("{kitty_pid}")+10 > maxSocketPath {
+		return ""
+	}
+	return spec
+}
+
+// ForwardTabTitle es el título de la pestaña de un reenvío en la ventana del
+// workspace (`reenvío <puertos>`).
+func ForwardTabTitle(ports []string) string {
+	return "reenvío " + strings.Join(ports, " ")
+}
+
+// forwardArgs es el comando del reenvío que se sostiene solo: si se cae, se
+// vuelve a levantar (`forward --keep`).
+// Con openBrowser, abre el navegador la primera vez que queda listo
+// (ADR-0044).
+func forwardArgs(yobyExecutable string, wsID catalog.ID, ports []string, openBrowser bool) []string {
+	args := []string{yobyExecutable, "forward", "--workspace", wsID.String(), "--keep"}
+	if openBrowser {
+		args = append(args, "--open-browser")
+	}
+	return append(args, ports...)
+}
+
+// ForwardTabMark es la marca de la pestaña del reenvío de ports: sus
+// puertos del contenedor, separados por `-`.
+func ForwardTabMark(ports []string) string {
+	containers := make([]string, len(ports))
+	for i, p := range ports {
+		containers[i], _, _ = strings.Cut(p, ":")
+	}
+	return strings.Join(containers, "-")
+}
+
+// PlanFocusForwardTab arma el plan que solo enfoca la pestaña del reenvío
+// de ports, si la encuentra: el reenvío ya está vivo (ADR-0044).
+func PlanFocusForwardTab(choice Choice, socket string, ports []string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, Title: ForwardTabTitle(ports), Mark: ForwardTabMark(ports), FocusOnly: true})
+	return p
+}
+
+// PlanForwardTab arma el plan del host que enfoca, en la ventana de kitty que
+// escucha en socket, la pestaña del reenvío de ports, o la abre si no existe
+// (ADR-0043).
+func PlanForwardTab(choice Choice, socket string, wsID catalog.ID, ports []string, yobyExecutable string, openBrowser bool) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{
+		Binary: choice.BinaryPath,
+		Socket: socket,
+		Mark:   ForwardTabMark(ports),
+		Title:  ForwardTabTitle(ports),
+		Args:   forwardArgs(yobyExecutable, wsID, ports, openBrowser),
+		Env:    map[string]string{"YOBY_WORKSPACE": wsID.String()},
+	})
+	return p
 }
 
 // HintsRegex reconoce, en una línea de la pantalla, una ruta: una con al
@@ -193,6 +296,17 @@ func PathKeyMaps(yoby string, keys map[config.KeyAction]config.KittyKey) []strin
 		out = append(out, "-o", "map "+string(key)+" "+action)
 	}
 	return out
+}
+
+// PlanForwardLaunch arma el plan del host para abrir una ventana aparte que
+// reenvía ports de wsID con `<yobyExecutable> forward --workspace <ws> --keep
+// <puertos>`: es la vía de ghostty, que no tiene control remoto (ADR-0043).
+// Usa la clase del workspace, para que el escritorio la agrupe con su ícono,
+// y otro título, para que no cuente como la principal. Lleva YOBY_WORKSPACE y
+// no los atajos de rutas: no hay un panel del que tomarlas.
+func PlanForwardLaunch(choice Choice, wsID catalog.ID, ports []string, yobyExecutable string, openBrowser bool) plan.Plan {
+	return planLaunchWithArgs(choice, wsID, ForwardWindowTitle(wsID, ports), forwardArgs(yobyExecutable, wsID, ports, openBrowser),
+		map[string]string{"YOBY_WORKSPACE": wsID.String()}, nil)
 }
 
 // PlanLaneLaunch arma el plan del host para abrir una ventana independiente
@@ -281,12 +395,12 @@ type Window struct {
 }
 
 // MainWindow elige, entre windows, la ventana principal de wsID: la de su
-// clase exacta y el título de la ventana principal, nunca una de lane. Si hay
+// clase exacta y el título de la ventana principal, nunca una secundaria. Si hay
 // varias, la usada más recientemente. ok es false si no hay ninguna.
 func MainWindow(wsID catalog.ID, windows []Window) (w Window, ok bool) {
 	for _, c := range windows {
-		id, lane, yoby := ParseWindow(c.Class, c.Title)
-		if !yoby || lane || id != wsID {
+		id, secondary, yoby := ParseWindow(c.Class, c.Title)
+		if !yoby || secondary || id != wsID {
 			continue
 		}
 		if !ok || c.FocusHistoryID < w.FocusHistoryID {

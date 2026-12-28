@@ -27,6 +27,7 @@ const (
 	KindGitCommit       StepKind = "git_commit"
 	KindCheckpoint      StepKind = "checkpoint"
 	KindTerminalLaunch  StepKind = "terminal_launch"
+	KindKittyTab        StepKind = "kitty_tab"
 
 	// Motor con Docker Compose (ADR-0013).
 	KindComposeUp StepKind = "compose_up"
@@ -309,6 +310,27 @@ func (s TerminalLaunchStep) Describe() string {
 	return fmt.Sprintf("terminal_launch %s", s.Binary)
 }
 func (s TerminalLaunchStep) isStep() {}
+
+// KittyTabStep enfoca la pestaña Title de la ventana de kitty que escucha en
+// Socket o, si no la hay, abre una con Args y Env (ADR-0043).
+type KittyTabStep struct {
+	Binary string            `json:"binary"`
+	Socket string            `json:"socket"`
+	Title  string            `json:"title"`
+	Args   []string          `json:"args,omitempty"`
+	Env    map[string]string `json:"env,omitempty"`
+	// Mark es el valor de la variable yoby_forward con que se reconoce la
+	// pestaña, aunque un programa le cambie el título.
+	Mark string `json:"mark,omitempty"`
+	// FocusOnly solo enfoca: no abre una pestaña si no la encuentra.
+	FocusOnly bool `json:"focus_only,omitempty"`
+}
+
+func (s KittyTabStep) Kind() StepKind { return KindKittyTab }
+func (s KittyTabStep) Describe() string {
+	return fmt.Sprintf("kitty_tab %s %q", s.Socket, s.Title)
+}
+func (s KittyTabStep) isStep() {}
 
 // WindowFocusStep enfoca la ventana del escritorio de dirección Address,
 // también en otro escritorio virtual (ADR-0041). No tiene deshacer.
@@ -771,6 +793,8 @@ type stepEnvelope struct {
 	Files                  []string          `json:"files,omitempty"`
 	Message                string            `json:"message,omitempty"`
 	Label                  string            `json:"label,omitempty"`
+	Mark                   string            `json:"mark,omitempty"`
+	FocusOnly              bool              `json:"focus_only,omitempty"`
 	Recreate               bool              `json:"recreate,omitempty"`
 	SessionName            string            `json:"session_name,omitempty"`
 	Binary                 string            `json:"binary,omitempty"`
@@ -945,6 +969,8 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		return stepEnvelope{Kind: KindGitCommit, Dir: s.Dir, Files: s.Files, Message: s.Message}, nil
 	case CheckpointStep:
 		return stepEnvelope{Kind: KindCheckpoint, Label: s.Label}, nil
+	case KittyTabStep:
+		return stepEnvelope{Kind: KindKittyTab, Binary: s.Binary, Address: s.Socket, Label: s.Title, Args: s.Args, Env: s.Env, Mark: s.Mark, FocusOnly: s.FocusOnly}, nil
 	case TerminalLaunchStep:
 		return stepEnvelope{
 			Kind:   KindTerminalLaunch,
@@ -1109,6 +1135,8 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		return GitCommitStep{Dir: env.Dir, Files: env.Files, Message: env.Message}, nil
 	case KindCheckpoint:
 		return CheckpointStep{Label: env.Label}, nil
+	case KindKittyTab:
+		return KittyTabStep{Binary: env.Binary, Socket: env.Address, Title: env.Label, Args: env.Args, Env: env.Env, Mark: env.Mark, FocusOnly: env.FocusOnly}, nil
 	case KindTerminalLaunch:
 		return TerminalLaunchStep{
 			Binary: env.Binary,

@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -630,4 +631,86 @@ func TestRejectedValueField(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProfileShow(t *testing.T) {
+	t.Run("perfil completo", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "profile/config.toml", "[tools]\nfd = \"10\"\nripgrep = \"14\"\n\n[dotfiles]\n"+
+			"\"~/.config/nvim/init.lua\" = { content = \"-- nvim\" }\n"+
+			"\"~/.bashrc/alias\" = { block = \"alias ll='ls -l'\" }\n"+
+			"\"~/.bashrc/path\" = { line = \"export A=1\" }\n")
+		writeCatalogFile(t, catDir, "profile/mise.lock", "[[tools.fd]]\nversion = \"10\"\n")
+		writeCatalogFile(t, catDir, "profile/yoby.toml", "[persist]\n\"~/.local/share/atuin\" = \"user\"\n")
+		res, err := profileShowAt(catDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := json.Marshal(res)
+		const want = `{"config_path":"profile/config.toml","config_exists":true,` +
+			`"tools":[{"name":"fd","in_lock":true},{"name":"ripgrep","in_lock":false}],` +
+			`"lock":{"path":"profile/mise.lock","exists":true,"complete":false},` +
+			`"dotfiles":[{"target":"~/.bashrc","kind":"edit"},{"target":"~/.config/nvim/init.lua","kind":"replace"}],` +
+			`"persist":[{"path":"~/.local/share/atuin","level":"user"}]}`
+		if string(out) != want {
+			t.Errorf("json =\n%s\nesperaba\n%s", out, want)
+		}
+		for _, s := range []string{"ripgrep", "sin fijar", "incompleto", "~/.bashrc", "lo edita", "lo reemplaza", "~/.local/share/atuin"} {
+			if !strings.Contains(res.Text(), s) {
+				t.Errorf("falta %q en:\n%s", s, res.Text())
+			}
+		}
+	})
+
+	t.Run("sin perfil", func(t *testing.T) {
+		res, err := profileShowAt(projectCatalog(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ConfigExists || len(res.Tools)+len(res.Dotfiles)+len(res.Persist) != 0 || res.Tools == nil || res.Dotfiles == nil || res.Persist == nil {
+			t.Errorf("resultado = %+v", res)
+		}
+		if res.Text() != "El perfil no declara herramientas, dotfiles ni carpetas persistentes.\nConfiguración de mise profile/config.toml: no existe\nLockfile profile/mise.lock: no existe; no hace falta, no hay herramientas" {
+			t.Errorf("texto = %q", res.Text())
+		}
+	})
+
+	// Una configuración sin herramientas no es lo mismo que no tenerla, y un
+	// lockfile que sobra se dice.
+	t.Run("configuración vacía con lockfile", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "profile/config.toml", "[tools]\n")
+		writeCatalogFile(t, catDir, "profile/mise.lock", "")
+		res, err := profileShowAt(catDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"Configuración de mise profile/config.toml: existe", "Lockfile profile/mise.lock: sobra: no hay herramientas", "Herramientas: ninguna"} {
+			if !strings.Contains(res.Text(), s) {
+				t.Errorf("falta %q en:\n%s", s, res.Text())
+			}
+		}
+	})
+
+	t.Run("lockfile sin configuración", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "profile/mise.lock", "")
+		res, err := profileShowAt(catDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"Configuración de mise profile/config.toml: no existe", "Lockfile profile/mise.lock: sobra"} {
+			if !strings.Contains(res.Text(), s) {
+				t.Errorf("falta %q en:\n%s", s, res.Text())
+			}
+		}
+	})
+
+	t.Run("catálogo inválido", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "profile/config.toml", "[tools\n")
+		if _, err := profileShowAt(catDir); !IsCategory(err, CategoryCatalogInvalid) {
+			t.Errorf("error = %v", err)
+		}
+	})
 }

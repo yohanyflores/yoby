@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 )
@@ -65,11 +66,11 @@ func TestProjectList(t *testing.T) {
 
 	_, out := list()
 	const want = `{"projects":[` +
-		`{"id":"facturas","labels":["acme"],"icon":"rings:fact","identities":[],"repositories":[],"workspaces":[]},` +
-		`{"id":"infra","labels":["globex"],"icon":"shapes:infra","identities":["cliente"],"repositories":[],"workspaces":[]},` +
-		`{"id":"notas","labels":[],"icon":"shapes:notas","identities":[],"repositories":[],"workspaces":[]},` +
+		`{"id":"facturas","labels":["acme"],"icon":"rings:fact","identities":[],"repositories":[],"workspaces":[],"tools":[],"import":null,"lock":{"path":"projects/facturas/mise.lock","exists":false,"complete":true}},` +
+		`{"id":"infra","labels":["globex"],"icon":"shapes:infra","identities":["cliente"],"repositories":[],"workspaces":[],"tools":[],"import":null,"lock":{"path":"projects/infra/mise.lock","exists":false,"complete":true}},` +
+		`{"id":"notas","labels":[],"icon":"shapes:notas","identities":[],"repositories":[],"workspaces":[],"tools":[],"import":null,"lock":{"path":"projects/notas/mise.lock","exists":false,"complete":true}},` +
 		`{"id":"pagos","labels":["acme","interno"],"icon":"shapes:pagos","identities":["cliente"],` +
-		`"repositories":[{"name":"api","url":"git@h:o/api.git"},{"name":"sdk","url":"git@h:o/sdk.git"}],"workspaces":["api-pagos","pagos-local"]}]}`
+		`"repositories":[{"name":"api","url":"git@h:o/api.git"},{"name":"sdk","url":"git@h:o/sdk.git"}],"workspaces":["api-pagos","pagos-local"],"tools":[],"import":null,"lock":{"path":"projects/pagos/mise.lock","exists":false,"complete":true}}]}`
 	if out != want {
 		t.Errorf("json =\n%s\nesperaba\n%s", out, want)
 	}
@@ -91,6 +92,150 @@ func TestProjectList(t *testing.T) {
 	if res, out := list("otra"); out != `{"projects":[]}` || res.Text() != "Ningún proyecto tiene la label otra." {
 		t.Errorf("sin resultados = %s, %q", out, res.Text())
 	}
+}
+
+// pagosImport es un registro de importación del repositorio api de pagos.
+func pagosImport(body string) string {
+	return "format = 1\n\n[source]\nrepository = \"api\"\nurl_sha256 = \"" +
+		catalog.URLFingerprint("git@h:o/api.git") + "\"\nfile = \"mise.toml\"\n\n" + body
+}
+
+func writeCatalogFile(t *testing.T, catDir, rel, content string) {
+	t.Helper()
+	full := filepath.Join(catDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func listedProject(t *testing.T, catDir, id string) ProjectListItem {
+	t.Helper()
+	res, err := projectListAt(catDir, ProjectListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range res.Projects {
+		if p.ID == id {
+			return p
+		}
+	}
+	t.Fatalf("no se listó %s", id)
+	return ProjectListItem{}
+}
+
+func TestProjectListMise(t *testing.T) {
+	t.Run("herramienta sin fijar", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "projects/pagos/mise.toml", "[tools]\njq = \"1.7.1\"\nyq = \"4\"\n")
+		writeCatalogFile(t, catDir, "projects/pagos/mise.lock", "[[tools.jq]]\nversion = \"1.7.1\"\n")
+		p := listedProject(t, catDir, "pagos")
+		want := []ProjectTool{{Name: "jq", Origin: "manual", InLock: true}, {Name: "yq", Origin: "manual"}}
+		if fmt.Sprint(p.Tools) != fmt.Sprint(want) || p.Import != nil {
+			t.Errorf("herramientas = %+v, importación = %+v", p.Tools, p.Import)
+		}
+		if p.Lock != (ProjectLockState{Path: "projects/pagos/mise.lock", Exists: true}) {
+			t.Errorf("lockfile = %+v", p.Lock)
+		}
+	})
+
+	t.Run("herramientas y tareas importadas", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "projects/pagos/mise-imports.toml",
+			pagosImport("[tools]\nnode = \"22\"\n\n[tasks.test]\ndescription = \"Corre los tests\"\nrun = [\"npm test\"]\n"))
+		p := listedProject(t, catDir, "pagos")
+		out, _ := json.Marshal(p)
+		for _, s := range []string{
+			`"tools":[{"name":"node","origin":"imported","versions":["22"],"in_lock":false}]`,
+			`"import":{"repository":"api","tools":[{"name":"node","versions":["22"]}],"tasks":[{"name":"test","description":"Corre los tests"}],"displaced":[],"excluded":[]}`,
+			`"lock":{"path":"projects/pagos/mise.lock","exists":false,"complete":false}`,
+		} {
+			if !strings.Contains(string(out), s) {
+				t.Errorf("falta %s en\n%s", s, out)
+			}
+		}
+	})
+
+	t.Run("proyecto sin herramientas", func(t *testing.T) {
+		p := listedProject(t, projectCatalog(t), "notas")
+		if len(p.Tools) != 0 || p.Tools == nil || p.Import != nil || !p.Lock.Complete || p.Lock.Exists {
+			t.Errorf("notas = %+v", p)
+		}
+	})
+
+	t.Run("importación desplazada por completo", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "projects/pagos/mise-imports.toml", pagosImport("[tools]\nnode = \"22\"\n"))
+		writeCatalogFile(t, catDir, "projects/pagos/mise.toml", "[tools]\nnode = \"20\"\n")
+		p := listedProject(t, catDir, "pagos")
+		if len(p.Tools) != 1 || p.Tools[0].Origin != "manual" || p.Tools[0].Versions != nil {
+			t.Errorf("herramientas = %+v", p.Tools)
+		}
+		if p.Import == nil || len(p.Import.Displaced) != 1 || p.Import.Displaced[0].Name != "node" || len(p.Import.Tools) != 1 {
+			t.Errorf("importación = %+v", p.Import)
+		}
+	})
+
+	t.Run("configuración que open no puede combinar", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "projects/pagos/mise.toml", "tasks = 1\n")
+		writeCatalogFile(t, catDir, "projects/pagos/mise-imports.toml", pagosImport("[tools]\nnode = \"22\"\n\n[tasks.test]\nrun = [\"t\"]\n"))
+		cat, err := loadValidCatalog(catDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := effectiveProjectMise(cat.Projects()[mustID(t, "pagos")], nil); err == nil {
+			t.Fatal("open debía fallar al combinar")
+		}
+		p := listedProject(t, catDir, "pagos")
+		if len(p.Tools) != 1 || p.Import == nil || len(p.Import.Tasks) != 1 {
+			t.Errorf("pagos = %+v", p)
+		}
+	})
+
+	t.Run("versión cambiada con la misma clave sigue completa", func(t *testing.T) {
+		catDir := projectCatalog(t)
+		writeCatalogFile(t, catDir, "projects/pagos/mise.toml", "[tools]\njq = \"1.8\"\n")
+		writeCatalogFile(t, catDir, "projects/pagos/mise.lock", "[[tools.jq]]\nversion = \"1.7.1\"\n")
+		if p := listedProject(t, catDir, "pagos"); !p.Lock.Complete || !p.Tools[0].InLock {
+			t.Errorf("pagos = %+v", p)
+		}
+	})
+
+	t.Run("complete coincide con lo que decide open", func(t *testing.T) {
+		cases := map[string]map[string]string{
+			"manual sin fijar":    {"projects/pagos/mise.toml": "[tools]\njq = \"1\"\n"},
+			"manual fijada":       {"projects/pagos/mise.toml": "[tools]\njq = \"1\"\n", "projects/pagos/mise.lock": "[[tools.jq]]\nversion = \"1\"\n"},
+			"importada sin fijar": {"projects/pagos/mise-imports.toml": pagosImport("[tools]\nnode = \"22\"\n"), "projects/pagos/mise.lock": "[[tools.jq]]\nversion = \"1\"\n"},
+			"importada fijada":    {"projects/pagos/mise-imports.toml": pagosImport("[tools]\nnode = \"22\"\n"), "projects/pagos/mise.lock": "[[tools.node]]\nversion = \"22\"\n"},
+			"manual por nombre":   {"projects/pagos/mise.toml": "[tools]\n\"aqua:jqlang/jq\" = \"1\"\n", "projects/pagos/mise.lock": "[[tools.jq]]\nversion = \"1\"\n"},
+			"desplazada":          {"projects/pagos/mise-imports.toml": pagosImport("[tools]\nnode = \"22\"\n"), "projects/pagos/mise.toml": "[tools]\nnode = \"20\"\n", "projects/pagos/mise.lock": "[[tools.node]]\nversion = \"20\"\n"},
+			"sin herramientas":    {},
+		}
+		for name, files := range cases {
+			t.Run(name, func(t *testing.T) {
+				catDir := projectCatalog(t)
+				for rel, content := range files {
+					writeCatalogFile(t, catDir, rel, content)
+				}
+				cat, err := loadValidCatalog(catDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = checkMiseLayers(cat, cat.Projects()[mustID(t, "pagos")], nil, mustID(t, "pagos-local"), "")
+				var cmdErr *Error
+				openMissing := errors.As(err, &cmdErr) && cmdErr.Code == "mise.lock_missing"
+				if err != nil && !openMissing {
+					t.Fatal(err)
+				}
+				if p := listedProject(t, catDir, "pagos"); p.Lock.Complete == openMissing {
+					t.Errorf("complete = %v, open lock_missing = %v", p.Lock.Complete, openMissing)
+				}
+			})
+		}
+	})
 }
 
 func TestProjectEdit(t *testing.T) {

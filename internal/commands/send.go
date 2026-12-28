@@ -217,12 +217,12 @@ func sendRun(ctx context.Context, catalogDir, localFile string, opts SendOptions
 		if err != nil {
 			return SendResult{}, WrapError(CategoryGeneral, "window.unavailable", err.Error(), err)
 		}
-		id, lane, ok := terminal.ParseWindow(w.Class, w.Title)
+		id, secondary, ok := terminal.ParseWindow(w.Class, w.Title)
 		if !ok {
 			return SendResult{Skipped: true}, nil
 		}
 		// Una ventana de lane o YOBY_LANE: basta cualquiera de las dos.
-		name, ambiguous = id.String(), ambiguous || lane
+		name, ambiguous = id.String(), ambiguous || secondary
 	} else {
 		var err error
 		if name, err = workspaceFromEnv(name, deps.getenv); err != nil {

@@ -1010,3 +1010,55 @@ func TestImportMiseRemote(t *testing.T) {
 		}
 	})
 }
+
+// unchanged_entries separa el tipo y el nombre, también en una tarea con `:`.
+func TestImportMiseUnchangedEntries(t *testing.T) {
+	fx := newImportFixture(t, nil)
+	fx.source(t, map[string]string{"mise.toml": "[tools]\nnode = \"22\"\n\n[tasks.\"test:ci\"]\nrun = \"npm test\"\n"})
+	if _, err := fx.run(ProjectImportMiseOptions{From: "api-fix", Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := fx.run(ProjectImportMiseOptions{From: "api-fix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []catalog.MiseEntryRef{{Kind: "tool", Name: "node"}, {Kind: "task", Name: "test:ci"}}
+	if !slices.Equal(res.UnchangedEntries, want) || !slices.Equal(res.Unchanged, []string{"tool:node", "task:test:ci"}) {
+		t.Fatalf("sin cambios = %+v / %v", res.UnchangedEntries, res.Unchanged)
+	}
+	out, _ := json.Marshal(res)
+	if !strings.Contains(string(out), `"unchanged_entries":[{"kind":"tool","name":"node"},{"kind":"task","name":"test:ci"}]`) {
+		t.Fatalf("json = %s", out)
+	}
+}
+
+// ToolsChanged y Blocked, que usa el manager para avisar que falta fijar y
+// para no ofrecer aplicar.
+func TestMiseImportResultHelpers(t *testing.T) {
+	task := MiseImportEntry{Kind: catalog.MiseEntryTask, Name: "test"}
+	tool := MiseImportEntry{Kind: catalog.MiseEntryTool, Name: "node"}
+	for _, c := range []struct {
+		name string
+		r    MiseImportResult
+		want bool
+	}{
+		{"nada", MiseImportResult{}, false},
+		{"solo tareas", MiseImportResult{Added: []MiseImportEntry{task}, Removed: []MiseImportEntry{task}}, false},
+		{"alta", MiseImportResult{Added: []MiseImportEntry{tool}}, true},
+		{"cambio", MiseImportResult{Changed: []MiseImportChange{{Kind: catalog.MiseEntryTool, Name: "node"}}}, true},
+		{"baja", MiseImportResult{Removed: []MiseImportEntry{tool}}, true},
+	} {
+		if got := c.r.ToolsChanged(); got != c.want {
+			t.Errorf("%s: ToolsChanged = %v", c.name, got)
+		}
+	}
+	if (MiseImportResult{Skipped: []catalog.MiseSkipped{{Kind: "task", Name: "test"}}}).Blocked() {
+		t.Error("una omitida sin elegir no bloquea")
+	}
+	if !(MiseImportResult{Skipped: []catalog.MiseSkipped{{Kind: "task", Name: "test", Selected: true}}}).Blocked() {
+		t.Error("una elegida incompatible bloquea")
+	}
+	if !(MiseImportResult{Conflicts: []catalog.MiseConflict{{Kind: "tool", Name: "node"}}}).Blocked() {
+		t.Error("un conflicto bloquea")
+	}
+}

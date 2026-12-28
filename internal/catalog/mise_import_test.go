@@ -372,3 +372,40 @@ func TestComposeProjectMiseKeepsManualText(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveProjectMise(t *testing.T) {
+	t.Run("resuelve aunque el TOML fusionado no se pueda armar", func(t *testing.T) {
+		proj := loadImportProject(t, "tasks = 1\n", "[tools]\nnode = \"22\"\n\n[tasks.a]\nrun = [\"a\"]\n")
+		if _, err := ComposeProjectMise(proj, nil, testRender); err == nil {
+			t.Fatal("ComposeProjectMise debía fallar con [tasks] manual que no es tabla")
+		}
+		res := ResolveProjectMise(proj, nil)
+		if len(res.Tools()) != 1 || len(res.Tasks()) != 1 || res.Tasks()[0].Name() != "a" {
+			t.Errorf("resolución = %+v", res)
+		}
+		if got := res.ToolKeys(); !slices.Equal(got, []string{"node"}) {
+			t.Errorf("claves = %v", got)
+		}
+	})
+
+	t.Run("coincide con ComposeProjectMise", func(t *testing.T) {
+		manual := "[tools]\njq = \"1.7.1\"\n\n[tasks.build]\nrun = \"make\"\n"
+		record := "[tools]\njq = \"1.6\"\nnode = \"22\"\n\n[tasks.test]\nrun = [\"t\"]\ndepends = [\"build\"]\n\n[tasks.lint]\nrun = [\"l\"]\ndepends = [\"falta\"]\n"
+		proj := loadImportProject(t, manual, record)
+		eff, err := ComposeProjectMise(proj, nil, testRender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := ResolveProjectMise(proj, nil)
+		if !slices.Equal(res.ToolKeys(), eff.Layer().Config().Tools()) {
+			t.Errorf("claves = %v, compose = %v", res.ToolKeys(), eff.Layer().Config().Tools())
+		}
+		if len(res.Displaced()) != 1 || res.Displaced()[0].Name != "jq" || len(res.Excluded()) != 1 || res.Excluded()[0].Task != "lint" {
+			t.Errorf("desplazadas = %+v, excluidas = %+v", res.Displaced(), res.Excluded())
+		}
+		layer := res.ToolsLayer()
+		if !slices.Equal(layer.Config().Tools(), []string{"jq", "node"}) || string(layer.Config().Content()) != manual {
+			t.Errorf("capa de herramientas = %v %q", layer.Config().Tools(), layer.Config().Content())
+		}
+	})
+}

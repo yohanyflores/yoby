@@ -155,7 +155,7 @@ func (m *model) click(x, y int) tea.Cmd {
 		return cmd
 	}
 	switch m.mode {
-	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch, modeAdminConfirm, modeInfo:
+	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch, modeAdminConfirm, modeInfo, modeImport:
 		// Un clic en un campo del formulario lo elige.
 		if h, ok := m.hitAt(x, y, "ffield"); ok && m.mode == modeForm {
 			if f := m.form; f != nil && f.loaded && !f.busy {

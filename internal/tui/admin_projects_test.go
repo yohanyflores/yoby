@@ -66,13 +66,13 @@ func TestAdminPanelOrder(t *testing.T) {
 	h := newHarness(t, projsFake(), 120, 36)
 	h.toAdmin(kindWorkspaces)
 	var at []int
-	for _, name := range []string{" workspaces", " proyectos", " servidores", " agentes", " identidades"} {
+	for _, name := range []string{" workspaces", " proyectos", " servidores", " agentes", " identidades", " perfil"} {
 		at = append(at, h.lineOf(name))
 	}
 	if !slices.IsSorted(at) || at[0] < 0 {
 		t.Fatalf("orden del panel = %v\n%s", at, h.screen())
 	}
-	if got := adminKinds(); !slices.Equal(got, []adminKind{kindWorkspaces, kindProjects, kindTargets, kindAgents, kindIdentities}) {
+	if got := adminKinds(); !slices.Equal(got, []adminKind{kindWorkspaces, kindProjects, kindTargets, kindAgents, kindIdentities, kindProfile}) {
 		t.Fatalf("J K recorren %v", got)
 	}
 }

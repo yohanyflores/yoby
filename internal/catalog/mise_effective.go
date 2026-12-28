@@ -125,34 +125,80 @@ func ManualDeclarations(layer MiseLayer) ManualMiseDeclarations {
 	return decl
 }
 
-// ComposeProjectMise arma la capa efectiva del proyecto. Sin registro, la capa
-// es la manual tal cual, con sus bytes. Con registro, la configuración manual
-// conserva prioridad: una entrada importada que repite un nombre manual queda
-// desplazada. unavailable son las tareas importadas que quien abre no puede
-// activar (script o directorio que no se verificó); no se renderizan, y las
-// importadas que dependan de ellas, o de una tarea que ya no existe, quedan
-// fuera en cascada.
-func ComposeProjectMise(p Project, unavailable map[string]bool, render TaskRenderer) (EffectiveProjectMise, error) {
+// MiseResolution son las entradas importadas de un proyecto que tienen
+// efecto, las desplazadas por la configuración manual y las que quedan fuera
+// en cascada (ADR-0019). Resolverlas no sintetiza el TOML fusionado, así que
+// no falla sobre un catálogo válido.
+type MiseResolution struct {
+	manual    MiseLayer
+	tools     []ImportedTool
+	tasks     []ImportedTask
+	displaced []MiseDisplaced
+	excluded  []MiseExcluded
+}
+
+// Tools devuelve las herramientas importadas que tienen efecto.
+func (r MiseResolution) Tools() []ImportedTool { return slices.Clone(r.tools) }
+
+// Tasks devuelve las tareas importadas que tienen efecto.
+func (r MiseResolution) Tasks() []ImportedTask { return slices.Clone(r.tasks) }
+
+// Displaced devuelve las entradas importadas desplazadas por la configuración manual.
+func (r MiseResolution) Displaced() []MiseDisplaced { return slices.Clone(r.displaced) }
+
+// Excluded devuelve las tareas importadas que quedaron fuera en cascada.
+func (r MiseResolution) Excluded() []MiseExcluded { return slices.Clone(r.excluded) }
+
+// ToolKeys devuelve, ordenadas, las claves de las herramientas efectivas: las
+// del TOML manual más las importadas con efecto.
+func (r MiseResolution) ToolKeys() []string {
+	keys := r.manual.Config().Tools()
+	for _, t := range r.tools {
+		keys = append(keys, t.Key())
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// ToolsLayer devuelve la capa manual con las claves de las herramientas
+// efectivas, para comprobar el lockfile por nombre como `yoby open`. Su
+// contenido sigue siendo el TOML manual: no es la configuración efectiva.
+func (r MiseResolution) ToolsLayer() MiseLayer {
+	layer := r.manual
+	cfg := layer.config
+	cfg.tools = r.ToolKeys()
+	cfg.exists = cfg.exists || len(r.tools) > 0
+	layer.config = cfg
+	return layer
+}
+
+// ResolveProjectMise resuelve qué entradas importadas tienen efecto. La
+// configuración manual conserva prioridad: una entrada importada que repite
+// un nombre manual queda desplazada. unavailable son las tareas importadas
+// que quien abre no puede activar (script o directorio que no se verificó);
+// las importadas que dependan de ellas, o de una tarea que ya no existe,
+// quedan fuera en cascada.
+func ResolveProjectMise(p Project, unavailable map[string]bool) MiseResolution {
 	manual := p.Mise()
 	imp := p.MiseImport()
-	eff := EffectiveProjectMise{layer: manual}
+	res := MiseResolution{manual: manual}
 	if !imp.Exists() {
-		return eff, nil
+		return res
 	}
 	decl := ManualDeclarations(manual)
 
 	for _, t := range imp.Tools() {
 		if by, ok := decl.Tools[t.Name()]; ok {
-			eff.displaced = append(eff.displaced, MiseDisplaced{Kind: MiseEntryTool, Name: t.Key(), By: by})
+			res.displaced = append(res.displaced, MiseDisplaced{Kind: MiseEntryTool, Name: t.Key(), By: by})
 			continue
 		}
-		eff.tools = append(eff.tools, t)
+		res.tools = append(res.tools, t)
 	}
 
 	active := map[string]ImportedTask{}
 	for _, t := range imp.Tasks() {
 		if by, ok := decl.Tasks[t.Name()]; ok {
-			eff.displaced = append(eff.displaced, MiseDisplaced{Kind: MiseEntryTask, Name: t.Name(), By: by})
+			res.displaced = append(res.displaced, MiseDisplaced{Kind: MiseEntryTask, Name: t.Name(), By: by})
 			continue
 		}
 		if unavailable[t.Name()] {
@@ -172,17 +218,31 @@ func ComposeProjectMise(p Project, unavailable map[string]bool, render TaskRende
 				if _, ok := active[dep]; ok {
 					continue
 				}
-				eff.excluded = append(eff.excluded, MiseExcluded{Task: name, Dependency: dep})
+				res.excluded = append(res.excluded, MiseExcluded{Task: name, Dependency: dep})
 				delete(active, name)
 				changed = true
 				break
 			}
 		}
 	}
-	slices.SortFunc(eff.excluded, func(a, b MiseExcluded) int { return strings.Compare(a.Task, b.Task) })
+	slices.SortFunc(res.excluded, func(a, b MiseExcluded) int { return strings.Compare(a.Task, b.Task) })
 	for _, name := range slices.Sorted(maps.Keys(active)) {
-		eff.tasks = append(eff.tasks, active[name])
+		res.tasks = append(res.tasks, active[name])
 	}
+	return res
+}
+
+// ComposeProjectMise arma la capa efectiva del proyecto con la resolución de
+// ResolveProjectMise. Sin registro, la capa es la manual tal cual, con sus
+// bytes. Las tareas importadas no disponibles no se renderizan.
+func ComposeProjectMise(p Project, unavailable map[string]bool, render TaskRenderer) (EffectiveProjectMise, error) {
+	manual := p.Mise()
+	eff := EffectiveProjectMise{layer: manual}
+	if !p.MiseImport().Exists() {
+		return eff, nil
+	}
+	res := ResolveProjectMise(p, unavailable)
+	eff.tools, eff.tasks, eff.displaced, eff.excluded = res.tools, res.tasks, res.displaced, res.excluded
 
 	content := manual.Config().Content()
 	if len(eff.tools)+len(eff.tasks) > 0 {
@@ -192,12 +252,7 @@ func ComposeProjectMise(p Project, unavailable map[string]bool, render TaskRende
 			return EffectiveProjectMise{}, err
 		}
 	}
-	toolKeys := manual.Config().Tools()
-	for _, t := range eff.tools {
-		toolKeys = append(toolKeys, t.Key())
-	}
-	slices.Sort(toolKeys)
-	eff.layer.config = MiseFile{exists: true, content: content, tools: toolKeys}
+	eff.layer.config = MiseFile{exists: true, content: content, tools: res.ToolKeys()}
 	return eff, nil
 }
 

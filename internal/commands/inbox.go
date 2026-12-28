@@ -68,6 +68,10 @@ type InboxFile struct {
 // los caracteres de control escapados.
 func InboxDisplayName(name string) string { return interaction.DisplayPath(name) }
 
+// DisplayText es un texto ajeno (de un repositorio, por ejemplo) listo para
+// mostrar: entre comillas y escapado si tiene caracteres de control.
+func DisplayText(s string) string { return interaction.DisplayPath(s) }
+
 // inboxNotSame es el motivo de un archivo omitido de una selección.
 const inboxNotSame = "ya no es el mismo archivo"
 

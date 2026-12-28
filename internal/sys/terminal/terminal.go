@@ -1,13 +1,20 @@
 package terminal
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Installed contiene las rutas encontradas en el PATH para kitty y ghostty.
@@ -94,4 +101,100 @@ func mergeEnv(base []string, extra map[string]string) []string {
 		out = append(out, k+"="+extra[k])
 	}
 	return out
+}
+
+// KittyTabSpec es la pestaña de un reenvío en una ventana de kitty.
+type KittyTabSpec struct {
+	Binary, Socket, Title string
+	// Mark es el valor de la variable yoby_forward de la pestaña: la
+	// reconoce aunque un programa le cambie el título.
+	Mark      string
+	Args      []string
+	Env       map[string]string
+	FocusOnly bool
+}
+
+// KittyTab enfoca, en la ventana de kitty que escucha en spec.Socket, la
+// pestaña con la marca spec.Mark o, si no hay ninguna y no es FocusOnly,
+// abre una con su título, su marca, su entorno y su comando (ADR-0043). La
+// pestaña lleva además una variable por puerto (yoby_forward_<puerto>=1). Con
+// FocusOnly, spec.Mark es un puerto y vale la pestaña que lo reenvía entre
+// otros, por esa variable; si no hay ninguna, es un error. Usa el control
+// remoto de kitty (`kitty @ --to`), que no abre ventanas. Las búsquedas no
+// llevan paréntesis ni espacios, que kitty lee como sintaxis de su buscador.
+func KittyTab(ctx context.Context, spec KittyTabSpec) error {
+	to := "unix:" + spec.Socket
+	mark := regexp.QuoteMeta(spec.Mark)
+	if spec.FocusOnly {
+		match := "var:yoby_forward_" + spec.Mark + "=^1$"
+		if out, err := exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", match).CombinedOutput(); err != nil {
+			if msg := strings.TrimSpace(string(out)); msg != "" {
+				return fmt.Errorf("kitty no enfocó la pestaña del %s: %s", spec.Mark, msg)
+			}
+			return fmt.Errorf("kitty no enfocó la pestaña del %s: %w", spec.Mark, err)
+		}
+		return nil
+	}
+	if exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", "var:yoby_forward=^"+mark+"$").Run() == nil {
+		return nil
+	}
+	launch := []string{"@", "--to", to, "launch", "--type=tab", "--tab-title", spec.Title, "--var", "yoby_forward=" + spec.Mark}
+	for _, port := range strings.Split(spec.Mark, "-") {
+		launch = append(launch, "--var", "yoby_forward_"+port+"=1")
+	}
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+		launch = append(launch, "--env", k+"="+spec.Env[k])
+	}
+	out, err := exec.CommandContext(ctx, spec.Binary, append(launch, spec.Args...)...).CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("kitty no abrió la pestaña %q: %s", spec.Title, msg)
+		}
+		return fmt.Errorf("kitty no abrió la pestaña %q: %w", spec.Title, err)
+	}
+	return nil
+}
+
+// FindKittySocket devuelve el socket vivo de una ventana de kitty del
+// workspace ws en dir (`<ws>-<pid>.sock`): el más reciente que acepta
+// conexiones. Borra los que ya no las aceptan, de ventanas cerradas.
+func FindKittySocket(dir, ws string) (string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	re := regexp.MustCompile(`^` + regexp.QuoteMeta(ws) + `-[0-9]+\.sock$`)
+	type cand struct {
+		path string
+		mod  time.Time
+	}
+	var cands []cand
+	for _, e := range entries {
+		if !re.MatchString(e.Name()) || e.Type()&fs.ModeSocket == 0 {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		cands = append(cands, cand{filepath.Join(dir, e.Name()), info.ModTime()})
+	}
+	slices.SortFunc(cands, func(a, b cand) int { return b.mod.Compare(a.mod) })
+	// El vivo más reciente; los muertos se borran todos, también los que
+	// quedan después de él.
+	found := ""
+	for _, c := range cands {
+		conn, err := net.DialTimeout("unix", c.path, time.Second)
+		if err == nil {
+			_ = conn.Close()
+			if found == "" {
+				found = c.path
+			}
+			continue
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			_ = os.Remove(c.path)
+		}
+	}
+	return found, found != ""
 }

@@ -16,3 +16,7 @@ func DetectTerminals() InstalledTerminals {
 func runTerminalLaunchStep(s plan.TerminalLaunchStep) error {
 	return systerm.Launch(s.Binary, s.Args, s.Env, s.Stdin)
 }
+
+// FindKittySocket re-exporta la búsqueda del socket vivo de una ventana de
+// kitty del workspace (ADR-0043).
+func FindKittySocket(dir, ws string) (string, bool) { return systerm.FindKittySocket(dir, ws) }

@@ -294,21 +294,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 				"se requiere una terminal interactiva en la entrada y la salida estándar para usar --here")
 		}
 	} else {
-		installed := deps.detectTerminals()
-		choice, termErr := terminal.Choose(localCfg.Terminal, terminal.Installed{
-			KittyPath:   installed.KittyPath,
-			GhosttyPath: installed.GhosttyPath,
-		})
-		if termErr != nil {
-			var nf *terminal.NotFoundError
-			if errors.As(termErr, &nf) {
-				return OpenResult{}, WrapError(CategoryGeneral, "terminal.not_found", termErr.Error(), termErr)
-			}
-			var nc *terminal.NotConfiguredError
-			if errors.As(termErr, &nc) {
-				return OpenResult{}, WrapError(CategoryGeneral, "terminal.not_configured", termErr.Error(), termErr)
-			}
-			return OpenResult{}, WrapError(CategoryGeneral, "terminal.error", termErr.Error(), termErr)
+		choice, err := chooseTerminal(localCfg, deps)
+		if err != nil {
+			return OpenResult{}, err
 		}
 		termChoice = choice
 	}
@@ -815,7 +803,10 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if agentReady {
 		handoff = randomSuffix()
 	}
-	hostPlan := terminal.PlanLaunch(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction), handoff)
+	// En kitty, con el socket de control remoto donde se abren las pestañas
+	// de los reenvíos (ADR-0043).
+	hostPlan := terminal.PlanLaunchWithSocket(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction), handoff,
+		terminal.KittySocketDir(os.Getenv("XDG_RUNTIME_DIR")))
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
 	}

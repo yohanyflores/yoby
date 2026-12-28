@@ -2,9 +2,12 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/commands"
 )
 
@@ -536,3 +539,311 @@ func (f *fake) agentRun(ctx context.Context, verb string, agents []string, targe
 
 // hasPrompts dice si la llamada corre con la terminal cedida.
 func hasPrompts(ctx context.Context) bool { return !commands.PromptsDisabled(ctx) }
+
+// Lo de red, herramientas y perfil en el fake.
+
+// miseFake son los campos del fake para la red, las herramientas y el perfil.
+type miseFake struct {
+	// ports son los puertos que escuchan en cada workspace; forwardErr falla
+	// la consulta o el lanzamiento («list:<ws>», «window:<ws>»).
+	ports      map[string][]commands.ListenedPort
+	forwardErr map[string]error
+	// fwdCalls anota cada llamada: «list <ws>», «window <ws> <puertos>»,
+	// «stop <ws> <puerto>», «open <ws> <puerto>» o «port <ws> <puerto> …».
+	fwdCalls []string
+	// portEdits son los cambios de puertos que pidió la ficha.
+	portEdits []commands.WorkspacePortOptions
+	// windowLive son los puertos que ForwardWindow responde como ya
+	// reenviados, con su puerto local; lastOpenBrowser, si cada reenvío
+	// pidió el navegador.
+	windowLive      map[string]uint16
+	lastOpenBrowser map[string]bool
+	// profile es lo que da ProfileShow; profileErr la hace fallar.
+	profile    commands.ProfileShowResult
+	profileErr error
+	// lockErr falla «project <id>» o «profile»; lockStatus es el estado que
+	// devuelve cada uno (por defecto, actualizado).
+	lockErr    map[string]error
+	lockStatus map[string]string
+	// lockCalls anota cada fijar: «project <id>» o «profile».
+	lockCalls []string
+	// imports responde cada llamada a ProjectImportMise; importCalls las
+	// anota con sus opciones.
+	imports     func(opts commands.ProjectImportMiseOptions) (commands.MiseImportResult, error)
+	importCalls []commands.ProjectImportMiseOptions
+	// importCeded anota las llamadas que corrieron con la terminal;
+	// lastCeded dice si la última corrió con ella.
+	importCeded []string
+	lastCeded   bool
+	// edits responde cada edición («profile» o el proyecto); editCalls las
+	// anota, con «(sin terminal)» si corrieron sin ella.
+	edits     func(target string) (commands.MiseEditResult, error)
+	editCalls []string
+}
+
+func (f *fake) misef() *miseFake {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.misefLocked()
+}
+
+func (f *fake) misefLocked() *miseFake {
+	if f.mise == nil {
+		f.mise = &miseFake{ports: map[string][]commands.ListenedPort{}, forwardErr: map[string]error{},
+			lockErr: map[string]error{}, lockStatus: map[string]string{}}
+	}
+	return f.mise
+}
+
+func (f *fake) forwardList(ctx context.Context, ws string) (commands.ForwardListResult, error) {
+	mf := f.misef()
+	f.note(&mf.fwdCalls, "list "+ws)
+	// Lo que había al consultar, aunque cambie mientras espera: una
+	// respuesta vieja trae los puertos viejos.
+	f.mu.Lock()
+	ports := slices.Clone(mf.ports[ws])
+	f.mu.Unlock()
+	if ports == nil {
+		ports = []commands.ListenedPort{}
+	}
+	if err := f.read(ctx, "ports:"+ws); err != nil {
+		return commands.ForwardListResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := mf.forwardErr["list:"+ws]; err != nil {
+		return commands.ForwardListResult{}, err
+	}
+	return commands.ForwardListResult{Workspace: ws, Ports: ports}, nil
+}
+
+// liveIn busca el reenvío vivo de port en los puertos del fake.
+func (f *fake) liveIn(ws string, port string) *commands.ListenedPort {
+	mf := f.misefLocked()
+	for i, p := range mf.ports[ws] {
+		if strconv.Itoa(int(p.Port)) == port && p.Forward != nil {
+			return &mf.ports[ws][i]
+		}
+	}
+	return nil
+}
+
+func (f *fake) forwardStop(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardStopResult, error) {
+	mf := f.misef()
+	f.note(&mf.fwdCalls, "stop "+opts.Workspace+" "+opts.Port)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.liveIn(opts.Workspace, opts.Port)
+	if p == nil {
+		return commands.ForwardStopResult{}, cmdErr("forward.not_forwarded", "el "+opts.Port+" de "+opts.Workspace+" no se está reenviando en este host")
+	}
+	res := commands.ForwardStopResult{Workspace: opts.Workspace, Port: p.Port, Local: p.Forward.Local}
+	p.Forward = nil
+	return res, nil
+}
+
+func (f *fake) forwardOpen(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardOpenResult, error) {
+	mf := f.misef()
+	f.note(&mf.fwdCalls, "open "+opts.Workspace+" "+opts.Port)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.liveIn(opts.Workspace, opts.Port)
+	if p == nil {
+		return commands.ForwardOpenResult{}, cmdErr("forward.not_forwarded", "el "+opts.Port+" no se está reenviando")
+	}
+	return commands.ForwardOpenResult{Workspace: opts.Workspace, Port: p.Port, URL: commands.LocalURL(p.Forward.Local)}, nil
+}
+
+// workspacePort guarda en el fake lo que cambia la ficha de un puerto.
+func (f *fake) workspacePort(ctx context.Context, opts commands.WorkspacePortOptions) (commands.WorkspacePortResult, error) {
+	mf := f.misef()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	mf.portEdits = append(mf.portEdits, opts)
+	n, err := strconv.Atoi(opts.Port)
+	if err != nil || n < 1 || n > 65535 {
+		return commands.WorkspacePortResult{}, cmdErr("forward.invalid_port", "puerto "+opts.Port+" inválido: usa un número entre 1 y 65535")
+	}
+	if !slices.ContainsFunc(mf.ports[opts.Workspace], func(p commands.ListenedPort) bool { return int(p.Port) == n }) {
+		// Como la unión de forward --list: un puerto definido aparece
+		// aunque no escuche.
+		mf.ports[opts.Workspace] = append(mf.ports[opts.Workspace], commands.ListenedPort{Port: uint16(n), Scope: "none", Config: commands.PortConfig{OnAppear: "notify"}})
+	}
+	changed := true
+	for i := range mf.ports[opts.Workspace] {
+		p := &mf.ports[opts.Workspace][i]
+		if int(p.Port) != n {
+			continue
+		}
+		c := &p.Config
+		if opts.Reset {
+			*c = commands.PortConfig{OnAppear: "notify"}
+		}
+		if opts.Label != nil {
+			c.Label, c.LabelFrom = *opts.Label, "workspace"
+		}
+		if opts.Local != nil {
+			l, _ := strconv.Atoi(*opts.Local)
+			c.Local, c.LocalFrom = uint16(l), "workspace"
+		}
+		if opts.OnAppear != nil {
+			c.OnAppear, c.OnAppearFrom = *opts.OnAppear, "workspace"
+		}
+		if !opts.Reset && c.InWorkspace && opts.Label == nil && opts.Local == nil && opts.OnAppear == nil {
+			changed = false
+		}
+		c.InWorkspace, c.Declared = !opts.Reset, !opts.Reset
+	}
+	return commands.WorkspacePortResult{Workspace: opts.Workspace, Port: uint16(n), Changed: changed}, nil
+}
+
+func (f *fake) projectEditPorts(ctx context.Context, project string) (commands.PortsEditResult, error) {
+	mf := f.misef()
+	f.mu.Lock()
+	mf.editCalls = append(mf.editCalls, "ports:"+project)
+	f.mu.Unlock()
+	return commands.PortsEditResult{Project: project, Path: "projects/" + project + "/ports.toml", Status: commands.MiseEditSaved}, nil
+}
+
+func (f *fake) forwardWindow(ctx context.Context, opts commands.ForwardOptions) (commands.ForwardWindowResult, error) {
+	mf := f.misef()
+	f.note(&mf.fwdCalls, "window "+opts.Workspace+" "+strings.Join(opts.Ports, " "))
+	if err := f.wait(ctx, "window:"+opts.Workspace); err != nil {
+		return commands.ForwardWindowResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := mf.forwardErr["window:"+opts.Workspace]; err != nil {
+		return commands.ForwardWindowResult{}, err
+	}
+	res := commands.ForwardWindowResult{Workspace: opts.Workspace, Ports: opts.Ports, Terminal: "kitty", Place: commands.ForwardInTab}
+	if mf.lastOpenBrowser == nil {
+		mf.lastOpenBrowser = map[string]bool{}
+	}
+	for _, p := range opts.Ports {
+		mf.lastOpenBrowser[p] = opts.OpenBrowser
+		if l, ok := mf.windowLive[p]; ok {
+			n, _ := strconv.Atoi(p)
+			res.Live = append(res.Live, commands.LiveForward{Port: uint16(n), Local: l, State: "ready"})
+		}
+	}
+	return res, nil
+}
+
+func (f *fake) profileShow(ctx context.Context) (commands.ProfileShowResult, error) {
+	if err := f.read(ctx, "profile"); err != nil {
+		return commands.ProfileShowResult{}, err
+	}
+	mf := f.misef()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if mf.profileErr != nil {
+		return commands.ProfileShowResult{}, mf.profileErr
+	}
+	res := mf.profile
+	res.Tools = slices.Clone(res.Tools)
+	res.Dotfiles = slices.Clone(res.Dotfiles)
+	res.Persist = slices.Clone(res.Persist)
+	if res.Lock.Path == "" {
+		res.Lock.Path = "profile/mise.lock"
+	}
+	return res, nil
+}
+
+// lockDone marca fijadas las herramientas: las del proyecto id, o las del
+// perfil con id vacío; con f.mu tomado.
+func (f *fake) lockDone(id string) {
+	fix := func(tools []commands.ProjectTool, lock *commands.ProjectLockState) {
+		for i := range tools {
+			tools[i].InLock = true
+		}
+		lock.Exists, lock.Complete = len(tools) > 0, true
+	}
+	if id == "" {
+		fix(f.mise.profile.Tools, &f.mise.profile.Lock)
+		return
+	}
+	for i := range f.projects {
+		if f.projects[i].ID == id {
+			fix(f.projects[i].Tools, &f.projects[i].Lock)
+		}
+	}
+}
+
+func (f *fake) lockResult(key, id, path string) (commands.LockResult, error) {
+	mf := f.misefLocked()
+	if err := mf.lockErr[key]; err != nil {
+		return commands.LockResult{}, err
+	}
+	status := mf.lockStatus[key]
+	if status == "" {
+		status = "updated"
+	}
+	f.lockDone(id)
+	return commands.LockResult{Project: id, Path: path, Status: catalog.LockStatus(status)}, nil
+}
+
+func (f *fake) projectLock(ctx context.Context, opts commands.ProjectLockOptions) (commands.LockResult, error) {
+	mf := f.misef()
+	f.note(&mf.lockCalls, "project "+opts.Project)
+	if err := f.wait(ctx, "lock:"+opts.Project); err != nil {
+		return commands.LockResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lockResult("project "+opts.Project, opts.Project, "projects/"+opts.Project+"/mise.lock")
+}
+
+func (f *fake) profileLock(ctx context.Context, _ commands.ProfileLockOptions) (commands.LockResult, error) {
+	mf := f.misef()
+	f.note(&mf.lockCalls, "profile")
+	if err := f.wait(ctx, "lock:profile"); err != nil {
+		return commands.LockResult{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lockResult("profile", "", "profile/mise.lock")
+}
+
+func (f *fake) editMise(ctx context.Context, target string) (commands.MiseEditResult, error) {
+	mf := f.misef()
+	f.mu.Lock()
+	call := target
+	if commands.PromptsDisabled(ctx) {
+		call += " (sin terminal)"
+	}
+	mf.editCalls = append(mf.editCalls, call)
+	fn := mf.edits
+	f.mu.Unlock()
+	if fn == nil {
+		return commands.MiseEditResult{}, errors.New("el test no preparó la edición")
+	}
+	return fn(target)
+}
+
+func (f *fake) projectEditMise(ctx context.Context, project string) (commands.MiseEditResult, error) {
+	return f.editMise(ctx, project)
+}
+
+func (f *fake) profileEditMise(ctx context.Context) (commands.MiseEditResult, error) {
+	return f.editMise(ctx, "profile")
+}
+
+func (f *fake) projectImportMise(ctx context.Context, opts commands.ProjectImportMiseOptions) (commands.MiseImportResult, error) {
+	mf := f.misef()
+	f.mu.Lock()
+	mf.importCalls = append(mf.importCalls, opts)
+	mf.lastCeded = !commands.PromptsDisabled(ctx)
+	if mf.lastCeded {
+		mf.importCeded = append(mf.importCeded, opts.Project)
+	}
+	fn := mf.imports
+	f.mu.Unlock()
+	if err := f.wait(ctx, "import:"+opts.Project); err != nil {
+		return commands.MiseImportResult{}, err
+	}
+	if fn == nil {
+		return commands.MiseImportResult{}, errors.New("el test no preparó la importación")
+	}
+	return fn(opts)
+}

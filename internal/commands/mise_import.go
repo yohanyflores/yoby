@@ -82,18 +82,21 @@ type MiseImportResult struct {
 	Path    string            `json:"path"`
 	Origin  *MiseImportOrigin `json:"origin,omitempty"`
 	// Source es la procedencia propuesta y PreviousSource, la registrada.
-	Source         *MiseImportSourceInfo  `json:"source,omitempty"`
-	PreviousSource *MiseImportSourceInfo  `json:"previous_source,omitempty"`
-	SourceChanged  bool                   `json:"source_changed"`
-	Explicit       bool                   `json:"explicit_selection"`
-	Empty          bool                   `json:"empty_selection"`
-	Added          []MiseImportEntry      `json:"added"`
-	Changed        []MiseImportChange     `json:"changed"`
-	Removed        []MiseImportEntry      `json:"removed"`
-	Unchanged      []string               `json:"unchanged"`
-	Conflicts      []catalog.MiseConflict `json:"conflicts"`
-	Skipped        []catalog.MiseSkipped  `json:"skipped"`
-	Ignored        []string               `json:"ignored_sections"`
+	Source         *MiseImportSourceInfo `json:"source,omitempty"`
+	PreviousSource *MiseImportSourceInfo `json:"previous_source,omitempty"`
+	SourceChanged  bool                  `json:"source_changed"`
+	Explicit       bool                  `json:"explicit_selection"`
+	Empty          bool                  `json:"empty_selection"`
+	Added          []MiseImportEntry     `json:"added"`
+	Changed        []MiseImportChange    `json:"changed"`
+	Removed        []MiseImportEntry     `json:"removed"`
+	Unchanged      []string              `json:"unchanged"`
+	// UnchangedEntries son las mismas que Unchanged, con el tipo y el nombre
+	// separados: un nombre de tarea puede tener `:`.
+	UnchangedEntries []catalog.MiseEntryRef `json:"unchanged_entries"`
+	Conflicts        []catalog.MiseConflict `json:"conflicts"`
+	Skipped          []catalog.MiseSkipped  `json:"skipped"`
+	Ignored          []string               `json:"ignored_sections"`
 }
 
 // Text devuelve la revisión legible.
@@ -162,6 +165,33 @@ func (r MiseImportResult) Text() string {
 	return b.String()
 }
 
+// ToolsChanged dice si el resultado agrega, cambia o quita herramientas:
+// entonces falta fijarlas.
+func (r MiseImportResult) ToolsChanged() bool {
+	for _, e := range r.Added {
+		if e.Kind == catalog.MiseEntryTool {
+			return true
+		}
+	}
+	for _, c := range r.Changed {
+		if c.Kind == catalog.MiseEntryTool {
+			return true
+		}
+	}
+	for _, e := range r.Removed {
+		if e.Kind == catalog.MiseEntryTool {
+			return true
+		}
+	}
+	return false
+}
+
+// Blocked dice si la revisión no se puede aplicar: un conflicto, o una
+// entrada elegida que es incompatible.
+func (r MiseImportResult) Blocked() bool {
+	return len(r.Conflicts) > 0 || hasSelectedSkipped(r.Skipped)
+}
+
 func hasSelectedSkipped(skipped []catalog.MiseSkipped) bool {
 	for _, s := range skipped {
 		if s.Selected {
@@ -181,6 +211,11 @@ func entryLabel(kind, name string) string {
 func describeImportEntry(e MiseImportEntry) string {
 	return entryLabel(e.Kind, e.Name) + ": " + describeImportValue(e)
 }
+
+// Value es el valor de la entrada como lo muestra la revisión del CLI: las
+// versiones de una herramienta, o el comando, el directorio y la descripción
+// de una tarea.
+func (e MiseImportEntry) Value() string { return describeImportValue(e) }
 
 func describeImportValue(e MiseImportEntry) string {
 	if e.Kind == catalog.MiseEntryTool {
@@ -237,20 +272,21 @@ func entryOf(v any) MiseImportEntry {
 
 func importResult(projectID string, review catalog.MiseReview, mode string) MiseImportResult {
 	res := MiseImportResult{
-		Project:       projectID,
-		Mode:          mode,
-		Status:        MiseImportReviewed,
-		Path:          review.Proposal.Path(),
-		Explicit:      review.Explicit,
-		Empty:         review.Empty(),
-		Added:         []MiseImportEntry{},
-		Changed:       []MiseImportChange{},
-		Removed:       []MiseImportEntry{},
-		Unchanged:     append([]string{}, review.Unchanged...),
-		Conflicts:     append([]catalog.MiseConflict{}, review.Conflicts...),
-		Skipped:       append([]catalog.MiseSkipped{}, review.Skipped...),
-		Ignored:       []string{},
-		SourceChanged: review.SourceChanged,
+		Project:          projectID,
+		Mode:             mode,
+		Status:           MiseImportReviewed,
+		Path:             review.Proposal.Path(),
+		Explicit:         review.Explicit,
+		Empty:            review.Empty(),
+		Added:            []MiseImportEntry{},
+		Changed:          []MiseImportChange{},
+		Removed:          []MiseImportEntry{},
+		Unchanged:        append([]string{}, review.Unchanged...),
+		UnchangedEntries: append([]catalog.MiseEntryRef{}, review.UnchangedEntries...),
+		Conflicts:        append([]catalog.MiseConflict{}, review.Conflicts...),
+		Skipped:          append([]catalog.MiseSkipped{}, review.Skipped...),
+		Ignored:          []string{},
+		SourceChanged:    review.SourceChanged,
 	}
 	if review.Proposal.Exists() {
 		res.Source = sourceInfo(review.Proposal.Source())

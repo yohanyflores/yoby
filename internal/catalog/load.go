@@ -50,6 +50,8 @@ type rawWorkspace struct {
 	Identity string  `toml:"identity"`
 	Branch   string  `toml:"branch"`
 	Icon     *string `toml:"icon"`
+	// Ports es lo que el workspace declara de sus puertos (ADR-0044).
+	Ports map[string]rawPort `toml:"ports"`
 }
 
 type parsedTarget struct {
@@ -67,6 +69,7 @@ type parsedProject struct {
 	icon          *string
 	mise          MiseLayer
 	miseImport    MiseImport
+	ports         map[uint16]PortSettings
 	syntaxInvalid bool
 }
 
@@ -78,6 +81,7 @@ type parsedWorkspace struct {
 	identity string
 	branch   string
 	icon     *string
+	ports    map[uint16]PortSettings
 }
 
 // Load lee el catálogo desde dir y devuelve un Catalog válido por construcción,
@@ -230,7 +234,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 		}
 
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, labels: labels, icon: icon, mise: rp.mise, miseImport: rp.miseImport}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, labels: labels, icon: icon, mise: rp.mise, miseImport: rp.miseImport, ports: rp.ports}
 		}
 	}
 
@@ -337,6 +341,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 				identity: identID,
 				branch:   rw.branch,
 				icon:     icon,
+				ports:    rw.ports,
 			}
 		}
 	}
@@ -581,6 +586,8 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 		problems = append(problems, miseProbs...)
 		miseImport, importProbs := loadMiseImport(root, relDir)
 		problems = append(problems, importProbs...)
+		ports, portProbs := loadProjectPorts(root, relDir)
+		problems = append(problems, portProbs...)
 
 		if len(probs) == 0 || id.String() != "" {
 			projects = append(projects, parsedProject{
@@ -592,6 +599,7 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 				icon:          raw.Icon,
 				mise:          miseLayer,
 				miseImport:    miseImport,
+				ports:         ports,
 				syntaxInvalid: hasTOMLSyntaxError(probs),
 			})
 		}
@@ -643,7 +651,10 @@ func loadWorkspaces(root string) ([]parsedWorkspace, []Problem) {
 
 		// Si hubo error de sintaxis TOML no validamos campos vacíos ficticios sobre el struct parcial.
 		if !hasTOMLSyntaxError(probs) {
+			ports, portProbs := parsePorts(relPath, raw.Ports)
+			problems = append(problems, portProbs...)
 			workspaces = append(workspaces, parsedWorkspace{
+				ports:    ports,
 				file:     relPath,
 				id:       id,
 				project:  raw.Project,
@@ -685,6 +696,11 @@ func ParseWorkspaceFile(id ID, data []byte) (Workspace, error) {
 		}
 		ws.icon = icon
 	}
+	ports, probs := parsePorts(file, raw.Ports)
+	if len(probs) > 0 {
+		return Workspace{}, &ValidationError{Problems: probs}
+	}
+	ws.ports = ports
 	return ws, nil
 }
 
@@ -786,6 +802,7 @@ func decodeStrictTOML(relFile string, data []byte, dst any) []Problem {
 		return []Problem{{
 			File:    relFile,
 			Line:    line,
+			Field:   strings.Join(decodeErr.Key(), "."),
 			Message: decodeErr.Error(),
 		}}
 	}

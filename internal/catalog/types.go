@@ -136,6 +136,7 @@ type Project struct {
 	icon         Icon // vacío si no lo declara
 	mise         MiseLayer
 	miseImport   MiseImport
+	ports        map[uint16]PortSettings
 }
 
 // MiseImport devuelve la importación de mise aprobada del proyecto
@@ -183,6 +184,7 @@ type Workspace struct {
 	identity ID
 	branch   string
 	icon     Icon
+	ports    map[uint16]PortSettings
 }
 
 // ID devuelve el identificador del workspace.

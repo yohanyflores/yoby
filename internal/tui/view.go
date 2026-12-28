@@ -414,6 +414,8 @@ func (m *model) modeName() (string, color.Color) {
 		return "TODOS", cWarn
 	case modeAdminConfirm:
 		return "BORRAR", cDanger
+	case modeImport:
+		return "MISE", cBrand
 	case modeAdmin, modeInfo:
 		if m.adm.searching || m.adm.query != "" {
 			return "BUSCAR", cInfo
@@ -521,6 +523,10 @@ func (m *model) footer(w int) string {
 		keys = append(keys, k{"←→", "elegir"}, k{"enter", what}, k{"esc", "cancelar"})
 	case m.mode == modeInfo:
 		keys = append(keys, k{"enter", "cerrar"})
+	case m.mode == modeImport:
+		for _, kk := range m.importKeys() {
+			keys = append(keys, k{kk[0], kk[1]})
+		}
 	case m.mode == modeForm:
 		for _, kk := range m.formKeys() {
 			keys = append(keys, k{kk[0], kk[1]})
@@ -1182,7 +1188,7 @@ var helpKeys = [][2]string{
 	{"esc", "quitar la búsqueda"},
 	{"f", "filtrar por labels"},
 	{"r", "volver a consultar los estados"},
-	{"→  l", "la ficha: cuentas, experiencia, inbox y ajustes"},
+	{"→  l", "ficha: cuentas, experiencia, red, inbox, ajustes"},
 	{"c", "ir a las cuentas de sus agentes"},
 	{"n", "nuevo workspace"},
 	{"espacio", "todas las acciones; apagar y borrar están ahí"},
@@ -1336,6 +1342,8 @@ func (m *model) window(w, h int) (top string, x, y int) {
 		return m.formWindow(w, h)
 	case modeDelete:
 		return m.deleteWindow(w, h)
+	case modeImport:
+		return m.importWindow(w, h)
 	case modeBatch:
 		return m.batchWindow(w, h)
 	case modeFicha:

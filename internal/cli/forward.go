@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"regexp"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -15,17 +17,24 @@ import (
 type forwardHandlers struct {
 	forward func(ctx context.Context, opts commands.ForwardOptions, onReady func(commands.ForwardResult), onEvent func(commands.ForwardEvent)) error
 	list    func(ctx context.Context, workspace string) (commands.ForwardListResult, error)
+	window  func(ctx context.Context, opts commands.ForwardOptions) (commands.ForwardWindowResult, error)
+	// keep es --keep: el reenvío que se vuelve a levantar solo.
+	keep func(ctx context.Context, opts commands.ForwardOptions, onReady func(commands.ForwardResult), onEvent func(commands.ForwardEvent), onRetry func(error, time.Duration)) error
+	// stop y open son --stop y --open, sobre un reenvío vivo (ADR-0044).
+	stop func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardStopResult, error)
+	open func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardOpenResult, error)
 }
 
 func defaultForwardHandlers() forwardHandlers {
-	return forwardHandlers{forward: commands.Forward, list: commands.ForwardList}
+	return forwardHandlers{forward: commands.Forward, list: commands.ForwardList, window: commands.ForwardWindow, keep: commands.ForwardKeep,
+		stop: commands.ForwardStop, open: commands.ForwardOpen}
 }
 
 // newForwardCmd reenvía puertos del contenedor del workspace al host
 // (ADR-0030).
 func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 	var workspace string
-	var list bool
+	var list, window, keep, stop, open, openBrowser bool
 	cmd := &cobra.Command{
 		Use:   "forward [<puerto>[:<local>]…]",
 		Short: "Reenvía puertos del contenedor del workspace a 127.0.0.1 del host",
@@ -38,10 +47,42 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 			"puente socat que yoby arranca en el contenedor y detiene al terminar. Cada pocos segundos vuelve\n" +
 			"a mirar el contenedor: si la aplicación arranca después, cambia de dirección o el contenedor se\n" +
 			"recrea, ajusta el puente y el destino; si se corta la conexión, reconecta con los mismos puertos.\n\n" +
-			"Con --list, muestra los puertos que escuchan en el contenedor y su alcance, sin reenviar nada.\n\n" +
+			"Sin <local>, si el puerto tiene un puerto local configurado (yoby workspace port, o\n" +
+			"projects/<proyecto>/ports.toml), usa ese, como si se indicara.\n\n" +
+			"Con --list, muestra los puertos del workspace sin reenviar nada: los que escuchan en el contenedor,\n" +
+			"con su alcance, los configurados y los que se reenvían en este host, con su dirección local.\n\n" +
+			"Con --stop <puerto>, termina el reenvío vivo de ese puerto (y su pestaña); con --open <puerto>, abre\n" +
+			"su dirección local en el navegador.\n\n" +
+			"Con --window, abre el reenvío en una pestaña de la ventana del workspace (kitty; si ya existe, la\n" +
+			"enfoca) o en una ventana aparte (ghostty), y termina. Ahí el reenvío se vuelve a levantar solo si\n" +
+			"se cae, con los mismos puertos locales, hasta Ctrl+C o cerrar la pestaña. Con kitty, la ventana\n" +
+			"del workspace tiene que estar abierta.\n\n" +
 			"El workspace es el de --workspace o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if stop || open {
+				return a.runResult(func() (commands.Result, error) {
+					if stop && open || list || window || keep {
+						return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "--stop y --open van solos, con un puerto")
+					}
+					if len(args) != 1 {
+						return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "indica un puerto del contenedor")
+					}
+					opts := commands.ForwardTargetOptions{Workspace: workspace, Port: args[0]}
+					if stop {
+						return h.stop(cmd.Context(), opts)
+					}
+					return h.open(cmd.Context(), opts)
+				})
+			}
+			if window {
+				return a.runResult(func() (commands.Result, error) {
+					if list || a.jsonOutput {
+						return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "--window no se puede usar con --list ni con --json")
+					}
+					return h.window(cmd.Context(), commands.ForwardOptions{Workspace: workspace, Ports: args, OpenBrowser: openBrowser})
+				})
+			}
 			if list {
 				return a.runResult(func() (commands.Result, error) {
 					if len(args) > 0 {
@@ -56,10 +97,24 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 			// Los avisos van siempre en texto por la salida de errores, también
 			// con --json.
 			onEvent := func(e commands.ForwardEvent) { _, _ = io.WriteString(a.stderr, e.Message+"\n") }
-			if err := h.forward(cmd.Context(), commands.ForwardOptions{Workspace: workspace, Ports: args}, onReady, onEvent); err != nil {
+			opts := commands.ForwardOptions{Workspace: workspace, Ports: args, OpenBrowser: openBrowser}
+			if keep {
+				// En la pestaña de --window: cada caída se muestra y se repite.
+				onRetry := func(err error, wait time.Duration) {
+					a.writeError(a.normalizeError(err), a.jsonOutput)
+					_, _ = fmt.Fprintf(a.stderr, "Se vuelve a intentar en %d s; Ctrl+C lo termina.\n", int(wait.Seconds()))
+				}
+				err := h.keep(cmd.Context(), opts, onReady, onEvent, onRetry)
+				if err == nil {
+					err = writeErr
+				}
 				return err
 			}
-			return writeErr
+			err := h.forward(cmd.Context(), opts, onReady, onEvent)
+			if err == nil {
+				err = writeErr
+			}
+			return err
 		},
 	}
 	// Un número negativo (`forward -1`) llega como un flag corto desconocido:
@@ -75,6 +130,13 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 	})
 	cmd.Flags().StringVar(&workspace, "workspace", "", "Workspace de origen (por defecto, YOBY_WORKSPACE)")
 	cmd.Flags().BoolVar(&list, "list", false, "Mostrar los puertos que escuchan en el contenedor y su alcance")
+	cmd.Flags().BoolVar(&window, "window", false, "Abrir el reenvío en una pestaña de la ventana del workspace y terminar")
+	cmd.Flags().BoolVar(&keep, "keep", false, "Volver a levantar el reenvío si se cae")
+	_ = cmd.Flags().MarkHidden("keep")
+	cmd.Flags().BoolVar(&stop, "stop", false, "Terminar el reenvío vivo de un puerto")
+	cmd.Flags().BoolVar(&open, "open", false, "Abrir en el navegador el reenvío vivo de un puerto")
+	cmd.Flags().BoolVar(&openBrowser, "open-browser", false, "Abrir el navegador cuando el reenvío queda listo")
+	_ = cmd.Flags().MarkHidden("open-browser")
 	return cmd
 }
 

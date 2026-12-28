@@ -762,21 +762,9 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 				"se requiere una terminal interactiva en la entrada y la salida estándar para usar --here")
 		}
 	} else {
-		installed := deps.detectTerminals()
-		choice, termErr := terminal.Choose(lc.localCfg.Terminal, terminal.Installed{
-			KittyPath:   installed.KittyPath,
-			GhosttyPath: installed.GhosttyPath,
-		})
-		if termErr != nil {
-			var nf *terminal.NotFoundError
-			if errors.As(termErr, &nf) {
-				return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.not_found", termErr.Error(), termErr)
-			}
-			var nc *terminal.NotConfiguredError
-			if errors.As(termErr, &nc) {
-				return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.not_configured", termErr.Error(), termErr)
-			}
-			return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.error", termErr.Error(), termErr)
+		choice, err := chooseTerminal(lc.localCfg, deps)
+		if err != nil {
+			return LaneOpenResult{}, err
 		}
 		termChoice = choice
 	}

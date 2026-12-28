@@ -25,12 +25,15 @@ const (
 
 // App encapsula el comando raíz y los flujos de salida del CLI.
 type App struct {
-	root              *cobra.Command
-	stdout            io.Writer
-	stderr            io.Writer
-	version           string
-	jsonOutput        bool
-	ranCommand        bool
+	root       *cobra.Command
+	stdout     io.Writer
+	stderr     io.Writer
+	version    string
+	jsonOutput bool
+	ranCommand bool
+	// errorShown dice que el comando ya mostró su error (forward
+	// --hold-on-error): no se escribe otra vez.
+	errorShown        bool
 	confirmExperience bool
 	// manager es la pantalla interactiva que abre `yoby` sin argumentos en
 	// una terminal (ADR-0038); la arma cmd/yoby. Sin ella, `yoby` muestra la
@@ -181,6 +184,7 @@ func (a *App) Execute(args []string) int {
 // ExecuteContext corre el comando raíz con ctx y args, devolviendo el código de salida (0, 1, 2 o 3).
 func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 	a.ranCommand = false
+	a.errorShown = false
 	a.jsonOutput = false
 	a.confirmExperience = false
 	resetFlags(a.root)
@@ -193,7 +197,9 @@ func (a *App) ExecuteContext(ctx context.Context, args []string) int {
 
 	useJSON := a.jsonOutput || hasJSONFlag(args)
 	cmdErr := a.normalizeError(err)
-	a.writeError(cmdErr, useJSON)
+	if !a.errorShown {
+		a.writeError(cmdErr, useJSON)
+	}
 	return exitCodeFor(cmdErr)
 }
 

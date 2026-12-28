@@ -124,6 +124,8 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindTerminalLaunch,
 	// Enfoca una ventana del host (ADR-0041).
 	plan.KindWindowFocus,
+	// Abre o enfoca una pestaña de la ventana del workspace (ADR-0043).
+	plan.KindKittyTab,
 	plan.KindComposeUp,
 	plan.KindAttach,
 	plan.KindExec,

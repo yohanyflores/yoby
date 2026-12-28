@@ -605,8 +605,8 @@ func (m *model) adminShown(k adminKind, id string) bool {
 		return m.admProjectShown(id)
 	case kindTargets:
 		return m.admTargetShown(id)
-	case kindAgents:
-		// Son definiciones: el filtro no las oculta.
+	case kindAgents, kindProfile:
+		// Son definiciones, o uno solo sin labels: el filtro no los oculta.
 		return true
 	}
 	return m.admIdentityShown(id)

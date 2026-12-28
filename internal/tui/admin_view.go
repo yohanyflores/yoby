@@ -299,6 +299,8 @@ func (m *model) adminRowSegs(k adminKind, id string, cur bool, room, x, y int) (
 		return m.projectRowSegs(id, nameSt, room, x, y)
 	case kindAgents:
 		return m.agentRowSegs(id, nameSt, room), nil
+	case kindProfile:
+		return m.profileRowSegs(nameSt, room), nil
 	case kindIdentities:
 		segs := []seg{{" ", sText}, {id, nameSt}}
 		i := m.admIdentity(id)
@@ -379,6 +381,8 @@ func (m *model) adminDetail(w, h, x0 int) (string, []tea.Image) {
 		}
 	case kindAgents:
 		head = m.agentHead(id)
+	case kindProfile:
+		head = m.profileHead()
 	}
 	lines := []string{""}
 	for _, l := range head {
@@ -388,15 +392,20 @@ func (m *model) adminDetail(w, h, x0 int) (string, []tea.Image) {
 	// Las pestañas.
 	y, x := 2+len(lines), x0+2
 	var tabs []seg
-	// Sin lugar para todas, sin los espacios de cada una.
+	// Sin lugar para todas, sin los espacios de cada una y, si aun así no
+	// entran, con los nombres cortos.
+	names := m.adm.kind.tabs()
 	pad, total := " ", 0
-	for _, t := range m.adm.kind.tabs() {
+	for _, t := range names {
 		total += lipgloss.Width(t) + 3
 	}
 	if total > inner-2 {
 		pad = ""
+		if short := m.adm.kind.shortTabs(); short != nil && total-2*len(names) > inner-2 {
+			names = short
+		}
 	}
-	for i, t := range m.adm.kind.tabs() {
+	for i, t := range names {
 		st := sSub
 		if i == m.adm.tab {
 			st = lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true)
@@ -451,6 +460,8 @@ func (m *model) adminTabBody(w int) []string {
 		return m.projectTabBody(w)
 	case m.adm.kind == kindAgents:
 		return m.agentTabBody(w)
+	case m.adm.kind == kindProfile:
+		return m.profileTabBody(w)
 	case m.adm.kind == kindTargets && m.adm.tab == 0:
 		c := m.checks[id]
 		switch {

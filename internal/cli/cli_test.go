@@ -1046,3 +1046,102 @@ func TestTargetCheckCLI(t *testing.T) {
 		t.Errorf("target check sin id = %d", code)
 	}
 }
+
+func TestProfileShowAndProjectListCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, args := range [][]string{{"init"}, {"project", "create", "api"}} {
+		if code, out := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s", args, code, out)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+
+	// Sin perfil.
+	if code, out := run("profile", "show"); code != ExitOK || !strings.Contains(out, "no declara herramientas, dotfiles ni carpetas") {
+		t.Errorf("sin perfil: %d %s", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(cat, "profile", "config.toml"), []byte("[tools]\nfd = \"10\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := run("profile", "show", "--json"); code != ExitOK || !strings.Contains(out, `"tools":[{"name":"fd","in_lock":false}]`) {
+		t.Errorf("--json: %d %s", code, out)
+	}
+	if code, out := run("profile", "show"); code != ExitOK || !strings.Contains(out, "fd") || !strings.Contains(out, "sin fijar") {
+		t.Errorf("texto: %d %s", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(cat, "profile", "config.toml"), []byte("[tools\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := run("profile", "show"); code != ExitCatalogInvalid {
+		t.Errorf("catálogo inválido: %d %s", code, out)
+	}
+	if err := os.Remove(filepath.Join(cat, "profile", "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+
+	// El texto de project list no cambia; el JSON suma herramientas y lockfile.
+	if err := os.WriteFile(filepath.Join(cat, "projects", "api", "mise.toml"), []byte("[tools]\njq = \"1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out := run("project", "list")
+	if code != ExitOK || out != "PROYECTO  LABELS  PERFILES  REPOSITORIOS  WORKSPACES\napi       -       -         -             -\n" {
+		t.Errorf("texto: %d %q", code, out)
+	}
+	if code, out := run("project", "list", "--json"); code != ExitOK || !strings.Contains(out, `"tools":[{"name":"jq","origin":"manual","in_lock":false}]`) ||
+		!strings.Contains(out, `"lock":{"path":"projects/api/mise.lock","exists":false,"complete":false}`) {
+		t.Errorf("json: %d %s", code, out)
+	}
+}
+
+func TestEditMiseCLI(t *testing.T) {
+	xdg := setupIsolatedCLIEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
+	var stdout, stderr bytes.Buffer
+	app := NewApp(&stdout, &stderr, "dev")
+	run := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := app.Execute(args)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, args := range [][]string{{"init"}, {"project", "create", "api"}} {
+		if code, out := run(args...); code != ExitOK {
+			t.Fatalf("%v: código %d: %s", args, code, out)
+		}
+	}
+	cat := filepath.Join(xdg, "yoby", "catalog")
+	// Un editor falso, por ruta absoluta: no se busca en el PATH.
+	editor := func(body string) string {
+		p := filepath.Join(t.TempDir(), "ed")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Setenv("EDITOR", "")
+	t.Setenv("VISUAL", editor(`printf '[tools]\nyq = "4"\n' > "$1"`))
+	if code, out := run("project", "edit-mise", "api"); code != ExitOK || !strings.Contains(out, "guardado") || !strings.Contains(out, "yoby project lock api") {
+		t.Fatalf("project edit-mise: %d %s", code, out)
+	}
+	if data, _ := os.ReadFile(filepath.Join(cat, "projects", "api", "mise.toml")); string(data) != "[tools]\nyq = \"4\"\n" {
+		t.Errorf("mise.toml = %q", data)
+	}
+	t.Setenv("VISUAL", editor("exit 0"))
+	if code, out := run("profile", "edit-mise"); code != ExitOK || !strings.Contains(out, "sin cambios") {
+		t.Errorf("profile edit-mise: %d %s", code, out)
+	}
+	for _, args := range [][]string{{"profile", "edit-mise", "--json"}, {"project", "edit-mise", "api", "--json"}} {
+		if code, out := run(args...); code != ExitUsage || !strings.Contains(out, "cli.usage") {
+			t.Errorf("%v: %d %s", args, code, out)
+		}
+	}
+}

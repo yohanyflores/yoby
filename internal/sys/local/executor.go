@@ -18,6 +18,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/sys/docker"
 	"github.com/yohanyflores/yoby/internal/sys/git"
 	"github.com/yohanyflores/yoby/internal/sys/sshagent"
+	systerm "github.com/yohanyflores/yoby/internal/sys/terminal"
 )
 
 const (
@@ -620,6 +621,9 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.TerminalLaunchStep:
 		return runTerminalLaunchStep(s)
+
+	case plan.KittyTabStep:
+		return systerm.KittyTab(ctx, systerm.KittyTabSpec{Binary: s.Binary, Socket: s.Socket, Title: s.Title, Mark: s.Mark, Args: s.Args, Env: s.Env, FocusOnly: s.FocusOnly})
 
 	case plan.WindowFocusStep:
 		return desktop.Focus(ctx, s.Address)

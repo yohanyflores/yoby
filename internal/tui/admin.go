@@ -23,6 +23,7 @@ const (
 	kindTargets
 	kindAgents
 	kindIdentities
+	kindProfile
 )
 
 // adminGroups son los grupos del panel, en orden.
@@ -32,7 +33,7 @@ var adminGroups = []struct {
 }{
 	{"trabajo", []adminKind{kindWorkspaces, kindProjects}},
 	{"máquinas", []adminKind{kindTargets, kindAgents}},
-	{"tuyo", []adminKind{kindIdentities}},
+	{"tuyo", []adminKind{kindIdentities, kindProfile}},
 }
 
 // adminKinds son las entidades en el orden del panel.
@@ -45,12 +46,12 @@ func adminKinds() []adminKind {
 }
 
 func (k adminKind) String() string {
-	return [...]string{"workspaces", "proyectos", "servidores", "agentes", "identidades"}[k]
+	return [...]string{"workspaces", "proyectos", "servidores", "agentes", "identidades", "perfil"}[k]
 }
 
 // singular es el nombre de una fila de la entidad.
 func (k adminKind) singular() string {
-	return [...]string{"workspace", "proyecto", "servidor", "agente", "identidad"}[k]
+	return [...]string{"workspace", "proyecto", "servidor", "agente", "identidad", "perfil"}[k]
 }
 
 // adminTabs son las pestañas de la ficha de un proyecto, un servidor, un
@@ -58,13 +59,24 @@ func (k adminKind) singular() string {
 func (k adminKind) tabs() []string {
 	switch k {
 	case kindProjects:
-		return []string{"repositorios", "identidades", "workspaces"}
+		return []string{"repositorios", "identidades", "workspaces", "herramientas"}
 	case kindTargets:
 		return []string{"conexión", "workspaces"}
 	case kindAgents:
 		return []string{"servidores"}
 	case kindIdentities:
 		return []string{"llaves", "proyectos"}
+	case kindProfile:
+		return []string{"herramientas", "dotfiles", "carpetas"}
+	}
+	return nil
+}
+
+// shortTabs son los nombres cortos de las pestañas, para cuando no entran
+// todas (80 columnas); nil si no hacen falta.
+func (k adminKind) shortTabs() []string {
+	if k == kindProjects {
+		return []string{"repos", "ident.", "ws", "herramientas"}
 	}
 	return nil
 }
@@ -419,6 +431,9 @@ func (m *model) adminAll(k adminKind) []string {
 		for _, a := range m.ad.agents {
 			out = append(out, a.ID)
 		}
+	case kindProfile:
+		// Uno solo, sin labels: se ve con cualquier filtro.
+		out = append(out, profileRow)
 	}
 	slices.Sort(out)
 	return out
@@ -526,8 +541,11 @@ func (m *model) adminKind(k adminKind) tea.Cmd {
 // enterKind es lo que se hace al entrar en la entidad elegida: en agentes,
 // consultar los servidores a la vista.
 func (m *model) enterKind() tea.Cmd {
-	if m.adm.kind == kindAgents {
+	switch m.adm.kind {
+	case kindAgents:
 		return m.queryAgents(true)
+	case kindProfile:
+		return m.loadProfile()
 	}
 	return nil
 }
@@ -817,7 +835,25 @@ func (m *model) adminActions() []menuItem {
 				out = append(out, menuItem{id: "adm:delete", key: "d", name: "borrar " + id})
 			}
 		}
+		if p := m.admProjectItem(id); p != nil && !m.miseRunning(miseKey(id)) {
+			if m.canLock(id) {
+				out = append(out, menuItem{id: "adm:lock", name: "fijar las herramientas de " + id})
+			}
+			out = append(out, menuItem{id: "adm:edit-mise", name: "editar mise.toml de " + id})
+			out = append(out, menuItem{id: "adm:edit-ports", name: "editar ports.toml de " + id})
+			out = append(out, menuItem{id: "adm:import", name: "importar de mise desde un workspace"})
+			if p.Import != nil {
+				out = append(out, menuItem{id: "adm:clear-import", name: "retirar la importación de mise"})
+			}
+		}
 		out = append(out, menuItem{id: "adm:new-project", key: "n", name: "nuevo proyecto"})
+	case kindProfile:
+		if !m.miseRunning(miseKey("")) {
+			out = append(out, menuItem{id: "adm:edit-mise", name: "editar profile/config.toml"})
+		}
+		if m.canLock("") {
+			out = append(out, menuItem{id: "adm:lock", name: "fijar las herramientas del perfil"})
+		}
 	case kindAgents:
 		out = append(out, m.agentActions()...)
 	}
@@ -866,6 +902,22 @@ func (m *model) doAdmin(id string) tea.Cmd {
 		return m.openAdminForm(m.adm.kind, "")
 	case "adm:new-project":
 		return m.newProjectForm()
+	case "adm:lock":
+		if m.adm.kind == kindProfile {
+			return m.startLock("")
+		}
+		return m.startLock(sel)
+	case "adm:import":
+		return m.openImport(sel)
+	case "adm:edit-mise":
+		if m.adm.kind == kindProfile {
+			return m.startEditMise("")
+		}
+		return m.startEditMise(sel)
+	case "adm:edit-ports":
+		return m.startEditPorts(sel)
+	case "adm:clear-import":
+		return m.openClear(sel)
 	case "adm:agents", "adm:agent-install", "adm:agent-upgrade", "adm:agent-term":
 		return m.doAgent(id)
 	case "adm:edit":
@@ -896,7 +948,7 @@ var adminHelpKeys = [][2]string{
 	{"e", "editar el proyecto, el servidor o la identidad elegida"},
 	{"r", "probar la conexión del servidor elegido; en agentes, volver a consultar"},
 	{"t", "repetir con la terminal, si la conexión pidió algo"},
-	{"espacio", "las acciones de lo elegido; borrar está ahí"},
+	{"espacio", "las acciones de lo elegido; borrar, editar mise.toml, fijar e importar están ahí"},
 	{"f", "filtrar por labels"},
 	{"mouse", "clic elige; la rueda recorre la lista"},
 	{"?", "esta ayuda"},

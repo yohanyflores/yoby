@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/experience"
@@ -32,6 +33,10 @@ type lockFixture struct {
 	configs    []string
 	pulls      []string
 	docker     int
+	// onPull corre mientras «descarga» la imagen; afterLock, recién escrito
+	// el lockfile, antes del commit.
+	onPull    func()
+	afterLock func()
 }
 
 func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
@@ -74,6 +79,9 @@ func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
 				// La descarga de la imagen nunca llega a Docker real.
 				if pull, ok := s.(plan.ImagePullStep); ok {
 					fx.pulls = append(fx.pulls, pull.Image)
+					if fx.onPull != nil {
+						fx.onPull()
+					}
 					continue
 				}
 				if w, ok := s.(plan.WriteFileStep); ok && strings.HasSuffix(w.Path, "/.mise/config.toml") {
@@ -92,7 +100,13 @@ func newLockFixture(t *testing.T, files map[string]string) *lockFixture {
 			if fx.lockErr != nil {
 				return &local.StepError{Index: len(p.Steps) - 1, Step: *lockStep, Err: fx.lockErr}
 			}
-			return os.WriteFile(catalog.MiseLockResultPath(lockStep.Dir), []byte(fx.lockOutput), 0o600)
+			if err := os.WriteFile(catalog.MiseLockResultPath(lockStep.Dir), []byte(fx.lockOutput), 0o600); err != nil {
+				return err
+			}
+			if fx.afterLock != nil {
+				fx.afterLock()
+			}
+			return nil
 		}},
 		dockerCheck: func(ctx context.Context) error { fx.docker++; return nil },
 		dockerInspectImage: func(ctx context.Context, imageRef string) (string, error) {
@@ -671,4 +685,126 @@ func TestProjectLockWithImport(t *testing.T) {
 		_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
 		requireCode(t, err, "mise.no_config", CategoryGeneral)
 	})
+}
+
+// Cancelar `project lock` deja el catálogo como antes o con el commit del
+// lockfile completo (design.md, decisión 5).
+func TestProjectLockCancelled(t *testing.T) {
+	for _, name := range []string{"durante la descarga", "con el lockfile resuelto, antes de guardarlo"} {
+		t.Run(name, func(t *testing.T) {
+			fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+			if err := os.WriteFile(fx.localFile, []byte("experience = \"main\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := fx.head(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			hit := false
+			hook := func() { hit = true; cancel() }
+			if name == "durante la descarga" {
+				fx.onPull = hook
+			} else {
+				fx.afterLock = hook
+			}
+			res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+			if !hit {
+				t.Fatal("no llegó al punto que cancela")
+			}
+			if status := runGit(t, fx.catalogDir, "status", "--porcelain"); status != "" {
+				t.Fatalf("el catálogo quedó a medias: %q (err = %v)", status, err)
+			}
+			_, statErr := os.Stat(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock"))
+			switch after := fx.head(t); {
+			case after == before:
+				if err == nil || statErr == nil {
+					t.Fatalf("como antes, pero err = %v, lockfile = %v", err, statErr)
+				}
+			default:
+				files := runGit(t, fx.catalogDir, "show", "--name-only", "--format=", "HEAD")
+				if err != nil || res.Status != catalog.LockCreated || files != "projects/api/mise.lock" || statErr != nil {
+					t.Fatalf("commit = %q, resultado = %+v, err = %v", files, res, err)
+				}
+			}
+			fx.assertTmpClean(t)
+		})
+	}
+}
+
+// Cancelar mientras git commitea: el commit termina completo.
+// cancelWhen es un contexto que se cancela en cuanto alguien pregunta por su
+// error y cond se cumple: el ejecutor lo pregunta antes de cada paso.
+type cancelWhen struct {
+	context.Context
+	cond   func() bool
+	cancel context.CancelFunc
+	hit    bool
+}
+
+func (c *cancelWhen) Err() error {
+	if !c.hit && c.cond() {
+		c.hit = true
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+// Cancelar con el lockfile ya escrito en el catálogo, antes del commit,
+// revierte la escritura: el catálogo queda como antes.
+func TestProjectLockCancelledBeforeCommit(t *testing.T) {
+	fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+	lockPath := filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")
+	inner, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &cancelWhen{Context: inner, cancel: cancel, cond: func() bool {
+		_, err := os.Stat(lockPath)
+		return err == nil
+	}}
+	before := fx.head(t)
+	_, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+	if !ctx.hit {
+		t.Fatal("no llegó a escribir el lockfile en el catálogo")
+	}
+	if err == nil || fx.head(t) != before {
+		t.Fatalf("err = %v, HEAD cambió: %v", err, fx.head(t) != before)
+	}
+	if status := runGit(t, fx.catalogDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("el catálogo quedó a medias: %q", status)
+	}
+	if _, statErr := os.Stat(lockPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("el lockfile quedó: %v", statErr)
+	}
+	fx.assertTmpClean(t)
+}
+
+func TestProjectLockCancelledInsideCommit(t *testing.T) {
+	fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1.7.1\"\n"})
+	marks := t.TempDir()
+	started, proceed := filepath.Join(marks, "started"), filepath.Join(marks, "proceed")
+	hook := "#!/bin/sh\ntouch '" + started + "'\nwhile [ ! -f '" + proceed + "' ]; do sleep 0.01; done\n"
+	if err := os.WriteFile(filepath.Join(fx.catalogDir, ".git", "hooks", "pre-commit"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+				_ = os.WriteFile(proceed, nil, 0o644)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	before := fx.head(t)
+	res, err := lockAt(ctx, fx.catalogDir, fx.localFile, "api", true, fx.deps)
+	if _, statErr := os.Stat(started); statErr != nil {
+		t.Skip("git no corrió el hook pre-commit: este caso no se puede provocar")
+	}
+	if err != nil || res.Status != catalog.LockCreated || fx.head(t) == before {
+		t.Fatalf("resultado = %+v, err = %v", res, err)
+	}
+	if status := runGit(t, fx.catalogDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("el catálogo quedó a medias: %q", status)
+	}
 }

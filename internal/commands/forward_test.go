@@ -2,12 +2,16 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +21,7 @@ import (
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/interaction"
+	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
 	"github.com/yohanyflores/yoby/internal/target"
@@ -72,6 +77,11 @@ func (l *fakeListener) Addr() net.Addr {
 type portsFixture struct {
 	sf   *sendFixture
 	deps forwardDeps
+	// records son los reenvíos vivos que ve el fixture; stopped y opened,
+	// lo que se detuvo y se abrió.
+	records map[uint16]local.ForwardRecord
+	stopped []int
+	opened  []string
 
 	mu        sync.Mutex
 	container local.ContainerInfo
@@ -155,6 +165,10 @@ func newPortsFixture(t *testing.T) *portsFixture {
 			return f.transport, nil
 		},
 		tickTimeout: forwardTickTimeout,
+		listRecords: func(string, string) map[uint16]local.ForwardRecord { return f.records },
+		stopForward: func(r local.ForwardRecord) error { f.stopped = append(f.stopped, r.PID); return nil },
+		openURL:     func(_ context.Context, u string) error { f.opened = append(f.opened, u); return nil },
+		pid:         4242,
 		after: func(d time.Duration) <-chan time.Time {
 			if d < time.Second {
 				ch := make(chan time.Time, 1)
@@ -737,12 +751,30 @@ func TestForwardSinSocatDespues(t *testing.T) {
 
 func TestForwardCorte(t *testing.T) {
 	f := newPortsFixture(t)
+	runtime := t.TempDir()
+	f.sf.env["XDG_RUNTIME_DIR"] = runtime
 	f.setApps("127.0.0.1:5173")
 	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	locals := slices.Clone(f.ready.Ports)
+	// El registro dice el estado: listo, reintentando durante el corte y
+	// listo otra vez al reconectar (ADR-0044).
+	state := func() string {
+		data, err := os.ReadFile(filepath.Join(runtime, "yoby", "forwards", "api-fix", "5173.json"))
+		if err != nil {
+			return "sin registro: " + err.Error()
+		}
+		var rec local.ForwardRecord
+		if json.Unmarshal(data, &rec) != nil {
+			return "roto"
+		}
+		return rec.State
+	}
+	if s := state(); s != local.ForwardReady {
+		t.Fatalf("estado al arrancar = %q", s)
+	}
 	f.mu.Lock()
 	f.cut = true
 	f.mu.Unlock()
@@ -753,6 +785,9 @@ func TestForwardCorte(t *testing.T) {
 	}
 	if f.transport.paused == 0 {
 		t.Fatal("el transporte siguió mandando a la IP anterior")
+	}
+	if s := state(); s != local.ForwardRetrying {
+		t.Fatalf("estado durante el corte = %q", s)
 	}
 	if d := r.step(t); d != 2*time.Second {
 		t.Fatalf("segunda espera %v", d)
@@ -789,6 +824,9 @@ func TestForwardCorte(t *testing.T) {
 	}
 	if !slices.Contains(f.eventCodes(), "forward.reconnected") {
 		t.Fatalf("avisos = %v", f.eventCodes())
+	}
+	if s := state(); s != local.ForwardReady {
+		t.Fatalf("estado al reconectar = %q", s)
 	}
 	// Los mismos puertos locales: el transporte se reanuda con la misma IP.
 	if last := f.transport.starts[len(f.transport.starts)-1]; last != netip.MustParseAddr(fwdIP) {
@@ -885,18 +923,41 @@ func TestForwardList(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	// Reenvíos vivos: el 5173 listo, y el 3000, que ya no escucha,
+	// reintentando.
+	f.records = map[uint16]local.ForwardRecord{
+		5173: {Port: 5173, Local: 5174, PID: 7, State: local.ForwardReady},
+		3000: {Port: 3000, Local: 3000, PID: 8, State: local.ForwardRetrying},
+	}
 	res, err := forwardListAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, "api-fix", f.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
+	def := PortConfig{OnAppear: "notify"}
 	want := []ListenedPort{
-		{Port: 5173, Scope: "localhost", Reachable: true},
-		{Port: 7000, Scope: "container", Reachable: true},
-		{Port: 8000, Scope: "all", Reachable: true},
-		{Port: 9000, Scope: "other"},
+		{Port: 3000, Scope: "none", Config: def, Forward: &LiveForward{Port: 3000, Local: 3000, PID: 8, State: "retrying"}},
+		{Port: 5173, Scope: "localhost", Listening: true, Reachable: true, Config: def, Forward: &LiveForward{Port: 5173, Local: 5174, PID: 7, State: "ready"}},
+		{Port: 7000, Scope: "container", Listening: true, Reachable: true, Config: def},
+		{Port: 8000, Scope: "all", Listening: true, Reachable: true, Config: def},
+		{Port: 9000, Scope: "other", Listening: true, Config: def},
 	}
-	if res.Workspace != "api-fix" || !slices.Equal(res.Ports, want) {
+	if res.Workspace != "api-fix" || !reflect.DeepEqual(res.Ports, want) {
 		t.Fatalf("listado = %+v", res)
+	}
+	if st := []string{res.Ports[0].Status(), res.Ports[1].Status(), res.Ports[2].Status()}; !slices.Equal(st, []string{PortStatusRetrying, PortStatusOK, PortStatusIdle}) {
+		t.Fatalf("estados = %v", st)
+	}
+	if (ListenedPort{Forward: &LiveForward{State: "ready"}}).Status() != PortStatusNoApp {
+		t.Fatal("reenviado sin aplicación detrás no es amarillo")
+	}
+	if (ListenedPort{Config: PortConfig{Declared: true}}).Status() != PortStatusDown {
+		t.Fatal("definido sin reenviar no es rojo")
+	}
+	if (ListenedPort{Listening: true, Reachable: true}).Status() != PortStatusIdle {
+		t.Fatal("escuchando sin definir ni reenviar tiene color")
+	}
+	if (ListenedPort{Listening: true, Forward: &LiveForward{State: "ready"}}).Status() != PortStatusBroken {
+		t.Fatal("reenviado a donde forward no llega no es rojo")
 	}
 	for _, e := range f.execs {
 		if e[4] != observeScriptArg {
@@ -1438,7 +1499,7 @@ func TestForwardSocatDelUsuario(t *testing.T) {
 	f.mu.Unlock()
 
 	res, err := forwardListAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, "api-fix", f.deps)
-	if err != nil || !slices.Equal(res.Ports, []ListenedPort{{Port: 5173, Scope: "localhost", Reachable: true}}) {
+	if err != nil || !reflect.DeepEqual(res.Ports, []ListenedPort{{Port: 5173, Scope: "localhost", Listening: true, Reachable: true, Config: PortConfig{OnAppear: "notify"}}}) {
 		t.Fatalf("listado = %+v, %v", res, err)
 	}
 	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
@@ -1585,4 +1646,396 @@ func TestForwardRecreacionRepiteElEstado(t *testing.T) {
 		t.Fatalf("aviso repetido: %v", f.eventCodes())
 	}
 	_ = r.stop(t)
+}
+
+// windowRecorder registra los planes del host sin ejecutar nada.
+type windowRecorder struct {
+	plans []plan.Plan
+	err   error
+}
+
+func (w *windowRecorder) Apply(_ context.Context, p plan.Plan) error {
+	w.plans = append(w.plans, p)
+	return w.err
+}
+
+func TestForwardWindow(t *testing.T) {
+	// Ningún binario del sistema al alcance: si algo intentara lanzar una
+	// terminal de verdad, fallaría (AGENTS.md §4, kitty).
+	isolatedPath := t.TempDir()
+	setup := func(t *testing.T) (*portsFixture, *windowRecorder) {
+		t.Helper()
+		f := newPortsFixture(t)
+		t.Setenv("PATH", isolatedPath)
+		rec := &windowRecorder{}
+		f.deps.open.hostApplier = rec
+		f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{KittyPath: "/fake/kitty"} }
+		f.deps.open.executable = func() (string, error) { return "/abs/yoby", nil }
+		f.deps.getenv = func(k string) string {
+			if k == "XDG_RUNTIME_DIR" {
+				return "/run/user/1000"
+			}
+			return ""
+		}
+		f.deps.findKittySocket = func(dir, ws string) (string, bool) {
+			if dir == "/run/user/1000/yoby/kitty" && ws == "api-fix" {
+				return "/run/user/1000/yoby/kitty/api-fix-42.sock", true
+			}
+			return "", false
+		}
+		return f, rec
+	}
+
+	t.Run("una pestaña en la ventana del workspace", func(t *testing.T) {
+		f, rec := setup(t)
+		res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Workspace != "api-fix" || res.Terminal != "kitty" || res.Place != ForwardInTab || !slices.Equal(res.Ports, []string{"5173"}) {
+			t.Fatalf("resultado = %+v", res)
+		}
+		if !strings.Contains(res.Text(), "una pestaña de la ventana de api-fix") {
+			t.Errorf("texto = %q", res.Text())
+		}
+		if len(rec.plans) != 1 || len(rec.plans[0].Steps) != 1 {
+			t.Fatalf("planes = %+v", rec.plans)
+		}
+		step := rec.plans[0].Steps[0].(plan.KittyTabStep)
+		if step.Binary != "/fake/kitty" || step.Socket != "/run/user/1000/yoby/kitty/api-fix-42.sock" || step.Title != "reenvío 5173" ||
+			!slices.Equal(step.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "5173"}) || step.Env["YOBY_WORKSPACE"] != "api-fix" {
+			t.Fatalf("paso = %+v", step)
+		}
+		// No se conecta al target: el estado del contenedor lo comprueba la pestaña.
+		if len(f.execs) != 0 {
+			t.Fatalf("ejecutó en el contenedor: %q", f.execs)
+		}
+	})
+
+	t.Run("sin la ventana del workspace", func(t *testing.T) {
+		f, rec := setup(t)
+		f.deps.findKittySocket = func(string, string) (string, bool) { return "", false }
+		_, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+		requireCode(t, err, "forward.no_window", CategoryGeneral)
+		if !strings.Contains(err.Error(), "yoby open api-fix") || len(rec.plans) != 0 {
+			t.Fatalf("error = %v, planes = %d", err, len(rec.plans))
+		}
+	})
+
+	t.Run("ghostty: una ventana aparte", func(t *testing.T) {
+		f, rec := setup(t)
+		f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{GhosttyPath: "/fake/ghostty"} }
+		res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+		if err != nil || res.Place != ForwardInWindow {
+			t.Fatalf("resultado = %+v, %v", res, err)
+		}
+		step := rec.plans[0].Steps[0].(plan.TerminalLaunchStep)
+		if step.Binary != "/fake/ghostty" || !slices.Contains(step.Args, "--keep") || !slices.Contains(step.Args, "--class=dev.yoby.ws-api-fix") {
+			t.Fatalf("paso = %+v", step)
+		}
+	})
+
+	t.Run("puerto inválido sin lanzar nada", func(t *testing.T) {
+		f, rec := setup(t)
+		_, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"70000"}}, f.deps)
+		requireCode(t, err, "forward.invalid_port", CategoryUsage)
+		if len(rec.plans) != 0 {
+			t.Fatalf("lanzó %+v", rec.plans)
+		}
+	})
+
+	t.Run("sin terminal", func(t *testing.T) {
+		f, rec := setup(t)
+		f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{} }
+		_, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+		var cmdErr *Error
+		if !errors.As(err, &cmdErr) || !strings.HasPrefix(cmdErr.Code, "terminal.") || len(rec.plans) != 0 {
+			t.Fatalf("error = %v, planes = %d", err, len(rec.plans))
+		}
+	})
+
+	t.Run("workspace inexistente sin lanzar nada", func(t *testing.T) {
+		f, rec := setup(t)
+		_, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "nada", Ports: []string{"5173"}}, f.deps)
+		requireCode(t, err, "workspace.not_found", CategoryGeneral)
+		if len(rec.plans) != 0 {
+			t.Fatalf("lanzó %+v", rec.plans)
+		}
+	})
+
+	t.Run("kitty no abrió la pestaña", func(t *testing.T) {
+		f, rec := setup(t)
+		rec.err = errors.New("kitty no abrió la pestaña")
+		_, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+		requireCode(t, err, "terminal.launch_failed", CategoryGeneral)
+	})
+}
+
+// forward --keep: una caída se repite con los mismos puertos locales; un
+// error de uso no se repite; cancelar termina sin error.
+func TestForwardKeep(t *testing.T) {
+	t.Run("repite con los puertos locales de la primera vez", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls [][]string
+		var retries []string
+		run := func(_ context.Context, o ForwardOptions, ready func(ForwardResult), _ func(ForwardEvent)) error {
+			calls = append(calls, o.Ports)
+			switch len(calls) {
+			case 1:
+				ready(ForwardResult{Workspace: "api", Ports: []ForwardedPort{{Port: 5173, Local: 5174, Changed: true}}})
+				return NewError(CategoryGeneral, "target.ssh_failed", "se cortó")
+			case 2:
+				return NewError(CategoryGeneral, "workspace.not_running", "el contenedor no está en marcha")
+			default:
+				cancel()
+				return nil
+			}
+		}
+		var waited []time.Duration
+		after := func(d time.Duration) <-chan time.Time {
+			waited = append(waited, d)
+			ch := make(chan time.Time, 1)
+			ch <- time.Time{}
+			return ch
+		}
+		var readies int
+		err := forwardKeep(ctx, ForwardOptions{Workspace: "api", Ports: []string{"5173"}}, run, after, keepHooks{},
+			func(ForwardResult) { readies++ }, func(ForwardEvent) {}, func(e error, _ time.Duration) { retries = append(retries, e.Error()) })
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(calls) != 3 || !slices.Equal(calls[0], []string{"5173"}) || !slices.Equal(calls[1], []string{"5173:5174"}) || !slices.Equal(calls[2], []string{"5173:5174"}) {
+			t.Fatalf("llamadas = %v", calls)
+		}
+		if len(retries) != 2 || readies != 1 || len(waited) != 2 || waited[0] != ForwardRetryDelay {
+			t.Fatalf("reintentos = %v, listos = %d, esperas = %v", retries, readies, waited)
+		}
+	})
+	t.Run("un error de uso no se repite", func(t *testing.T) {
+		calls := 0
+		run := func(context.Context, ForwardOptions, func(ForwardResult), func(ForwardEvent)) error {
+			calls++
+			return NewError(CategoryUsage, "forward.invalid_port", "puerto inválido")
+		}
+		err := forwardKeep(context.Background(), ForwardOptions{Ports: []string{"x"}}, run, time.After, keepHooks{},
+			func(ForwardResult) {}, func(ForwardEvent) {}, func(error, time.Duration) { t.Fatal("reintentó") })
+		requireCode(t, err, "forward.invalid_port", CategoryUsage)
+		if calls != 1 {
+			t.Fatalf("llamadas = %d", calls)
+		}
+	})
+	t.Run("cancelar durante la espera termina sin error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		run := func(context.Context, ForwardOptions, func(ForwardResult), func(ForwardEvent)) error {
+			return NewError(CategoryGeneral, "target.ssh_failed", "se cortó")
+		}
+		err := forwardKeep(ctx, ForwardOptions{Ports: []string{"5173"}}, run, func(time.Duration) <-chan time.Time { return nil }, keepHooks{},
+			func(ForwardResult) {}, func(ForwardEvent) {}, func(error, time.Duration) { cancel() })
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("marca reintentando, abre el navegador una vez y borra al terminar", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rec := &fakeKeepRecords{}
+		var urls []string
+		calls := 0
+		run := func(_ context.Context, o ForwardOptions, ready func(ForwardResult), _ func(ForwardEvent)) error {
+			calls++
+			if calls <= 2 {
+				ready(ForwardResult{Ports: []ForwardedPort{{Port: 5173, Local: 5174}}})
+				return NewError(CategoryGeneral, "target.ssh_failed", "se cortó")
+			}
+			cancel()
+			return nil
+		}
+		now := func(time.Duration) <-chan time.Time { ch := make(chan time.Time, 1); ch <- time.Time{}; return ch }
+		hooks := keepHooks{records: rec, openURL: func(_ context.Context, u string) error { urls = append(urls, u); return nil }}
+		if err := forwardKeep(ctx, ForwardOptions{Ports: []string{"5173"}, OpenBrowser: true}, run, now, hooks,
+			func(ForwardResult) {}, func(ForwardEvent) {}, func(error, time.Duration) {}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(urls, []string{"http://127.0.0.1:5174"}) {
+			t.Fatalf("navegador = %v", urls)
+		}
+		if !slices.Equal(rec.log, []string{"retrying 5173:5174", "retrying 5173:5174", "remove 5173:5174"}) {
+			t.Fatalf("registros = %v", rec.log)
+		}
+	})
+}
+
+type fakeKeepRecords struct{ log []string }
+
+func (f *fakeKeepRecords) retrying(ports []ForwardedPort) {
+	for _, p := range ports {
+		f.log = append(f.log, fmt.Sprintf("retrying %d:%d", p.Port, p.Local))
+	}
+}
+
+func (f *fakeKeepRecords) remove(ports []ForwardedPort) {
+	for _, p := range ports {
+		f.log = append(f.log, fmt.Sprintf("remove %d:%d", p.Port, p.Local))
+	}
+}
+
+// El puerto local configurado se usa como si se indicara, y mientras vive el
+// reenvío queda su registro, que se borra al terminar (ADR-0044).
+func TestForwardConfiguredLocalAndRecord(t *testing.T) {
+	f := newPortsFixture(t)
+	f.setApps("0.0.0.0:5173")
+	card := filepath.Join(f.sf.fx.catalogDir, "workspaces", "api-fix.toml")
+	data, err := os.ReadFile(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(card, append(data, []byte("\n[ports.5173]\nlocal = 9100\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runtime := t.TempDir()
+	f.sf.env["XDG_RUNTIME_DIR"] = runtime
+	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	ready := f.ready
+	f.mu.Unlock()
+	if ready == nil || len(ready.Ports) != 1 || ready.Ports[0].Local != 9100 {
+		t.Fatalf("listo = %+v", ready)
+	}
+	rec := filepath.Join(runtime, "yoby", "forwards", "api-fix", "5173.json")
+	got, err := os.ReadFile(rec)
+	var gotRec local.ForwardRecord
+	if err != nil || json.Unmarshal(got, &gotRec) != nil || gotRec.Port != 5173 || gotRec.Local != 9100 || gotRec.PID != 4242 || gotRec.State != local.ForwardReady {
+		t.Fatalf("registro = %s, %v", got, err)
+	}
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rec); !os.IsNotExist(err) {
+		t.Fatalf("el registro quedó: %v", err)
+	}
+
+	// Con otro forward vivo del 5173 (otro proceso), no se reenvía otra
+	// vez: pisaría su registro.
+	f.records = map[uint16]local.ForwardRecord{5173: {Port: 5173, Local: 9100, PID: 77, State: local.ForwardReady}}
+	err = forwardAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps,
+		func(ForwardResult) { t.Error("anunció listo") }, nil)
+	requireCode(t, err, "forward.already_forwarded", CategoryGeneral)
+
+	// --window compara con el local configurado: el vivo en otro local no
+	// es lo que se pediría.
+	t.Setenv("PATH", t.TempDir())
+	f.deps.open.hostApplier = &windowRecorder{}
+	f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{KittyPath: "/fake/kitty"} }
+	f.deps.open.executable = func() (string, error) { return "/abs/yoby", nil }
+	f.deps.findKittySocket = func(string, string) (string, bool) { return "/run/s.sock", true }
+	f.records = map[uint16]local.ForwardRecord{5173: {Port: 5173, Local: 5174, PID: 77, State: local.ForwardReady}}
+	_, err = forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"5173"}}, f.deps)
+	requireCode(t, err, "forward.already_forwarded", CategoryGeneral)
+}
+
+func TestForwardStopOpen(t *testing.T) {
+	f := newPortsFixture(t)
+	f.records = map[uint16]local.ForwardRecord{5173: {Port: 5173, Local: 5174, PID: 77, State: local.ForwardReady}}
+	opts := ForwardTargetOptions{Workspace: "api-fix", Port: "5173"}
+	res, err := forwardStopAt(f.deps, opts)
+	if err != nil || res.Local != 5174 || !slices.Equal(f.stopped, []int{77}) {
+		t.Fatalf("stop = %+v, %v, %v", res, err, f.stopped)
+	}
+	o, err := forwardOpenAt(context.Background(), f.deps, opts)
+	if err != nil || o.URL != "http://127.0.0.1:5174" || !slices.Equal(f.opened, []string{"http://127.0.0.1:5174"}) {
+		t.Fatalf("open = %+v, %v", o, err)
+	}
+	_, err = forwardStopAt(f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "8000"})
+	requireCode(t, err, "forward.not_forwarded", CategoryGeneral)
+	_, err = forwardOpenAt(context.Background(), f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "x"})
+	requireCode(t, err, "forward.invalid_port", CategoryUsage)
+	f.deps.stopForward = func(local.ForwardRecord) error { return local.ErrNotForwarding }
+	_, err = forwardStopAt(f.deps, opts)
+	requireCode(t, err, "forward.not_forwarded", CategoryGeneral)
+	// Un workspace que no es un nombre del catálogo no llega al registro.
+	_, err = forwardStopAt(f.deps, ForwardTargetOptions{Workspace: "../otro", Port: "5173"})
+	requireCode(t, err, "cli.usage", CategoryUsage)
+}
+
+// Cortar mientras arranca, con Docker sin contestar: termina sin error y
+// sin anunciar listo, en vez de quedar colgado.
+func TestForwardCancelWhileStarting(t *testing.T) {
+	f := newPortsFixture(t)
+	f.setApps("0.0.0.0:8000")
+	f.hangFind = true
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- forwardAt(ctx, f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}}, f.deps,
+			func(ForwardResult) { t.Error("anunció listo") }, nil)
+	}()
+	select {
+	case <-f.finding:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no llegó a buscar el contenedor")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("quedó colgado tras cortar")
+	}
+}
+
+// --window sobre un puerto que ya se reenvía: no lanza otro, solo enfoca
+// su pestaña.
+func TestForwardWindowAlreadyForwarded(t *testing.T) {
+	f := newPortsFixture(t)
+	t.Setenv("PATH", t.TempDir())
+	rec := &windowRecorder{}
+	f.deps.open.hostApplier = rec
+	f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{KittyPath: "/fake/kitty"} }
+	f.deps.open.executable = func() (string, error) { return "/abs/yoby", nil }
+	f.deps.findKittySocket = func(string, string) (string, bool) { return "/run/s.sock", true }
+	f.records = map[uint16]local.ForwardRecord{8000: {Port: 8000, Local: 8001, PID: 9, State: local.ForwardReady}}
+	res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}}, f.deps)
+	if err != nil || len(res.Live) != 1 || res.Live[0].Local != 8001 || len(res.Ports) != 0 || !res.Focused ||
+		res.Text() != "Ya se reenvía (8000 → 127.0.0.1:8001): enfocada su pestaña de la ventana de api-fix." {
+		t.Fatalf("resultado = %+v, %v, %q", res, err, res.Text())
+	}
+	if len(rec.plans) != 1 {
+		t.Fatalf("planes = %+v", rec.plans)
+	}
+	if step := rec.plans[0].Steps[0].(plan.KittyTabStep); !step.FocusOnly || step.Mark != "8000" {
+		t.Fatalf("paso = %+v", step)
+	}
+	// Uno nuevo junto a uno vivo: se lanza solo el nuevo, y el vivo no se
+	// toca (su registro sigue siendo del primero).
+	rec.plans = nil
+	res, err = forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000", "5173"}}, f.deps)
+	if err != nil || len(res.Live) != 1 || !slices.Equal(res.Ports, []string{"5173"}) || len(rec.plans) != 1 {
+		t.Fatalf("mezcla = %+v, %v, %+v", res, err, rec.plans)
+	}
+	if step := rec.plans[0].Steps[0].(plan.KittyTabStep); step.FocusOnly || step.Mark != "5173" || !strings.Contains(res.Text(), "Ya se reenviaba: 8000 → 127.0.0.1:8001.") {
+		t.Fatalf("paso = %+v, %q", step, res.Text())
+	}
+	// Otro puerto local para el que ya se reenvía: no se lanza, y lo dice.
+	rec.plans = nil
+	_, err = forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000:9000"}}, f.deps)
+	requireCode(t, err, "forward.already_forwarded", CategoryGeneral)
+	if len(rec.plans) != 0 {
+		t.Fatalf("otro local lanzó: %+v", rec.plans)
+	}
+	// El mismo local, como si nada: enfoca.
+	if res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000:8001"}}, f.deps); err != nil || !res.Focused {
+		t.Fatalf("mismo local = %+v, %v", res, err)
+	}
+	// Sin la ventana abierta (sin socket), no dice que enfocó nada.
+	f.deps.findKittySocket = func(string, string) (string, bool) { return "", false }
+	res, err = forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}}, f.deps)
+	if err != nil || res.Focused || res.Text() != "Ya se reenvía (8000 → 127.0.0.1:8001)." {
+		t.Fatalf("sin socket = %+v, %v, %q", res, err, res.Text())
+	}
 }

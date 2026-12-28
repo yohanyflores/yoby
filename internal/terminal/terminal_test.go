@@ -2,7 +2,9 @@ package terminal
 
 import (
 	"errors"
+	"maps"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -198,6 +200,33 @@ func TestWindowIdentityAndPlanLaunch(t *testing.T) {
 	})
 }
 
+func TestPlanForwardLaunch(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	ports := []string{"5173", "8000:8080"}
+	if got := ForwardWindowTitle(wsID, ports); got != "yoby · api-fix · reenvío 5173 8000:8080" {
+		t.Errorf("ForwardWindowTitle = %q", got)
+	}
+
+	stepK := PlanForwardLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, ports, "/abs/yoby", false).Steps[0].(plan.TerminalLaunchStep)
+	// Sin los atajos de rutas: solo el envío del portapapeles.
+	wantArgsK := []string{"--session", "-",
+		"-o", "clipboard_control=write-clipboard write-primary",
+		"-o", "map ctrl+alt+v launch --type=background '/abs/yoby' send --notify"}
+	wantSessionK := "os_window_class dev.yoby.ws-api-fix\nos_window_title yoby · api-fix · reenvío 5173 8000:8080\n" +
+		"launch '/abs/yoby' 'forward' '--workspace' 'api-fix' '--keep' '5173' '8000:8080'\n"
+	wantEnv := map[string]string{"YOBY_WORKSPACE": "api-fix"}
+	if stepK.Binary != "/fake/kitty" || !slices.Equal(stepK.Args, wantArgsK) || stepK.Stdin != wantSessionK || !maps.Equal(stepK.Env, wantEnv) {
+		t.Fatalf("paso kitty inesperado: %+v", stepK)
+	}
+
+	stepG := PlanForwardLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, ports, "/abs/yoby", false).Steps[0].(plan.TerminalLaunchStep)
+	wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix · reenvío 5173 8000:8080",
+		"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "5173", "8000:8080"}
+	if stepG.Binary != "/fake/ghostty" || !slices.Equal(stepG.Args, wantArgsG) || !maps.Equal(stepG.Env, wantEnv) {
+		t.Fatalf("paso ghostty inesperado: %+v", stepG)
+	}
+}
+
 func TestKittyShortcutQuotesThePath(t *testing.T) {
 	wsID := mustID(t, "api-fix")
 	p := PlanLaunch(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, wsID, "/home/a b/it's/yoby", nil, "")
@@ -214,23 +243,25 @@ func TestKittyShortcutQuotesThePath(t *testing.T) {
 
 func TestParseWindow(t *testing.T) {
 	cases := []struct {
-		class, title string
-		ws           string
-		lane, ok     bool
+		class, title  string
+		ws            string
+		secondary, ok bool
 	}{
 		{"dev.yoby.ws-api-fix", "yoby · api-fix", "api-fix", false, true},
 		{"dev.yoby.ws-api-fix", "yoby · api-fix · ui", "api-fix", true, true},
 		// Un programa del workspace puede cambiar el título: sin el título
 		// principal se trata como lane (las rutas van al portapapeles).
 		{"dev.yoby.ws-api-fix", "vim", "api-fix", true, true},
+		// La ventana de un reenvío es secundaria.
+		{"dev.yoby.ws-api-fix", "yoby · api-fix · reenvío 5173", "api-fix", true, true},
 		{"kitty", "yoby · api-fix", "", false, false},
 		{"dev.yoby.ws-", "x", "", false, false},
 		{"dev.yoby.ws-API", "x", "", false, false},
 	}
 	for _, c := range cases {
-		ws, lane, ok := ParseWindow(c.class, c.title)
-		if ok != c.ok || (ok && (ws.String() != c.ws || lane != c.lane)) {
-			t.Errorf("ParseWindow(%q, %q) = %v, %v, %v", c.class, c.title, ws, lane, ok)
+		ws, secondary, ok := ParseWindow(c.class, c.title)
+		if ok != c.ok || (ok && (ws.String() != c.ws || secondary != c.secondary)) {
+			t.Errorf("ParseWindow(%q, %q) = %v, %v, %v", c.class, c.title, ws, secondary, ok)
 		}
 	}
 }
@@ -428,8 +459,9 @@ func TestMainWindow(t *testing.T) {
 		{Address: "0x2", Class: "dev.yoby.ws-mig", Title: "yoby · mig · fix", FocusHistoryID: 1},
 		{Address: "0x3", Class: "dev.yobydev.project.mig", Title: "yoby · mig", FocusHistoryID: 2},
 		{Address: "0x4", Class: "kitty", Title: "yoby · mig", FocusHistoryID: 3},
+		{Address: "0x8", Class: "dev.yoby.ws-mig", Title: "yoby · mig · reenvío 5173", FocusHistoryID: 0},
 	}
-	t.Run("solo de lane, de otro workspace o de otro programa", func(t *testing.T) {
+	t.Run("solo de lane, de reenvío, de otro workspace o de otro programa", func(t *testing.T) {
 		if w, ok := MainWindow(mig, windows); ok {
 			t.Fatalf("no debería encontrar ventana, encontró %+v", w)
 		}
@@ -522,4 +554,57 @@ func TestPlanDesktopEntry(t *testing.T) {
 			t.Fatalf("plan:\n%#v", p.Steps)
 		}
 	})
+}
+
+// La ventana de kitty abre su control remoto en un socket propio, con el PID
+// en el nombre; ghostty no, y sin carpeta tampoco (ADR-0043).
+func TestPlanLaunchWithSocket(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	kitty := Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}
+	dir := KittySocketDir("/run/user/1000")
+	if dir != "/run/user/1000/yoby/kitty" || KittySocketDir("") != "" || KittySocketDir("rel") != "" {
+		t.Fatalf("KittySocketDir = %q", dir)
+	}
+	p := PlanLaunchWithSocket(kitty, wsID, "/abs/yoby", nil, "", dir)
+	if len(p.Steps) != 2 {
+		t.Fatalf("pasos = %+v", p.Steps)
+	}
+	if mk := p.Steps[0].(plan.MkdirStep); mk.Path != dir || mk.Perm != 0o700 {
+		t.Fatalf("carpeta = %+v", mk)
+	}
+	step := p.Steps[1].(plan.TerminalLaunchStep)
+	want := []string{"--listen-on", "unix:/run/user/1000/yoby/kitty/api-fix-{kitty_pid}.sock", "-o", "allow_remote_control=socket-only"}
+	if i := slices.Index(step.Args, "--listen-on"); i < 0 || !slices.Equal(step.Args[i:i+4], want) {
+		t.Fatalf("argumentos = %q", step.Args)
+	}
+	// Sin carpeta, igual que PlanLaunch.
+	if got, plain := PlanLaunchWithSocket(kitty, wsID, "/abs/yoby", nil, "", ""), PlanLaunch(kitty, wsID, "/abs/yoby", nil, ""); !reflect.DeepEqual(got, plain) {
+		t.Fatalf("sin carpeta = %+v", got)
+	}
+	// ghostty no tiene control remoto.
+	g := PlanLaunchWithSocket(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby", nil, "", dir)
+	if len(g.Steps) != 1 || slices.Contains(g.Steps[0].(plan.TerminalLaunchStep).Args, "--listen-on") {
+		t.Fatalf("ghostty = %+v", g.Steps)
+	}
+	// Una ruta que no entra en un socket Unix se omite.
+	long := "/" + strings.Repeat("x", 90)
+	if l := PlanLaunchWithSocket(kitty, wsID, "/abs/yoby", nil, "", long); len(l.Steps) != 1 {
+		t.Fatalf("ruta larga = %+v", l.Steps)
+	}
+}
+
+func TestPlanForwardTab(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	p := PlanForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", wsID, []string{"5173", "8000:8080"}, "/abs/yoby", false)
+	step := p.Steps[0].(plan.KittyTabStep)
+	if step.Binary != "/fake/kitty" || step.Socket != "/run/s.sock" || step.Title != "reenvío 5173 8000:8080" ||
+		!slices.Equal(step.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "5173", "8000:8080"}) ||
+		!maps.Equal(step.Env, map[string]string{"YOBY_WORKSPACE": "api-fix"}) {
+		t.Fatalf("paso = %+v", step)
+	}
+	// Con el navegador, el reenvío lo abre al quedar listo.
+	open := PlanForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", wsID, []string{"5173"}, "/abs/yoby", true).Steps[0].(plan.KittyTabStep)
+	if !slices.Equal(open.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "--open-browser", "5173"}) {
+		t.Fatalf("con navegador = %q", open.Args)
+	}
 }

@@ -85,6 +85,12 @@ func ParseMiseSource(data []byte) (MiseSource, error) {
 	return src, nil
 }
 
+// MiseEntryRef nombra una entrada de una importación: su tipo y su nombre.
+type MiseEntryRef struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
 // MiseReviewInput reúne lo que compara la revisión de una importación.
 type MiseReviewInput struct {
 	Project Project
@@ -131,10 +137,14 @@ type MiseReview struct {
 	AddedTasks   []ImportedTask
 	RemovedTools []ImportedTool
 	RemovedTasks []ImportedTask
-	Unchanged    []string
-	Changes      []MiseEntryChange
-	Conflicts    []MiseConflict
-	Skipped      []MiseSkipped
+	// Unchanged son las entradas aprobadas sin cambios, como `tipo:nombre`;
+	// UnchangedEntries, las mismas con el tipo y el nombre separados (un
+	// nombre de tarea puede tener `:`).
+	Unchanged        []string
+	UnchangedEntries []MiseEntryRef
+	Changes          []MiseEntryChange
+	Conflicts        []MiseConflict
+	Skipped          []MiseSkipped
 	// SourceChanged indica que la procedencia propuesta (repositorio, huella
 	// de su URL o archivo) difiere de la registrada.
 	SourceChanged  bool
@@ -329,6 +339,7 @@ func (r *MiseReview) diff(prev MiseImport) {
 			r.AddedTools = append(r.AddedTools, t)
 		case old.Equal(t):
 			r.Unchanged = append(r.Unchanged, MiseEntryTool+":"+t.Key())
+			r.UnchangedEntries = append(r.UnchangedEntries, MiseEntryRef{Kind: MiseEntryTool, Name: t.Key()})
 		default:
 			r.Changes = append(r.Changes, MiseEntryChange{Kind: MiseEntryTool, Name: t.Key(), Before: old, After: t})
 		}
@@ -340,6 +351,7 @@ func (r *MiseReview) diff(prev MiseImport) {
 			r.AddedTasks = append(r.AddedTasks, t)
 		case old.Equal(t):
 			r.Unchanged = append(r.Unchanged, MiseEntryTask+":"+t.Name())
+			r.UnchangedEntries = append(r.UnchangedEntries, MiseEntryRef{Kind: MiseEntryTask, Name: t.Name()})
 		default:
 			r.Changes = append(r.Changes, MiseEntryChange{Kind: MiseEntryTask, Name: t.Name(), Before: old, After: t})
 		}

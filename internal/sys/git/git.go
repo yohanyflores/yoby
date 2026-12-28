@@ -418,16 +418,24 @@ func FileDiffersFromHead(ctx context.Context, dir, rel string) (bool, error) {
 }
 
 // PathsDifferFromHead dice si algún archivo bajo rels, relativos a dir, tiene
-// cambios que no están en el último commit (modificado o borrado; los archivos
-// sin registrar no cuentan). No toca el índice.
+// cambios que no están en el último commit (modificado o borrado, en el árbol
+// o preparado en el índice; los archivos sin registrar no cuentan). Mira los
+// dos: un archivo preparado puede volver a coincidir con HEAD en el árbol. No
+// toca el índice.
 func PathsDifferFromHead(ctx context.Context, dir string, rels ...string) (bool, error) {
-	_, err := runGit(ctx, dir, append([]string{"diff", "--quiet", "--no-ext-diff", "HEAD", "--"}, rels...)...)
-	var exit *ExitError
-	if errors.As(err, &exit) && exit.Code == 1 {
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("git diff HEAD: %w", err)
+	for _, cached := range []bool{false, true} {
+		args := []string{"diff", "--quiet", "--no-ext-diff"}
+		if cached {
+			args = append(args, "--cached")
+		}
+		_, err := runGit(ctx, dir, append(append(args, "HEAD", "--"), rels...)...)
+		var exit *ExitError
+		if errors.As(err, &exit) && exit.Code == 1 {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("git diff HEAD: %w", err)
+		}
 	}
 	return false, nil
 }

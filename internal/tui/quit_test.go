@@ -257,3 +257,45 @@ func TestQuitProjectSaveWait(t *testing.T) {
 	f.release("delete:facturas")
 	h.until("salir", func() bool { return h.quit })
 }
+
+// Fijar herramientas en curso: q pregunta, y cancelar corta la operación y
+// sale.
+func TestQuitMiseCancel(t *testing.T) {
+	f := miseFakeProjs()
+	f.gate("lock:pagos")
+	h := newHarness(t, f, 80, 24)
+	h.toProjectTools("pagos")
+	h.keys("space")
+	h.pickMenu("adm:lock")
+	h.keys("q")
+	if h.m.mode != modeQuit || h.quit {
+		t.Fatalf("q: modo %v, salió %v", h.m.mode, h.quit)
+	}
+	h.mustShow("Hay 1 en curso.")
+	h.keys("c")
+	h.until("salir", func() bool { return h.quit })
+	if n := f.blocked.Load(); n != 0 {
+		t.Fatalf("fijar no se cortó: %d esperando", n)
+	}
+
+	// Lo mismo con la revisión de una importación, desde su ventana.
+	src := &importSource{entries: []string{"tool:node"}}
+	f = importFake(src)
+	f.gate("import:pagos")
+	h = newHarness(t, f, 80, 24)
+	h.toProjectTools("pagos")
+	h.keys("space")
+	h.pickMenu("adm:import")
+	h.keys("enter")
+	h.keys("ctrl+c")
+	if h.m.mode != modeQuit {
+		t.Fatalf("ctrl+c con una revisión en curso: modo %v", h.m.mode)
+	}
+	// esc desiste y vuelve a la ventana de importar.
+	h.keys("esc")
+	if h.m.mode != modeImport {
+		t.Fatalf("esc: modo %v", h.m.mode)
+	}
+	h.keys("ctrl+c", "c")
+	h.until("salir", func() bool { return h.quit })
+}

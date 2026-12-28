@@ -159,6 +159,8 @@ func (m *model) projectTabBody(w int) []string {
 		for _, id := range ids {
 			out = append(out, sText.Render(id))
 		}
+	case 3:
+		return m.projectToolsBody(p, w)
 	default:
 		rows := m.adminFichaRows()
 		_, hidden := split(p.Workspaces, m.admWsShown)

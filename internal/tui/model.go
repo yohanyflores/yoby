@@ -64,6 +64,20 @@ type Commands struct {
 	AgentList     func(ctx context.Context, opts commands.AgentListOptions) (commands.AgentListResult, error)
 	AgentInstall  func(ctx context.Context, opts commands.AgentInstallOptions) (commands.AgentResult, error)
 	AgentUpgrade  func(ctx context.Context, opts commands.AgentUpgradeOptions) (commands.AgentResult, error)
+	// Los de red, herramientas y perfil.
+	ForwardList       func(ctx context.Context, workspace string) (commands.ForwardListResult, error)
+	ForwardWindow     func(ctx context.Context, opts commands.ForwardOptions) (commands.ForwardWindowResult, error)
+	ProfileShow       func(ctx context.Context) (commands.ProfileShowResult, error)
+	ProjectLock       func(ctx context.Context, opts commands.ProjectLockOptions) (commands.LockResult, error)
+	ProfileLock       func(ctx context.Context, opts commands.ProfileLockOptions) (commands.LockResult, error)
+	ProjectImportMise func(ctx context.Context, opts commands.ProjectImportMiseOptions) (commands.MiseImportResult, error)
+	ProjectEditMise   func(ctx context.Context, project string) (commands.MiseEditResult, error)
+	ProfileEditMise   func(ctx context.Context) (commands.MiseEditResult, error)
+	// Los de los puertos (ADR-0044).
+	ForwardStop      func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardStopResult, error)
+	ForwardOpen      func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardOpenResult, error)
+	WorkspacePort    func(ctx context.Context, opts commands.WorkspacePortOptions) (commands.WorkspacePortResult, error)
+	ProjectEditPorts func(ctx context.Context, project string) (commands.PortsEditResult, error)
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -119,6 +133,21 @@ func DefaultCommands() Commands {
 		AgentList:     commands.AgentList,
 		AgentInstall:  commands.AgentInstall,
 		AgentUpgrade:  commands.AgentUpgrade,
+
+		ForwardList:      commands.ForwardList,
+		ForwardWindow:    commands.ForwardWindow,
+		ForwardStop:      commands.ForwardStop,
+		ForwardOpen:      commands.ForwardOpen,
+		WorkspacePort:    commands.WorkspacePort,
+		ProjectEditPorts: commands.ProjectEditPorts,
+		ProfileShow: func(context.Context) (commands.ProfileShowResult, error) {
+			return commands.ProfileShow()
+		},
+		ProjectLock:       commands.ProjectLock,
+		ProfileLock:       commands.ProfileLock,
+		ProjectImportMise: commands.ProjectImportMise,
+		ProjectEditMise:   commands.ProjectEditMise,
+		ProfileEditMise:   commands.ProfileEditMise,
 	}
 }
 
@@ -152,6 +181,8 @@ const (
 	modeAdminConfirm
 	// modeInfo muestra lo que dejó una acción de administrar.
 	modeInfo
+	// modeImport es la ventana de importar o retirar una importación de mise.
+	modeImport
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -184,6 +215,9 @@ type model struct {
 	seq uint64
 	// every es cada cuánto se vuelve a consultar; cero, nunca solo.
 	every time.Duration
+	// netEvery es cada cuánto vuelve a consultar la pestaña red a la vista;
+	// cero, nunca sola.
+	netEvery time.Duration
 
 	filter []string
 	// forgotten son las labels del último filtro, si ninguna existe ya.
@@ -280,6 +314,15 @@ type model struct {
 	// instalaciones y actualizaciones por agente@servidor.
 	agentQ   map[string]*agentQuery
 	agentOps map[string]*agentOp
+	// miseOps son las operaciones de mise por proyecto y la del perfil
+	// (fijar, importar, retirar); imp, la ventana de importar; profile, lo
+	// que se leyó del perfil.
+	miseOps map[string]*miseOp
+	// execRun cede la terminal; nil es tea.Exec. Los tests lo reemplazan
+	// para correr lo cedido.
+	execRun func(tea.ExecCommand, tea.ExecCallback) tea.Cmd
+	imp     *importState
+	profile *profileState
 	// admConfirm es el borrado de un servidor o una identidad que se
 	// confirma; info, lo que dejó una acción de administrar.
 	admConfirm *adminConfirm
@@ -296,9 +339,9 @@ func newModel(ctx context.Context, cmds Commands) *model {
 	return &model{
 		cmds: cmds, ctx: ctx, cancel: cancel, ceding: &ceding{}, inflight: &inflight{},
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
-		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery,
+		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery, netEvery: netEvery,
 		waits: map[string]*loginWait{}, deleted: map[string]uint64{}, checks: map[string]*targetCheck{},
-		agentQ: map[string]*agentQuery{}, agentOps: map[string]*agentOp{},
+		agentQ: map[string]*agentQuery{}, agentOps: map[string]*agentOp{}, miseOps: map[string]*miseOp{},
 	}
 }
 
@@ -450,8 +493,12 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		m.pickRead(msg)
 	case pickMadeMsg:
 		return m.pickMade(msg)
+	case netTickMsg:
+		return m.netTick(msg)
 	case fichaReadMsg:
-		m.fichaRead(msg)
+		if cmd := m.fichaRead(msg); cmd != nil {
+			return cmd
+		}
 	case fichaDoneMsg:
 		return m.fichaDone(msg)
 	case signedOutMsg:
@@ -490,6 +537,14 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		return m.agentsListed(msg)
 	case agentDoneMsg:
 		return m.agentDone(msg)
+	case lockDoneMsg:
+		return m.lockDone(msg)
+	case importDoneMsg:
+		return m.importDone(msg)
+	case editMiseDoneMsg:
+		return m.editMiseDone(msg)
+	case profileMsg:
+		m.profileLoaded(msg)
 	case checkedMsg:
 		m.checked(msg)
 	case adminSavedMsg:
@@ -508,7 +563,7 @@ func (m *model) busy() bool { return m.opening() > 0 }
 // opening cuenta lo que está en curso: aperturas, apagados, creaciones,
 // borrados y esperas.
 func (m *model) opening() int {
-	n := len(m.waits) + m.admOps + m.agentsBusy()
+	n := len(m.waits) + m.admOps + m.agentsBusy() + m.miseBusy()
 	for _, c := range m.checks {
 		if c.running {
 			n++
@@ -535,6 +590,7 @@ func (m *model) cancelAll() {
 	}
 	m.cancelChecks()
 	m.cancelAgents()
+	m.cancelMise()
 	m.cancel()
 }
 
@@ -547,6 +603,8 @@ func (m *model) home() mode {
 		return modeForm
 	case m.del != nil:
 		return modeDelete
+	case m.imp != nil:
+		return modeImport
 	case m.info != nil:
 		return modeInfo
 	case m.ficha != nil:

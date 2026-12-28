@@ -285,7 +285,39 @@ func (a *App) newProjectCmd() *cobra.Command {
 	importCmd.Flags().BoolVar(&importClear, "clear", false, "Revisar el retiro de la importación aprobada")
 	importCmd.Flags().BoolVar(&importYes, "yes", false, "Aplicar lo revisado y registrarlo en un commit local")
 
-	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), a.newProjectDeleteCmd(), lockCmd, importCmd)
+	editMiseCmd := &cobra.Command{
+		Use:   "edit-mise <proyecto>",
+		Short: "Edita projects/<proyecto>/mise.toml con tu editor, lo valida y lo guarda con un commit",
+		Long:  editMiseLong("projects/<proyecto>/mise.toml", "yoby project lock <proyecto>"),
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				if a.jsonOutput {
+					return nil, editMiseNoJSON()
+				}
+				return commands.ProjectEditMise(cmd.Context(), args[0])
+			})
+		},
+	}
+	editPortsCmd := &cobra.Command{
+		Use:   "edit-ports <proyecto>",
+		Short: "Edita projects/<proyecto>/ports.toml con tu editor, lo valida y lo guarda con un commit",
+		Long: "Abre una copia de projects/<proyecto>/ports.toml (la receta de los puertos del proyecto) con\n" +
+			"$VISUAL, o $EDITOR, o nvim, en esta terminal. Si no existe, empieza con un ejemplo comentado. Al\n" +
+			"cerrar el editor, si cambió y el catálogo sigue válido, la guarda con un commit; si no es válida,\n" +
+			"ofrece volver al editor con lo escrito o descartarla. Cada workspace puede cambiar un puerto con\n" +
+			"`yoby workspace port`.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				if a.jsonOutput {
+					return nil, commands.NewError(commands.CategoryUsage, "cli.usage", "edit-ports necesita la terminal: no se puede usar con --json")
+				}
+				return commands.ProjectEditPorts(cmd.Context(), args[0])
+			})
+		},
+	}
+	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), a.newProjectDeleteCmd(), lockCmd, importCmd, editMiseCmd, editPortsCmd)
 	return projectCmd
 }
 
@@ -360,6 +392,45 @@ func (a *App) newProfileCmd() *cobra.Command {
 			})
 		},
 	}
-	profileCmd.AddCommand(lockCmd)
+	showCmd := &cobra.Command{
+		Use:   "show",
+		Short: "Muestra las herramientas, los dotfiles y las carpetas persistentes del perfil",
+		Long: "Muestra, sin conectarse a ningún target ni ejecutar Docker, las herramientas de\n" +
+			"profile/config.toml y si figuran en profile/mise.lock (por nombre, como `yoby open`), los\n" +
+			"archivos que el perfil edita o reemplaza, y las carpetas persistentes de profile/yoby.toml.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.ProfileShow()
+			})
+		},
+	}
+	editMiseCmd := &cobra.Command{
+		Use:   "edit-mise",
+		Short: "Edita profile/config.toml con tu editor, lo valida y lo guarda con un commit",
+		Long:  editMiseLong("profile/config.toml", "yoby profile lock"),
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				if a.jsonOutput {
+					return nil, editMiseNoJSON()
+				}
+				return commands.ProfileEditMise(cmd.Context())
+			})
+		},
+	}
+	profileCmd.AddCommand(lockCmd, showCmd, editMiseCmd)
 	return profileCmd
+}
+
+func editMiseLong(file, lock string) string {
+	return "Abre una copia de " + file + " con $VISUAL, o $EDITOR, o nvim, en esta terminal. Al cerrar\n" +
+		"el editor, si cambió y el catálogo sigue válido, la guarda con un commit; si no es válida,\n" +
+		"ofrece volver al editor con lo escrito o descartarla. Si cambiaron las herramientas, fíjalas\n" +
+		"después con `" + lock + "`. Un editor gráfico tiene que esperar a que se cierre el archivo\n" +
+		"(por ejemplo, EDITOR=\"code --wait\")."
+}
+
+func editMiseNoJSON() error {
+	return commands.NewError(commands.CategoryUsage, "cli.usage", "edit-mise necesita la terminal: no se puede usar con --json")
 }

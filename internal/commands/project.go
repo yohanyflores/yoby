@@ -15,6 +15,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
 // ProjectListOptions son los parámetros de `yoby project list`.
@@ -32,6 +33,118 @@ type ProjectListItem struct {
 	Identities   []string             `json:"identities"`
 	Repositories []ProjectRepoSummary `json:"repositories"`
 	Workspaces   []string             `json:"workspaces"`
+	// Tools son las herramientas efectivas: las del mise.toml manual y las
+	// importadas con efecto.
+	Tools []ProjectTool `json:"tools"`
+	// Import es la importación aprobada, si la hay.
+	Import *ProjectMiseImport `json:"import"`
+	Lock   ProjectLockState   `json:"lock"`
+}
+
+// Orígenes de una herramienta efectiva.
+const (
+	ToolOriginManual   = "manual"
+	ToolOriginImported = "imported"
+)
+
+// ProjectTool es una herramienta efectiva de un proyecto o del perfil.
+type ProjectTool struct {
+	Name   string `json:"name"`
+	Origin string `json:"origin,omitempty"`
+	// Versions son las versiones pedidas, solo de las importadas: de mise.toml
+	// yoby lee solo las claves.
+	Versions []string `json:"versions,omitempty"`
+	// InLock dice si su nombre figura en el lockfile, como lo comprueba `yoby
+	// open`; no acredita la versión.
+	InLock bool `json:"in_lock"`
+}
+
+// ProjectMiseImport es la importación aprobada de un proyecto, con todas sus
+// entradas, también las que no tienen efecto.
+type ProjectMiseImport struct {
+	Repository string                  `json:"repository"`
+	Tools      []ProjectImportedTool   `json:"tools"`
+	Tasks      []ProjectImportedTask   `json:"tasks"`
+	Displaced  []catalog.MiseDisplaced `json:"displaced"`
+	Excluded   []catalog.MiseExcluded  `json:"excluded"`
+}
+
+// ProjectImportedTool es una herramienta de la importación aprobada.
+type ProjectImportedTool struct {
+	Name     string   `json:"name"`
+	Versions []string `json:"versions"`
+}
+
+// ProjectImportedTask es una tarea de la importación aprobada.
+type ProjectImportedTask struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Depends     []string `json:"depends,omitempty"`
+}
+
+// ProjectLockState es el estado del lockfile de una capa de mise: Complete si
+// todas las herramientas efectivas figuran en él por nombre (sin herramientas,
+// también).
+type ProjectLockState struct {
+	Path     string `json:"path"`
+	Exists   bool   `json:"exists"`
+	Complete bool   `json:"complete"`
+}
+
+// projectMiseSummary arma las herramientas, la importación y el lockfile de un
+// proyecto con la resolución de las entradas con efecto, sin el TOML
+// fusionado: no falla sobre un catálogo válido (design.md, decisión 2).
+func projectMiseSummary(p catalog.Project) ([]ProjectTool, *ProjectMiseImport, ProjectLockState) {
+	res := catalog.ResolveProjectMise(p, nil)
+	layer := res.ToolsLayer()
+	imported := map[string]catalog.ImportedTool{}
+	for _, t := range res.Tools() {
+		imported[t.Key()] = t
+	}
+	tools := toolsInLock(layer)
+	for i := range tools {
+		tools[i].Origin = ToolOriginManual
+		if t, ok := imported[tools[i].Name]; ok {
+			tools[i].Origin = ToolOriginImported
+			tools[i].Versions = t.Versions()
+		}
+	}
+	var imp *ProjectMiseImport
+	if record := p.MiseImport(); record.Exists() {
+		imp = &ProjectMiseImport{Repository: record.Source().Repository(), Tools: []ProjectImportedTool{}, Tasks: []ProjectImportedTask{},
+			Displaced: res.Displaced(), Excluded: res.Excluded()}
+		for _, t := range record.Tools() {
+			imp.Tools = append(imp.Tools, ProjectImportedTool{Name: t.Key(), Versions: t.Versions()})
+		}
+		for _, t := range record.Tasks() {
+			imp.Tasks = append(imp.Tasks, ProjectImportedTask{Name: t.Name(), Description: t.Description(), Depends: t.Depends()})
+		}
+		if imp.Displaced == nil {
+			imp.Displaced = []catalog.MiseDisplaced{}
+		}
+		if imp.Excluded == nil {
+			imp.Excluded = []catalog.MiseExcluded{}
+		}
+	}
+	return tools, imp, lockState(layer)
+}
+
+// toolsInLock devuelve las herramientas de la capa, cada una con si figura en
+// su lockfile, con la regla de workspace.MissingFromLock.
+func toolsInLock(layer catalog.MiseLayer) []ProjectTool {
+	missing := map[string]bool{}
+	for _, k := range workspace.MissingFromLock(layer) {
+		missing[k] = true
+	}
+	tools := []ProjectTool{}
+	for _, k := range layer.Config().Tools() {
+		tools = append(tools, ProjectTool{Name: k, InLock: !missing[k]})
+	}
+	return tools
+}
+
+func lockState(layer catalog.MiseLayer) ProjectLockState {
+	return ProjectLockState{Path: layer.LockPath(), Exists: layer.Lock().Exists(), Complete: len(workspace.MissingFromLock(layer)) == 0}
 }
 
 // ProjectListResult es el resultado de `yoby project list`.
@@ -98,6 +211,7 @@ func projectListAt(catalogDir string, opts ProjectListOptions) (ProjectListResul
 		for _, r := range p.Repositories() {
 			item.Repositories = append(item.Repositories, ProjectRepoSummary{Name: r.Name(), URL: r.URL()})
 		}
+		item.Tools, item.Import, item.Lock = projectMiseSummary(p)
 		res.Projects = append(res.Projects, item)
 	}
 	return res, nil

@@ -79,14 +79,19 @@ func (m *model) fichaBox(w, h, x0 int) (string, []tea.Image) {
 	lines = append(lines, "")
 	// Las pestañas: debajo de la barra de arriba y del borde, con el margen.
 	y, x := 2+len(lines), x0+2
-	// Si no entran con su margen (80 columnas), van sin él.
-	pad := " "
-	full := 0
-	for _, t := range fichaTabs {
-		full += lipgloss.Width(t.String()) + 3
+	// Si no entran con su margen (80 columnas), van sin él y, si aun así no
+	// entran, con los nombres cortos.
+	pad, short := " ", false
+	width := func(padW int, short bool) int {
+		full := 0
+		for _, t := range fichaTabs {
+			full += lipgloss.Width(t.label(short)) + 2*padW + 1
+		}
+		return full - 1
 	}
-	if full-1 > inner-1 {
+	if width(1, false) > inner-1 {
 		pad = ""
+		short = width(0, false) > inner-1
 	}
 	var tabs []seg
 	for _, t := range fichaTabs {
@@ -94,7 +99,7 @@ func (m *model) fichaBox(w, h, x0 int) (string, []tea.Image) {
 		if t == f.tab {
 			st = lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true)
 		}
-		label := pad + t.String() + pad
+		label := pad + t.label(short) + pad
 		m.addHit(x, x+lipgloss.Width(label), y, y, "tab", t.String())
 		tabs = append(tabs, seg{label, st})
 		if t != fichaTabs[len(fichaTabs)-1] {
@@ -182,13 +187,19 @@ func (m *model) tabBody(w int) []bline {
 		out = append(out, plain(sText, ""))
 	}
 	switch {
+	case st.off:
+		return append(out, wrapped(sSub, f.ws+" está apagado: no hay puertos que ver. r consulta igual.", w)...)
 	case st.loading && !st.loaded && f.tab == tabExperience:
 		return append(out, wrapped(sMuted, "revisando… (puede descargar la experiencia nueva)", w)...)
 	case st.loading && !st.loaded:
 		return append(out, plain(sMuted, "consultando…"))
+	case st.err != nil && f.tab == tabNetwork && st.err.code == "workspace.not_running":
+		// Puede estar arrancando: no se lo llama apagado (design.md, decisión 3).
+		out = append(out, wrapped(sSub, "El contenedor de "+f.ws+" no está en marcha y listo; puede estar arrancando.", w)...)
+		return append(out, plain(sText, ""), bline{segs: []seg{{" r ", keyStyle()}, {" vuelve a consultar", sSub}}, row: -1})
 	case st.err != nil:
 		what := map[fichaTab]string{tabAccounts: "No se pudieron leer las cuentas: ", tabExperience: "No se pudo revisar la experiencia: ",
-			tabInbox: "No se pudo leer el inbox: ", tabSettings: "No se pudieron leer los ajustes: "}[f.tab]
+			tabNetwork: "No se pudieron leer los puertos: ", tabInbox: "No se pudo leer el inbox: ", tabSettings: "No se pudieron leer los ajustes: "}[f.tab]
 		cli := cliOf(f.tab, f.ws)
 		if st.err.catalog {
 			cli = "yoby catalog validate"
@@ -211,8 +222,17 @@ func (m *model) tabBody(w int) []bline {
 		out = append(out, m.settingLines(w)...)
 	case tabExperience:
 		out = append(out, m.experienceLines(w)...)
+	case tabNetwork:
+		out = append(out, m.networkLines(w)...)
 	}
 	return out
+}
+
+// scopeNames son los alcances de un puerto, como los dice `forward --list`.
+var scopeNames = map[string]string{
+	"all":       "todas las interfaces",
+	"container": "la IP del contenedor",
+	"localhost": "solo localhost (con puente)",
 }
 
 func keyStyle() lipgloss.Style {
@@ -421,6 +441,7 @@ var fichaHelpKeys = [][2]string{
 	{"↑↓  j k", "mover"},
 	{"⏎", "lo que dice la barra para la fila"},
 	{"", "  en experiencia: actualizar o volver, con confirmación"},
+	{"", "  en red: reenviar o abrir; espacio configura"},
 	{"s", "guardar una sesión sin guardar"},
 	{"+", "agregar otra cuenta del agente elegido"},
 	{"esc", "volver a la lista, o dejar de esperar"},

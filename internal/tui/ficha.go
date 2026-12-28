@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -23,15 +24,25 @@ type fichaTab int
 const (
 	tabAccounts fichaTab = iota
 	tabExperience
+	tabNetwork
 	tabInbox
 	tabSettings
 )
 
 // fichaTabs son las pestañas, en orden: las entregas siguientes suman aquí.
-var fichaTabs = []fichaTab{tabAccounts, tabExperience, tabInbox, tabSettings}
+var fichaTabs = []fichaTab{tabAccounts, tabExperience, tabNetwork, tabInbox, tabSettings}
 
 func (t fichaTab) String() string {
-	return [...]string{"cuentas", "experiencia", "inbox", "ajustes"}[t]
+	return [...]string{"cuentas", "experiencia", "red", "inbox", "ajustes"}[t]
+}
+
+// label es el nombre de la pestaña en la ficha; short, el corto, para cuando
+// no entran todas (80 columnas).
+func (t fichaTab) label(short bool) string {
+	if short && t == tabExperience {
+		return "exper."
+	}
+	return t.String()
 }
 
 // ficha es la ficha abierta: de qué workspace, en qué visita, qué pestaña y
@@ -61,6 +72,20 @@ type tabState struct {
 	accounts commands.AgentAccountListResult
 	inbox    commands.InboxListResult
 	settings commands.WorkspaceSettingsResult
+	// ports son los puertos que escuchan en el contenedor (red).
+	ports commands.ForwardListResult
+	// off dice que red no consultó porque el manager sabe el workspace
+	// apagado: `r` consulta igual.
+	off bool
+	// listening son los puertos que escuchaban en la consulta anterior de
+	// red, la base de «al aparecer»; fresh, los que aparecieron con notify.
+	listening map[uint16]bool
+	fresh     map[uint16]bool
+	// pendingOpen son los puertos que aparecieron con open mientras su
+	// reenvío reintentaba o no llegaba: se abren cuando quede listo.
+	pendingOpen map[uint16]bool
+	// selPort es el puerto elegido en red, para volver a él tras un corte.
+	selPort uint16
 	// experience es la revisión de upgrade del workspace; back, la de
 	// volver a la anterior, que se pide al elegir esa fila.
 	experience commands.ExperienceResult
@@ -127,6 +152,7 @@ type (
 		accounts commands.AgentAccountListResult
 		inbox    commands.InboxListResult
 		settings commands.WorkspaceSettingsResult
+		ports    commands.ForwardListResult
 		// experience es la revisión de upgrade.
 		experience commands.ExperienceResult
 		err        error
@@ -235,7 +261,20 @@ func (m *model) showTab(tab fichaTab) tea.Cmd {
 		st.notice, st.acting = old.notice, old.acting
 	}
 	f.tabs[tab] = st
+	// Red no se conecta sola a un workspace que el manager sabe apagado.
+	if tab == tabNetwork && m.knownOff(f.ws) {
+		st.off = true
+		// Sigue mirando: si enciende, consulta sola.
+		return m.scheduleNet(st.seq)
+	}
 	return m.readTab(tab, false)
+}
+
+// knownOff dice si el último estado que el manager conoce de ws es apagado:
+// detenido o sin crear (design.md, decisión 3).
+func (m *model) knownOff(ws string) bool {
+	e := m.entries[ws]
+	return e != nil && (e.state == commands.WorkspaceStopped || e.state == commands.WorkspaceNotCreated)
 }
 
 // readTab consulta tab en segundo plano, sin preguntas, o con la terminal
@@ -244,7 +283,7 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 	f := m.ficha
 	st := f.state(tab)
 	m.seq++
-	st.seq, st.loading = m.seq, true
+	st.seq, st.loading, st.off = m.seq, true, false
 	ws, visit, seq, cmds := f.ws, f.visit, m.seq, m.cmds
 	target := ""
 	if e := m.entries[ws]; e != nil {
@@ -259,6 +298,8 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 			msg.inbox, msg.err = cmds.InboxList(ctx, commands.InboxOptions{Workspace: ws})
 		case tabSettings:
 			msg.settings, msg.err = cmds.Settings(ctx, commands.WorkspaceSettingsOptions{Workspace: ws})
+		case tabNetwork:
+			msg.ports, msg.err = cmds.ForwardList(ctx, ws)
 		case tabExperience:
 			msg.experience, msg.err = cmds.ExperienceUpgrade(ctx, commands.ExperienceOptions{Workspaces: []string{ws}, Target: target})
 		}
@@ -280,25 +321,54 @@ func (m *model) readTab(tab fichaTab, ceded bool) tea.Cmd {
 
 // fichaRead guarda la respuesta de una pestaña, si es de lo que está a la
 // vista: la misma visita y la última consulta.
-func (m *model) fichaRead(msg fichaReadMsg) {
+func (m *model) fichaRead(msg fichaReadMsg) tea.Cmd {
 	f := m.ficha
 	if f == nil || f.ws != msg.ws || f.visit != msg.visit {
-		return
+		return nil
 	}
 	st := f.tabs[msg.tab]
 	if st == nil || st.seq != msg.seq {
-		return
+		return nil
 	}
 	st.loading = false
 	if msg.err != nil {
+		if msg.tab == tabNetwork && msg.tab == f.tab {
+			if r, ok := m.selectedRow(); ok && r.port != nil {
+				st.selPort = r.port.Port
+			}
+		}
 		st.err, st.loaded = newFailure("", msg.err, false, nil), false
-		return
+		if msg.tab == tabNetwork {
+			// Puede estar arrancando, o ser un corte pasajero: se sigue mirando.
+			return m.scheduleNet(st.seq)
+		}
+		return nil
+	}
+	// En red, la fila elegida sigue al puerto, aunque cambie su lugar.
+	var keep uint16
+	if msg.tab == tabNetwork && msg.tab == f.tab {
+		keep = st.selPort
+		if r, ok := m.selectedRow(); ok && r.port != nil {
+			keep = r.port.Port
+		}
 	}
 	st.err, st.loaded = nil, true
-	st.accounts, st.inbox, st.settings, st.experience = msg.accounts, msg.inbox, msg.settings, msg.experience
+	st.accounts, st.inbox, st.settings, st.experience, st.ports = msg.accounts, msg.inbox, msg.settings, msg.experience, msg.ports
 	if msg.tab == f.tab {
+		for i, r := range m.tabRows() {
+			if keep != 0 && r.port != nil && r.port.Port == keep {
+				f.row = i
+			}
+		}
 		f.row = min(f.row, max(0, len(m.tabRows())-1))
+		if r, ok := m.selectedRow(); ok && r.port != nil {
+			st.selPort = r.port.Port
+		}
 	}
+	if msg.tab == tabNetwork {
+		return m.networkRead(st)
+	}
+	return nil
 }
 
 // fichaDone muestra lo que dejó una acción y vuelve a consultar la pestaña.
@@ -339,6 +409,8 @@ func cliOf(tab fichaTab, ws string) string {
 		return "yoby inbox list " + ws
 	case tabExperience:
 		return "yoby experience upgrade " + ws
+	case tabNetwork:
+		return "yoby forward --list --workspace " + ws
 	}
 	return "yoby workspace settings " + ws
 }
@@ -372,10 +444,11 @@ func (m *model) sharedText(ids []string) string {
 
 // frow es una fila elegible de la pestaña.
 type frow struct {
-	kind    string // agent, account, file, openin, downloads, upgrade, rollback
+	kind    string // agent, account, file, openin, downloads, upgrade, rollback, port
 	agent   *commands.AgentAccounts
 	account *commands.AgentAccountEntry
 	file    *commands.InboxFile
+	port    *commands.ListenedPort
 }
 
 // tabRows son las filas elegibles de la pestaña a la vista.
@@ -403,6 +476,10 @@ func (m *model) tabRows() []frow {
 		out = append(out, frow{kind: "openin"}, frow{kind: "downloads"})
 	case tabExperience:
 		out = append(out, m.experienceRows()...)
+	case tabNetwork:
+		for _, i := range sortedPorts(st.ports.Ports) {
+			out = append(out, frow{kind: "port", port: &st.ports.Ports[i]})
+		}
 	}
 	return out
 }
@@ -459,6 +536,13 @@ func (m *model) enterLabel() string {
 		return "actualizar…"
 	case "rollback":
 		return "volver…"
+	case "port":
+		switch {
+		case r.port.Forward != nil:
+			return "abrir"
+		case forwardable(*r.port):
+			return "reenviar"
+		}
 	}
 	return ""
 }
@@ -583,6 +667,13 @@ func (m *model) fichaEnter() tea.Cmd {
 		f.dlg = m.upgradeDialog(false)
 	case "rollback":
 		return m.reviewRollback()
+	case "port":
+		switch {
+		case r.port.Forward != nil:
+			return m.openForward(r.port.Port)
+		case forwardable(*r.port):
+			return m.forwardPort(r.port.Port, strconv.Itoa(int(r.port.Port)))
+		}
 	case "downloads":
 		if f.cur().settings.Downloads.Origin == "workspace" {
 			f.dlg = &dialog{kind: dlgChoice, purpose: "downloads", title: "descargas", options: []option{
@@ -885,6 +976,8 @@ type dialog struct {
 	top   int
 	agent string
 	files []commands.InboxFile
+	// port es el puerto de una ventana de la pestaña red.
+	port uint16
 }
 
 func (m *model) keyDialog(k tea.KeyPressMsg) tea.Cmd {
@@ -949,6 +1042,9 @@ func (m *model) chooseOption() tea.Cmd {
 			intro: []string{"¿Borrar de inbox/ de " + f.ws + " " + filesCount(o.files) + "?"}}
 	case "openin":
 		return m.changeSetting(commands.WorkspaceSettingsOptions{OpenIn: o.id})
+	case "appear":
+		v := o.id
+		return m.setPort(commands.WorkspacePortOptions{Port: strconv.Itoa(int(d.port)), OnAppear: &v})
 	case "downloads":
 		if o.id == "pick" {
 			return m.pickDownloads()
@@ -968,6 +1064,8 @@ func (m *model) submitText() tea.Cmd {
 		return nil
 	}
 	switch d.purpose {
+	case "fwd-local", "label", "local", "port-add":
+		return m.submitPort(d, text)
 	case "save":
 		return m.saveSession(d.agent, text)
 	case "add":

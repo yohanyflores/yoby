@@ -144,6 +144,8 @@ type fake struct {
 	expCalls []string
 	// adm es lo de administrar (admin_fake_test.go).
 	adm *adminFake
+	// mise es lo de la red, las herramientas y el perfil (admin_fake_test.go).
+	mise *miseFake
 }
 
 func newFake() *fake {
@@ -474,6 +476,19 @@ func (f *fake) commands() Commands {
 		AgentList:     f.agentList,
 		AgentInstall:  f.agentInstall,
 		AgentUpgrade:  f.agentUpgrade,
+
+		ForwardList:       f.forwardList,
+		ForwardWindow:     f.forwardWindow,
+		ForwardStop:       f.forwardStop,
+		ForwardOpen:       f.forwardOpen,
+		WorkspacePort:     f.workspacePort,
+		ProjectEditPorts:  f.projectEditPorts,
+		ProfileShow:       f.profileShow,
+		ProjectLock:       f.projectLock,
+		ProfileLock:       f.profileLock,
+		ProjectImportMise: f.projectImportMise,
+		ProjectEditMise:   f.projectEditMise,
+		ProfileEditMise:   f.profileEditMise,
 	}
 }
 
@@ -637,6 +652,11 @@ var slugRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 func (f *fake) projectsLocked() []commands.ProjectListItem {
 	out := slices.Clone(f.projects)
 	for i := range out {
+		out[i].Tools = slices.Clone(out[i].Tools)
+		if imp := out[i].Import; imp != nil {
+			c := *imp
+			out[i].Import = &c
+		}
 		out[i].Workspaces = nil
 		for _, it := range f.items {
 			if it.Project == out[i].ID {
@@ -1136,7 +1156,7 @@ func newHarness(t *testing.T, f *fake, w, h int) *harness {
 		t.Setenv("HOME", t.TempDir())
 	}
 	m := newModel(context.Background(), f.commands())
-	m.every = 0
+	m.every, m.netEvery = 0, 0
 	hs := &harness{t: t, f: f, m: m, msgs: make(chan tea.Msg, 256)}
 	m.send = func(msg tea.Msg) { hs.msgs <- msg }
 	t.Cleanup(func() { m.cancel() })
