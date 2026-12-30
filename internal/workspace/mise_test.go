@@ -95,6 +95,28 @@ func TestRenderWorkspaceLayer(t *testing.T) {
 	}
 }
 
+// «Dirección de la base» y «Proyecto sin servicios»: la contraseña va en una
+// capa aparte, 0600, que solo está mientras el proyecto declara servicios.
+func TestServicesLayer(t *testing.T) {
+	ws, _ := catalog.ParseID("api-fix")
+	secret := NewServicesSecret()
+	want := "[env]\nYOBY_PASSWORD = \"" + secret.Password + "\"\n"
+	if got := string(RenderServicesLayer(secret)); !strings.HasSuffix(got, want) {
+		t.Errorf("capa = %q", got)
+	}
+	p := PlanServicesSecret("/r", ws, secret, false)
+	if w, ok := p.Steps[len(p.Steps)-1].(plan.AnchoredWriteStep); !ok || w.Rel != "workspaces/api-fix/mise/conf.d/00-yoby.toml" || w.Perm != 0o600 {
+		t.Errorf("escribe %+v", p.Steps)
+	}
+	p = PlanServicesLayerRemove("/r", ws)
+	if r, ok := p.Steps[len(p.Steps)-1].(plan.AnchoredRemoveStep); !ok || r.Rel != "workspaces/api-fix/mise/conf.d/00-yoby.toml" {
+		t.Errorf("quita %+v", p.Steps)
+	}
+	if strings.Contains(string(RenderWorkspaceLayer(ws, ws)), "YOBY_PASSWORD") {
+		t.Error("la capa del workspace no lleva la contraseña")
+	}
+}
+
 func TestAddProjectLayers(t *testing.T) {
 	ws, _ := catalog.ParseID("api-fix")
 	proj, _ := catalog.ParseID("api")

@@ -266,6 +266,26 @@ func DisplayPath(p string) string {
 	return p
 }
 
+// DisplayLines muestra un texto ajeno de varias líneas, como la salida de un
+// programa: los tabuladores van como espacios y los demás caracteres de
+// control, escapados.
+func DisplayLines(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ReplaceAll(s, "\r\n", "\n") {
+		switch {
+		case r == '\n':
+			b.WriteRune(r)
+		case r == '\t':
+			b.WriteString("    ")
+		case unicode.IsControl(r) || !unicode.IsPrint(r) && !unicode.IsSpace(r):
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // EscapeMarkup escapa el marcado que interpreta un notificador del
 // escritorio en el cuerpo de una notificación.
 func EscapeMarkup(s string) string {

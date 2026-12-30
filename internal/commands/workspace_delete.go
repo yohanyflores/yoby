@@ -28,6 +28,10 @@ type WorkspaceDeleteOptions struct {
 	DiscardWork string
 	// JSON dice si la salida es --json: entonces no se pregunta.
 	JSON bool
+	// Reviewed es la revisión que se mostró al confirmar en otra ventana: con
+	// Yes y sin Discard, los datos de un servicio que no estaba ahí no se
+	// borran.
+	Reviewed *WorkspaceDeleteResult
 }
 
 // WorkspaceDeleteResult es la revisión de un workspace y si se borró.
@@ -39,6 +43,9 @@ type WorkspaceDeleteResult struct {
 	// not_created.
 	Container string `json:"container"`
 	workspace.WorkReview
+	// ServicesData son los servicios cuyos datos se borran: no cuentan como
+	// trabajo en riesgo (ADR-0049).
+	ServicesData []string `json:"services_data,omitempty"`
 	// AtRisk dice si borrarlo pierde trabajo.
 	AtRisk   bool     `json:"at_risk"`
 	Deleted  bool     `json:"deleted"`
@@ -47,7 +54,7 @@ type WorkspaceDeleteResult struct {
 
 func (r WorkspaceDeleteResult) Text() string {
 	if r.Deleted {
-		text := fmt.Sprintf("Workspace %s borrado de %s: no quedan su contenedor, su carpeta ni su registro en el catálogo.", r.Workspace, r.Target)
+		text := fmt.Sprintf("Workspace %s borrado de %s: no quedan sus contenedores, su carpeta ni su registro en el catálogo.", r.Workspace, r.Target)
 		for _, w := range r.Warnings {
 			text += "\nAviso: " + w
 		}
@@ -120,6 +127,7 @@ func (r WorkspaceDeleteResult) review() string {
 		folders = append(folders, "services/")
 	}
 	line("Carpetas con contenido", folders)
+	line("Datos de sus servicios", r.ServicesData)
 	if r.Leftover {
 		b.WriteString("  Quedan restos de un borrado anterior que se cortó: también se borran\n")
 	}
@@ -189,12 +197,16 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 	if err != nil {
 		return none, err
 	}
+	services, err := c.servicesState(ctx)
+	if err != nil {
+		return none, err
+	}
 	image, err := reviewImage(c, containers)
 	if err != nil {
 		return none, err
 	}
 
-	res := WorkspaceDeleteResult{Workspace: c.id.String(), Project: ws.Project().String(), Target: ws.Target().String(), Container: containerState(containers)}
+	res := WorkspaceDeleteResult{ServicesData: services.WithData(), Workspace: c.id.String(), Project: ws.Project().String(), Target: ws.Target().String(), Container: containerState(containers)}
 	cancelled := func(cause error) error {
 		return WrapError(CategoryGeneral, "workspace.delete_cancelled", fmt.Sprintf("borrado cancelado: %s no cambió", c.id), cause)
 	}
@@ -232,6 +244,12 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 			return none, cancelled(err)
 		}
 	}
+	if opts.Reviewed != nil && !opts.Discard {
+		if extra := missingFrom(res.ServicesData, opts.Reviewed.ServicesData); len(extra) > 0 {
+			return none, NewError(CategoryGeneral, "workspace.delete_changed", fmt.Sprintf(
+				"%s cambió después de revisarlo: ahora también se perderían los datos de %s. No se borró nada; vuelve a pedirlo", c.id, strings.Join(extra, ", ")))
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return none, cancelled(err)
 	}
@@ -241,7 +259,10 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 			"no se pudo borrar %s: %s\nSigue en el catálogo: corrige la causa y repite `yoby workspace delete %s` para completarlo", c.id, formatWorkspaceApplyError(err), c.id), err)
 	}
 	// Se confirmó: primero se detiene, para que nadie escriba más.
-	if stop := stopPlan(containers); len(stop.Steps) > 0 {
+	stop := stopPlan(containers)
+	stopServices, _ := services.PlanStopServices(nil, nil)
+	stop.Add(stopServices.Steps...)
+	if len(stop.Steps) > 0 {
 		if err := c.port.Apply(ctx, stop); err != nil {
 			return none, failed(err)
 		}
@@ -262,7 +283,7 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 				"%s cambió después de confirmar y no se borró nada: su contenedor queda apagado", c.id)).WithDetails(res)
 		}
 	}
-	if err := c.port.Apply(ctx, targetDeletePlan(c, containers)); err != nil {
+	if err := c.port.Apply(ctx, targetDeletePlan(c, containers, services)); err != nil {
 		return none, failed(err)
 	}
 	// Al final el catálogo: hasta acá, repetir el comando completa el borrado.
@@ -351,13 +372,15 @@ func reviewImage(c connectedWorkspace, containers []local.ContainerInfo) (string
 	return "", nil
 }
 
-// targetDeletePlan borra lo que hay en el target: el contenedor, su red y la
-// carpeta, en ese orden, para que nadie escriba en ella (ADR-0033).
-func targetDeletePlan(c connectedWorkspace, containers []local.ContainerInfo) plan.Plan {
+// targetDeletePlan borra lo que hay en el target: el contenedor, los de los
+// servicios con sus datos, la red y la carpeta, en ese orden, para que nadie
+// escriba en ella (ADR-0033, ADR-0049).
+func targetDeletePlan(c connectedWorkspace, containers []local.ContainerInfo, services workspace.ServicesState) plan.Plan {
 	var p plan.Plan
 	for _, info := range containers {
 		p.Add(plan.ContainerRemoveStep{Container: info.ID})
 	}
+	p.Add(services.PlanDeleteServices().Steps...)
 	p.Add(
 		plan.NetworkRemoveStep{Project: c.project},
 		plan.DiscardDirStep{Root: filepath.Join(c.root, "workspaces"), Name: c.id.String(), Aside: workspace.DeletingName(c.id)},

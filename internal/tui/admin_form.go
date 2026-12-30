@@ -21,9 +21,9 @@ const (
 )
 
 // adminForm dice si f es un formulario de administrar: el de un servidor,
-// una identidad o un proyecto que se edita.
+// una identidad, un túnel o un proyecto que se edita.
 func adminForm(f *form) bool {
-	return f.kind == formTarget || f.kind == formIdentity || f.kind == formProject && f.edit != ""
+	return f.kind == formTarget || f.kind == formIdentity || f.kind == formTunnel || f.kind == formProject && f.edit != ""
 }
 
 // openAdminForm abre el formulario de un servidor o una identidad: nuevo si
@@ -132,6 +132,9 @@ func keysOf(x *formField) []string {
 // acceptAdminForm guarda el servidor o la identidad con el comando que
 // escribe; una edición sin cambios cierra sin llamarlo.
 func (m *model) acceptAdminForm(f *form) tea.Cmd {
+	if f.kind == formTunnel {
+		return m.acceptTunnelForm(f)
+	}
 	m.seq++
 	f.seq = m.seq
 	msg := adminSavedMsg{seq: f.seq, id: f.get("nombre"), create: f.edit == "", filter: m.filterKey()}
@@ -319,6 +322,8 @@ func adminFormTitle(f *form) string {
 	switch {
 	case f.kind == formTarget && f.edit == "":
 		return "nuevo servidor"
+	case f.kind == formTunnel && f.edit == "":
+		return "nuevo túnel de " + f.tunnel.project
 	case f.kind == formTarget:
 		return "editar " + f.edit
 	case f.edit == "":

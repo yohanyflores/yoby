@@ -247,6 +247,9 @@ type SessionPane struct {
 	TabID    int    `json:"tab_id"`
 	TabName  string `json:"tab_name"`
 	PaneCwd  string `json:"pane_cwd"`
+	// Command es el comando con que se abrió, con sus argumentos; vacío en
+	// una shell.
+	Command string `json:"terminal_command"`
 }
 
 // ParseSessionPanes lee la salida de `list-panes -a -j`.

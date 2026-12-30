@@ -44,7 +44,7 @@ func calls(t *testing.T, record string) []string {
 // Sin la pestaña, la abre con su título, su entorno y el comando.
 func TestKittyTabLaunch(t *testing.T) {
 	bin, record := fakeKitty(t, 1)
-	err := KittyTab(context.Background(), KittyTabSpec{Binary: bin, Socket: "/run/s.sock", Title: "reenvío 5173", Mark: "5173",
+	err := KittyTab(context.Background(), KittyTabSpec{Binary: bin, Socket: "/run/s.sock", Title: "reenvío 5173", Mark: "5173", Keys: []string{"5173"},
 		Args: []string{"/abs/yoby", "forward", "--keep", "5173"}, Env: map[string]string{"YOBY_WORKSPACE": "api"}})
 	if err != nil {
 		t.Fatalf("KittyTab: %v", err)
@@ -53,6 +53,82 @@ func TestKittyTabLaunch(t *testing.T) {
 	if len(got) != 2 || got[0] != `@ --to unix:/run/s.sock focus-tab --match var:^yoby_forward$=^5173$` ||
 		got[1] != "@ --to unix:/run/s.sock launch --type=tab --tab-title reenvío 5173 --var yoby_forward=5173 --var yoby_forward_5173=1 --env YOBY_WORKSPACE=api /abs/yoby forward --keep 5173" {
 		t.Fatalf("llamadas = %q", got)
+	}
+}
+
+// Un reenvío de un servicio con guion en el nombre lleva una variable por
+// puerto, no una por pedazo del nombre (ADR-0049).
+func TestKittyTabServiceKeys(t *testing.T) {
+	bin, record := fakeKitty(t, 1)
+	if err := KittyTab(context.Background(), KittyTabSpec{Binary: bin, Socket: "/run/s.sock", Title: "t", Mark: "mi-pg_5432-mi-pg_5433",
+		Keys: []string{"mi-pg_5432", "mi-pg_5433"}, Args: []string{"/abs/yoby"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t, record); !strings.Contains(got[len(got)-1], "--var yoby_forward=mi-pg_5432-mi-pg_5433 --var yoby_forward_mi-pg_5432=1 --var yoby_forward_mi-pg_5433=1 ") {
+		t.Fatalf("llamadas = %q", got)
+	}
+}
+
+// Con un túnel de producción se pintan los tabs con las marcas de yoby, también
+// los de los worktrees, y nunca los del usuario; después vuelven a su color.
+func TestKittyTabColor(t *testing.T) {
+	bin, record := fakeKitty(t, 1)
+	vars := []string{"yoby_tab", "yoby_worktree"}
+	for _, red := range []bool{true, false} {
+		if err := KittyTabColor(context.Background(), bin, "/run/s.sock", vars, red); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const head = "@ --to unix:/run/s.sock set-tab-color --match var:^yoby_tab$ or var:^yoby_worktree$ "
+	if got := calls(t, record); len(got) != 2 || got[0] != head+strings.Join(kittyRed, " ") ||
+		got[1] != head+"active_fg=NONE active_bg=NONE inactive_fg=NONE inactive_bg=NONE" {
+		t.Fatalf("llamadas = %q", got)
+	}
+	if err := KittyTabColor(context.Background(), filepath.Join(t.TempDir(), "nada"), "/run/s.sock", vars, true); err == nil {
+		t.Error("sin kitty no dio error")
+	}
+}
+
+// La misma llamada, repetida, alcanza a los tabs que se abren después, con un
+// kitty falso que aplica la búsqueda a sus tabs: el del usuario no se toca.
+func TestKittyTabColorReachesNewTabs(t *testing.T) {
+	dir := t.TempDir()
+	tabs, painted := filepath.Join(dir, "tabs"), filepath.Join(dir, "painted")
+	bin := filepath.Join(dir, "kitty")
+	// Cada tab es una línea «título variable»; pinta los que tienen una de
+	// las variables buscadas con var:^nombre$.
+	script := "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != --match ]; do shift; done\nmatch=$2\nshift 2\n" +
+		": > " + painted + "\nwhile read -r title var; do\n case \" $match \" in *\" var:^$var\\$ \"*) echo \"$title $1\" >> " + painted + ";; esac\ndone < " + tabs + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	assertIsolatedPath(t, dir)
+	paint := func(red bool, content string) string {
+		t.Helper()
+		if err := os.WriteFile(tabs, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := KittyTabColor(context.Background(), bin, "/run/s.sock", []string{"yoby_tab", "yoby_worktree"}, red); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(painted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	const red = " active_fg=#ffffff"
+	before := "control yoby_tab\nlogin yoby_worktree\nnotas mia\n"
+	if got := paint(true, before); got != "control"+red+"\nlogin"+red {
+		t.Fatalf("pintados = %q", got)
+	}
+	after := before + "pago yoby_worktree\notro ninguna\n"
+	if got := paint(true, after); got != "control"+red+"\nlogin"+red+"\npago"+red {
+		t.Fatalf("con uno nuevo = %q", got)
+	}
+	if got := paint(false, after); got != "control active_fg=NONE\nlogin active_fg=NONE\npago active_fg=NONE" {
+		t.Fatalf("sin color = %q", got)
 	}
 }
 
@@ -284,7 +360,7 @@ func TestLiveSocket(t *testing.T) {
 // su título y el del panel; con ella, abre el panel dentro; si el panel ya
 // está, solo lo enfoca.
 func TestKittyPanel(t *testing.T) {
-	spec := KittyTabSpec{Socket: "/run/s.sock", Title: "reenvío 5173", Mark: "5173", Group: "forwards", GroupTitle: "🔌 reenvíos",
+	spec := KittyTabSpec{Socket: "/run/s.sock", Title: "reenvío 5173", Mark: "5173", Keys: []string{"5173"}, Group: "forwards", GroupTitle: "🔌 reenvíos",
 		Args: []string{"/abs/yoby", "forward", "--keep", "5173"}, Env: map[string]string{"YOBY_WORKSPACE": "api"}}
 	vars := "--title reenvío 5173 --var yoby_tab=forwards --var yoby_forward=5173 --var yoby_forward_5173=1 --env YOBY_WORKSPACE=api /abs/yoby forward --keep 5173"
 

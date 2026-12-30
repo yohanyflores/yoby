@@ -111,7 +111,10 @@ func TestIntegrationOpen(t *testing.T) {
 	wsWorktrees := runPrefix + "-wt"
 	wsWorktreePTY := runPrefix + "-wtpty"
 	wsTasks := runPrefix + "-task"
-	allTestWS := []string{wsTasks, wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward, wsDelete, wsWorktrees, wsWorktreePTY}
+	wsServices := runPrefix + "-svc"
+	wsServices2 := runPrefix + "-svc2"
+	wsTunnels := runPrefix + "-tun"
+	allTestWS := []string{wsServices, wsServices2, wsTunnels, wsTasks, wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward, wsDelete, wsWorktrees, wsWorktreePTY}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -205,7 +208,7 @@ func TestIntegrationOpen(t *testing.T) {
 				isolatedBinDir := filepath.Join(env.WorkDir, "bin")
 				pathVal, err := buildIsolatedPath(isolatedBinDir, isolatedPathOpts{
 					yobyBin:       binPath,
-					extraBinaries: []string{"docker", "bash", "stat", "id", "wc", "readlink", "find"},
+					extraBinaries: []string{"docker", "bash", "stat", "id", "wc", "readlink", "find", "seq", "sleep", "head", "sed", "grep"},
 				})
 				if err != nil {
 					return err
@@ -282,6 +285,9 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_DEL="+wsDelete,
 					"IT_WS_WT="+wsWorktrees,
 					"IT_WS_TASK="+wsTasks,
+					"IT_WS_SVC="+wsServices,
+					"IT_WS_SVC2="+wsServices2,
+					"IT_WS_TUN="+wsTunnels,
 				)
 				env.Vars = filtered
 				return nil
@@ -320,6 +326,7 @@ func TestIntegrationOpen(t *testing.T) {
 				"httpget":             cmdHTTPGet,
 				"holdconn":            cmdHoldConn,
 				"checkclosed":         cmdCheckClosed,
+				"bastion":             cmdBastion,
 			},
 		})
 	})
@@ -441,6 +448,12 @@ func assertNoLeftovers(t *testing.T, testWS []string) {
 		} else if ids := strings.Fields(string(out)); len(ids) > 0 {
 			t.Errorf("quedaron redes del proyecto %s: %v", composeProject(ws), ids)
 		}
+		out, err = exec.Command("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project="+composeProject(ws)).Output()
+		if err != nil {
+			t.Errorf("docker volume ls para %s: %v", ws, err)
+		} else if ids := strings.Fields(string(out)); len(ids) > 0 {
+			t.Errorf("quedaron volúmenes del proyecto %s: %v", composeProject(ws), ids)
+		}
 	}
 }
 
@@ -490,7 +503,7 @@ func findConflictingWorkspaceContainers(dockerPSLines string, testWS []string) [
 // contenedores y su red) y, por si acaso, cualquier otro contenedor del usuario
 // con la etiqueta del workspace.
 func cleanupWorkspace(ws string) {
-	_ = exec.Command("docker", "compose", "-p", composeProject(ws), "down", "--remove-orphans", "--timeout", "1").Run()
+	_ = exec.Command("docker", "compose", "-p", composeProject(ws), "down", "--remove-orphans", "--volumes", "--timeout", "1").Run()
 	out, err := exec.Command("docker", "ps", "-a", "-q",
 		"--filter", "label=yoby.workspace="+ws,
 		"--filter", fmt.Sprintf("label=yoby.owner=%d", os.Getuid()),
@@ -525,6 +538,54 @@ func cmdTrackWS(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	list := ts.Value("trackedWS").(*[]string)
 	*list = append(*list, args[0])
+}
+
+// bastionScript deja un sshd en marcha en una Alpine: solo entra la llave de
+// PUB, y solo para reenviar.
+const bastionScript = `command -v sshd >/dev/null || apk add --no-cache openssh-server >/dev/null || exit 1
+adduser -D deploy 2>/dev/null; passwd -u deploy >/dev/null 2>&1
+mkdir -p /home/deploy/.ssh && printf 'restrict,port-forwarding %s\n' "$PUB" > /home/deploy/.ssh/authorized_keys
+chown -R deploy /home/deploy/.ssh && chmod 700 /home/deploy/.ssh && chmod 600 /home/deploy/.ssh/authorized_keys
+printf '%s\n' "$HOSTKEY" > /etc/ssh/bastion && chmod 600 /etc/ssh/bastion
+exec "$(command -v sshd)" -D -e -p 2222 -h /etc/ssh/bastion -o AllowTcpForwarding=yes -o PasswordAuthentication=no`
+
+// cmdBastion arranca un bastión de prueba en la red de un workspace, con el
+// nombre `bastion` y el puerto 2222: `bastion start <ws> <llave pública>
+// <llave de host>`, y `bastion cut|back <ws>` para cortarlo y volver.
+func cmdBastion(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 2 {
+		ts.Fatalf("uso: bastion start <ws> <pub> <llave de host> | bastion cut|back <ws>")
+	}
+	name := args[1] + "-bastion"
+	docker := func(args ...string) string {
+		out, err := exec.Command("docker", args...).CombinedOutput()
+		if err != nil {
+			ts.Fatalf("docker %s: %v\n%s", args[0], err, out)
+		}
+		return string(out)
+	}
+	switch args[0] {
+	case "cut":
+		docker("stop", "--time", "0", name)
+		return
+	case "back":
+		docker("start", name)
+	case "start":
+		// Antes que la red, que se quita con el workspace.
+		ts.Defer(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+		docker("run", "-d", "--name", name, "--network", composeProject(args[1])+"_default", "--network-alias", "bastion",
+			"-e", "PUB="+strings.TrimSpace(ts.ReadFile(args[2])), "-e", "HOSTKEY="+ts.ReadFile(args[3]),
+			"--entrypoint", "sh", "alpine:3", "-c", bastionScript)
+	default:
+		ts.Fatalf("bastion: %q desconocido", args[0])
+	}
+	for range 300 {
+		if exec.Command("docker", "exec", name, "nc", "-z", "127.0.0.1", "2222").Run() == nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	ts.Fatalf("el bastión no quedó en marcha:\n%s", docker("logs", name))
 }
 
 func cmdHideExperience(ts *testscript.TestScript, neg bool, args []string) {

@@ -41,6 +41,8 @@ type WorkspaceListItem struct {
 	// Window dice si tiene su ventana principal abierta en este host; nil
 	// fuera de Hyprland o si no se pudo buscar (ADR-0041).
 	Window *bool `json:"window,omitempty"`
+	// Production son los túneles de producción abiertos (ADR-0050).
+	Production []string `json:"production_tunnels,omitempty"`
 }
 
 // WorkspaceListTargetError es un target que no se pudo consultar: su código
@@ -173,7 +175,7 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	}
 	byID := func(a, b catalog.ID) int { return strings.Compare(a.String(), b.String()) }
 	targets := slices.SortedFunc(maps.Keys(byTarget), byID)
-	states := make([]map[catalog.ID]string, len(targets))
+	states := make([]map[catalog.ID]listedState, len(targets))
 	errs := make([]error, len(targets))
 	var wg sync.WaitGroup
 	for i, tgt := range targets {
@@ -181,7 +183,7 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 			break
 		}
 		wg.Go(func() {
-			states[i], errs[i] = listTargetStates(ctx, deps, target.Classify(cat.Targets()[tgt], localCfg), byTarget[tgt])
+			states[i], errs[i] = listTargetStates(ctx, deps, target.Classify(cat.Targets()[tgt], localCfg), cat, byTarget[tgt])
 		})
 	}
 	wg.Wait()
@@ -201,7 +203,7 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	}
 
 	res := WorkspaceListResult{Workspaces: []WorkspaceListItem{}, filter: idStrings(filter), target: opts.Target}
-	state := map[catalog.ID]string{}
+	state := map[catalog.ID]listedState{}
 	for i, tgt := range targets {
 		if errs[i] != nil {
 			cause := preferTransport(errs[i])
@@ -221,7 +223,10 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	for _, id := range slices.SortedFunc(maps.Keys(labels), byID) {
 		ws := workspaces[id]
 		item := WorkspaceListItem{Workspace: id.String(), Project: ws.Project().String(), Labels: labels[id], Icon: ws.Icon(projects[ws.Project()]).String(), Target: ws.Target().String(),
-			Identity: ws.Identity().String(), State: state[id]}
+			Identity: ws.Identity().String(), State: state[id].state, Production: state[id].production}
+		if w := state[id].warning; w != "" {
+			res.Warnings = append(res.Warnings, w)
+		}
 		switch {
 		case opts.NoState:
 			item.State = WorkspaceUnchecked
@@ -240,8 +245,18 @@ func workspaceListAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	return res, nil
 }
 
-// listTargetStates consulta, en una sola conexión, los contenedores de ids.
-func listTargetStates(ctx context.Context, deps lifecycleDeps, resolved target.Resolved, ids []catalog.ID) (map[catalog.ID]string, error) {
+// listedState es lo que se consulta de un workspace en su target.
+type listedState struct {
+	state string
+	// production son sus túneles de producción abiertos; warning, por qué no
+	// se pudieron leer.
+	production []string
+	warning    string
+}
+
+// listTargetStates consulta, en una sola conexión, los contenedores de ids y,
+// de los que están en marcha, sus túneles de producción, sin entrar en ellos.
+func listTargetStates(ctx context.Context, deps lifecycleDeps, resolved target.Resolved, cat catalog.Catalog, ids []catalog.ID) (map[catalog.ID]listedState, error) {
 	if resolved.Kind == target.KindUnreachable {
 		return nil, NewError(CategoryGeneral, "target.unreachable", resolved.Reason)
 	}
@@ -262,19 +277,29 @@ func listTargetStates(ctx context.Context, deps lifecycleDeps, resolved target.R
 		project := info.Labels[workspace.LabelComposeProject]
 		byProject[project] = append(byProject[project], info)
 	}
-	out := make(map[catalog.ID]string, len(ids))
+	out := make(map[catalog.ID]listedState, len(ids))
 	for _, id := range ids {
 		containers := byProject[workspace.ComposeProjectName(port.Info().UID, id)]
-		out[id] = containerState(containers)
+		st := listedState{state: containerState(containers)}
 		for _, info := range containers {
 			owns, err := ownsWorkspaceContainer(port, info, filepath.Join(resolved.WorkspaceDir(id), "repositories"))
 			if err != nil {
 				return nil, err
 			}
 			if !owns {
-				out[id] = WorkspaceForeign
+				st.state = WorkspaceForeign
 			}
 		}
+		if current := pickCurrentContainer(containers); st.state == WorkspaceRunning && current != nil {
+			st.production, err = productionTunnels(port, resolved.WorkspaceDir(id), id, cat.Projects()[cat.Workspaces()[id].Project()], *current)
+			if t := findTransport(err); t != nil {
+				return nil, t
+			}
+			if err != nil {
+				st.warning = err.Error()
+			}
+		}
+		out[id] = st
 	}
 	return out, nil
 }

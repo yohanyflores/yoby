@@ -33,7 +33,7 @@ func (m *model) actions() []menuItem {
 
 // dayActions son las acciones del día a día sobre el workspace elegido.
 func (m *model) dayActions() []menuItem {
-	// En las pestañas red e inbox, primero lo del puerto o el archivo elegido.
+	// En las pestañas puertos e inbox, primero lo del puerto o el archivo elegido.
 	out := append(m.portActions(), m.inboxActions()...)
 	e := m.selectedEntry()
 	if failedCreate(e) {
@@ -87,7 +87,7 @@ func (m *model) dayActions() []menuItem {
 			out = append(out, menuItem{id: "act:accounts", key: "c", name: "cuentas de " + e.id})
 		}
 		out = append(out, menuItem{id: "act:experience", name: "experiencia de " + e.id},
-			menuItem{id: "act:network", name: "red de " + e.id},
+			menuItem{id: "act:network", name: "puertos de " + e.id},
 			menuItem{id: "act:inbox", name: "inbox de " + e.id}, menuItem{id: "act:settings", name: "ajustes de " + e.id})
 	}
 	out = append(out, menuItem{id: "act:help", key: "?", name: "ayuda"})
@@ -231,6 +231,8 @@ func (m *model) key(k tea.KeyPressMsg) tea.Cmd {
 		return m.keyInfo(k)
 	case modeImport:
 		return m.keyImport(k)
+	case modeTunnels:
+		return m.keyTunnels(k)
 	}
 	return m.keyList(k)
 }

@@ -72,7 +72,9 @@ func TestPlanMiseLockResolve(t *testing.T) {
 		plan.MkdirStep{Path: "/tmp/yoby-lock-1/.mise", Perm: 0o700},
 		plan.WriteFileStep{Path: "/tmp/yoby-lock-1/.mise/config.toml", Content: "[tools]\njq = \"1.7.1\"\n", Perm: 0o600},
 		plan.CheckpointStep{Label: "mise lock"},
-		plan.MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: "/tmp/yoby-lock-1", UID: 1000, GID: 1001, PassEnv: []string{"GITHUB_TOKEN", "MISE_GITHUB_TOKEN"}},
+		plan.MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: "/tmp/yoby-lock-1", UID: 1000, GID: 1001, PassEnv: []string{"GITHUB_TOKEN", "MISE_GITHUB_TOKEN"},
+			// La contraseña ficticia de los servicios (ADR-0049).
+			Env: map[string]string{"YOBY_PASSWORD": catalog.ServicesPasswordStandIn}},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("plan:\n got  %#v\n want %#v", got, want)

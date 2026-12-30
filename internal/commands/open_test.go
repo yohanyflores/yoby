@@ -1833,8 +1833,8 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openAt: %v", err)
 		}
-		if len(targetApp.plans) != 6 {
-			t.Fatalf("se esperaban los planes del perfil, la estructura, el registro, el agente, compose y las capas, hubo %d", len(targetApp.plans))
+		if len(targetApp.plans) != 7 {
+			t.Fatalf("se esperaban los planes del perfil, la estructura, el registro, el agente, la capa de los servicios, compose y las capas, hubo %d", len(targetApp.plans))
 		}
 		ready := workspace.Container{ID: "cid-new", ImageID: testExperienceID}
 		wantLayers, _ := workspace.LayersPlan(ready, testExperienceID)
@@ -1910,18 +1910,23 @@ func TestOpenAppliesMiseLayers(t *testing.T) {
 	for _, f := range failures {
 		t.Run(f.name, func(t *testing.T) {
 			fx := readyFixture(t)
+			secret := workspace.NewServicesSecret()
+			writeServicesSecret(t, fx.wsDir, secret)
 			targetApp := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
 				if !hasStep(p, plan.KindExec) {
 					return nil
 				}
 				return &local.StepError{Index: f.index, Step: p.Steps[f.index], Err: &local.CommandError{
 					Op: "docker exec", ExitCode: 1,
-					Output: "mise ✗ jq@1.7.1\nmise ERROR jq@1.7.1 is not in the lockfile\n",
+					Output: "mise ✗ jq@1.7.1 " + secret.Password + "\nmise ERROR jq@1.7.1 is not in the lockfile\n",
 				}}
 			}}
 			hostApp := &openRecordingApplier{}
 			deps := makeTestDeps(fx, targetApp, hostApp)
 			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			if err == nil || strings.Contains(err.Error(), secret.Password) {
+				t.Errorf("el error cita la contraseña de los servicios: %v", err)
+			}
 			cmdErr, ok := AsError(err)
 			if !ok || cmdErr.Code != f.code || cmdErr.Category != CategoryGeneral {
 				t.Fatalf("error = %#v, esperaba %s", err, f.code)
@@ -3874,6 +3879,7 @@ var dockerlessKinds = map[plan.StepKind]bool{
 	plan.KindComposeUp: true, plan.KindExec: true, plan.KindMiseLock: true,
 	plan.KindImagePull: true, plan.KindContainerRemove: true, plan.KindImageRemove: true,
 	plan.KindContainerStop: true, plan.KindNetworkRemove: true,
+	plan.KindComposeServiceUp: true, plan.KindVolumeRemove: true,
 }
 
 func dockerless(p plan.Plan) plan.Plan {
@@ -5619,7 +5625,7 @@ func TestOpenGoesToWindow(t *testing.T) {
 		opts OpenOptions
 	}{
 		{"--new-window abre otra", OpenOptions{NewWindow: true}},
-		{"--recreate no busca", OpenOptions{Recreate: true}},
+		{"--recreate --new-window abre otra", OpenOptions{Recreate: true, NewWindow: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, _ := opensWith(t, tc.opts, func(context.Context) ([]terminal.Window, error) {
@@ -5858,6 +5864,56 @@ func TestOpenControlTab(t *testing.T) {
 		}
 	})
 
+	// Al recrear, el tab del workspace tarda en irse con su contenedor.
+	t.Run("recrear con el control abierto: sigue en la misma ventana", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := withWindow(t, nil, nil, true)
+		looks := 0
+		deps.kittyTabs = func(context.Context, string, string) ([]terminal.KittyTabInfo, error) {
+			if len(targetApp.plans) == 0 {
+				t.Error("miró la ventana antes de recrear")
+			}
+			if looks++; looks < 3 {
+				return []terminal.KittyTabInfo{tab("control", false), tab("workspace", true)}, nil
+			}
+			return []terminal.KittyTabInfo{tab("control", true)}, nil
+		}
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if res.Window != WindowTabOpened || launches(hostApp.plans) != 0 || res.Container == nil || res.Container.State != "created" {
+			t.Fatalf("resultado %+v, planes del host %#v", res, hostApp.plans)
+		}
+		n := len(hostApp.plans)
+		if s, ok := hostApp.plans[n-2].Steps[0].(plan.KittyTabStep); !ok || s.Mark != "workspace" {
+			t.Fatalf("plan del tab: %#v", hostApp.plans[n-2])
+		}
+		if f := hostApp.plans[n-1]; len(f.Steps) != 1 || f.Steps[0] != (plan.WindowFocusStep{Address: "0xa"}) {
+			t.Fatalf("plan del foco: %#v", f)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		tabs []terminal.KittyTabInfo
+		live bool
+	}{
+		{"recrear sin el control: abre otra ventana", []terminal.KittyTabInfo{{Vars: map[string]string{}}}, true},
+		{"recrear, y el tab del workspace no se cierra: abre otra ventana", []terminal.KittyTabInfo{tab("control", false), tab("workspace", true)}, true},
+		{"recrear, y el socket no responde: abre otra ventana", []terminal.KittyTabInfo{tab("control", true)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait := recreatedTabWait
+			recreatedTabWait = 150 * time.Millisecond
+			defer func() { recreatedTabWait = wait }()
+			fx, deps, _, hostApp := withWindow(t, tc.tabs, nil, tc.live)
+			res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", Recreate: true}, deps)
+			if err != nil || res.Window != WindowOpened || launches(hostApp.plans) != 1 {
+				t.Fatalf("resultado %+v, %v, planes %#v", res, err, hostApp.plans)
+			}
+		})
+	}
+
 	t.Run("recuperar el tab durante una actualización: workspace.busy sin tocar nada", func(t *testing.T) {
 		fx, deps, targetApp, hostApp := withWindow(t, []terminal.KittyTabInfo{tab("control", true)}, nil, true)
 		release, err := deps.localTarget().LockWorkspace(testProject)
@@ -5913,4 +5969,185 @@ func TestOpenControlTab(t *testing.T) {
 			}
 		})
 	}
+}
+
+// openServices prepara api-fix con sus servicios, sin contenedor, y su ventana
+// en opened: cuántas se abrieron, y si ya corría algún servicio al abrirla.
+type openServices struct {
+	*lifecycleFixture
+	host *openRecordingApplier
+	// startedBefore son los servicios encendidos al abrir la ventana o al
+	// conectarse.
+	startedBefore int
+}
+
+func newOpenServices(t *testing.T, remote bool, fragment string, images ...string) *openServices {
+	t.Helper()
+	o := &openServices{lifecycleFixture: newLifecycleFixture(t, remote)}
+	contract := makeTestDeps(o.fx, nil, nil).dockerImageDetails
+	o.setDocker(func(d *openDeps) { d.dockerImageDetails = contract })
+	runningServices(t, o.lifecycleFixture, fragment, images...)
+	o.docker.containers = nil
+	if err := os.MkdirAll(filepath.Join(o.wsDir, "repositories", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o.host = &openRecordingApplier{fn: func(context.Context, plan.Plan) error {
+		o.startedBefore = len(o.docker.ups)
+		return nil
+	}}
+	o.deps.open.hostApplier = windowApplier{o.host, o.deps.open.workspaceLockBase}
+	return o
+}
+
+func (o *openServices) open(t *testing.T, opts OpenOptions) OpenResult {
+	t.Helper()
+	opts.Workspace = o.ws
+	res, err := openAt(context.Background(), o.fx.catalogDir, o.fx.localFile, opts, o.deps.open)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return res
+}
+
+// «Encender al abrir» y «Abrir sin esperar a los servicios»: la ventana,
+// primero; un servicio roto es un aviso, y uno que corre no se recrea.
+func TestOpenStartsServices(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remoto=%v", remote), func(t *testing.T) {
+			fragment := strings.Replace(stackFragment, "    expose: [5432]\n", "", 1)
+			fragment = strings.Replace(fragment, "volumes:\n  pg: {}", "  redis:\n    image: redis:7\nvolumes:\n  pg: {}", 1)
+			o := newOpenServices(t, remote, fragment, "mock:1", "redis:7")
+			o.docker.health["postgres"] = "healthy"
+			o.docker.exit["redis"] = 1
+			o.docker.logs["redis"] = "configuración rota\n"
+			var progress strings.Builder
+			res := o.open(t, OpenOptions{Progress: &progress})
+			if launches(o.host.plans) != 1 || o.startedBefore != 0 {
+				t.Errorf("la ventana esperó a los servicios: %d ventanas, %d encendidos antes", launches(o.host.plans), o.startedBefore)
+			}
+			if !o.serviceRunning("postgres") || !o.serviceRunning("mock") || o.service("oracle") != nil {
+				t.Fatalf("contenedores = %+v", o.docker.containers)
+			}
+			if !strings.Contains(progress.String(), "Descargando la imagen de postgres") || !strings.Contains(progress.String(), "Encendiendo postgres") {
+				t.Errorf("progreso = %q", progress.String())
+			}
+			if warningsWith(res.Warnings, "redis no quedó listo: terminó con código 1\nconfiguración rota") != 1 || warningsWith(res.Warnings, "redis") != 1 || warningsWith(res.Warnings, "postgres") != 0 {
+				t.Errorf("avisos = %q", res.Warnings)
+			}
+			// La capa del proyecto puede usar la contraseña.
+			if data, err := os.ReadFile(filepath.Join(o.wsDir, "mise", filepath.FromSlash(workspace.ServicesLayerRel))); err != nil || !strings.Contains(string(data), "YOBY_PASSWORD") {
+				t.Errorf("capa = %q, %v", data, err)
+			}
+
+			// Al abrir otra vez, lo que corre sigue igual, y lo que falló se
+			// vuelve a intentar.
+			id, password := o.service("postgres").ID, o.secret(t)
+			delete(o.docker.exit, "redis")
+			if res = o.open(t, OpenOptions{}); o.service("postgres").ID != id || !o.serviceRunning("redis") || warningsWith(res.Warnings, "redis") != 0 {
+				t.Fatalf("otra vez = %+v, %+v", res, o.docker.containers)
+			}
+			// Recrear el workspace no toca ni los servicios ni la contraseña.
+			res = o.open(t, OpenOptions{Recreate: true})
+			if o.service("postgres").ID != id || o.secret(t) != password {
+				t.Fatalf("recrear = %+v", res)
+			}
+
+			// Apagar detiene todos, también uno a pedido, y sus datos siguen.
+			if _, err := o.serviceStart("oracle"); err != nil {
+				t.Fatal(err)
+			}
+			volumes := len(o.docker.volumes)
+			stop, err := o.stop()
+			if err != nil || !slices.Equal(stop.Services, []string{"mock", "oracle", "postgres", "redis"}) || o.serviceRunning("oracle") || len(o.docker.volumes) != volumes {
+				t.Fatalf("stop = %+v, %v", stop, err)
+			}
+		})
+	}
+}
+
+// Con --here, los servicios se encienden antes de conectarse.
+func TestOpenHereStartsServicesFirst(t *testing.T) {
+	o := newOpenServices(t, false, postgresFragment, "postgres:17")
+	res := o.open(t, OpenOptions{Here: true})
+	if o.startedBefore != 1 || !o.serviceRunning("postgres") || len(res.Warnings) != 0 {
+		t.Fatalf("--here = %+v, %d encendidos antes", res, o.startedBefore)
+	}
+}
+
+// Un fragmento que no vale es un aviso con su código, y nada se enciende. Sin
+// servicios, ni la capa ni services.json existen.
+func TestOpenWithoutUsableServices(t *testing.T) {
+	o := newOpenServices(t, false, "services: [", "postgres:17")
+	res := o.open(t, OpenOptions{})
+	if warningsWith(res.Warnings, "services.invalid") != 1 || len(o.docker.ups) != 0 {
+		t.Fatalf("inválido = %+v", res)
+	}
+	o.declareServices(t, "services:\n  postgres:\n    build: .\n")
+	if res = o.open(t, OpenOptions{}); warningsWith(res.Warnings, "services.unsupported") != 1 || len(o.docker.ups) != 0 {
+		t.Fatalf("no admitido = %+v", res)
+	}
+	if err := os.Remove(filepath.Join(o.fx.catalogDir, "projects", "api", "services.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if res = o.open(t, OpenOptions{}); warningsWith(res.Warnings, "servicio") != 0 {
+		t.Fatalf("sin servicios = %+v", res)
+	}
+	for _, p := range []string{filepath.Join(o.wsDir, "mise", filepath.FromSlash(workspace.ServicesLayerRel)), workspace.ServicesFilePath(o.wsDir)} {
+		if pathExists(p) {
+			t.Errorf("quedó %s", p)
+		}
+	}
+}
+
+// «Abrir junto a los servicios de otra raíz»: falla sin crear nada, también si
+// el proyecto no declara servicios.
+func TestOpenNextToForeignServices(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		o := newOpenServices(t, remote, "")
+		o.docker.containers = []local.ContainerInfo{{ID: "ajeno", Running: true, Labels: map[string]string{
+			workspace.LabelComposeProject: "yoby-1000-" + o.ws, workspace.LabelComposeService: "postgres", workspace.LabelServiceRoot: "otra"}}}
+		o.docker.steps = nil
+		_, err := openAt(context.Background(), o.fx.catalogDir, o.fx.localFile, OpenOptions{Workspace: o.ws}, o.deps.open)
+		if !isCode(err, "workspace.foreign_container") || !strings.Contains(err.Error(), "postgres") || len(o.docker.steps) != 0 || len(o.docker.containers) != 1 {
+			t.Errorf("remoto=%v: %v, %v", remote, err, o.docker.steps)
+		}
+	}
+}
+
+// «Datos de un borrado viejo»: dos aperturas seguidas dejan el viejo apagado y
+// encienden el nuevo.
+func TestOpenKeepsStaleServiceData(t *testing.T) {
+	o := newOpenServices(t, false, strings.Replace(postgresFragment, "volumes:\n  pg", "  redis:\n    image: redis:7\nvolumes:\n  pg", 1), "postgres:17", "redis:7")
+	o.docker.volumes = []local.VolumeInfo{{Name: workspace.ServiceVolumeName(testProject, "pg"), Labels: map[string]string{
+		workspace.LabelComposeProject: testProject, workspace.LabelService: "postgres",
+		workspace.LabelServiceRoot: local.RootHash(o.fx.rootDir), workspace.LabelServicePassword: "vieja"}}}
+	for range 2 {
+		res := o.open(t, OpenOptions{})
+		if warningsWith(res.Warnings, "yoby service reset api-fix postgres") != 1 || o.service("postgres") != nil || !o.serviceRunning("redis") || len(o.docker.volumes) != 1 {
+			t.Fatalf("con datos viejos = %+v", res)
+		}
+	}
+}
+
+// La ventana queda abierta aunque se corte el encendido: es un aviso.
+func TestOpenServicesInterrupted(t *testing.T) {
+	o := newOpenServices(t, false, postgresFragment)
+	ctx, cancel := context.WithCancel(context.Background())
+	o.docker.onPull = func(string) { cancel() }
+	res, err := openAt(ctx, o.fx.catalogDir, o.fx.localFile, OpenOptions{Workspace: o.ws}, o.deps.open)
+	if err != nil || warningsWith(res.Warnings, "se interrumpió el encendido") != 1 || o.service("postgres") != nil {
+		t.Fatalf("cortado = %+v, %v", res, err)
+	}
+}
+
+// writeServicesSecret deja en el workspace la contraseña de sus servicios.
+func writeServicesSecret(t *testing.T, wsDir string, secret workspace.ServicesSecret) {
+	t.Helper()
+	for _, s := range workspace.PlanServicesSecret(filepath.Dir(filepath.Dir(wsDir)), testWsID(filepath.Base(wsDir)), secret, true).Steps {
+		if w, ok := s.(plan.AnchoredWriteStep); ok && filepath.Base(w.Rel) == workspace.ServicesSecretFile {
+			writeFixture(t, workspace.ServicesSecretPath(wsDir), string(w.Data), 0o600)
+			return
+		}
+	}
+	t.Fatal("el plan no escribe la contraseña")
 }

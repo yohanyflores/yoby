@@ -167,6 +167,8 @@ type WorkspaceStopResult struct {
 	Previous string `json:"previous"`
 	// Stopped dice si este comando lo apagó.
 	Stopped bool `json:"stopped"`
+	// Services son los servicios que este comando apagó (ADR-0049).
+	Services []string `json:"services,omitempty"`
 	// WindowsClosed dice que se cerraron ventanas del workspace en este host:
 	// la principal con su control y sus reenvíos, y las demás (ADR-0045).
 	WindowsClosed bool `json:"windows_closed,omitempty"`
@@ -184,6 +186,9 @@ func (r WorkspaceStopResult) Text() string {
 	default:
 		text = fmt.Sprintf("Workspace %s apagado en %s. Se cerraron sus sesiones y los procesos que tenía.", r.Workspace, r.Target)
 	}
+	if len(r.Services) > 0 {
+		text += fmt.Sprintf(" Servicios apagados: %s.", strings.Join(r.Services, ", "))
+	}
 	if r.WindowsClosed {
 		text += " Se cerraron sus ventanas en este host."
 	}
@@ -196,30 +201,38 @@ func (r WorkspaceStopResult) Text() string {
 	return text
 }
 
+// kittyWindows es el binario de kitty y los sockets vivos de las ventanas de
+// wsID en este host, del más reciente al más viejo; sin kitty, nada.
+func kittyWindows(deps openDeps, wsID catalog.ID) (kitty string, sockets []string) {
+	if deps.detectTerminals != nil {
+		kitty = deps.detectTerminals().KittyPath
+	}
+	dir := terminal.KittySocketDir(runtimeDirOf(deps))
+	if kitty == "" || dir == "" {
+		return kitty, nil
+	}
+	list := local.KittySockets
+	if deps.kittySockets != nil {
+		list = deps.kittySockets
+	}
+	return kitty, list(dir, wsID.String())
+}
+
 // closeWorkspaceWindows cierra las ventanas de wsID en este host al apagarlo
 // (ADR-0045): las de kitty por su socket, y con Hyprland, las demás de su
 // clase. closed dice que había alguna; warning, lo que no se pudo cerrar.
 func closeWorkspaceWindows(ctx context.Context, deps openDeps, wsID catalog.ID) (closed bool, warning string) {
-	var kitty string
-	if deps.detectTerminals != nil {
-		kitty = deps.detectTerminals().KittyPath
+	kitty, live := kittyWindows(deps, wsID)
+	classWindows := local.KittyClassWindows
+	if deps.kittyClassWindows != nil {
+		classWindows = deps.kittyClassWindows
 	}
+	// Solo las instancias que conservan una ventana del workspace: si el
+	// usuario la cerró y quedó otra suya, no hay nada que cerrar ahí.
 	var sockets []string
-	if dir := terminal.KittySocketDir(runtimeDirOf(deps)); kitty != "" && dir != "" {
-		list := local.KittySockets
-		if deps.kittySockets != nil {
-			list = deps.kittySockets
-		}
-		classWindows := local.KittyClassWindows
-		if deps.kittyClassWindows != nil {
-			classWindows = deps.kittyClassWindows
-		}
-		// Solo las instancias que conservan una ventana del workspace: si el
-		// usuario la cerró y quedó otra suya, no hay nada que cerrar ahí.
-		for _, s := range list(dir, wsID.String()) {
-			if ids, err := classWindows(ctx, kitty, s, terminal.WindowClass(wsID)); err == nil && len(ids) > 0 {
-				sockets = append(sockets, s)
-			}
+	for _, s := range live {
+		if ids, err := classWindows(ctx, kitty, s, terminal.WindowClass(wsID)); err == nil && len(ids) > 0 {
+			sockets = append(sockets, s)
 		}
 	}
 	var windows []terminal.Window
@@ -249,8 +262,8 @@ func closeWorkspaceWindows(ctx context.Context, deps openDeps, wsID catalog.ID) 
 	return closed, warning
 }
 
-// WorkspaceStop detiene el contenedor del workspace sin eliminarlo ni tocar sus
-// datos.
+// WorkspaceStop detiene el contenedor del workspace y los de sus servicios, sin
+// eliminarlos ni tocar sus datos.
 func WorkspaceStop(ctx context.Context, opts WorkspaceStopOptions) (WorkspaceStopResult, error) {
 	return withDefaultPaths(func(catalogDir, localFile string) (WorkspaceStopResult, error) {
 		return workspaceStopAt(ctx, catalogDir, localFile, opts, defaultLifecycleDeps())
@@ -272,14 +285,26 @@ func workspaceStopAt(ctx context.Context, catalogDir, localFile string, opts Wor
 	if err != nil {
 		return WorkspaceStopResult{}, err
 	}
+	services, err := c.servicesState(ctx)
+	if err != nil {
+		return WorkspaceStopResult{}, err
+	}
 	res := WorkspaceStopResult{Workspace: wsID.String(), Target: cat.Workspaces()[wsID].Target().String(), Previous: containerState(containers)}
-	if res.Previous == WorkspaceRunning {
-		if err := c.port.Apply(ctx, stopPlan(containers)); err != nil {
+	// Los servicios, también si el contenedor del workspace ya no corre: uno
+	// pudo quedar encendido (ADR-0049).
+	stop := stopPlan(containers)
+	if err := settleTunnels(ctx, c.port, c.root, c.dir, wsID, containers); err != nil {
+		return WorkspaceStopResult{}, err
+	}
+	stopServices, stopped := services.PlanStopServices(nil, nil)
+	stop.Add(stopServices.Steps...)
+	if len(stop.Steps) > 0 {
+		if err := c.port.Apply(ctx, stop); err != nil {
 			return WorkspaceStopResult{}, WrapError(CategoryGeneral, "workspace.stop_failed",
 				fmt.Sprintf("no se pudo apagar el workspace %s: %s", wsID, formatWorkspaceApplyError(err)), err)
 		}
-		res.Stopped = true
 	}
+	res.Stopped, res.Services = res.Previous == WorkspaceRunning, stopped
 	// Apagado, sus ventanas en este host se cierran: el control y los
 	// reenvíos no tienen nada que hacer (ADR-0045). También si ya estaba
 	// apagado, por las que quedaron abiertas.

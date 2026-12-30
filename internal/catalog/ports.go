@@ -252,50 +252,21 @@ func EditWorkspacePortTOML(existing []byte, port uint16, s *PortSettings) ([]byt
 	}
 
 	lines := config.SplitLines(existing)
-	start := slices.IndexFunc(lines, func(l string) bool { return isPortHeader(l, key) })
-	if start >= 0 {
-		end := start + 1
-		for end < len(lines) && !isTableHeader(lines[end]) {
-			end++
-		}
-		// Los comentarios y las líneas en blanco justo antes de la tabla
-		// siguiente son de ella: se quedan.
-		if end < len(lines) {
-			for end > start+1 {
-				t := strings.TrimSpace(lines[end-1])
-				if t != "" && !strings.HasPrefix(t, "#") {
-					break
-				}
-				end--
-			}
-		}
-		// Sin la línea en blanco que la separaba.
-		for start > 0 && strings.TrimSpace(lines[start-1]) == "" {
-			start--
-		}
-		lines = slices.Delete(lines, start, end)
+	if start, end := findTable(lines, "ports", key); start >= 0 {
+		lines = deleteTable(lines, start, end)
 	}
 	if s != nil {
-		eol := "\n"
-		if len(lines) > 0 {
-			last, end := cutEOL(lines[len(lines)-1])
-			if end == "" {
-				lines[len(lines)-1] = last + eol
-			} else {
-				eol = end
-			}
-		}
-		table := []string{eol, "[ports." + key + "]" + eol}
+		table := []string{"[ports." + key + "]"}
 		if s.Label != "" {
-			table = append(table, "label = "+config.QuoteTOMLString(s.Label)+eol)
+			table = append(table, "label = "+config.QuoteTOMLString(s.Label))
 		}
 		if s.Local != 0 {
-			table = append(table, fmt.Sprintf("local = %d", s.Local)+eol)
+			table = append(table, fmt.Sprintf("local = %d", s.Local))
 		}
 		if s.OnAppear != "" {
-			table = append(table, "on_appear = "+config.QuoteTOMLString(string(s.OnAppear))+eol)
+			table = append(table, "on_appear = "+config.QuoteTOMLString(string(s.OnAppear)))
 		}
-		lines = append(lines, table...)
+		lines = appendTable(lines, table)
 	}
 	out := []byte(strings.Join(lines, ""))
 	var got rawWorkspace
@@ -327,9 +298,65 @@ func isTableHeader(line string) bool {
 	return strings.HasPrefix(strings.TrimSpace(line), "[")
 }
 
-// isPortHeader dice si la línea es exactamente [ports.<key>], con o sin
+// findTable busca la tabla [table.<key>] y devuelve sus líneas, [start, end);
+// start es -1 si no está. Los comentarios y las líneas en blanco justo antes
+// de la tabla siguiente son de ella: quedan fuera.
+func findTable(lines []string, table, key string) (start, end int) {
+	start = slices.IndexFunc(lines, func(l string) bool { return isKeyHeader(l, table, key) })
+	if start < 0 {
+		return -1, -1
+	}
+	end = start + 1
+	for end < len(lines) && !isTableHeader(lines[end]) {
+		end++
+	}
+	if end < len(lines) {
+		for end > start+1 {
+			t := strings.TrimSpace(lines[end-1])
+			if t != "" && !strings.HasPrefix(t, "#") {
+				break
+			}
+			end--
+		}
+	}
+	return start, end
+}
+
+// deleteTable quita las líneas de una tabla, sin la línea en blanco que la
+// separaba.
+func deleteTable(lines []string, start, end int) []string {
+	for start > 0 && strings.TrimSpace(lines[start-1]) == "" {
+		start--
+	}
+	return slices.Delete(lines, start, end)
+}
+
+// appendTable agrega table al final, separada por una línea en blanco y con
+// el fin de línea del archivo.
+func appendTable(lines, table []string) []string {
+	if len(lines) == 0 {
+		return withEOL(table, "\n")
+	}
+	eol := "\n"
+	if last, end := cutEOL(lines[len(lines)-1]); end == "" {
+		lines[len(lines)-1] = last + eol
+	} else {
+		eol = end
+	}
+	return append(append(lines, eol), withEOL(table, eol)...)
+}
+
+func withEOL(lines []string, eol string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = l + eol
+	}
+	return out
+}
+
+// isKeyHeader dice si la línea es exactamente [table.<key>], con o sin
 // espacios y comillas en la clave.
-func isPortHeader(line, key string) bool {
+func isKeyHeader(line, table, key string) bool {
 	body := strings.TrimSpace(stripComment(line))
 	inner, ok := strings.CutPrefix(body, "[")
 	if !ok || strings.HasPrefix(inner, "[") {
@@ -340,7 +367,7 @@ func isPortHeader(line, key string) bool {
 		return false
 	}
 	parts := strings.Split(inner, ".")
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) != "ports" {
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) != table {
 		return false
 	}
 	k := strings.TrimSpace(parts[1])

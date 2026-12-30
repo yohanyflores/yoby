@@ -82,6 +82,10 @@ func InboxContainerPath(name string) string { return interaction.InboxPath(name)
 // mostrar: entre comillas y escapado si tiene caracteres de control.
 func DisplayText(s string) string { return interaction.DisplayPath(s) }
 
+// DisplayLines es la salida de un programa lista para mostrar: conserva sus
+// líneas y escapa los demás caracteres de control.
+func DisplayLines(s string) string { return interaction.DisplayLines(s) }
+
 // inboxNotSame es el motivo de un archivo omitido de una selección.
 const inboxNotSame = "ya no es el mismo archivo"
 

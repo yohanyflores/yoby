@@ -416,15 +416,23 @@ func forwardArgs(yobyExecutable string, wsID catalog.ID, ports []string, openBro
 	return append(args, ports...)
 }
 
-// ForwardTabMark es la marca de la pestaña del reenvío de ports: sus
-// puertos del contenedor, separados por `-`.
-func ForwardTabMark(ports []string) string {
-	containers := make([]string, len(ports))
+// forwardKeys son las claves de los puertos de un reenvío: `5173`, o
+// `postgres_5432` si es de un servicio, cuyo nombre no tiene `_`.
+func forwardKeys(ports []string) []string {
+	keys := make([]string, len(ports))
 	for i, p := range ports {
-		containers[i], _, _ = strings.Cut(p, ":")
+		parts := strings.Split(p, ":")
+		keys[i] = parts[0]
+		if len(parts) > 1 && parts[0] != "" && (parts[0][0] < '0' || parts[0][0] > '9') {
+			keys[i] = parts[0] + "_" + parts[1]
+		}
 	}
-	return strings.Join(containers, "-")
+	return keys
 }
+
+// ForwardTabMark es la marca de la pestaña del reenvío de ports: las claves
+// de sus puertos, separadas por `-`.
+func ForwardTabMark(ports []string) string { return strings.Join(forwardKeys(ports), "-") }
 
 // PlanFocusForwardTab arma el plan que solo enfoca la pestaña del reenvío
 // de ports, si la encuentra: el reenvío ya está vivo (ADR-0044).
@@ -444,6 +452,7 @@ func PlanForwardTab(choice Choice, socket string, wsID catalog.ID, ports []strin
 		Binary: choice.BinaryPath,
 		Socket: socket,
 		Mark:   ForwardTabMark(ports),
+		Keys:   forwardKeys(ports),
 		Title:  ForwardTabTitle(ports),
 		// Un panel de la pestaña de los reenvíos, no una pestaña propia.
 		Group:      TabForwards,
@@ -776,5 +785,24 @@ func PlanPreviousTab(choice Choice, socket string) plan.Plan {
 func PlanFocusControlTab(choice Choice, socket string) plan.Plan {
 	var p plan.Plan
 	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, Title: controlTabTitle, Mark: TabControl, MarkVar: TabVar, FocusOnly: true})
+	return p
+}
+
+// PlanWorkspaceTabColor arma el plan que pinta de rojo, o devuelve a su color,
+// los tabs que abrió yoby en las ventanas de kitty que escuchan en sockets:
+// los que llevan su marca, nunca los del usuario (ADR-0050).
+func PlanWorkspaceTabColor(kittyBinary string, sockets []string, red bool) plan.Plan {
+	var p plan.Plan
+	for _, s := range sockets {
+		p.Add(plan.KittyTabColorStep{Binary: kittyBinary, Socket: s, Vars: []string{TabVar, WorktreeTabVar}, Red: red})
+	}
+	return p
+}
+
+// PlanFocusWorkspaceTab arma el plan que enfoca el tab de la sesión del
+// workspace en la ventana de kitty que escucha en socket.
+func PlanFocusWorkspaceTab(kittyBinary, socket string, wsID catalog.ID) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{Binary: kittyBinary, Socket: socket, Title: tabTitle(TabEmojiWorkspace, wsID.String()), Mark: TabWorkspace, MarkVar: TabVar, FocusOnly: true})
 	return p
 }

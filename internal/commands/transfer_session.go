@@ -24,8 +24,11 @@ type transferSession struct {
 	container local.ContainerInfo
 	// ownZellijConfig dice si el perfil despliega su configuración de zellij.
 	ownZellijConfig bool
-	release         func()
-	closed          bool
+	// services dice si el proyecto declara servicios, y entonces el entorno del
+	// contenedor tiene su contraseña.
+	services bool
+	release  func()
+	closed   bool
 }
 
 // Release suelta la exclusión sin cerrar la conexión (`forward`, que sigue
@@ -156,7 +159,8 @@ func connectTransferSession(ctx context.Context, deps openDeps, cat catalog.Cata
 		return nil, err
 	}
 	return &transferSession{port: port, wsID: wsID, rootDir: resolved.RootDir, wsDir: resolved.WorkspaceDir(wsID),
-		ownZellijConfig: cat.Profile().DeploysZellijConfig()}, nil
+		ownZellijConfig: cat.Profile().DeploysZellijConfig(),
+		services:        cat.Projects()[cat.Workspaces()[wsID].Project()].Services().Declared()}, nil
 }
 
 // prepare toma la exclusión del workspace y elige el contenedor listo. Si

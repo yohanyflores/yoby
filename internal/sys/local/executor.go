@@ -632,7 +632,10 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return runTerminalLaunchStep(s)
 
 	case plan.KittyTabStep:
-		return systerm.KittyTab(ctx, systerm.KittyTabSpec{Binary: s.Binary, Socket: s.Socket, Title: s.Title, Mark: s.Mark, MarkVar: s.MarkVar, Args: s.Args, Env: s.Env, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle})
+		return systerm.KittyTab(ctx, systerm.KittyTabSpec{Binary: s.Binary, Socket: s.Socket, Title: s.Title, Mark: s.Mark, MarkVar: s.MarkVar, Keys: s.Keys, Args: s.Args, Env: s.Env, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle})
+
+	case plan.KittyTabColorStep:
+		return systerm.KittyTabColor(ctx, s.Binary, s.Socket, s.Vars, s.Red)
 
 	case plan.WindowFocusStep:
 		return desktop.Focus(ctx, s.Address)
@@ -642,6 +645,13 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 
 	case plan.ComposeUpStep:
 		return runComposeUpStep(ctx, s)
+
+	case plan.ComposeServiceUpStep:
+		return docker.ServiceUp(ctx, docker.ServiceUpOptions{Project: s.Project, File: s.File, EnvFile: s.EnvFile,
+			ProjectDir: s.ProjectDir, Service: s.Service, Recreate: s.Recreate})
+
+	case plan.VolumeRemoveStep:
+		return docker.RemoveVolume(ctx, s.Volume, s.Labels)
 
 	case plan.ExecStep:
 		return runExecStep(ctx, s)

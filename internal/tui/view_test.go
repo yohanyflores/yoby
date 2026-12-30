@@ -433,3 +433,44 @@ func TestAdminViewSizes(t *testing.T) {
 		})
 	}
 }
+
+// «Producción en la lista»: la fila lleva la señal roja y la vista previa
+// nombra el túnel; apagado, no.
+func TestProductionSignal(t *testing.T) {
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			f := dayFake()
+			f.production = map[string][]string{"api": {"pedidos"}, "notas": {"viejo"}}
+			h := newHarness(t, f, size[0], size[1])
+			h.choose("api")
+			if !strings.Contains(rowOf(h, "api"), "PROD") || strings.Contains(rowOf(h, "web"), "PROD") || strings.Contains(rowOf(h, "notas"), "PROD") {
+				t.Fatalf("filas:\n%s", h.screen())
+			}
+			content, _ := h.m.render()
+			if !strings.Contains(content, productionStyle().Render("PROD")) {
+				t.Error("la señal no va en rojo")
+			}
+			h.mustShow("producción", "Túnel abierto a producción:", "pedidos")
+
+			// Se apagó desde aquí, o se cerró afuera: ya no.
+			h.m.entries["api"].state = commands.WorkspaceStopped
+			if strings.Contains(h.screen(), "PROD") {
+				t.Fatalf("apagado:\n%s", h.screen())
+			}
+			f.mu.Lock()
+			f.production = nil
+			f.mu.Unlock()
+			h.keys("r")
+			if strings.Contains(h.screen(), "PROD") || strings.Contains(h.screen(), "pedidos") {
+				t.Fatalf("cerrado:\n%s", h.screen())
+			}
+			h.screen()
+		})
+	}
+	// En administrar, también.
+	f := dayFake()
+	f.production = map[string][]string{"api": {"pedidos"}}
+	h := newHarness(t, f, 120, 36)
+	h.toAdmin(kindWorkspaces)
+	h.mustShow("PROD")
+}

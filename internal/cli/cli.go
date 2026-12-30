@@ -96,6 +96,8 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newLaneCmd(defaultLaneHandlers()),
 		app.newWorktreeCmd(),
 		app.newTaskCmd(),
+		app.newServiceCmd(),
+		app.newTunnelCmd(),
 		app.newControlCmd(),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
@@ -105,6 +107,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newTargetTransferCmd(commands.TargetSendHiddenSubcommand, commands.TargetSend),
 		app.newTargetTransferCmd(commands.TargetReceiveHiddenSubcommand, commands.TargetReceive),
 		app.newTargetTransferCmd(commands.TargetRelayHiddenSubcommand, commands.TargetRelay),
+		app.newTargetTransferCmd(commands.TargetLogsHiddenSubcommand, commands.TargetLogs),
 	)
 	return app
 }

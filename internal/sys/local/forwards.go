@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,9 @@ type ForwardRecord struct {
 	// PID reusado por otro proceso tiene otro.
 	Start uint64 `json:"start"`
 	State string `json:"state"`
+	// Service es el servicio al que lleva Port; vacío, el contenedor del
+	// workspace (ADR-0049).
+	Service string `json:"service,omitempty"`
 }
 
 // ForwardsDir es la carpeta de los registros de reenvíos vivos, en
@@ -84,8 +88,23 @@ func validWS(ws string) bool {
 	return ws != "" && ws != "." && ws != ".." && !strings.ContainsAny(ws, "/\\\x00") && !strings.HasPrefix(ws, ".")
 }
 
-func recordPath(dir, ws string, port uint16) string {
-	return filepath.Join(dir, ws, strconv.Itoa(int(port))+".json")
+// recordName es el nombre del registro: el puerto, y antes el servicio, si
+// es de uno. Un nombre de servicio no tiene `_`.
+func recordName(service string, port uint16) string {
+	name := strconv.Itoa(int(port)) + ".json"
+	if service != "" {
+		name = service + "_" + name
+	}
+	return name
+}
+
+func recordPath(dir, ws, service string, port uint16) string {
+	return filepath.Join(dir, ws, recordName(service, port))
+}
+
+// validService dice si service sirve en el nombre de un registro.
+func validService(service string) bool {
+	return service == "" || validWS(service) && !strings.Contains(service, "_")
 }
 
 // WriteForwardRecord deja el registro r del workspace ws en dir, solo para
@@ -94,8 +113,8 @@ func WriteForwardRecord(dir, ws string, r ForwardRecord) error {
 	if dir == "" {
 		return nil
 	}
-	if !validWS(ws) {
-		return fmt.Errorf("workspace %q inválido para el registro", ws)
+	if !validWS(ws) || !validService(r.Service) {
+		return fmt.Errorf("workspace %q o servicio %q inválido para el registro", ws, r.Service)
 	}
 	if r.Start == 0 {
 		r.Start = procStart(r.PID)
@@ -121,21 +140,21 @@ func WriteForwardRecord(dir, ws string, r ForwardRecord) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	if err := os.Rename(tmp.Name(), recordPath(dir, ws, r.Port)); err != nil {
+	if err := os.Rename(tmp.Name(), recordPath(dir, ws, r.Service, r.Port)); err != nil {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
 	return nil
 }
 
-// RemoveForwardRecord borra el registro de port en ws si es de pid: otro
-// forward pudo tomar el puerto después.
-func RemoveForwardRecord(dir, ws string, port uint16, pid int) {
-	if dir == "" || !validWS(ws) {
+// RemoveForwardRecord borra el registro de port, de service o del workspace
+// ws, si es de pid: otro forward pudo tomar el puerto después.
+func RemoveForwardRecord(dir, ws, service string, port uint16, pid int) {
+	if dir == "" || !validWS(ws) || !validService(service) {
 		return
 	}
-	if r, ok := readRecord(recordPath(dir, ws, port)); ok && r.PID == pid {
-		_ = os.Remove(recordPath(dir, ws, port))
+	if r, ok := readRecord(recordPath(dir, ws, service, port)); ok && r.PID == pid {
+		_ = os.Remove(recordPath(dir, ws, service, port))
 	}
 }
 
@@ -151,11 +170,31 @@ func readRecord(path string) (ForwardRecord, bool) {
 	return r, true
 }
 
-// ListForwardRecords devuelve los reenvíos vivos de ws, por puerto. Borra
-// los registros rotos y los de un proceso que ya no existe o que no es un
-// `yoby forward`.
+// ListForwardRecords devuelve los reenvíos vivos de los puertos del
+// contenedor de ws, por puerto. Borra los registros rotos y los de un proceso
+// que ya no existe o que no es un `yoby forward`.
 func ListForwardRecords(dir, ws string) map[uint16]ForwardRecord {
 	out := map[uint16]ForwardRecord{}
+	for _, r := range liveRecords(dir, ws) {
+		if r.Service == "" {
+			out[r.Port] = r
+		}
+	}
+	return out
+}
+
+// ListServiceForwards devuelve los reenvíos vivos de los servicios de ws, por
+// servicio y puerto (ADR-0049).
+func ListServiceForwards(dir, ws string) []ForwardRecord {
+	out := slices.DeleteFunc(liveRecords(dir, ws), func(r ForwardRecord) bool { return r.Service == "" })
+	slices.SortFunc(out, func(a, b ForwardRecord) int {
+		return cmp.Or(strings.Compare(a.Service, b.Service), cmp.Compare(a.Port, b.Port))
+	})
+	return out
+}
+
+func liveRecords(dir, ws string) []ForwardRecord {
+	var out []ForwardRecord
 	if dir == "" || !validWS(ws) {
 		return out
 	}
@@ -170,11 +209,11 @@ func ListForwardRecords(dir, ws string) map[uint16]ForwardRecord {
 		}
 		path := filepath.Join(dir, ws, name)
 		r, ok := readRecord(path)
-		if !ok || name != strconv.Itoa(int(r.Port))+".json" || !isForwardProcess(r) {
+		if !ok || name != recordName(r.Service, r.Port) || !isForwardProcess(r) {
 			_ = os.Remove(path)
 			continue
 		}
-		out[r.Port] = r
+		out = append(out, r)
 	}
 	return out
 }

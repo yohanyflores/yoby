@@ -70,6 +70,11 @@ const (
 	opPublishAgent         = "publish_agent"
 	opObserveKnownHosts    = "observe_known_hosts"
 	opObserveAgentAccounts = "observe_agent_accounts"
+	opObserveServices      = "observe_services"
+	opComposeConfig        = "compose_config"
+	opComposeCheck         = "compose_check"
+	opContainerLogs        = "container_logs"
+	opReadMetaFile         = "read_meta_file"
 )
 
 // serverLogRel es el registro del servidor, relativo al home del target:
@@ -107,6 +112,7 @@ type targetArgs struct {
 	Lock      uint64            `json:"lock,omitempty"`
 	Retained  uint64            `json:"retained,omitempty"`
 	Inbox     []inboxEntry      `json:"inbox,omitempty"`
+	Data      []byte            `json:"data,omitempty"`
 }
 
 // applyResult es lo que devuelve la aplicación de un plan además del error:
@@ -503,6 +509,16 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 		return p.DockerReadImageFile(ctx, a.Image, a.File)
 	case opDockerFindContainers:
 		return p.DockerFindContainers(ctx, a.Labels)
+	case opObserveServices:
+		return p.ObserveServices(ctx, a.Root, a.Project)
+	case opComposeConfig:
+		return p.ComposeConfig(ctx, a.Data)
+	case opComposeCheck:
+		return nil, p.ComposeCheck(ctx, a.Project, a.Data)
+	case opContainerLogs:
+		return p.ContainerLogs(ctx, a.Container, a.N)
+	case opReadMetaFile:
+		return p.ReadMetaFile(a.Dir, a.Name)
 	case opDockerExec:
 		return p.DockerExec(ctx, a.Container, a.User, a.WorkDir, a.Env, a.Args...)
 	case opLockWorkspace:

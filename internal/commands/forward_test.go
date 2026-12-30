@@ -85,6 +85,8 @@ type portsFixture struct {
 
 	mu        sync.Mutex
 	container local.ContainerInfo
+	// services son los contenedores de los servicios.
+	services []local.ContainerInfo
 	// hangFind hace que la búsqueda del contenedor no conteste hasta que se
 	// cancele su contexto; finding avisa que llegó ahí.
 	hangFind bool
@@ -145,8 +147,9 @@ func newPortsFixture(t *testing.T) *portsFixture {
 		if f.gone {
 			return nil, nil
 		}
-		return []local.ContainerInfo{f.container}, nil
+		return append([]local.ContainerInfo{f.container}, f.services...), nil
 	}
+	sf.deps.open.services.volumes = func(context.Context, string) ([]local.VolumeInfo, error) { return nil, nil }
 	sf.deps.open.dockerExec = f.exec
 	f.deps = forwardDeps{
 		open:   sf.deps.open,
@@ -2037,5 +2040,179 @@ func TestForwardWindowAlreadyForwarded(t *testing.T) {
 	res, err = forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}}, f.deps)
 	if err != nil || res.Focused || res.Text() != "Ya se reenvía (8000 → 127.0.0.1:8001)." {
 		t.Fatalf("sin socket = %+v, %v, %q", res, err, res.Text())
+	}
+}
+
+// serviceWorld agrega al fixture el servicio name, en marcha con ip.
+func (f *portsFixture) serviceWorld(name, ip string) {
+	project := f.container.Labels[workspace.LabelComposeProject]
+	root := filepath.Dir(filepath.Dir(f.container.Mounts[0].Source))
+	root = filepath.Dir(root)
+	svc := local.ContainerInfo{ID: name + "-1", Running: true, Networks: map[string]string{project + "_default": ip},
+		Labels: map[string]string{workspace.LabelComposeProject: project, workspace.LabelComposeService: name, workspace.LabelServiceRoot: local.RootHash(root)}}
+	f.services = append(f.services, svc)
+}
+
+func (f *portsFixture) setService(i int, fn func(*local.ContainerInfo)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(&f.services[i])
+}
+
+// «Reenviar un servicio»: a la IP de su contenedor, sin puentes ni healthcheck,
+// y siguiéndolo si se recrea.
+func TestForwardService(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remoto=%v", remote), func(t *testing.T) {
+			f := newPortsFixture(t)
+			ws := "api-fix"
+			if remote {
+				f.remote(t)
+				ws = "api-remoto"
+			}
+			f.serviceWorld("mi-pg", "10.0.0.7")
+			runtime := t.TempDir()
+			f.sf.env["XDG_RUNTIME_DIR"] = runtime
+			r, err := f.start(t, ForwardOptions{Workspace: ws, Ports: []string{"mi-pg:5432:15432"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.transport.mu.Lock()
+			first := slices.Clone(f.transport.starts)
+			f.transport.mu.Unlock()
+			if len(first) != 1 || first[0].String() != "10.0.0.7" || len(f.execs) != 0 {
+				t.Fatalf("destinos = %v, órdenes = %v", first, f.execs)
+			}
+			if p := f.ready.Ports[0]; p.Service != "mi-pg" || p.Port != 5432 || p.Local != 15432 || !strings.Contains(f.ready.Text(), "mi-pg:5432 → 127.0.0.1:15432") {
+				t.Fatalf("listo = %+v", f.ready)
+			}
+			rec := filepath.Join(runtime, "yoby", "forwards", ws, "mi-pg_5432.json")
+			if !pathExists(rec) {
+				t.Error("no quedó su registro")
+			}
+			// Apagado: un corte que se reintenta. Recreado con otra IP: lo sigue.
+			f.setService(0, func(c *local.ContainerInfo) { c.Running = false })
+			r.step(t)
+			f.setService(0, func(c *local.ContainerInfo) {
+				c.ID, c.Running, c.Networks = "mi-pg-2", true, map[string]string{f.container.Labels[workspace.LabelComposeProject] + "_default": "10.0.0.9"}
+			})
+			for range 20 {
+				r.step(t)
+				f.transport.mu.Lock()
+				last := f.transport.starts[len(f.transport.starts)-1]
+				f.transport.mu.Unlock()
+				if last.String() == "10.0.0.9" {
+					break
+				}
+			}
+			f.transport.mu.Lock()
+			last := f.transport.starts[len(f.transport.starts)-1]
+			f.transport.mu.Unlock()
+			if last.String() != "10.0.0.9" {
+				t.Fatalf("no siguió al servicio: %v", f.transport.starts)
+			}
+			if err := r.stop(t); err != nil {
+				t.Fatal(err)
+			}
+			if pathExists(rec) {
+				t.Error("el registro quedó")
+			}
+		})
+	}
+}
+
+func TestForwardServiceErrors(t *testing.T) {
+	f := newPortsFixture(t)
+	f.serviceWorld("postgres", "10.0.0.7")
+	for _, ports := range [][]string{{"postgres:5432", "8000"}, {"8000", "postgres:5432"}, {"postgres:5432", "redis:6379"}} {
+		_, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: ports})
+		requireCode(t, err, "cli.usage", CategoryUsage)
+	}
+	_, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"redis:6379"}})
+	requireCode(t, err, "service.not_running", CategoryGeneral)
+	f.services[0].Running = false
+	_, err = f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"postgres:5432"}})
+	requireCode(t, err, "service.not_running", CategoryGeneral)
+	f.services[0].Running, f.services[0].Labels[workspace.LabelServiceRoot] = true, "otra"
+	_, err = f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"postgres:5432"}})
+	requireCode(t, err, "workspace.foreign_container", CategoryGeneral)
+}
+
+// «El mismo puerto en dos servicios»: el puerto local que ports.toml fija para
+// el workspace no alcanza a un servicio, y --window, --stop y --open lo
+// distinguen.
+func TestForwardServiceOptions(t *testing.T) {
+	f := newPortsFixture(t)
+	writeFixture(t, filepath.Join(f.sf.fx.catalogDir, "projects", "api", "ports.toml"), "[ports.5432]\nlocal = 9100\n", 0o644)
+	f.serviceWorld("postgres", "10.0.0.7")
+	r, err := f.start(t, ForwardOptions{Workspace: "api-fix", Ports: []string{"postgres:5432"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.ready.Ports[0].Local != 5432 {
+		t.Fatalf("usó el local del workspace: %+v", f.ready)
+	}
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	rec := &windowRecorder{}
+	f.deps.open.hostApplier = rec
+	f.deps.open.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{KittyPath: "/fake/kitty"} }
+	f.deps.open.executable = func() (string, error) { return "/abs/yoby", nil }
+	f.deps.findKittySocket = func(string, string) (string, bool) { return "/run/s.sock", true }
+	records := []local.ForwardRecord{{Service: "postgres", Port: 5432, Local: 5432, PID: 7, State: local.ForwardReady}}
+	f.deps.serviceRecords = func(string, string) []local.ForwardRecord { return records }
+	window := func(port string) ForwardWindowResult {
+		t.Helper()
+		rec.plans = nil
+		res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{port}}, f.deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := window("reportes:5432"); len(res.Live) != 0 || rec.plans[0].Steps[0].(plan.KittyTabStep).Mark != "reportes_5432" {
+		t.Fatalf("otro servicio = %+v, %+v", res, rec.plans)
+	}
+	if res := window("postgres:5432"); len(res.Live) != 1 || !res.Focused || res.Text() != "Ya se reenvía (postgres:5432 → 127.0.0.1:5432): enfocado su panel en la ventana de api-fix." {
+		t.Fatalf("vivo = %+v, %q", res, res.Text())
+	}
+	if res := window("5432"); len(res.Live) != 0 {
+		t.Fatalf("el del workspace no es el del servicio: %+v", res)
+	}
+	records = append(records, local.ForwardRecord{Service: "reportes", Port: 5432, Local: 15432, PID: 8, State: local.ForwardReady})
+	stop, err := forwardStopAt(f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "reportes:5432"})
+	if err != nil || stop.Service != "reportes" || !slices.Equal(f.stopped, []int{8}) {
+		t.Fatalf("stop = %+v, %v, %v", stop, err, f.stopped)
+	}
+	if open, err := forwardOpenAt(context.Background(), f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "postgres:5432"}); err != nil || open.URL != "http://127.0.0.1:5432" {
+		t.Fatalf("open = %+v, %v", open, err)
+	}
+	_, err = forwardStopAt(f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "5432"})
+	requireCode(t, err, "forward.not_forwarded", CategoryGeneral)
+	_, err = forwardStopAt(f.deps, ForwardTargetOptions{Workspace: "api-fix", Port: "postgres:5432:1"})
+	requireCode(t, err, "forward.invalid_port", CategoryUsage)
+
+	// --keep vuelve al mismo servicio y al mismo local.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls [][]string
+	run := func(_ context.Context, o ForwardOptions, ready func(ForwardResult), _ func(ForwardEvent)) error {
+		calls = append(calls, o.Ports)
+		if len(calls) == 1 {
+			ready(ForwardResult{Ports: []ForwardedPort{{Service: "postgres", Port: 5432, Local: 5433}}})
+			return NewError(CategoryGeneral, "service.not_running", "apagado")
+		}
+		cancel()
+		return nil
+	}
+	now := func(time.Duration) <-chan time.Time { ch := make(chan time.Time, 1); ch <- time.Time{}; return ch }
+	if err := forwardKeep(ctx, ForwardOptions{Ports: []string{"postgres:5432"}}, run, now, keepHooks{}, func(ForwardResult) {}, func(ForwardEvent) {}, func(error, time.Duration) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || !slices.Equal(calls[1], []string{"postgres:5432:5433"}) {
+		t.Fatalf("keep = %v", calls)
 	}
 }

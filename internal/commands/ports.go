@@ -226,48 +226,77 @@ func ProjectEditPorts(ctx context.Context, project string) (PortsEditResult, err
 }
 
 func portsEditAt(ctx context.Context, catalogDir, project string, deps miseEditDeps) (PortsEditResult, error) {
-	none := PortsEditResult{}
-	notFound := NewError(CategoryGeneral, "project.not_found", fmt.Sprintf("el proyecto %q no existe en el catálogo", project))
-	id, err := catalog.ParseID(project)
+	id, rel, status, err := projectFileEditAt(ctx, catalogDir, project, projectFileEdit{
+		path: catalog.ProjectPortsPath, code: "ports", template: portsTemplate,
+	}, deps)
 	if err != nil {
-		return none, notFound
+		return PortsEditResult{}, err
 	}
-	rel := catalog.ProjectPortsPath(id)
+	return PortsEditResult{Project: id.String(), Path: rel, Status: status}, nil
+}
+
+// projectFileEdit es un archivo de projects/<id>/ que se edita entero con el
+// editor del usuario.
+type projectFileEdit struct {
+	path func(catalog.ID) string
+	// code es el prefijo de los códigos de error.
+	code string
+	// template es el contenido inicial si el archivo no existe.
+	template string
+	// validate comprueba lo editado, además de que el catálogo sea válido;
+	// nil no comprueba nada más.
+	validate func(catalog.Project) error
+}
+
+func projectFileEditAt(ctx context.Context, catalogDir, project string, fe projectFileEdit, deps miseEditDeps) (id catalog.ID, rel, status string, err error) {
+	none := catalog.ID{}
+	notFound := NewError(CategoryGeneral, "project.not_found", fmt.Sprintf("el proyecto %q no existe en el catálogo", project))
+	id, err = catalog.ParseID(project)
+	if err != nil {
+		return none, "", "", notFound
+	}
+	rel = fe.path(id)
 	if _, err := os.Stat(filepath.Join(catalogDir, ".git")); err == nil {
 		if err := checkUncommitted(ctx, catalogDir, rel, "antes de editarlo"); err != nil {
-			return none, err
+			return none, "", "", err
 		}
 	}
 	cat, err := preflightCatalogMutation(ctx, catalogDir)
 	if err != nil {
-		return none, err
+		return none, "", "", err
 	}
 	if _, ok := cat.Projects()[id]; !ok {
-		return none, notFound
+		return none, "", "", notFound
 	}
 	if err := checkNoLinks(catalogDir, rel); err != nil {
-		return none, err
+		return none, "", "", err
 	}
 	original, err := os.ReadFile(filepath.Join(catalogDir, filepath.FromSlash(rel)))
 	exists := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return none, WrapError(CategoryGeneral, "catalog.load_failed", err.Error(), err)
+		return none, "", "", WrapError(CategoryGeneral, "catalog.load_failed", err.Error(), err)
 	}
 	start := original
 	if !exists {
 		// Un archivo nuevo empieza con un ejemplo comentado.
-		start = []byte(portsTemplate)
+		start = []byte(fe.template)
 	}
-	status, err := editCatalogFileAt(ctx, catalogDir, catalogFileEdit{
-		rel: rel, code: "ports", project: id, lock: true,
+	status, err = editCatalogFileAt(ctx, catalogDir, catalogFileEdit{
+		rel: rel, code: fe.code, project: id, lock: true,
 		original: original, exists: exists, start: start,
-		msg:      fmt.Sprintf("feat(catalog): editar ports.toml de %s", id),
-		validate: func(catalog.Catalog) error { return nil },
+		msg: fmt.Sprintf("feat(catalog): editar %s de %s", filepath.Base(rel), id),
+		validate: func(cat catalog.Catalog) error {
+			if fe.validate == nil {
+				return nil
+			}
+			return fe.validate(cat.Projects()[id])
+		},
+		failOnDiscard: true,
 	}, deps)
 	if err != nil {
-		return none, err
+		return none, "", "", err
 	}
-	return PortsEditResult{Project: id.String(), Path: rel, Status: status}, nil
+	return id, rel, status, nil
 }
 
 // portsTemplate es el contenido inicial de un ports.toml que no existe: solo

@@ -137,6 +137,8 @@ type Project struct {
 	mise         MiseLayer
 	miseImport   MiseImport
 	ports        map[uint16]PortSettings
+	services     ServicesFragment
+	tunnels      []Tunnel
 }
 
 // MiseImport devuelve la importación de mise aprobada del proyecto

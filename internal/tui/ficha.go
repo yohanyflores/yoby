@@ -33,14 +33,14 @@ const (
 var fichaTabs = []fichaTab{tabAccounts, tabExperience, tabNetwork, tabInbox, tabSettings}
 
 func (t fichaTab) String() string {
-	return [...]string{"cuentas", "experiencia", "red", "inbox", "ajustes"}[t]
+	return [...]string{"cuentas", "experiencia", "puertos", "inbox", "ajustes"}[t]
 }
 
 // label es el nombre de la pestaña en la ficha; short, el corto, para cuando
 // no entran todas (80 columnas).
 func (t fichaTab) label(short bool) string {
 	if short && t == tabExperience {
-		return "exper."
+		return "exp"
 	}
 	return t.String()
 }
@@ -72,19 +72,19 @@ type tabState struct {
 	accounts commands.AgentAccountListResult
 	inbox    commands.InboxListResult
 	settings commands.WorkspaceSettingsResult
-	// ports son los puertos que escuchan en el contenedor (red).
+	// ports son los puertos que escuchan en el contenedor (pestaña puertos).
 	ports commands.ForwardListResult
-	// off dice que red no consultó porque el manager sabe el workspace
+	// off dice que la pestaña puertos no consultó porque el manager sabe el workspace
 	// apagado: `r` consulta igual.
 	off bool
 	// listening son los puertos que escuchaban en la consulta anterior de
-	// red, la base de «al aparecer»; fresh, los que aparecieron con notify.
+	// puertos, la base de «al aparecer»; fresh, los que aparecieron con notify.
 	listening map[uint16]bool
 	fresh     map[uint16]bool
 	// pendingOpen son los puertos que aparecieron con open mientras su
 	// reenvío reintentaba o no llegaba: se abren cuando quede listo.
 	pendingOpen map[uint16]bool
-	// selPort es el puerto elegido en red, para volver a él tras un corte.
+	// selPort es el puerto elegido en puertos, para volver a él tras un corte.
 	selPort uint16
 	// experience es la revisión de upgrade del workspace; back, la de
 	// volver a la anterior, que se pide al elegir esa fila.
@@ -360,7 +360,7 @@ func (m *model) fichaRead(msg fichaReadMsg) tea.Cmd {
 		}
 		return nil
 	}
-	// En red, la fila elegida sigue al puerto, aunque cambie su lugar.
+	// En puertos, la fila elegida sigue al puerto, aunque cambie su lugar.
 	var keep uint16
 	if msg.tab == tabNetwork && msg.tab == f.tab {
 		keep = st.selPort
@@ -1016,7 +1016,7 @@ type dialog struct {
 	// se nombran.
 	clip     []commands.ClipboardFile
 	clipWhat string
-	// port es el puerto de una ventana de la pestaña red.
+	// port es el puerto de una ventana de la pestaña puertos.
 	port uint16
 }
 

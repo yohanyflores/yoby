@@ -72,7 +72,7 @@ func (c *controlModel) render() (string, []tea.Image) {
 }
 
 // window es la ventana abierta sobre el control: la suya, o la de la ficha
-// (una pregunta de red, inbox o ajustes, o el selector de carpetas).
+// (una pregunta de puertos, inbox o ajustes, o el selector de carpetas).
 func (c *controlModel) window(w, h int) (string, int, int) {
 	d := c.dlg
 	if d == nil {
@@ -96,15 +96,19 @@ func (c *controlModel) window(w, h int) (string, int, int) {
 	split := len(d.intro) - min(d.tail, len(d.intro))
 	var tail []string
 	for i, l := range d.intro {
+		st := sText
+		if d.danger && i == 0 {
+			st = sDanger
+		}
 		for _, part := range wrap(l, bw-4) {
 			if i < split {
-				lines = append(lines, sText.Render(part))
+				lines = append(lines, st.Render(part))
 			} else {
 				tail = append(tail, sText.Render(part))
 			}
 		}
 	}
-	if d.purpose == "create" || d.review != nil && d.review.AtRisk {
+	if d.typed() {
 		tail = append(tail, "", paint(bw-4, nil, append([]seg{{"› ", sBrand}}, textSegs(d.text, d.back, bw-7, sText, cBrand)...)...))
 	}
 	// Una revisión que no entra se recorre con ↑↓, y la pregunta y la
@@ -131,7 +135,12 @@ func (c *controlModel) headLines(w int) ([]string, *tea.Image) {
 			seg{" · identidad ", sMuted}, seg{e.identity, sText})
 	}
 	state, st := c.containerText()
-	second := []seg{{" ", sText}, {state, st}}
+	second := []seg{{" ", sText}}
+	// Producción, primero: a la vista en cualquier sección y ancho.
+	if prod := c.production(); len(prod) > 0 {
+		second = append(second, seg{" PRODUCCIÓN: " + strings.Join(prod, ", ") + " ", productionStyle()}, seg{"  ", sText})
+	}
+	second = append(second, seg{state, st})
 	exp := c.head.experience
 	switch {
 	case exp.err != nil && !exp.loading:
@@ -158,6 +167,12 @@ func (c *controlModel) headLines(w int) ([]string, *tea.Image) {
 	return []string{paint(w, nil, first...), paint(w, nil, second...)}, img
 }
 
+// productionStyle es la señal de un túnel de producción abierto: blanco sobre
+// rojo.
+func productionStyle() lipgloss.Style {
+	return lipgloss.NewStyle().Background(cDanger).Foreground(lipgloss.Color("#ffffff")).Bold(true)
+}
+
 // containerText dice cómo está el contenedor, o que no se sabe.
 func (c *controlModel) containerText() (string, lipgloss.Style) {
 	r, e := c.head.read, c.entry()
@@ -178,12 +193,32 @@ func (c *controlModel) containerText() (string, lipgloss.Style) {
 // sectionBar son las secciones, con la elegida resaltada.
 func (c *controlModel) sectionBar(w int) string {
 	var segs []seg
+	// En una pantalla angosta, los nombres cortos.
+	full := 0
+	for _, s := range ctlSections {
+		full += lipgloss.Width(s.String()) + 5
+	}
+	if c.settings {
+		full += 9
+	}
+	// Si no entran, se acortan las que hagan falta, empezando por worktrees.
+	short := map[ctlSection]bool{}
+	for _, s := range []ctlSection{secWorktrees, secServices} {
+		if full > w {
+			short[s] = true
+			full -= lipgloss.Width(s.String()) - lipgloss.Width(s.short())
+		}
+	}
 	for i, s := range ctlSections {
 		st := sSub
 		if s == c.sec && !c.settings {
 			st = lipgloss.NewStyle().Background(cSel).Foreground(cBrand).Bold(true)
 		}
-		label := fmt.Sprintf(" %d %s ", i+1, s)
+		name := s.String()
+		if short[s] {
+			name = s.short()
+		}
+		label := fmt.Sprintf(" %d %s ", i+1, name)
 		x := segsWidth(segs)
 		c.in.addHit(x, x+lipgloss.Width(label), ctlHead-2, ctlHead-2, "csec", strconv.Itoa(i))
 		segs = append(segs, seg{label, st}, seg{" ", sText})
@@ -196,6 +231,17 @@ func (c *controlModel) sectionBar(w int) string {
 
 // body es el cuerpo de una sección propia, en room filas.
 func (c *controlModel) body(w, room int) []string {
+	if c.sec == secServices && (c.logs != nil || c.compose != nil) {
+		var out []bline
+		if n := c.viewNote; n != nil {
+			out = append(wrapped(n.st, n.text, w-2), plain(sText, ""))
+		}
+		lines := c.logLines
+		if c.logs == nil {
+			lines = c.composeLines
+		}
+		return c.paintBody(append(out, lines(w-2, max(1, room-len(out)))...), -2, w, room)
+	}
 	var body []bline
 	for _, n := range c.notice[c.sec] {
 		body = append(body, wrapped(n.st, c.in.noteText(tabNetwork, c.ws, n), w-2)...)
@@ -213,6 +259,10 @@ func (c *controlModel) body(w, room int) []string {
 		body = append(body, c.worktreeLines(w-2)...)
 	case secRepos:
 		body = append(body, c.repoLines(w-2)...)
+	case secServices:
+		body = append(body, c.serviceLines(w-2)...)
+	case secTunnels:
+		body = append(body, c.tunnelLines(w-2)...)
 	}
 	return c.paintBody(body, c.rows[c.sec], w, room)
 }
@@ -410,7 +460,10 @@ func (c *controlModel) repoLines(w int) []bline {
 // footer son las teclas de lo que está a la vista.
 func (c *controlModel) footer(w int) string {
 	var keys [][2]string
+	form := c.in.mode == modeForm
 	switch {
+	case form:
+		keys = c.in.formKeys()
 	case c.settings:
 		keys = [][2]string{{"↑↓", "elegir"}, {"⏎", "cambiar"}, {"esc", "volver"}}
 	case c.sec == secPorts:
@@ -421,6 +474,10 @@ func (c *controlModel) footer(w int) string {
 		keys = [][2]string{{"⏎", "abrir"}, {"n", "nuevo"}, {"d", "borrar"}, {"r", "consultar"}}
 	case c.sec == secRepos:
 		keys = [][2]string{{"r", "leer"}}
+	case c.sec == secServices:
+		keys = c.serviceHints()
+	case c.sec == secTunnels:
+		keys = c.tunnelHints()
 	case c.sec == secInbox:
 		if what := c.in.enterLabel(); what != "" {
 			keys = append(keys, [2]string{"⏎", what})
@@ -441,17 +498,17 @@ func (c *controlModel) footer(w int) string {
 		}
 		keys = append(keys, [2]string{"r", "consultar"})
 	}
-	if c.retry[c.sec] != nil && !c.settings {
+	if c.retry[c.sec] != nil && !c.settings && !form {
 		keys = append(keys, [2]string{"t", "conectar y repetir"})
 	}
-	if !c.settings {
+	if !c.settings && !form {
 		keys = append(keys, [2]string{"←→", "sección"}, [2]string{"a", "ajustes"})
 	}
 	keys = append(keys, [2]string{"ctrl+c", "cerrar"})
 	var segs []seg
 	for _, k := range keys {
 		x := segsWidth(segs)
-		key, label := " "+k[0]+" ", " "+k[1]+"  "
+		key, label := " "+keyName(k[0])+" ", " "+k[1]+"  "
 		c.in.addHit(x, x+lipgloss.Width(key+label), c.in.height-1, c.in.height-1, "key", k[0])
 		segs = append(segs, seg{key, keyStyle()}, seg{label, sSub})
 	}

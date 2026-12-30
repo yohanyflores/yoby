@@ -138,7 +138,7 @@ func testExperienceRecord(t *testing.T, dir string) experience.Record {
 func testApplyExperienceFileSteps(ctx context.Context, p plan.Plan) error {
 	for _, step := range p.Steps {
 		switch step.(type) {
-		case plan.MkdirStep, plan.AnchoredMkdirStep, plan.WriteFileStep, plan.CheckpointStep:
+		case plan.MkdirStep, plan.AnchoredMkdirStep, plan.AnchoredRemoveStep, plan.WriteFileStep, plan.CheckpointStep:
 		default:
 			return errors.New("paso inesperado: " + step.Describe())
 		}

@@ -119,9 +119,39 @@ exec yoby workspace delete $IT_WS_DEL --yes --json
 stdout '"at_risk":false,"deleted":true'
 ! exists $WS
 
+# Escenarios: Base con datos y Apagado (ADR-0049). Los datos de un servicio se
+# nombran en la revisión, y borrar quita su contenedor y su volumen, también
+# con el workspace apagado.
+cp services.yaml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/services.yaml
+exec yoby workspace create $IT_WS_DEL --project $IT_PROJ
+exec yoby open $IT_WS_DEL --json
+exec yoby workspace stop $IT_WS_DEL --json
+exec yoby workspace delete $IT_WS_DEL --json
+stdout '"services_data":\["cache"\]'
+stdout '"deleted":false'
+exec yoby workspace delete $IT_WS_DEL
+stdout 'cache'
+exec docker volume ls -q --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_DEL
+stdout .
+exec yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"deleted":true'
+exec docker ps -aq --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_DEL
+! stdout .
+exec docker volume ls -q --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_DEL
+! stdout .
+! exists $WS
+
 -- readme.txt --
 inicial
 -- cambio.txt --
 CAMBIAD
+-- services.yaml --
+services:
+  cache:
+    image: alpine:3
+    command: ["sh", "-c", "echo x > /data/x; exec sleep 600"]
+    volumes: ["datos:/data"]
+volumes:
+  datos: {}
 -- atributos.txt --
 *.md filter=x

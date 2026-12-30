@@ -317,7 +317,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 			})
 		},
 	}
-	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), a.newProjectDeleteCmd(), lockCmd, importCmd, editMiseCmd, editPortsCmd)
+	projectCmd.AddCommand(createCmd, a.newProjectListCmd(), a.newProjectEditCmd(), a.newProjectDeleteCmd(), lockCmd, importCmd, editMiseCmd, editPortsCmd, a.newEditServicesCmd(), a.newEditTunnelsCmd(), a.newProjectServiceCmd(), a.newProjectTunnelCmd())
 	return projectCmd
 }
 

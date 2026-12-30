@@ -839,6 +839,10 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	if err != nil {
 		return LaneOpenResult{}, err
 	}
+	// Tampoco se entra en la red de los servicios de otra raíz (ADR-0049).
+	if _, err := observeServicesState(ctx, deps.port(), lc.resolvedTarget.RootDir, project, lc.wsID); err != nil {
+		return LaneOpenResult{}, err
+	}
 	// Un contenedor con montajes anidados no se usa ni se arranca (ADR-0022).
 	if err := rejectUnsafeMounts(beforeContainers, lc.wsID); err != nil {
 		return LaneOpenResult{}, err
@@ -1026,6 +1030,8 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	// Asegurar contenedor listo (reutilizar listo, esperar si arrancando o arrancar con flujo de open).
 	var ready workspace.Container
 	containerState := "running"
+	// startServices enciende los servicios si aquí arranca el workspace.
+	startServices := func() []string { return nil }
 	switch {
 	case existing != nil && existing.Running && existing.Health == workspace.HealthHealthy:
 		ready = toWorkspaceContainer(*existing)
@@ -1099,8 +1105,13 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		if err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 		}
-		if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+		// La contraseña de los servicios, antes que las capas que la usan.
+		secret, err := publishServicesSecret(ctx, deps.port(), lc.resolvedTarget.RootDir, lc.wsDir, lc.wsID, lc.proj.Services().Declared())
+		if err != nil {
 			return LaneOpenResult{}, err
+		}
+		if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+			return LaneOpenResult{}, hidePassword(err, secret)
 		}
 		afterContainers, err := observeWorkspaceContainers(ctx, deps, project, lc.wsDir, lc.wsID)
 		if err != nil {
@@ -1120,12 +1131,21 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 				containerState = "started"
 			}
 		}
+		// Al arrancar el workspace, sus servicios, como en `open` (ADR-0049).
+		if containerState != "running" {
+			boot := bootOfContainer(afterContainers, ready.ID)
+			startServices = func() []string {
+				releaseLock()
+				return startServicesOnOpen(ctx, connectedWorkspace{port: deps.port(), id: lc.wsID, root: lc.resolvedTarget.RootDir, dir: lc.wsDir, project: project, deps: deps},
+					lc.proj, secret, boot, opts.Progress)
+			}
+		}
 		if layersPlan, ok := workspace.LayersPlan(ready, image.Identity.ID()); ok {
 			if opts.Progress != nil {
 				_, _ = fmt.Fprintln(opts.Progress, "Aplicando las capas de mise…")
 			}
 			if err := deps.targetApplier.Apply(ctx, layersPlan); err != nil {
-				return LaneOpenResult{}, mapLayersError(err, lc.wsID, lc.proj)
+				return LaneOpenResult{}, hidePassword(mapLayersError(err, lc.wsID, lc.proj), secret)
 			}
 		} else {
 			warnings = append(warnings, fmt.Sprintf(
@@ -1245,6 +1265,10 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		// Soltar el candado antes de bloquear en la sesión interactiva,
 		// conservando el socketDir verificado de esta instancia.
 		releaseLock()
+		for _, w := range startServices() {
+			printWarning(opts.Progress, w)
+			result.Warnings = append(result.Warnings, w)
+		}
 		hostPlan := workspace.PlanLaneAttach(ready.ID, lc.proj, laneID, socketDir, lc.cat.Profile().DeploysZellijConfig())
 		if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 			return LaneOpenResult{}, WrapError(CategoryGeneral, "lane.session_failed", fmt.Sprintf(
@@ -1265,6 +1289,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 		return LaneOpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
 	}
 	result.Terminal = string(termChoice.Name)
+	result.Warnings = append(result.Warnings, startServices()...)
 	return result, nil
 }
 

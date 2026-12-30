@@ -841,6 +841,9 @@ func (m *model) adminActions() []menuItem {
 			}
 			out = append(out, menuItem{id: "adm:edit-mise", name: "editar mise.toml de " + id})
 			out = append(out, menuItem{id: "adm:edit-ports", name: "editar ports.toml de " + id})
+			out = append(out, menuItem{id: "adm:tunnels", name: "túneles de " + id})
+			out = append(out, menuItem{id: "adm:edit-services", name: "editar services.yaml de " + id})
+			out = append(out, menuItem{id: "adm:edit-tunnels", name: "editar tunnels.toml de " + id})
 			out = append(out, menuItem{id: "adm:import", name: "importar de mise desde un workspace"})
 			if p.Import != nil {
 				out = append(out, menuItem{id: "adm:clear-import", name: "retirar la importación de mise"})
@@ -915,7 +918,13 @@ func (m *model) doAdmin(id string) tea.Cmd {
 		}
 		return m.startEditMise(sel)
 	case "adm:edit-ports":
-		return m.startEditPorts(sel)
+		return m.startEditFile(sel, portsFile)
+	case "adm:tunnels":
+		return m.openTunnels(sel)
+	case "adm:edit-services":
+		return m.startEditFile(sel, servicesFile)
+	case "adm:edit-tunnels":
+		return m.startEditFile(sel, tunnelsFile)
 	case "adm:clear-import":
 		return m.openClear(sel)
 	case "adm:agents", "adm:agent-install", "adm:agent-upgrade", "adm:agent-term":

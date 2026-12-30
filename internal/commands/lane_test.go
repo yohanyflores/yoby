@@ -2733,3 +2733,64 @@ func TestLaneOpenTemporaryAgent(t *testing.T) {
 		})
 	}
 }
+
+// `lane open` enciende los servicios solo cuando arranca el workspace, después
+// de abrir la ventana, y no entra en la red de los de otra raíz (ADR-0049).
+func TestLaneOpenStartsServices(t *testing.T) {
+	quickServices(t)
+	fx, _, _, _, deps, targetApp, hostApp := setupTwoRepoLaneFixture(t)
+	docker := &dockerWorld{fail: map[plan.StepKind]error{}}
+	f := &lifecycleFixture{fx: fx, docker: docker, ws: "api-fix", wsDir: fx.wsDir, target: "laptop"}
+	f.deps.open = deps
+	f.useServices(t, postgresFragment, "postgres:17")
+	deps = f.deps.open
+	ready := deps.dockerFindContainers
+	running := false
+	deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+		ws, _ := ready(ctx, labels)
+		ws[0].Labels[workspace.LabelComposeService] = workspace.ComposeService
+		ws[0].Running = running
+		if !running {
+			ws[0].Health = ""
+		}
+		services, _ := docker.find(ctx, labels)
+		return append(ws, services...), nil
+	}
+	apply := targetApp.fn
+	targetApp.fn = func(ctx context.Context, p plan.Plan) error {
+		var rest plan.Plan
+		for _, s := range p.Steps {
+			switch s.(type) {
+			case plan.ComposeServiceUpStep:
+				if err := docker.applyServiceStep(docker, s); err != nil {
+					return err
+				}
+				continue
+			case plan.ComposeUpStep:
+				running = true
+			}
+			if err := apply(ctx, plan.Plan{Steps: append(rest.Steps, s)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	upsAtWindow := -1
+	hostApp.fn = func(context.Context, plan.Plan) error { upsAtWindow = len(docker.ups); return nil }
+	open := func(lane string) (LaneOpenResult, error) {
+		return laneOpenAt(context.Background(), fx.catalogDir, fx.localFile, LaneOpenOptions{Workspace: "api-fix", Lane: lane}, deps)
+	}
+	res, err := open("uno")
+	if err != nil || upsAtWindow != 0 || !f.serviceRunning("postgres") || res.Container.State == "running" {
+		t.Fatalf("al arrancar = %+v, %v, %d", res, err, upsAtWindow)
+	}
+	// Con el workspace en marcha, otra lane no enciende nada.
+	docker.containers[0].Running = false
+	if _, err := open("dos"); err != nil || f.serviceRunning("postgres") {
+		t.Fatalf("en marcha = %v", err)
+	}
+	docker.containers[0].Labels[workspace.LabelServiceRoot] = "otra"
+	if _, err := open("tres"); !isCode(err, "workspace.foreign_container") {
+		t.Fatalf("de otra raíz = %v", err)
+	}
+}

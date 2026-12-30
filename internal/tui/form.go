@@ -115,6 +115,8 @@ type form struct {
 	// abrir, y las labels que el filtro oculta, que se conservan.
 	origLabels, origIdents, origRepos []string
 	hiddenLabels                      []string
+	// tunnel es lo propio del formulario de un túnel.
+	tunnel *tunnelForm
 }
 
 // formOptions son las opciones del catálogo, sin filtro: el manager filtra
@@ -663,6 +665,7 @@ func (m *model) keyForm(k tea.KeyPressMsg) tea.Cmd {
 				if x.key == "icono" && f.kind == formWorkspace {
 					f.styled = true
 				}
+				f.tunnelFields()
 				m.suggest(f)
 				return m.loadFormIcon()
 			}
@@ -735,6 +738,8 @@ func (m *model) typed(f *form, x *formField) {
 		if adminForm(f) {
 			m.suggestHosts(x)
 		}
+	case "puerto":
+		f.tunnelFields()
 	}
 }
 

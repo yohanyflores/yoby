@@ -23,6 +23,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 | `openspec/specs/` | **Qué hace el sistema hoy** (*Living Specs* por capacidad). | Se actualiza al sincronizar/archivar cambios. |
 | `openspec/changes/` | **Trabajo activo** (`proposal.md`, `design.md`, `specs/`, `tasks.md`) e historial en `archive/`. | Efímero mientras está activo; inmutable en `archive/`. |
 | `docs/ARCHITECTURE.md` | **Mapa global del sistema** (módulos, fronteras y flujos; máx. 1–2 páginas). | Vivo; se revisa antes de archivar cada cambio. |
+| `docs/ESTILO-TUI.md` | **Guía de estilo de la TUI** (colores, filas, grupos, ventanas y teclas). | Viva; un patrón nuevo se agrega ahí antes de usarlo. |
 | `docs/ROADMAP.md` | **Backlog:** hitos, orden, estado y fases futuras. | Vivo; se actualiza al archivar cada cambio. |
 | `docs/exploraciones/` | **Lluvias de ideas y pruebas desechables** sobre un tema (texto, capturas y código en un módulo aparte). No deciden nada. | Libre; lo que se decide pasa a un ADR, al ROADMAP o a un cambio. |
 | `docs/adr/NNNN-*.md` | **Decisiones duraderas de arquitectura** y sus *trade-offs*. | Editable mientras no exista implementación, es decir, hasta que se archive el primer cambio de OpenSpec con código. Desde entonces es inmutable: para cambiar una decisión se crea un ADR nuevo, y en el anterior solo se edita `Estado` → `Reemplazado por ADR-XXXX`, o `Reemplazado en parte por ADR-XXXX` si el nuevo cambia solo una parte y el resto sigue vigente. |
@@ -54,6 +55,7 @@ Este archivo define las reglas operativas para cualquier agente de código que t
 - **Planes:** el núcleo de cada slice es puro y devuelve un plan como datos; el borde de la slice solo lee y observa. **Solo `internal/commands` importa los ejecutores del plan y lo aplica** ([ADR-0009](docs/adr/0009-organizacion-del-codigo-y-dependencias-base.md)).
 - **Entradas externas** (catálogo, `local.toml`, flags, salidas de binarios): se convierten una sola vez, en el borde, a tipos de dominio válidos por construcción (*parse, don't validate*).
 - **TUI:** llama, en el mismo proceso, a la misma capa de comandos que usa el CLI y consume el mismo resultado estructurado que serializa `--json`. Nunca llama a paquetes internos directamente ni tiene lógica propia ([ADR-0002](docs/adr/0002-lenguaje-y-runtime-del-launcher.md)).
+- **Estilo de la TUI:** antes de dibujar o cambiar una pantalla, leer [`docs/ESTILO-TUI.md`](docs/ESTILO-TUI.md) y reutilizar sus patrones; uno nuevo se agrega ahí primero, como regla general.
 - **Conexiones SSH de larga vida** (agente reenviado, port forwards): siempre en una conexión propia con `ControlPath=none` ([ADR-0006](docs/adr/0006-interaccion-entre-host-y-workspace.md)).
 - Antes de un cambio que cruce componentes, leer los invariantes de [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4.
 

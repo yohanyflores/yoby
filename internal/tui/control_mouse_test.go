@@ -56,7 +56,7 @@ func TestControlMouseDeleteNeedsKeyboard(t *testing.T) {
 	}
 }
 
-// La rueda mueve la fila elegida; en red, un doble clic reenvía como ⏎, y
+// La rueda mueve la fila elegida; en puertos, un doble clic reenvía como ⏎, y
 // el menú del puerto se elige con un clic.
 func TestControlMouseWheelAndPorts(t *testing.T) {
 	f := ctlFakeAPI()
@@ -107,4 +107,69 @@ func TestControlMouseInbox(t *testing.T) {
 	h.clickOn("key", "p")
 	h.keys("enter")
 	h.mustShow("Subido: /workspace/inbox/a.pdf")
+}
+
+// «Vaciar» con el mouse: un clic dentro no confirma y uno fuera cierra; los
+// datos solo se borran con el teclado.
+func TestControlMouseServices(t *testing.T) {
+	f := ctlServices()
+	f.ctlf().reset = commands.ServiceResetResult{Volumes: []string{"datos"}}
+	h := newCtlHarness(t, f, 120, 30)
+	h.clickOn("csec", "5")
+	if h.c.sec != secServices {
+		t.Fatalf("sección = %v", h.c.sec)
+	}
+	h.keys("v")
+	h.mustShow("vaciar postgres")
+	h.clickOn("box", "")
+	if h.c.dlg == nil {
+		t.Fatal("un clic dentro cerró la ventana")
+	}
+	h.clickOn("key", "⏎")
+	h.mustDo("reset postgres")
+	if h.c.dlg != nil {
+		h.send(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	}
+	if h.c.dlg != nil {
+		t.Fatal("un clic fuera no cerró la ventana")
+	}
+	h.mustDo("reset postgres")
+
+	// Doble clic: enciende el apagado, y muestra la salida del encendido. El
+	// menú se elige con un clic.
+	h.clickOn("crow", "1")
+	h.clickOn("crow", "1")
+	h.mustDo("reset postgres", "start oracle")
+	h.clickOn("crow", "2")
+	h.clickOn("key", "f")
+	h.clickOn("copt", "0")
+	if got := f.list(&f.misef().fwdCalls); !slices.Contains(got, "window api s3:9000") {
+		t.Fatalf("reenvíos = %v", got)
+	}
+	h.clickOn("crow", "0")
+	h.clickOn("crow", "0")
+	h.mustShow("salida de postgres")
+	h.send(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
+	h.clickOn("key", "esc")
+	h.mustNotShow("salida de postgres")
+}
+
+// Uno de producción se pide con el mouse y se confirma con el teclado.
+func TestControlMouseTunnels(t *testing.T) {
+	h := newCtlHarness(t, ctlTunnels(), 100, 30)
+	h.clickOn("csec", "6")
+	h.clickOn("crow", "0")
+	h.clickOn("crow", "0")
+	h.mustDo("up panel")
+	h.clickOn("key", "d")
+	h.mustDo("up panel", "down panel")
+	h.clickOn("crow", "1")
+	h.clickOn("crow", "1")
+	h.mustShow("abrir pedidos, de producción")
+	h.clickOn("key", "⏎")
+	h.send(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	h.mustDo("up panel", "down panel")
+	if h.c.dlg != nil {
+		t.Fatal("un clic fuera no cerró la ventana")
+	}
 }

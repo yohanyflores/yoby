@@ -60,6 +60,7 @@ func PlanMiseLockResolve(tmpDir string, layer MiseLayer, image string, uid, gid 
 			UID:     uid,
 			GID:     gid,
 			PassEnv: append([]string(nil), LockPassEnv...),
+			Env:     map[string]string{ServicesPasswordVar: ServicesPasswordStandIn},
 		},
 	)
 	return p, nil

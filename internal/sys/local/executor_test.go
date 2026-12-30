@@ -804,7 +804,7 @@ func TestExecutorMiseLockStep(t *testing.T) {
 		plan.MkdirStep{Path: filepath.Join(lockDir, ".mise"), Perm: 0o700},
 		plan.WriteFileStep{Path: filepath.Join(lockDir, ".mise", "config.toml"), Content: "[tools]\njq = \"1.7.1\"\n"},
 		plan.CheckpointStep{Label: "lock"},
-		plan.MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: lockDir, UID: 1000, GID: 1001},
+		plan.MiseLockStep{Image: "localhost/yoby/experience:dev", Dir: lockDir, UID: 1000, GID: 1001, Env: map[string]string{"YOBY_PASSWORD": "ficticia"}},
 	)
 	if err := NewExecutor().Apply(context.Background(), p); err != nil {
 		t.Fatalf("Apply: %v", err)
@@ -813,7 +813,7 @@ func TestExecutorMiseLockStep(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "[[tools.jq]]") {
 		t.Fatalf("se esperaba el mise.lock en la carpeta temporal: %q, %v", data, err)
 	}
-	want := "run --rm --pull never --entrypoint mise --user 1000:1001 -e HOME=/tmp -e MISE_TRUSTED_CONFIG_PATHS=/lock -v " +
+	want := "run --rm --pull never --entrypoint mise --user 1000:1001 -e HOME=/tmp -e MISE_TRUSTED_CONFIG_PATHS=/lock -e YOBY_PASSWORD=ficticia -v " +
 		lockDir + ":/lock -w /lock localhost/yoby/experience:dev lock"
 	if got := dockerCalls(t, dir); len(got) != 1 || got[0] != want {
 		t.Fatalf("llamadas a docker:\n got  %q\n want %q", got, want)

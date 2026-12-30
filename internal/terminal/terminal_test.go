@@ -607,6 +607,20 @@ func TestPlanForwardTab(t *testing.T) {
 	if !slices.Equal(open.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "--open-browser", "5173"}) {
 		t.Fatalf("con navegador = %q", open.Args)
 	}
+	if step.Mark != "5173-8000" || !slices.Equal(step.Keys, []string{"5173", "8000"}) {
+		t.Fatalf("marca = %q, %q", step.Mark, step.Keys)
+	}
+	// El puerto de un servicio, también con guion en el nombre (ADR-0049).
+	ports := []string{"mi-pg:5432", "mi-pg:5433:15433"}
+	svc := PlanForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", wsID, ports, "/abs/yoby", false).Steps[0].(plan.KittyTabStep)
+	if svc.Mark != "mi-pg_5432-mi-pg_5433" || !slices.Equal(svc.Keys, []string{"mi-pg_5432", "mi-pg_5433"}) || svc.Title != "reenvío mi-pg:5432 mi-pg:5433:15433" ||
+		!slices.Equal(svc.Args[5:], ports) {
+		t.Fatalf("servicio = %+v", svc)
+	}
+	focus := PlanFocusForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", []string{"mi-pg:5432"}).Steps[0].(plan.KittyTabStep)
+	if !focus.FocusOnly || focus.Mark != "mi-pg_5432" {
+		t.Fatalf("enfocar = %+v", focus)
+	}
 }
 
 // ADR-0046: el worktree, en una pestaña de kitty marcada con su nombre, o en

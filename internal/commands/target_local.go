@@ -50,6 +50,7 @@ type localTarget struct {
 	dockerFind          func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	dockerExec          func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
 	dockerExecStream    func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
+	services            serviceDocker
 	// openGitRelay abre el contenedor de Git de ReviewWork; nil es
 	// local.OpenGitRelaySession.
 	openGitRelay func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
@@ -201,6 +202,7 @@ func (d openDeps) localTarget() localTarget {
 		dockerFind:          d.dockerFindContainers,
 		dockerExec:          d.dockerExec,
 		dockerExecStream:    d.dockerExecStream,
+		services:            d.services,
 		openGitRelay:        d.openGitRelay,
 		readGitIdentity:     d.readGlobalGitIdentity,
 		workspaceLockBase:   d.workspaceLockBase,
@@ -262,6 +264,7 @@ func defaultOpenDeps() openDeps {
 		dockerFindContainers:  local.DockerFindContainersByLabels,
 		dockerExec:            local.DockerExec,
 		dockerExecStream:      local.DockerExecStream,
+		services:              defaultServiceDocker(),
 		readGlobalGitIdentity: local.ReadGlobalGitIdentity,
 		readHostGitIdentity:   local.ReadHostGitIdentity,
 		terminalEnv: func() workspace.TerminalEnv {
@@ -609,6 +612,10 @@ func (t localTarget) ExperienceDir(dir string) (string, error) {
 }
 
 func (t localTarget) ReadExperienceRecord(dir string) ([]byte, error) {
+	return t.readMeta(dir, "experience.json")
+}
+
+func (t localTarget) readMeta(dir, name string) ([]byte, error) {
 	meta, err := t.ExperienceDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errExperienceManagementDir, err)
@@ -616,7 +623,7 @@ func (t localTarget) ReadExperienceRecord(dir string) ([]byte, error) {
 	if meta == "" {
 		return nil, nil
 	}
-	path := filepath.Join(meta, "experience.json")
+	path := filepath.Join(meta, name)
 	file, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

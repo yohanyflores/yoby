@@ -42,6 +42,11 @@ func TestTransferArgs(t *testing.T) {
 	if got := strings.Join(args[:len(args)-1], " "); got != "-T -a -o ControlPath=none -o BatchMode=yes -- srv" {
 		t.Fatalf("con batch: %q", got)
 	}
+	// La salida de un servicio va por el mismo camino (ADR-0049).
+	args, err = TransferArgs("srv", "/c/yoby", "__target-logs", false)
+	if err != nil || !strings.HasSuffix(args[len(args)-1], " sh '/c/yoby' '__target-logs'") {
+		t.Fatalf("salida de un servicio: %q, %v", args, err)
+	}
 }
 
 func TestChunkRoundTrip(t *testing.T) {

@@ -198,6 +198,9 @@ func (m *model) adminRowTwo(k adminKind, id string, cur bool, room, x, y int) (t
 		if e.window {
 			l1 = append(l1, seg{" ▣", sInfo})
 		}
+		if prod := productionMark(e); prod != nil {
+			l1 = append(l1, seg{" ", sText}, prod[0])
+		}
 		l2 = []seg{{e.project + " · " + e.target, sMuted}}
 	case kindProjects:
 		p := m.admProjectItem(id)
@@ -274,6 +277,9 @@ func (m *model) adminRowSegs(k adminKind, id string, cur bool, room, x, y int) (
 		segs := []seg{{mark + " ", st}, icon, {id, nameSt}}
 		if e.window {
 			segs = append(segs, seg{" ▣", sInfo})
+		}
+		if prod := productionMark(e); prod != nil {
+			segs = append(segs, seg{" ", sText}, prod[0])
 		}
 		// El proyecto y el target, o solo el target si no entran: la ficha
 		// los dice siempre.

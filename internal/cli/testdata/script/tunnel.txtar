@@ -1,0 +1,102 @@
+# yoby tunnel y yoby project edit-tunnels sin contenedor (ADR-0050): la ayuda,
+# los errores de uso, editar la declaración y listar con el workspace apagado.
+# Con una sesión y un bastión reales, en la integración (tuneles.txtar).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+exec yoby --help
+stdout 'tunnel'
+exec yoby tunnel --help
+stdout 'list'
+stdout 'up'
+stdout 'down'
+stdout 'edit-tunnels'
+exec yoby tunnel up --help
+stdout '--yes'
+
+# Escenario: Agregar uno.
+chmod 755 editor.sh
+env EDITOR=$WORK/editor.sh
+env TUNELES=$WORK/pedidos.toml
+exec yoby project edit-tunnels api
+stdout 'tunnels.toml'
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format:%s --name-only HEAD
+stdout '^projects/api/tunnels.toml$'
+fakedocker relevo
+exec yoby tunnel list api-fix
+stdout 'pedidos\s+cerrado\s+127.0.0.1:15432\s+db.interna:5432 por deploy@bastion:22\s+producción'
+exec yoby tunnel list api-fix --json
+stdout '"name":"pedidos","port":15432,'
+stdout '"production":true'
+stdout '"state":"closed"'
+stdout '"running":false'
+
+# Escenario: Las dos formas a la vez, sin cambiar el catálogo.
+env TUNELES=$WORK/dos.toml
+exec yoby project edit-tunnels api
+stderr 'projects/api/tunnels.toml'
+stderr 'pedidos'
+cmp $XDG_CONFIG_HOME/yoby/catalog/projects/api/tunnels.toml pedidos.toml
+
+# yoby project tunnel: el mismo puerto hacia un servicio, sin abrir un editor.
+exec yoby project tunnel api pedidos-local --port 15432 --to postgres:5432
+stdout 'pedidos-local de api: 127.0.0.1:15432 a postgres:5432'
+exec yoby tunnel list api-fix
+stdout 'pedidos-local\s+cerrado\s+127.0.0.1:15432\s+postgres:5432'
+stdout 'pedidos\s+cerrado\s+127.0.0.1:15432\s+db.interna:5432 por deploy@bastion:22\s+producción'
+exec yoby project tunnel api panel --port 18080 --json -- bash 'mis scripts/x.sh' --to
+stdout '"command":\["bash","mis scripts/x.sh","--to"\]'
+exitcode 2 yoby project tunnel api pedidos --port 70000 --json
+stdout '"code":"tunnel.invalid"'
+stdout '"field":"port"'
+exitcode 2 yoby project tunnel api pedidos --json
+stdout '"code":"cli.usage"'
+exec yoby project tunnel api pedidos-local --delete
+exec yoby project tunnel api panel --delete
+cmp $XDG_CONFIG_HOME/yoby/catalog/projects/api/tunnels.toml pedidos.toml
+exec yoby project tunnel --help
+stdout '--via'
+
+# Con el workspace apagado no se abre ni se cierra nada.
+exitcode 1 yoby tunnel up api-fix pedidos --yes --json
+stdout '"code":"workspace.not_running"'
+exitcode 1 yoby tunnel down api-fix pedidos --json
+stdout '"code":"workspace.not_running"'
+exitcode 1 yoby tunnel up api-fix nada --json
+stdout '"code":"tunnel.not_found"'
+exitcode 1 yoby tunnel list nada --json
+stdout '"code":"workspace.not_found"'
+
+# Errores de uso.
+exitcode 2 yoby tunnel list --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby tunnel up api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby project edit-tunnels api --json
+stdout '"code":"cli.usage"'
+
+-- ws.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- editor.sh --
+#!/bin/sh
+cp "$TUNELES" "$1"
+-- pedidos.toml --
+[tunnels.pedidos]
+via = "deploy@bastion"
+to = "db.interna:5432"
+port = 15432
+production = true
+-- dos.toml --
+[tunnels.pedidos]
+via = "deploy@bastion"
+to = "db.interna:5432"
+command = ["true"]
+port = 15432

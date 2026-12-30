@@ -15,10 +15,12 @@ import (
 // proyecto, o del perfil con project vacío.
 type editMiseDoneMsg struct {
 	project string
-	// ports dice que se editó ports.toml del proyecto (ADR-0044).
-	ports bool
-	res   commands.MiseEditResult
-	err   error
+	// file es el archivo del proyecto que se editó; nil, el de mise.
+	file *projectFile
+	// warnings son lo que se guardó sin validar, o lo que yoby va a ignorar.
+	warnings []string
+	res      commands.MiseEditResult
+	err      error
 }
 
 // miseFileName es el archivo que se edita.
@@ -66,20 +68,42 @@ func (m *model) startEditMise(project string) tea.Cmd {
 	})
 }
 
-// startEditPorts cede la terminal a `project edit-ports`, como
+// projectFile es un archivo del proyecto con su propio comando de edición.
+type projectFile struct {
+	name, cli string
+	edit      func(c Commands, ctx context.Context, project string) (commands.ProjectFileEditResult, error)
+}
+
+// Los puertos (ADR-0044), los servicios (ADR-0049) y los túneles (ADR-0050).
+var (
+	portsFile = &projectFile{name: "ports.toml", cli: "edit-ports",
+		edit: func(c Commands, ctx context.Context, project string) (commands.ProjectFileEditResult, error) {
+			res, err := c.ProjectEditPorts(ctx, project)
+			return commands.ProjectFileEditResult{Project: res.Project, Path: res.Path, Status: res.Status}, err
+		}}
+	servicesFile = &projectFile{name: "services.yaml", cli: "edit-services",
+		edit: func(c Commands, ctx context.Context, project string) (commands.ProjectFileEditResult, error) {
+			return c.ProjectEditServices(ctx, project)
+		}}
+	tunnelsFile = &projectFile{name: "tunnels.toml", cli: "edit-tunnels",
+		edit: func(c Commands, ctx context.Context, project string) (commands.ProjectFileEditResult, error) {
+			return c.ProjectEditTunnels(ctx, project)
+		}}
+)
+
+// startEditFile cede la terminal al comando que edita file, como
 // startEditMise.
-func (m *model) startEditPorts(project string) tea.Cmd {
+func (m *model) startEditFile(project string, file *projectFile) tea.Cmd {
 	if m.miseRunning(miseKey(project)) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	file := "projects/" + project + "/ports.toml"
-	cr := &cededRun{intro: fmt.Sprintf("yoby: editando %s; al cerrar el editor se valida y se guarda.\n", file),
+	cr := &cededRun{intro: fmt.Sprintf("yoby: editando projects/%s/%s; al cerrar el editor se valida y se guarda.\n", project, file.name),
 		ceding: m.ceding, cancel: cancel}
-	var res commands.PortsEditResult
+	var res commands.ProjectFileEditResult
 	var err error
 	cmds := m.cmds
-	cr.run = func(io.Writer) { res, err = cmds.ProjectEditPorts(ctx, project) }
+	cr.run = func(io.Writer) { res, err = file.edit(cmds, ctx, project) }
 	exec := m.execRun
 	if exec == nil {
 		exec = tea.Exec
@@ -92,7 +116,8 @@ func (m *model) startEditPorts(project string) tea.Cmd {
 				err = errors.New("no se pudo ceder la terminal al editor")
 			}
 		}
-		return editMiseDoneMsg{project: project, ports: true, res: commands.MiseEditResult{Project: project, Path: res.Path, Status: res.Status}, err: err}
+		return editMiseDoneMsg{project: project, file: file, warnings: res.Warnings,
+			res: commands.MiseEditResult{Project: project, Path: res.Path, Status: res.Status}, err: err}
 	})
 }
 
@@ -102,8 +127,8 @@ func (m *model) editMiseDone(msg editMiseDoneMsg) tea.Cmd {
 	file, short, cli := miseFileName(msg.project), "config.toml del perfil", "yoby profile edit-mise"
 	reload := m.reloadAdmin
 	switch {
-	case msg.ports:
-		file, short, cli = "projects/"+msg.project+"/ports.toml", "ports.toml de "+msg.project, "yoby project edit-ports "+msg.project
+	case msg.file != nil:
+		file, short, cli = "projects/"+msg.project+"/"+msg.file.name, msg.file.name+" de "+msg.project, "yoby project "+msg.file.cli+" "+msg.project
 	case msg.project == "":
 		reload = m.loadProfile
 	default:
@@ -127,6 +152,15 @@ func (m *model) editMiseDone(msg editMiseDoneMsg) tea.Cmd {
 		m.notice = "descartado: " + short
 	default:
 		m.notice = "sin cambios: " + short
+	}
+	if len(msg.warnings) > 0 {
+		m.showInfo("editar "+file, false, func(m *model) []string {
+			out := []string{m.notice}
+			for _, w := range msg.warnings {
+				out = append(out, "Aviso: "+commands.DisplayText(m.adminPrivate(w, "", false, cli)))
+			}
+			return out
+		})
 	}
 	return reload()
 }

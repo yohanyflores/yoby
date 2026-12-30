@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,6 +19,8 @@ import (
 type ImageInfo struct {
 	Labels      map[string]string
 	RepoDigests []string
+	// Ports son los puertos TCP que declara la imagen, ordenados.
+	Ports []uint16
 }
 
 // InspectImage observa los metadatos de una imagen local, sin descargarla.
@@ -31,7 +35,8 @@ func InspectImage(ctx context.Context, ref string) (ImageInfo, error) {
 	var raw []struct {
 		RepoDigests []string `json:"RepoDigests"`
 		Config      struct {
-			Labels map[string]string `json:"Labels"`
+			Labels       map[string]string   `json:"Labels"`
+			ExposedPorts map[string]struct{} `json:"ExposedPorts"`
 		} `json:"Config"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
@@ -44,7 +49,7 @@ func InspectImage(ctx context.Context, ref string) (ImageInfo, error) {
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	return ImageInfo{Labels: labels, RepoDigests: raw[0].RepoDigests}, nil
+	return ImageInfo{Labels: labels, RepoDigests: raw[0].RepoDigests, Ports: exposedPorts(raw[0].Config.ExposedPorts)}, nil
 }
 
 // ErrTemporaryContainerCleanup distingue un fallo al limpiar un contenedor de
@@ -90,9 +95,35 @@ func ReadImageFile(ctx context.Context, image, file string) (data []byte, err er
 	return io.ReadAll(reader)
 }
 
+// exposedPorts convierte `5432/tcp` en 5432; los de otro protocolo no cuentan.
+func exposedPorts(raw map[string]struct{}) []uint16 {
+	var out []uint16
+	for spec := range raw {
+		number, proto, _ := strings.Cut(spec, "/")
+		if proto != "" && proto != "tcp" {
+			continue
+		}
+		if n, err := strconv.ParseUint(number, 10, 16); err == nil && n > 0 {
+			out = append(out, uint16(n))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // RemoveContainer elimina solo el contenedor identificado, conservando su red.
 func RemoveContainer(ctx context.Context, id string) error {
-	_, stderr, err := runDocker(ctx, "rm", "--force", "--", id)
+	return removeContainer(ctx, id, "rm", "--force", "--", id)
+}
+
+// RemoveContainerAndVolumes es RemoveContainer, y además borra sus volúmenes
+// anónimos: los que declara la imagen sin que nadie los nombre.
+func RemoveContainerAndVolumes(ctx context.Context, id string) error {
+	return removeContainer(ctx, id, "rm", "--force", "--volumes", "--", id)
+}
+
+func removeContainer(ctx context.Context, id string, args ...string) error {
+	_, stderr, err := runDocker(ctx, args...)
 	if err != nil {
 		return dockerOperationError(ctx, "docker rm "+id, stderr, err)
 	}

@@ -50,7 +50,7 @@ const (
 )
 
 // ForwardOptions agrupa los parámetros de
-// `yoby forward [--workspace <ws>] <puerto>[:<local>]…`.
+// `yoby forward [--workspace <ws>] [<servicio>:]<puerto>[:<local>]…`.
 type ForwardOptions struct {
 	Workspace string
 	Ports     []string
@@ -61,8 +61,10 @@ type ForwardOptions struct {
 
 // ForwardedPort es la correspondencia de un puerto reenviado.
 type ForwardedPort struct {
-	Port  uint16 `json:"port"`
-	Local uint16 `json:"local"`
+	// Service es el servicio del puerto; vacío, el contenedor del workspace.
+	Service string `json:"service,omitempty"`
+	Port    uint16 `json:"port"`
+	Local   uint16 `json:"local"`
 	// Changed dice si yoby eligió un puerto local distinto del del contenedor
 	// (ocupado o privilegiado); un local indicado no cuenta como cambiado.
 	Changed bool `json:"changed"`
@@ -87,7 +89,7 @@ func (r ForwardResult) Text() string {
 		if p.Changed {
 			notes = append(notes, "puerto local cambiado")
 		}
-		line := fmt.Sprintf("  %d → 127.0.0.1:%d", p.Port, p.Local)
+		line := fmt.Sprintf("  %s → 127.0.0.1:%d", interaction.PortLabel(p.Service, p.Port), p.Local)
 		if len(notes) > 0 {
 			line += " (" + strings.Join(notes, ", ") + ")"
 		}
@@ -106,9 +108,11 @@ type ForwardEvent struct {
 
 // LiveForward es un reenvío vivo de un puerto, según su registro (ADR-0044).
 type LiveForward struct {
-	Port  uint16 `json:"port"`
-	Local uint16 `json:"local"`
-	PID   int    `json:"pid"`
+	// Service es el servicio del puerto; vacío, el contenedor del workspace.
+	Service string `json:"service,omitempty"`
+	Port    uint16 `json:"port"`
+	Local   uint16 `json:"local"`
+	PID     int    `json:"pid"`
 	// State es ready o retrying.
 	State string `json:"state"`
 }
@@ -249,9 +253,28 @@ type forwardDeps struct {
 	findKittySocket func(dir, ws string) (string, bool)
 	// Los reenvíos vivos (ADR-0044): listar, detener y abrir en el navegador.
 	listRecords func(dir, ws string) map[uint16]local.ForwardRecord
-	stopForward func(r local.ForwardRecord) error
-	openURL     func(ctx context.Context, url string) error
-	pid         int
+	// serviceRecords son los de los servicios (ADR-0049); nil, ninguno.
+	serviceRecords func(dir, ws string) []local.ForwardRecord
+	stopForward    func(r local.ForwardRecord) error
+	openURL        func(ctx context.Context, url string) error
+	pid            int
+}
+
+// liveForwards son los reenvíos vivos de service en ws, por puerto; con
+// service vacío, los del contenedor del workspace.
+func (d forwardDeps) liveForwards(ws, service string) map[uint16]local.ForwardRecord {
+	if service == "" {
+		return d.listRecords(d.recordsDir(), ws)
+	}
+	out := map[uint16]local.ForwardRecord{}
+	if d.serviceRecords != nil {
+		for _, r := range d.serviceRecords(d.recordsDir(), ws) {
+			if r.Service == service {
+				out[r.Port] = r
+			}
+		}
+	}
+	return out
 }
 
 // recordsDir es la carpeta de los registros de reenvíos vivos.
@@ -269,6 +292,7 @@ func defaultForwardDeps() forwardDeps {
 
 		findKittySocket: local.FindKittySocket,
 		listRecords:     local.ListForwardRecords,
+		serviceRecords:  local.ListServiceForwards,
 		stopForward:     local.StopForward,
 		openURL:         desktop.Open,
 		pid:             os.Getpid(),
@@ -294,11 +318,12 @@ func Forward(ctx context.Context, opts ForwardOptions, onReady func(ForwardResul
 	return forwardAt(ctx, paths.CatalogDir, paths.LocalFile, opts, defaultForwardDeps(), onReady, onEvent)
 }
 
-// ParseForwardPorts convierte los argumentos `<puerto>[:<local>]`; uno
-// inválido es forward.invalid_port, de uso.
+// ParseForwardPorts convierte los argumentos `[<servicio>:]<puerto>[:<local>]`;
+// uno inválido es forward.invalid_port, de uso. Todos son del mismo servicio,
+// o del workspace: una llamada tiene un solo destino.
 func ParseForwardPorts(args []string) ([]interaction.PortSpec, error) {
 	if len(args) == 0 {
-		return nil, NewError(CategoryUsage, "forward.invalid_port", "indica al menos un puerto: yoby forward <puerto>[:<local>]…")
+		return nil, NewError(CategoryUsage, "forward.invalid_port", "indica al menos un puerto: yoby forward [<servicio>:]<puerto>[:<local>]…")
 	}
 	specs := make([]interaction.PortSpec, 0, len(args))
 	for _, a := range args {
@@ -306,13 +331,17 @@ func ParseForwardPorts(args []string) ([]interaction.PortSpec, error) {
 		if err != nil {
 			return nil, WrapError(CategoryUsage, "forward.invalid_port", err.Error(), err)
 		}
+		if len(specs) > 0 && specs[0].Service != s.Service {
+			return nil, NewError(CategoryUsage, "cli.usage", "cada forward reenvía puertos de un solo servicio, o solo del workspace: usa uno por cada destino")
+		}
 		specs = append(specs, s)
 	}
 	return specs, nil
 }
 
 // applyConfiguredLocals pone en specs, a cada puerto sin un local en la
-// línea de comandos, el configurado en el catálogo (ADR-0044).
+// línea de comandos, el configurado en el catálogo (ADR-0044). Los de un
+// servicio no: esa configuración es de los puertos del workspace.
 func applyConfiguredLocals(cat catalog.Catalog, wsID catalog.ID, specs []interaction.PortSpec) {
 	ws, ok := cat.Workspaces()[wsID]
 	if !ok {
@@ -320,6 +349,9 @@ func applyConfiguredLocals(cat catalog.Catalog, wsID catalog.ID, specs []interac
 	}
 	proj := cat.Projects()[ws.Project()]
 	for i, s := range specs {
+		if s.Service != "" {
+			continue
+		}
 		if l := catalog.EffectivePortOf(proj, ws, s.Port).Local; !s.LocalGiven && l != 0 {
 			specs[i].Local, specs[i].LocalGiven = l, true
 		}
@@ -327,10 +359,11 @@ func applyConfiguredLocals(cat catalog.Catalog, wsID catalog.ID, specs []interac
 }
 
 // alreadyForwarded es el error de un puerto que ya se reenvía en local.
-func alreadyForwarded(wsID catalog.ID, port, local uint16) error {
+func alreadyForwarded(wsID catalog.ID, service string, port, local uint16) error {
+	label := interaction.PortLabel(service, port)
 	return NewError(CategoryGeneral, "forward.already_forwarded", fmt.Sprintf(
-		"el %d de %s ya se reenvía en 127.0.0.1:%d: detenlo antes con `yoby forward --workspace %s --stop %d`",
-		port, wsID, local, wsID, port))
+		"el %s de %s ya se reenvía en 127.0.0.1:%d: detenlo antes con `yoby forward --workspace %s --stop %s`",
+		label, wsID, local, wsID, label))
 }
 
 func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOptions, deps forwardDeps,
@@ -350,10 +383,10 @@ func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOp
 	applyConfiguredLocals(cat, wsID, specs)
 	// Un puerto que ya reenvía otro `forward` de este host no se reenvía
 	// otra vez: pisaría su registro y lo dejaría sin control (ADR-0044).
-	live := deps.listRecords(deps.recordsDir(), wsID.String())
+	live := deps.liveForwards(wsID.String(), specs[0].Service)
 	for _, s := range specs {
 		if r, ok := live[s.Port]; ok && r.PID != deps.pid {
-			return alreadyForwarded(wsID, s.Port, r.Local)
+			return alreadyForwarded(wsID, s.Service, s.Port, r.Local)
 		}
 	}
 
@@ -393,7 +426,7 @@ func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOp
 	fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	f := &forwarder{
-		deps: deps, cat: cat, wsID: wsID, resolved: resolved, specs: specs, locals: locals,
+		deps: deps, cat: cat, wsID: wsID, resolved: resolved, specs: specs, service: specs[0].Service, locals: locals,
 		onEvent: onEvent, own: map[uint16]interaction.Bridge{}, status: map[uint16]string{},
 		fctx: fctx,
 	}
@@ -426,7 +459,7 @@ func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOp
 	warned := false
 	f.markState = func(state string) {
 		for _, p := range res.Ports {
-			err := local.WriteForwardRecord(dir, wsID.String(), local.ForwardRecord{Port: p.Port, Local: p.Local, PID: deps.pid, State: state})
+			err := local.WriteForwardRecord(dir, wsID.String(), local.ForwardRecord{Service: p.Service, Port: p.Port, Local: p.Local, PID: deps.pid, State: state})
 			if err != nil && !warned {
 				warned = true
 				f.event("forward.record_failed", p.Port, "no se pudo registrar el reenvío (%v): no aparecerá en --list ni en el manager, y --stop no lo detiene", err)
@@ -436,7 +469,7 @@ func forwardAt(ctx context.Context, catalogDir, localFile string, opts ForwardOp
 	f.markState(local.ForwardReady)
 	defer func() {
 		for _, p := range res.Ports {
-			local.RemoveForwardRecord(dir, wsID.String(), p.Port, deps.pid)
+			local.RemoveForwardRecord(dir, wsID.String(), p.Service, p.Port, deps.pid)
 		}
 	}()
 	if onReady != nil {
@@ -457,8 +490,11 @@ type forwarder struct {
 	wsID      catalog.ID
 	resolved  target.Resolved
 	specs     []interaction.PortSpec
-	locals    []uint16
-	onEvent   func(ForwardEvent)
+	// service es el servicio al que se reenvía; vacío, el contenedor del
+	// workspace. Todos los specs son del mismo.
+	service string
+	locals  []uint16
+	onEvent func(ForwardEvent)
 
 	// sess es la conexión con el target, o nil después de un corte.
 	sess      *transferSession
@@ -494,10 +530,13 @@ func (f *forwarder) start(ctx context.Context, listeners []net.Listener) (Forwar
 	if err := f.openSession(ctx); err != nil {
 		return ForwardResult{}, err
 	}
-	if err := f.armBridges(ctx, true); err != nil {
-		return ForwardResult{}, err
+	// Un servicio no lleva puentes: su imagen es ajena, y escucha en su red.
+	if f.service == "" {
+		if err := f.armBridges(ctx, true); err != nil {
+			return ForwardResult{}, err
+		}
+		f.sess.Release()
 	}
-	f.sess.Release()
 	transport, err := f.deps.newTransport(f.sess.port, f.ports(), f.locals, listeners)
 	if err != nil {
 		return ForwardResult{}, err
@@ -510,7 +549,7 @@ func (f *forwarder) start(ctx context.Context, listeners []net.Listener) (Forwar
 	for i, s := range f.specs {
 		// Cambiado: yoby eligió otro puerto local; uno indicado no cambió.
 		_, bridged := f.own[s.Port]
-		p := ForwardedPort{Port: s.Port, Local: f.locals[i], Changed: !s.LocalGiven && f.locals[i] != s.Port, Bridge: bridged}
+		p := ForwardedPort{Service: s.Service, Port: s.Port, Local: f.locals[i], Changed: !s.LocalGiven && f.locals[i] != s.Port, Bridge: bridged}
 		res.Ports = append(res.Ports, p)
 		if p.Changed {
 			f.event("forward.port_changed", s.Port,
@@ -546,11 +585,25 @@ func (f *forwarder) openSession(ctx context.Context) error {
 		s.Discard()
 		return err
 	}
+	project := workspace.ComposeProjectName(s.port.Info().UID, f.wsID)
+	if f.service != "" {
+		if err := s.port.DockerCheck(ctx); err != nil {
+			s.Discard()
+			return mapContainerLookupError(err)
+		}
+		info, ip, err := f.observeService(ctx, s, project)
+		if err != nil {
+			s.Discard()
+			return err
+		}
+		s.container = info
+		f.sess, f.project, f.container, f.ip = s, project, info.ID, ip
+		return nil
+	}
 	if err := s.prepare(ctx, f.deps.open, false); err != nil {
 		s.Discard()
 		return err
 	}
-	project := workspace.ComposeProjectName(s.port.Info().UID, f.wsID)
 	ip, ok := containerIP(s.container, project)
 	if !ok {
 		s.Discard()
@@ -564,6 +617,50 @@ func (f *forwarder) openSession(ctx context.Context) error {
 	}
 	f.container, f.ip = s.container.ID, ip
 	return nil
+}
+
+// observeService busca el contenedor en marcha del servicio y su IP. No exige
+// que esté sano: puede no tener healthcheck.
+func (f *forwarder) observeService(ctx context.Context, s *transferSession, project string) (local.ContainerInfo, netip.Addr, error) {
+	fail := func(err error) (local.ContainerInfo, netip.Addr, error) {
+		return local.ContainerInfo{}, netip.Addr{}, err
+	}
+	obs, err := s.port.ObserveServices(ctx, s.rootDir, project)
+	if err != nil {
+		if t := findTransport(err); t != nil {
+			return fail(t)
+		}
+		return fail(mapContainerLookupError(err))
+	}
+	for _, info := range obs.Containers {
+		if info.Labels[workspace.LabelComposeService] != f.service {
+			continue
+		}
+		if info.Labels[workspace.LabelServiceRoot] != obs.RootHash {
+			return fail(NewError(CategoryGeneral, "workspace.foreign_container",
+				fmt.Sprintf("el contenedor %s del servicio %s pertenece a otra raíz del workspace %s", shortID(info.ID), f.service, f.wsID)))
+		}
+		if ip, ok := containerIP(info, project); info.Running && ok {
+			return info, ip, nil
+		}
+	}
+	return fail(NewError(CategoryGeneral, "service.not_running", fmt.Sprintf(
+		"el servicio %s de %s no está encendido; ejecuta `yoby service start %s %s` primero", f.service, f.wsID, f.wsID, f.service)))
+}
+
+// tickService es tick para un servicio: solo sigue a su contenedor. Uno
+// apagado o recreándose es un corte, y se reintenta.
+func (f *forwarder) tickService(ctx context.Context) error {
+	info, ip, err := f.observeService(ctx, f.sess, f.project)
+	if err != nil {
+		return err
+	}
+	if info.ID == f.container && ip == f.ip {
+		return nil
+	}
+	f.event("forward.container_changed", 0, "el servicio %s de %s cambió (%s); reenviando a %s", f.service, f.wsID, shortID(info.ID), ip)
+	f.container, f.ip, f.sess.container = info.ID, ip, info
+	return f.transport.Start(ctx, ip)
 }
 
 // containerIP es la IP del contenedor en la red del proyecto de compose o,
@@ -838,6 +935,9 @@ func (f *forwarder) bounded(ctx, fctx context.Context, op func(context.Context) 
 // con la exclusión, y si otro comando la tiene, en la siguiente vuelta. Un
 // error es un corte o un contenedor que ya no está listo.
 func (f *forwarder) tick(ctx context.Context) error {
+	if f.service != "" {
+		return f.tickService(ctx)
+	}
 	f.deps.open.target = f.sess.port
 	containers, err := observeWorkspaceContainers(ctx, f.deps.open, f.project, f.sess.wsDir, f.wsID)
 	if err != nil {
@@ -949,10 +1049,12 @@ func (f *forwarder) resume(ctx context.Context) error {
 	if err := f.openSession(ctx); err != nil {
 		return err
 	}
-	if err := f.armBridges(ctx, false); err != nil {
-		return err
+	if f.service == "" {
+		if err := f.armBridges(ctx, false); err != nil {
+			return err
+		}
+		f.sess.Release()
 	}
-	f.sess.Release()
 	return f.transport.Start(ctx, f.ip)
 }
 
@@ -1108,23 +1210,25 @@ type ForwardTargetOptions struct {
 // ForwardStopResult es el resultado de `forward --stop`.
 type ForwardStopResult struct {
 	Workspace string `json:"workspace"`
+	Service   string `json:"service,omitempty"`
 	Port      uint16 `json:"port"`
 	Local     uint16 `json:"local"`
 }
 
 func (r ForwardStopResult) Text() string {
-	return fmt.Sprintf("Reenvío del %d de %s (127.0.0.1:%d) terminado.", r.Port, r.Workspace, r.Local)
+	return fmt.Sprintf("Reenvío del %s de %s (127.0.0.1:%d) terminado.", interaction.PortLabel(r.Service, r.Port), r.Workspace, r.Local)
 }
 
 // ForwardOpenResult es el resultado de `forward --open`.
 type ForwardOpenResult struct {
 	Workspace string `json:"workspace"`
+	Service   string `json:"service,omitempty"`
 	Port      uint16 `json:"port"`
 	URL       string `json:"url"`
 }
 
 func (r ForwardOpenResult) Text() string {
-	return fmt.Sprintf("Abierto %s en el navegador (el %d de %s).", r.URL, r.Port, r.Workspace)
+	return fmt.Sprintf("Abierto %s en el navegador (el %s de %s).", r.URL, interaction.PortLabel(r.Service, r.Port), r.Workspace)
 }
 
 // ForwardStop termina el reenvío vivo de un puerto, sin conectarse
@@ -1140,7 +1244,11 @@ func ForwardOpen(ctx context.Context, opts ForwardTargetOptions) (ForwardOpenRes
 
 // liveRecord busca el reenvío vivo de opts.Port en el workspace.
 func liveRecord(deps forwardDeps, opts ForwardTargetOptions) (string, local.ForwardRecord, error) {
-	port, err := catalog.ParsePortNumber(opts.Port)
+	service, number := "", opts.Port
+	if s, err := interaction.ParsePortSpec(opts.Port); err == nil && s.Service != "" && !s.LocalGiven {
+		service, number = s.Service, strconv.Itoa(int(s.Port))
+	}
+	port, err := catalog.ParsePortNumber(number)
 	if err != nil {
 		return "", local.ForwardRecord{}, WrapError(CategoryUsage, "forward.invalid_port", err.Error(), err)
 	}
@@ -1153,10 +1261,10 @@ func liveRecord(deps forwardDeps, opts ForwardTargetOptions) (string, local.Forw
 		return "", local.ForwardRecord{}, WrapError(CategoryUsage, "cli.usage", fmt.Sprintf("workspace %q inválido: %v", name, err), err)
 	}
 	ws := id.String()
-	r, ok := deps.listRecords(deps.recordsDir(), ws)[port]
+	r, ok := deps.liveForwards(ws, service)[port]
 	if !ok {
 		return "", local.ForwardRecord{}, NewError(CategoryGeneral, "forward.not_forwarded",
-			fmt.Sprintf("el %d de %s no se está reenviando en este host", port, ws))
+			fmt.Sprintf("el %s de %s no se está reenviando en este host", interaction.PortLabel(service, port), ws))
 	}
 	return ws, r, nil
 }
@@ -1169,11 +1277,11 @@ func forwardStopAt(deps forwardDeps, opts ForwardTargetOptions) (ForwardStopResu
 	if err := deps.stopForward(r); err != nil {
 		if errors.Is(err, local.ErrNotForwarding) {
 			return ForwardStopResult{}, NewError(CategoryGeneral, "forward.not_forwarded",
-				fmt.Sprintf("el %d de %s ya no se está reenviando", r.Port, ws))
+				fmt.Sprintf("el %s de %s ya no se está reenviando", interaction.PortLabel(r.Service, r.Port), ws))
 		}
 		return ForwardStopResult{}, WrapError(CategoryGeneral, "forward.stop_failed", err.Error(), err)
 	}
-	return ForwardStopResult{Workspace: ws, Port: r.Port, Local: r.Local}, nil
+	return ForwardStopResult{Workspace: ws, Service: r.Service, Port: r.Port, Local: r.Local}, nil
 }
 
 func forwardOpenAt(ctx context.Context, deps forwardDeps, opts ForwardTargetOptions) (ForwardOpenResult, error) {
@@ -1185,7 +1293,7 @@ func forwardOpenAt(ctx context.Context, deps forwardDeps, opts ForwardTargetOpti
 	if err := deps.openURL(ctx, url); err != nil {
 		return ForwardOpenResult{}, WrapError(CategoryGeneral, "forward.open_failed", fmt.Sprintf("no se pudo abrir %s: %v", url, err), err)
 	}
-	return ForwardOpenResult{Workspace: ws, Port: r.Port, URL: url}, nil
+	return ForwardOpenResult{Workspace: ws, Service: r.Service, Port: r.Port, URL: url}, nil
 }
 
 // newForwardTransport elige el transporte según el puerto: `ssh -L` en una

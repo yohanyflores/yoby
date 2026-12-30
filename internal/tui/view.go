@@ -164,6 +164,15 @@ func windowMark(e *entry) seg {
 	return seg{"  ", sText}
 }
 
+// productionMark es la señal de un túnel de producción abierto en la fila de
+// un workspace, en rojo; sin ninguno, vacía.
+func productionMark(e *entry) []seg {
+	if len(e.inProduction()) == 0 {
+		return nil
+	}
+	return []seg{{"PROD", productionStyle()}, {" ", sText}}
+}
+
 // ago dice hace cuánto, corto para la lista o largo para la vista previa.
 func ago(now, t time.Time, short bool) string {
 	if t.IsZero() {
@@ -416,6 +425,11 @@ func (m *model) modeName() (string, color.Color) {
 		return "BORRAR", cDanger
 	case modeImport:
 		return "MISE", cBrand
+	case modeTunnels:
+		if m.tunnels.deleting != "" {
+			return "BORRAR", cDanger
+		}
+		return "TÚNELES", cBrand
 	case modeAdmin, modeInfo:
 		if m.adm.searching || m.adm.query != "" {
 			return "BUSCAR", cInfo
@@ -525,6 +539,10 @@ func (m *model) footer(w int) string {
 		keys = append(keys, k{"enter", "cerrar"})
 	case m.mode == modeImport:
 		for _, kk := range m.importKeys() {
+			keys = append(keys, k{kk[0], kk[1]})
+		}
+	case m.mode == modeTunnels:
+		for _, kk := range m.tunnelsKeys() {
 			keys = append(keys, k{kk[0], kk[1]})
 		}
 	case m.mode == modeForm:
@@ -814,15 +832,16 @@ func (m *model) listBox(w, h int) (string, []tea.Image) {
 		if ts := m.targets[e.target]; ts != nil && ts.err != nil {
 			tgtSt = sDanger
 		}
-		lines = append(lines, paint(inner, bg,
-			mark, seg{glyph, st}, seg{" ", sText},
-			wsIcon, seg{" ", sText},
-			seg{col(e.id, wsW) + " ", name},
-			windowMark(e),
+		// La señal de producción va junto al nombre, dentro de su columna.
+		prod := productionMark(e)
+		segs := []seg{mark, {glyph, st}, {" ", sText}, wsIcon, {" ", sText},
+			{col(e.id, wsW-width(prod...)) + " ", name}}
+		segs = append(segs, prod...)
+		segs = append(segs, windowMark(e),
 			icon, seg{" " + col(e.project, projW) + " ", sSub},
 			seg{col(e.target, tgtW) + " ", tgtSt},
-			seg{fmt.Sprintf("%6s", ago(now, e.lastOpened, true)), sMuted},
-		))
+			seg{fmt.Sprintf("%6s", ago(now, e.lastOpened, true)), sMuted})
+		lines = append(lines, paint(inner, bg, segs...))
 	}
 	border, tag := cBrand, ""
 	if m.mode != modeList && m.mode != modeSearch {
@@ -1068,6 +1087,14 @@ func (m *model) status(e *entry, w int) []string {
 		}
 		hint()
 	}
+	if prod := e.inProduction(); len(prod) > 0 {
+		section("producción", sDanger)
+		verb := "Túnel abierto a producción: "
+		if len(prod) > 1 {
+			verb = "Túneles abiertos a producción: "
+		}
+		add(sDanger, verb+strings.Join(prod, ", "))
+	}
 	if len(e.warnings) > 0 {
 		section("avisos", sWarn)
 		for _, wn := range e.warnings {
@@ -1198,7 +1225,7 @@ var helpKeys = [][2]string{
 	{"esc", "quitar la búsqueda"},
 	{"f", "filtrar por labels"},
 	{"r", "volver a consultar los estados"},
-	{"→  l", "ficha: cuentas, experiencia, red, inbox, ajustes"},
+	{"→  l", "ficha: cuentas, experiencia, puertos, inbox…"},
 	{"c", "ir a las cuentas de sus agentes"},
 	{"n", "nuevo workspace"},
 	{"espacio", "todas las acciones; apagar y borrar están ahí"},
@@ -1354,6 +1381,9 @@ func (m *model) window(w, h int) (top string, x, y int) {
 		return m.deleteWindow(w, h)
 	case modeImport:
 		return m.importWindow(w, h)
+	case modeTunnels:
+		bw = min(72, w-8)
+		title, lines, marks = m.tunnelsLines(bw-4, h)
 	case modeBatch:
 		return m.batchWindow(w, h)
 	case modeFicha:

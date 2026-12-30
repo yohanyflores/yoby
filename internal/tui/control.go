@@ -17,7 +17,7 @@ import (
 )
 
 // El control del workspace (ADR-0045): el lugar fijo de un workspace en su
-// ventana de kitty. Sus secciones de red e inbox, y la vista de ajustes, son
+// ventana de kitty. Sus secciones de puertos e inbox, y la vista de ajustes, son
 // las pestañas de la ficha: el control lleva dentro un modelo del manager con
 // esa ficha abierta (control = true), que hace sus consultas y sus acciones.
 // Lo demás (encabezado, repos, tareas y worktrees) sale de los comandos de
@@ -32,12 +32,19 @@ const (
 	secWorktrees
 	secRepos
 	secInbox
+	secServices
+	secTunnels
 )
 
-var ctlSections = []ctlSection{secPorts, secTasks, secWorktrees, secRepos, secInbox}
+var ctlSections = []ctlSection{secPorts, secTasks, secWorktrees, secRepos, secInbox, secServices, secTunnels}
 
 func (s ctlSection) String() string {
-	return [...]string{"red", "tareas", "worktrees", "repos", "inbox"}[s]
+	return [...]string{"puertos", "tareas", "worktrees", "repos", "inbox", "servicios", "túneles"}[s]
+}
+
+// short es el nombre corto, para una pantalla donde no entran las siete.
+func (s ctlSection) short() string {
+	return [...]string{"puertos", "tareas", "wt", "repos", "inbox", "serv", "túneles"}[s]
 }
 
 // fichaTab es la pestaña de la ficha que hace de sección; false si la sección
@@ -80,7 +87,10 @@ type ctlRetry struct {
 // ctlDialog es una ventana propia del control: el nombre de un worktree
 // nuevo, la confirmación de un borrado o el menú de una sección.
 type ctlDialog struct {
-	purpose string // create, delete, menu
+	// create, delete, menu, service-port (el número de un puerto), reset
+	// (vaciar un servicio), production (abrir un túnel de producción) o
+	// tunnel-delete (quitar uno del proyecto).
+	purpose string
 	title   string
 	intro   []string
 	text    string
@@ -90,12 +100,24 @@ type ctlDialog struct {
 	review *commands.WorktreeDeleteResult
 	menu   []menuItem
 	at     int
+	// item es el servicio o el túnel de la ventana; danger, que va en rojo.
+	item   string
+	danger bool
+	// reset y tunnel son lo que se muestra al confirmar: el comando no hace
+	// otra cosa.
+	reset  *commands.ServiceResetResult
+	tunnel *commands.TunnelInfo
 	// tail son las últimas líneas de intro, la pregunta: siempre a la vista,
 	// aunque la revisión no entre.
 	tail int
 	// off es la primera línea a la vista de una revisión que no entra; maxOff,
 	// la última posible, que fija la vista.
 	off, maxOff int
+}
+
+// typed dice si la ventana tiene una entrada de texto.
+func (d *ctlDialog) typed() bool {
+	return d.purpose == "create" || d.purpose == "service-port" || d.review != nil && d.review.AtRisk
 }
 
 // controlModel es el control de un workspace.
@@ -116,6 +138,26 @@ type controlModel struct {
 	tasks ctlRead[commands.TaskListResult]
 	wts   ctlRead[commands.WorktreeListResult]
 	repos ctlRead[commands.WorkspaceReposResult]
+	svcs  ctlRead[commands.ServiceListResult]
+	tuns  ctlRead[commands.TunnelListResult]
+	// logs es la salida del servicio a la vista; nil, la lista.
+	logs *ctlLogs
+	// compose son los archivos de compose a la vista; nil, la lista.
+	compose *ctlCompose
+	// viewNote dice cómo terminó copiar lo que está a la vista.
+	viewNote *note
+	// busy es lo que se está haciendo con un servicio o un túnel, por su
+	// clave: los demás de la sección siguen disponibles.
+	busy map[string]string
+	// painted dice que los tabs pueden estar en rojo, y painting, que se
+	// están pintando.
+	painted, painting bool
+	// reopened es el arranque del contenedor cuyos túneles ya se volvieron a
+	// abrir; reopening, que se están abriendo.
+	reopened  string
+	reopening bool
+	// tried son los que ya se intentaron, como «arranque túnel».
+	tried map[string]bool
 
 	notice map[ctlSection][]note
 	acting map[ctlSection]bool
@@ -124,6 +166,11 @@ type controlModel struct {
 	// selectWT es el worktree recién creado: la próxima lista lo elige, para
 	// que ⏎ abra ese.
 	selectWT string
+	// selectTun es el túnel recién guardado: la próxima lista lo elige.
+	selectTun string
+	// targets es el último túnel visto detrás de cada puerto reenviado; nil
+	// hasta la primera consulta.
+	targets map[uint16]portTarget
 }
 
 // Mensajes del control.
@@ -164,6 +211,10 @@ type (
 		reload []ctlSection
 		// created es el worktree que se acaba de crear.
 		created string
+		// item es la clave de busy que termina; vacía, la sección entera.
+		item string
+		// err es el fallo de una acción de actItem.
+		err error
 	}
 	// ctlReviewedMsg es la revisión de un borrado de worktree.
 	ctlReviewedMsg struct {
@@ -216,7 +267,19 @@ func runControl(parent context.Context, cmds Commands, ws string, in io.Reader, 
 	_, err := p.Run()
 	c.in.cancel()
 	c.in.inflight.close()
+	c.unpaint(context.WithoutCancel(parent))
 	return err
+}
+
+// unpaint devuelve su color a los tabs al salir: sin un control vivo nadie
+// quitaría la señal.
+func (c *controlModel) unpaint(ctx context.Context) {
+	if !c.painted || c.in.cmds.TabColor == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = c.in.cmds.TabColor(ctx, c.ws, false)
 }
 
 func newControl(ctx context.Context, cmds Commands, ws string) *controlModel {
@@ -226,17 +289,20 @@ func newControl(ctx context.Context, cmds Commands, ws string) *controlModel {
 	in.entries[ws] = &entry{id: ws, state: commands.WorkspaceUnchecked}
 	in.visits = 1
 	in.ficha = &ficha{ws: ws, visit: 1, tab: tabNetwork, follow: true, tabs: map[fichaTab]*tabState{}}
-	return &controlModel{
+	c := &controlModel{
 		in: in, ws: ws, every: ctlEvery, rows: map[ctlSection]int{},
 		notice: map[ctlSection][]note{}, acting: map[ctlSection]bool{}, retry: map[ctlSection]*ctlRetry{},
+		busy: map[string]string{}, tried: map[string]bool{}, painted: true,
 	}
+	in.tunnelAt, in.tunnelPort, in.servicePort = c.tunnelAt, c.tunnelPort, c.servicePort
+	return c
 }
 
 func (c *controlModel) Init() tea.Cmd {
 	c.in.netEvery = c.every
 	return tea.Batch(tea.RequestImageSupport, c.readHead(true),
 		c.in.readTab(tabNetwork, false), c.in.readTab(tabInbox, false),
-		c.readTasks(), c.readWorktrees(), c.readRepos(), c.tick())
+		c.readTasks(), c.readWorktrees(), c.readRepos(), c.readServices(), c.readTunnels(), c.tick())
 }
 
 func (c *controlModel) tick() tea.Cmd {
@@ -414,7 +480,7 @@ func (c *controlModel) update(msg tea.Msg) tea.Cmd {
 	case shutdownMsg:
 		return tea.Quit
 	case ctlTickMsg:
-		return tea.Batch(c.readHead(false), c.readTasks(), c.tick())
+		return tea.Batch(c.readHead(false), c.readTasks(), c.readServices(), c.readTunnels(), c.readLogs(), c.tick())
 	case ctlListedMsg:
 		r := &c.head.read
 		if r.seq != msg.seq {
@@ -479,8 +545,38 @@ func (c *controlModel) update(msg tea.Msg) tea.Cmd {
 			c.clampRow(secRepos)
 			c.readFailed(secRepos, c.repos.err, "consultar los repos", c.reposRead)
 		}
+	case ctlServicesMsg:
+		if store(&c.svcs, msg.seq, msg.res, msg.err) {
+			c.clampRow(secServices)
+			c.readFailed(secServices, c.svcs.err, "consultar los servicios", c.servicesRead)
+		}
+	case ctlLogsMsg:
+		if c.logs != nil {
+			if store(&c.logs.read, msg.seq, msg.res, msg.err) && msg.err != nil {
+				c.readFailed(secServices, c.logs.read.err, "leer la salida de "+c.logs.service, c.logsRead)
+			}
+		}
+	case ctlCopiedMsg:
+		c.viewNote = &msg.note
+	case ctlComposeMsg:
+		c.composeListed(msg)
+	case ctlResetReviewedMsg:
+		c.resetReviewed(msg)
+	case ctlTunnelsMsg:
+		return c.tunnelsListed(msg)
+	case ctlPaintedMsg:
+		c.painting = false
+		if !msg.red && msg.err == nil {
+			c.painted = false
+		}
+	case ctlReopenedMsg:
+		return c.tunnelsReopened(msg)
 	case ctlDoneMsg:
-		c.acting[msg.sec] = false
+		if msg.item != "" {
+			delete(c.busy, msg.item)
+		} else {
+			c.acting[msg.sec] = false
+		}
 		c.notice[msg.sec] = msg.notice
 		if msg.created != "" {
 			c.selectWT = msg.created
@@ -493,6 +589,8 @@ func (c *controlModel) update(msg tea.Msg) tea.Cmd {
 			cmds = append(cmds, c.reload(s))
 		}
 		return tea.Batch(cmds...)
+	case editMiseDoneMsg:
+		return c.servicesEdited(msg)
 	case ctlReviewedMsg:
 		c.acting[secWorktrees] = false
 		if msg.err != nil {
@@ -505,13 +603,17 @@ func (c *controlModel) update(msg tea.Msg) tea.Cmd {
 		}
 		c.dlg = deleteDialog(msg.res)
 	default:
-		// Lo de la ficha (red, inbox, ajustes y sus ventanas), los íconos y
+		// Lo de la ficha (puertos, inbox, ajustes y sus ventanas), los íconos y
 		// el tamaño: el modelo de adentro.
 		if sz, ok := msg.(tea.WindowSizeMsg); ok {
 			c.in.width, c.in.height = sz.Width, sz.Height
 			return nil
 		}
-		return c.in.update(msg)
+		cmd := c.in.update(msg)
+		if _, ok := msg.(fichaReadMsg); ok {
+			cmd = tea.Batch(cmd, c.followPorts())
+		}
+		return cmd
 	}
 	return nil
 }
@@ -525,6 +627,10 @@ func (c *controlModel) reload(s ctlSection) tea.Cmd {
 		return c.readWorktrees()
 	case secRepos:
 		return c.readRepos()
+	case secServices:
+		return c.reread(&c.svcs.loading, c.servicesRead)
+	case secTunnels:
+		return c.reread(&c.tuns.loading, c.tunnelsRead)
 	}
 	if t, ok := s.fichaTab(); ok {
 		return c.in.readTab(t, false)
@@ -542,6 +648,32 @@ func (c *controlModel) act(s ctlSection, run func(ctx context.Context) ctlDoneMs
 		msg.sec = s
 		return msg
 	})
+}
+
+// reread vuelve a leer aunque haya una consulta en curso: empezó antes de la
+// acción que acaba de terminar, y su respuesta ya no cuenta.
+func (c *controlModel) reread(loading *bool, read func() func(ctx context.Context) tea.Msg) tea.Cmd {
+	*loading = false
+	return c.background(read())
+}
+
+// actItem corre una acción sobre el servicio o el túnel key, sin bloquear los
+// demás. Si falla en la conexión con el target, `t` la repite con la terminal
+// cedida.
+func (c *controlModel) actItem(s ctlSection, key, doing, what string, run func(ctx context.Context) ctlDoneMsg) tea.Cmd {
+	c.busy[key], c.notice[s] = doing, nil
+	delete(c.retry, s)
+	var again func(ctx context.Context) tea.Msg
+	again = func(ctx context.Context) tea.Msg {
+		msg := run(ctx)
+		if msg.err != nil {
+			f := failed(msg.err, what, again)
+			msg.notice, msg.retry = f.notice, f.retry
+		}
+		msg.sec, msg.item = s, key
+		return msg
+	}
+	return c.background(again)
 }
 
 // failed arma el resultado de una acción que falló; si fue en la conexión
@@ -594,6 +726,10 @@ func (c *controlModel) rowCount(s ctlSection) int {
 			}
 		}
 		return n
+	case s == secServices && c.svcs.err == nil:
+		return len(c.svcs.res.Services)
+	case s == secTunnels && c.tuns.err == nil:
+		return len(c.tuns.res.Tunnels)
 	}
 	return 0
 }
@@ -612,6 +748,9 @@ func (c *controlModel) show(s ctlSection) tea.Cmd {
 	c.sec, c.settings = s, false
 	t, ok := s.fichaTab()
 	if !ok {
+		if s == secServices {
+			return c.readLogs()
+		}
 		return nil
 	}
 	f.tab, f.row, f.top, f.follow = t, c.rows[s], 0, true
@@ -660,6 +799,13 @@ func (c *controlModel) key(k tea.KeyPressMsg) tea.Cmd {
 	if in.ficha.dlg != nil {
 		return in.keyDialog(k)
 	}
+	if in.mode == modeForm {
+		// Mientras guarda no se escribe ni se cierra.
+		if in.form.busy {
+			return nil
+		}
+		return in.keyForm(k)
+	}
 	if c.settings {
 		switch s {
 		case "esc", "a", "left", "h":
@@ -669,6 +815,16 @@ func (c *controlModel) key(k tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
+	if c.sec == secServices && (c.logs != nil || c.compose != nil) {
+		c.viewNote = nil
+		key := c.keyLogs
+		if c.logs == nil {
+			key = c.keyCompose
+		}
+		if cmd, ok := key(s); ok {
+			return cmd
+		}
+	}
 	switch s {
 	case "right", "l", "tab":
 		i := slices.Index(ctlSections, c.sec)
@@ -676,7 +832,7 @@ func (c *controlModel) key(k tea.KeyPressMsg) tea.Cmd {
 	case "left", "h", "shift+tab":
 		i := slices.Index(ctlSections, c.sec)
 		return c.show(ctlSections[(i+len(ctlSections)-1)%len(ctlSections)])
-	case "1", "2", "3", "4", "5":
+	case "1", "2", "3", "4", "5", "6", "7":
 		return c.show(ctlSections[int(s[0]-'1')])
 	case "a":
 		return c.openSettings()
@@ -720,6 +876,29 @@ func (c *controlModel) key(k tea.KeyPressMsg) tea.Cmd {
 		if w := c.selectedWT(); w != "" && !c.acting[secWorktrees] {
 			return c.reviewDelete(w)
 		}
+	case "m", "space":
+		title, items := "acciones del servicio", c.serviceActions()
+		if c.sec == secTunnels {
+			title, items = "acciones del túnel", c.tunnelActions()
+		}
+		if len(items) > 0 {
+			c.dlg = &ctlDialog{purpose: "menu", title: title, menu: items}
+		}
+		return nil
+	}
+	return c.itemKey(s)
+}
+
+// itemKey hace la acción con la tecla s del servicio o del túnel elegido.
+func (c *controlModel) itemKey(s string) tea.Cmd {
+	if svc := c.selectedService(); svc != nil && s == "o" {
+		return c.doService("svc:logs:" + svc.Name)
+	}
+	if id := keyAction(c.serviceActions(), s); id != "" {
+		return c.doService(id)
+	}
+	if id := keyAction(c.tunnelActions(), s); id != "" {
+		return c.doTunnel(id)
 	}
 	return nil
 }
@@ -743,6 +922,8 @@ func (c *controlModel) enter() tea.Cmd {
 		if w := c.selectedWT(); w != "" && !c.acting[secWorktrees] && !c.stopped(secWorktrees) {
 			return c.openWorktree(w)
 		}
+	case secServices, secTunnels:
+		return c.itemKey("enter")
 	}
 	return nil
 }
@@ -899,8 +1080,13 @@ func (c *controlModel) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 			c.dlg = nil
 			if d.at >= 0 && d.at < len(d.menu) {
 				id := d.menu[d.at].id
-				if strings.HasPrefix(id, "inbox:") {
+				switch {
+				case strings.HasPrefix(id, "inbox:"):
 					return c.in.doInbox(id)
+				case strings.HasPrefix(id, "svc:"):
+					return c.doService(id)
+				case strings.HasPrefix(id, "tun:"):
+					return c.doTunnel(id)
 				}
 				return c.in.doPort(id)
 			}
@@ -919,6 +1105,18 @@ func (c *controlModel) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 			if text != "" {
 				return c.createWorktree(text)
 			}
+		case "service-port":
+			if text != "" {
+				return c.forwardService(d.item, text)
+			}
+		case "reset":
+			return c.resetService(d.item, d.reset)
+		case "production":
+			// Confirmado aquí: el comando no vuelve a preguntar.
+			return c.runTunnel(commands.TunnelOptions{Workspace: c.ws, Tunnel: d.item, Yes: true, JSON: true, Reviewed: d.tunnel},
+				"abriendo", "abrir "+d.item, c.in.cmds.TunnelUp)
+		case "tunnel-delete":
+			return c.deleteTunnel(d.item)
 		case "delete":
 			if !d.review.AtRisk {
 				return c.deleteWorktree(*d.review, "")
@@ -942,7 +1140,7 @@ func (c *controlModel) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 	}
-	if d.purpose == "create" || d.review != nil && d.review.AtRisk {
+	if d.typed() {
 		d.text, d.back, _, _ = editText(d.text, d.back, k)
 	}
 	return nil

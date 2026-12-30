@@ -214,6 +214,15 @@ func TestDisplayPath(t *testing.T) {
 	}
 }
 
+func TestDisplayLines(t *testing.T) {
+	if got := DisplayLines("uno\ndos\t3 ñ\n"); got != "uno\ndos    3 ñ\n" {
+		t.Errorf("texto normal = %q", got)
+	}
+	if got := DisplayLines("a\x1b[31mb\r\n\x00\xff"); strings.ContainsAny(got, "\x1b\x00") || !strings.Contains(got, "\n") || !strings.Contains(got, `\x1b[31mb`) {
+		t.Errorf("controles = %q", got)
+	}
+}
+
 func TestReusableName(t *testing.T) {
 	cases := map[string]bool{
 		"foto.png":                      true,

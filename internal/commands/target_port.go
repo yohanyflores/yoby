@@ -48,6 +48,24 @@ type targetPort interface {
 	DockerFindContainers(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
 	DockerExec(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
 
+	// ObserveServices lee los contenedores y volúmenes de los servicios del
+	// proyecto de compose de un workspace, y la identidad de la raíz
+	// (ADR-0049).
+	ObserveServices(ctx context.Context, rootDir, project string) (servicesObservation, error)
+	// ComposeConfig convierte un fragmento de compose en su forma canónica, y
+	// ComposeCheck valida un archivo completo. Si compose lo rechaza, el error
+	// es un *local.CommandError.
+	ComposeConfig(ctx context.Context, fragment []byte) ([]byte, error)
+	ComposeCheck(ctx context.Context, project string, file []byte) error
+	// ContainerLogs devuelve las últimas tail líneas de la salida de un
+	// contenedor, y FollowLogs las escribe en w y la sigue hasta que termina,
+	// se cancela ctx o w falla. En remoto, por un `ssh` propio.
+	ContainerLogs(ctx context.Context, container string, tail int) (string, error)
+	FollowLogs(ctx context.Context, container string, tail int, w io.Writer) error
+	// ReadMetaFile lee un archivo de .yoby/ del workspace de los de metaFiles;
+	// nil si falta.
+	ReadMetaFile(workspaceDir, name string) ([]byte, error)
+
 	// LockWorkspace toma, sin esperar, la exclusión del workspace (su proyecto
 	// de Compose): falla con workspace.busy si otro proceso la tiene.
 	LockWorkspace(project string) (release func(), err error)

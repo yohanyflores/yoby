@@ -19,12 +19,12 @@ func redFake() *fake {
 	return f
 }
 
-// toNetwork abre la pestaña red del elegido.
+// toNetwork abre la pestaña puertos del elegido.
 func (h *harness) toNetwork() {
 	h.t.Helper()
 	h.keys("right", "right", "right")
 	if h.m.ficha == nil || h.m.ficha.tab != tabNetwork {
-		h.t.Fatalf("no se abrió red: %+v", h.m.ficha)
+		h.t.Fatalf("no se abrió puertos: %+v", h.m.ficha)
 	}
 }
 

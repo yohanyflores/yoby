@@ -1,0 +1,171 @@
+# Servicios de un workspace con Docker real (ADR-0049): postgres y redis por su
+# nombre, uno roto, uno a pedido, dos workspaces del mismo proyecto, recrear sin
+# perder datos, apagar, vaciar y borrar. Necesita red para bajar las imágenes.
+trackws $IT_WS_SVC
+trackws $IT_WS_SVC2
+
+exec mkdir -p $WORK/repos/api
+cp api-mise.toml $WORK/repos/api/README.md
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp api-mise.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+cp services.yaml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/services.yaml
+exec yoby workspace create $IT_WS_SVC --project $IT_PROJ
+exec yoby workspace create $IT_WS_SVC2 --project $IT_PROJ
+exec yoby service list $IT_WS_SVC --json
+stdout '"name":"postgres","image":"postgres:17-alpine","ports":\[[0-9]*\],"auto":true,"declared":true,"state":"stopped"'
+
+# Escenarios: Encender al abrir y Un servicio que falla. El workspace abre, y
+# el roto se avisa.
+env RED=yoby-$YOBY_HOST_UID-$IT_WS_SVC'_default'
+env PG=yoby-$YOBY_HOST_UID-$IT_WS_SVC'-postgres-1'
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_SVC --json
+stdout '"state":"created"'
+stdout 'roto'
+savecid $IT_WS_SVC cid.txt
+exec yoby service list $IT_WS_SVC --json
+stdout '"name":"postgres",[^}]*"ports":\[5432\],[^}]*"state":"running"'
+stdout '"name":"redis",[^}]*"state":"running"'
+stdout '"name":"roto",[^}]*"state":"failed","code":3'
+stdout '"name":"oracle",[^}]*"auto":false,[^}]*"state":"stopped"'
+
+# Escenario: Ver el compose final. Es compose válido y no muestra la
+# contraseña.
+exec yoby service config $IT_WS_SVC
+stdout '^  workspace:$'
+stdout '^  postgres:$'
+stdout '\$\{YOBY_PASSWORD\}'
+! stdout 'otra configuración'
+
+# Escenario: Dirección de la base. Por su nombre y con su contraseña, que es la
+# de la capa de mise.
+dexec $IT_WS_SVC bash -c 'exec 3<>/dev/tcp/redis/6379; printf "PING\r\n" >&3; head -n1 <&3'
+stdout 'PONG'
+dexecw $IT_WS_SVC /workspace/repositories/api bash -ic 'printf "%s" "$DATABASE_URL"'
+cp stdout url.txt
+grep '^postgres://app:[A-Za-z][A-Za-z0-9]*@postgres:5432/app$' url.txt
+exec bash -c 'docker run --rm --network "$RED" postgres:17-alpine psql "$(cat url.txt)" -c "create table nota(t text)" -c "insert into nota values (chr(104)||chr(111)||chr(108)||chr(97))"'
+stdout 'INSERT 0 1'
+
+# Ninguno publica puertos en el target.
+exec docker port $PG
+! stdout .
+
+# Escenario: Dos workspaces del mismo proyecto. Cada uno con sus datos y su
+# contraseña.
+exec yoby open $IT_WS_SVC2 --json
+exec docker exec yoby-$YOBY_HOST_UID-$IT_WS_SVC2'-postgres-1' psql -U app -tAc 'select count(*) from pg_tables where tablename = $$nota$$'
+stdout '^0$'
+dexecw $IT_WS_SVC2 /workspace/repositories/api bash -ic 'printf "%s" "$DATABASE_URL"'
+cp stdout url2.txt
+! cmp url.txt url2.txt
+
+# Escenario: Servicio a pedido, con progreso y salida.
+exec yoby service start $IT_WS_SVC oracle --json
+stdout '"action":"started","services":\["oracle"\]'
+exec yoby service logs $IT_WS_SVC oracle
+stdout 'a-pedido'
+exec yoby service stop $IT_WS_SVC oracle
+exec yoby service list $IT_WS_SVC --json
+stdout '"name":"oracle",[^}]*"state":"stopped"'
+
+# Reenviar un servicio, sin que él lo sepa.
+freeport PR
+exec yoby forward --workspace $IT_WS_SVC redis:6379:$PR &fwd&
+exec bash -c 'for i in $(seq 100); do if exec 3<>/dev/tcp/127.0.0.1/$PR; then printf "PING\r\n" >&3; head -n1 <&3; exit; fi 2>/dev/null; sleep 0.1; done; exit 1'
+stdout 'PONG'
+kill -INT fwd
+wait fwd
+stdout 'redis:6379 → 127.0.0.1:'
+
+# Escenario: Recrear no toca los servicios ni sus datos.
+exec docker inspect --format '{{.Id}}' $PG
+cp stdout pg1.txt
+exec yoby open $IT_WS_SVC --recreate --json
+! checkcid $IT_WS_SVC cid.txt
+exec docker inspect --format '{{.Id}}' $PG
+cmp stdout pg1.txt
+exec docker exec $PG psql -U app -tAc 'select t from nota'
+stdout '^hola$'
+
+# Volver a crear un servicio tampoco toca sus datos.
+exec yoby service restart $IT_WS_SVC postgres --json
+stdout '"action":"restarted"'
+exec docker inspect --format '{{.Id}}' $PG
+! cmp stdout pg1.txt
+exec docker exec $PG psql -U app -tAc 'select t from nota'
+stdout '^hola$'
+
+# Escenario: Apagar apaga también los servicios, y abrir los vuelve a encender.
+exec yoby workspace stop $IT_WS_SVC --json
+exec docker ps -q --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_SVC
+! stdout .
+exec yoby open $IT_WS_SVC --json
+exec docker exec $PG psql -U app -tAc 'select t from nota'
+stdout '^hola$'
+
+# Escenario: Vaciar la base. Sin --yes no borra nada.
+exec yoby service reset $IT_WS_SVC postgres --json
+stdout '"reset":false'
+exec docker exec $PG psql -U app -tAc 'select t from nota'
+stdout '^hola$'
+exec yoby service reset $IT_WS_SVC postgres --yes --json
+exec docker exec $PG psql -U app -tAc 'select count(*) from pg_tables where tablename = $$nota$$'
+stdout '^0$'
+exec yoby service list $IT_WS_SVC2 --json
+stdout '"name":"postgres",[^}]*"state":"running"'
+
+# La contraseña no aparece en la configuración que se puede leer.
+exec bash -c 'p=$(sed -E "s,.*app:([^@]*)@.*,\\1,; q" url.txt); ! docker inspect "$PG" --format "{{json .Config.Labels}}" | grep -qF "$p"'
+
+# Escenarios: Datos de los servicios en la revisión y Borrar un workspace con
+# datos. El otro workspace del proyecto no cambia.
+exec yoby workspace delete $IT_WS_SVC --json
+stdout '"services_data":\["postgres"[^]]*\]'
+stdout '"deleted":false'
+exec docker volume ls -q --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_SVC
+stdout .
+exec yoby workspace delete $IT_WS_SVC --yes --discard-work $IT_WS_SVC --json
+stdout '"deleted":true'
+exec docker ps -aq --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_SVC
+! stdout .
+exec docker volume ls -q --filter label=com.docker.compose.project=yoby-$YOBY_HOST_UID-$IT_WS_SVC
+! stdout .
+! exec docker network inspect $RED
+exec yoby service list $IT_WS_SVC2 --json
+stdout '"name":"postgres",[^}]*"state":"running"'
+
+-- api-mise.toml --
+[env]
+DATABASE_URL = "postgres://app:{{ env.YOBY_PASSWORD }}@postgres:5432/app"
+-- services.yaml --
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${YOBY_PASSWORD}
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -h 127.0.0.1"]
+      interval: 1s
+      retries: 60
+  redis:
+    image: redis:8-alpine
+  roto:
+    image: alpine:3
+    command: ["sh", "-c", "exit 3"]
+  oracle:
+    image: alpine:3
+    x-yoby: {start: manual}
+    command: ["sh", "-c", "echo a-pedido; exec sleep 600"]
+volumes:
+  pg: {}

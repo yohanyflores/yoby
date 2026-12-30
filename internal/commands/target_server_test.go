@@ -27,6 +27,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
 // remoteConn es un servidor del target en el mismo proceso, con el puerto
@@ -2362,4 +2363,105 @@ func (r *relayAwareRunner) Start(ctx context.Context, args []string) (remote.Pro
 		}, inProcessBridge(new(local.GitRelaySessionOptions)))
 	}}
 	return relay.Start(ctx, args)
+}
+
+// Las operaciones de los servicios dan lo mismo por el protocolo que en local.
+func TestTargetServerServices(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", "api")
+	writeFixture(t, filepath.Join(wsDir, ".yoby", workspace.ServicesSecretFile), "secreto", 0o600)
+	fragment := []byte("services: {}\x00\xff")
+	lt := localTarget{
+		dockerFind: func(_ context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+			var out []local.ContainerInfo
+			for i, svc := range []string{workspace.ComposeService, "postgres"} {
+				out = append(out, local.ContainerInfo{ID: fmt.Sprint(i), StartedAt: "t1", ExitCode: 3, ImageRef: "postgres:17",
+					Mounts: []local.ContainerMount{{Type: "volume", Name: "pg"}},
+					Labels: map[string]string{workspace.LabelComposeProject: labels[workspace.LabelComposeProject], workspace.LabelComposeService: svc}})
+			}
+			return out, nil
+		},
+		services: serviceDocker{
+			volumes: func(_ context.Context, project string) ([]local.VolumeInfo, error) {
+				return []local.VolumeInfo{{Name: project + "_pg", Labels: map[string]string{"a": "b"}}}, nil
+			},
+			composeConfig: func(_ context.Context, in []byte) ([]byte, error) { return append([]byte("ok"), in...), nil },
+			composeCheck: func(_ context.Context, project string, file []byte) error {
+				return &local.CommandError{Op: "docker compose config", ExitCode: 15, Output: project + string(file[:8])}
+			},
+			logs: func(_ context.Context, id string, tail int) (string, error) {
+				return fmt.Sprintf("%s %d\x1b\n", id, tail), nil
+			},
+		},
+	}
+	rt := connectRemote(t, lt).port
+
+	want, err := lt.ObserveServices(ctx, root, "p")
+	if err != nil || len(want.Containers) != 1 || want.RootHash != local.RootHash(root) {
+		t.Fatalf("local = %+v, %v", want, err)
+	}
+	got, err := rt.ObserveServices(ctx, root, "p")
+	requireSame(t, "ObserveServices", want, got, nil, err)
+	config, err := rt.ComposeConfig(ctx, fragment)
+	if err != nil || string(config) != "ok"+string(fragment) {
+		t.Errorf("ComposeConfig = %q, %v", config, err)
+	}
+	var cmdErr *local.CommandError
+	if err := rt.ComposeCheck(ctx, "p", fragment); !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Tail(3), "pservices") {
+		t.Errorf("ComposeCheck = %v", err)
+	}
+	if out, err := rt.ContainerLogs(ctx, "c", 10); err != nil || out != "c 10\x1b\n" {
+		t.Errorf("ContainerLogs = %q, %v", out, err)
+	}
+	for _, port := range []targetPort{lt, rt} {
+		if data, err := port.ReadMetaFile(wsDir, workspace.ServicesSecretFile); err != nil || string(data) != "secreto" {
+			t.Errorf("ReadMetaFile = %q, %v", data, err)
+		}
+		if data, err := port.ReadMetaFile(wsDir, workspace.TunnelsFile); err != nil || data != nil {
+			t.Errorf("sin archivo = %q, %v", data, err)
+		}
+		if _, err := port.ReadMetaFile(wsDir, "../../../etc/passwd"); err == nil {
+			t.Error("leyó un archivo que no es de .yoby/")
+		}
+	}
+}
+
+// `service logs --follow` en remoto: la salida llega tal cual, termina con el
+// servicio, y al cortarla no queda nadie siguiéndola en el target.
+func TestFollowLogsRemote(t *testing.T) {
+	stopped := make(chan struct{})
+	serve := func(follow func(context.Context, string, int, io.Writer) error) *remoteTarget {
+		return transferTarget(&transferRunner{noise: loginNoise, handler: func(in io.Reader, out io.Writer) error {
+			return serveTargetLogs(context.Background(), follow, in, out)
+		}})
+	}
+	var out bytes.Buffer
+	rt := serve(func(_ context.Context, id string, tail int, w io.Writer) error {
+		_, err := fmt.Fprintf(w, "%s %d\x00\n", id, tail)
+		return err
+	})
+	if err := rt.FollowLogs(context.Background(), "abc", 200, &out); err != nil || out.String() != "abc 200\x00\n" {
+		t.Fatalf("salida = %q, %v", out.String(), err)
+	}
+	rt = serve(func(context.Context, string, int, io.Writer) error { return errors.New("no existe el contenedor") })
+	if err := rt.FollowLogs(context.Background(), "abc", 200, io.Discard); err == nil || !strings.Contains(err.Error(), "no existe") {
+		t.Fatalf("error = %v", err)
+	}
+	rt = serve(func(ctx context.Context, _ string, _ int, w io.Writer) error {
+		_, _ = io.WriteString(w, "primera\n")
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	seen := writerFunc(func(b []byte) (int, error) { cancel(); return len(b), nil })
+	if err := rt.FollowLogs(ctx, "abc", 200, seen); !isBrokenLogs(ctx, err) {
+		t.Fatalf("cortado = %v", err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("quedó siguiendo la salida en el target")
+	}
 }

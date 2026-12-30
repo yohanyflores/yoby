@@ -98,7 +98,7 @@ Si la ubicación del catálogo no existe, `yoby catalog validate` MUST fallar co
 - **THEN** la validación falla con código 3 e indica la versión encontrada y las soportadas
 
 ### Requirement: Campos desconocidos
-`yoby catalog validate` MUST rechazar los campos que yoby no reconoce en cualquier archivo del catálogo, indicando el archivo y el campo, para que un error de tipeo no pase inadvertido. Los archivos en formato mise (`projects/<id>/mise.toml`, `profile/config.toml` y los `mise.lock`) son la excepción: sus campos son de mise, y yoby solo exige que sean TOML válido.
+`yoby catalog validate` MUST rechazar los campos que yoby no reconoce en cualquier archivo del catálogo, indicando el archivo y el campo, para que un error de tipeo no pase inadvertido. Los archivos en formato mise (`projects/<id>/mise.toml`, `profile/config.toml` y los `mise.lock`) son la excepción: sus campos son de mise, y yoby solo exige que sean TOML válido. Tampoco interpreta `projects/<id>/services.yaml`.
 
 #### Scenario: Campo mal escrito
 - **WHEN** un workspace declara `projet = "api"` en lugar de `project`
@@ -1081,3 +1081,10 @@ Un proyecto MAY declarar la configuración de sus puertos en `projects/<id>/port
 #### Scenario: Editar la receta
 - **WHEN** el usuario ejecuta `yoby project edit-ports demo`, agrega `[ports.8000]` con `label = "api"` y cierra el editor
 - **THEN** `projects/demo/ports.toml` queda guardado y hay un commit
+
+### Requirement: Fragmento de compose en el catálogo
+`yoby catalog validate` MUST NOT interpretar `projects/<id>/services.yaml`: es un fragmento de compose, que yoby SHALL comprobar al editarlo con `project edit-services` y al usarlo.
+
+#### Scenario: Fragmento de compose
+- **WHEN** `projects/api/services.yaml` tiene una clave que yoby no admite
+- **THEN** `yoby catalog validate` considera válido el catálogo, y la clave se rechaza al encender los servicios

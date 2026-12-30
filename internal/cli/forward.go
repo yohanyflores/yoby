@@ -36,8 +36,8 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 	var workspace string
 	var list, window, keep, stop, open, openBrowser bool
 	cmd := &cobra.Command{
-		Use:   "forward [<puerto>[:<local>]…]",
-		Short: "Reenvía puertos del contenedor del workspace a 127.0.0.1 del host",
+		Use:   "forward [[<servicio>:]<puerto>[:<local>]…]",
+		Short: "Reenvía puertos del workspace o de uno de sus servicios a 127.0.0.1 del host",
 		Long: "Reenvía cada puerto TCP del contenedor a 127.0.0.1 del host, en primer plano, hasta Ctrl+C. En un\n" +
 			"target remoto va por una conexión SSH propia; en el local, por un proxy de yoby. Nunca escucha en\n" +
 			"otra interfaz del host ni publica puertos del contenedor.\n\n" +
@@ -49,10 +49,13 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 			"recrea, ajusta el puente y el destino; si se corta la conexión, reconecta con los mismos puertos.\n\n" +
 			"Sin <local>, si el puerto tiene un puerto local configurado (yoby workspace port, o\n" +
 			"projects/<proyecto>/ports.toml), usa ese, como si se indicara.\n\n" +
+			"Con <servicio>:<puerto>, reenvía el puerto de un servicio encendido (`yoby service list`), como\n" +
+			"postgres:5432:15432, y lo sigue si se recrea. Una llamada lleva puertos de un solo servicio, o solo\n" +
+			"del workspace.\n\n" +
 			"Con --list, muestra los puertos del workspace sin reenviar nada: los que escuchan en el contenedor,\n" +
 			"con su alcance, los configurados y los que se reenvían en este host, con su dirección local.\n\n" +
 			"Con --stop <puerto>, termina el reenvío vivo de ese puerto (y su panel); con --open <puerto>, abre\n" +
-			"su dirección local en el navegador.\n\n" +
+			"su dirección local en el navegador. El de un servicio es <servicio>:<puerto>.\n\n" +
 			"Con --window, abre el reenvío en un panel de la pestaña de reenvíos de la ventana del workspace\n" +
 			"(kitty; si ya existe, lo enfoca) o en una ventana aparte (ghostty), y termina. Ahí el reenvío se\n" +
 			"vuelve a levantar solo si se cae, con los mismos puertos locales, hasta Ctrl+C o cerrar el panel.\n" +

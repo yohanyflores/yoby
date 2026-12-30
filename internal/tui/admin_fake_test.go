@@ -540,9 +540,9 @@ func (f *fake) agentRun(ctx context.Context, verb string, agents []string, targe
 // hasPrompts dice si la llamada corre con la terminal cedida.
 func hasPrompts(ctx context.Context) bool { return !commands.PromptsDisabled(ctx) }
 
-// Lo de red, herramientas y perfil en el fake.
+// Lo de puertos, herramientas y perfil en el fake.
 
-// miseFake son los campos del fake para la red, las herramientas y el perfil.
+// miseFake son los campos del fake para los puertos, las herramientas y el perfil.
 type miseFake struct {
 	// ports son los puertos que escuchan en cada workspace; forwardErr falla
 	// la consulta o el lanzamiento («list:<ws>», «window:<ws>»).
@@ -579,6 +579,9 @@ type miseFake struct {
 	// anota, con «(sin terminal)» si corrieron sin ella.
 	edits     func(target string) (commands.MiseEditResult, error)
 	editCalls []string
+	// editFileErr y editFileWarn responden editar servicios o túneles.
+	editFileErr  error
+	editFileWarn []string
 }
 
 func (f *fake) misef() *miseFake {
@@ -703,6 +706,20 @@ func (f *fake) projectEditPorts(ctx context.Context, project string) (commands.P
 	mf.editCalls = append(mf.editCalls, "ports:"+project)
 	f.mu.Unlock()
 	return commands.PortsEditResult{Project: project, Path: "projects/" + project + "/ports.toml", Status: commands.MiseEditSaved}, nil
+}
+
+// projectEditFile edita los servicios o los túneles: lo que da mf.editFile.
+func (f *fake) projectEditFile(kind string) func(context.Context, string) (commands.ProjectFileEditResult, error) {
+	return func(ctx context.Context, project string) (commands.ProjectFileEditResult, error) {
+		mf := f.misef()
+		f.note(&mf.editCalls, kind+":"+project)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if mf.editFileErr != nil {
+			return commands.ProjectFileEditResult{}, mf.editFileErr
+		}
+		return commands.ProjectFileEditResult{Project: project, Path: "projects/" + project + "/" + kind, Status: commands.MiseEditSaved, Warnings: mf.editFileWarn}, nil
+	}
 }
 
 func (f *fake) forwardWindow(ctx context.Context, opts commands.ForwardOptions) (commands.ForwardWindowResult, error) {

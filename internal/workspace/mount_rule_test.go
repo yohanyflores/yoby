@@ -128,6 +128,8 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindWindowsClose,
 	// Abre o enfoca un panel de la pestaña de reenvíos de la ventana del workspace (ADR-0043, ADR-0045).
 	plan.KindKittyTab,
+	// Pinta las pestañas de esa ventana con un túnel de producción (ADR-0050).
+	plan.KindKittyTabColor,
 	plan.KindComposeUp,
 	plan.KindAttach,
 	plan.KindExec,
@@ -137,6 +139,8 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindContainerRemove,
 	plan.KindContainerStop,
 	plan.KindNetworkRemove,
+	plan.KindComposeServiceUp,
+	plan.KindVolumeRemove,
 	plan.KindImageRemove,
 	plan.KindGitWorktreeAdd,
 	plan.KindGitWorktreeRemove,

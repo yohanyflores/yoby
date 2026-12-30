@@ -7,6 +7,7 @@ import (
 )
 
 // El tema del prototipo elegido (docs/exploraciones/tui/prototipos/elegido).
+// Cómo se usa cada color está en docs/ESTILO-TUI.md.
 var (
 	cBrand  = lipgloss.Color("#FF8F5A")
 	cText   = lipgloss.Color("#CDD6F4")
@@ -29,6 +30,13 @@ var (
 	sOK, sWarn, sDanger, sInfo  = fg(cOK), fg(cWarn), fg(cDanger), fg(cInfo)
 	sBold                       = fg(cText).Bold(true)
 	sTitle                      = fg(cSub).Bold(true)
+)
+
+// La guía que une las filas de un grupo bajo su título, y las líneas de debajo
+// de cada una.
+const (
+	groupItem, groupLast       = "├─ ", "└─ "
+	groupBelow, groupBelowLast = "│  ", "   "
 )
 
 // pill es una etiqueta con fondo, como el nombre de yoby o el modo.

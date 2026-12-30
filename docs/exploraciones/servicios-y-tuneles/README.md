@@ -37,6 +37,9 @@ Con un cliente conectado a la sesión, un bastión con `sshd` y un PostgreSQL en
 | ¿Sin llave? | `ssh` termina con 255 y `Permission denied` |
 | ¿zellij restaura la pestaña al reiniciar el contenedor? | Guarda la sesión a los 60 s, con el panel suspendido (`start_suspended true`) hasta un ⏎. En dos pruebas, `attach --create` después de `docker restart` abrió una sesión sin esa pestaña; no se investigó por qué |
 | ¿Un script? | El mismo envoltorio corre cualquier comando; se probó con `socat` |
+| ¿`socat` hacia un servicio, en vez de `ssh`? | `socat TCP-LISTEN:15432,bind=127.0.0.1,fork,reuseaddr TCP:postgres:5432` llega al servicio. Cerrar su panel lo termina con sus conexiones |
+| ¿Y con el servicio apagado? | Sigue escuchando y cada conexión se corta; el motivo queda en el panel. Al encender el servicio vuelve a servir, sin tocar el túnel |
+| ¿El reenvío al host sigue al cambiar de túnel? | Sí: un puente como el de `yoby forward`, vivo todo el tiempo, llevó primero a la base local y después al otro destino. La conexión que estaba abierta se cortó. Falta probarlo con `yoby forward` |
 
 ## Sin probar
 

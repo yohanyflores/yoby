@@ -293,3 +293,26 @@ func TestForwardCLIStopOpen(t *testing.T) {
 		}
 	}
 }
+
+// Un servicio (ADR-0049): sus argumentos llegan tal cual, y la salida lo
+// nombra.
+func TestForwardCLIService(t *testing.T) {
+	var got commands.ForwardOptions
+	app, stdout, stderr := forwardApp(t, forwardHandlers{
+		forward: func(_ context.Context, opts commands.ForwardOptions, onReady func(commands.ForwardResult), _ func(commands.ForwardEvent)) error {
+			got = opts
+			onReady(commands.ForwardResult{Workspace: "api-fix", Ports: []commands.ForwardedPort{{Service: "postgres", Port: 5432, Local: 15432}}})
+			return nil
+		},
+	})
+	if code := app.Execute([]string{"forward", "--workspace", "api-fix", "postgres:5432:15432"}); code != ExitOK {
+		t.Fatalf("código = %d, stderr = %q", code, stderr)
+	}
+	if !slices.Equal(got.Ports, []string{"postgres:5432:15432"}) || !strings.Contains(stdout.String(), "postgres:5432 → 127.0.0.1:15432") {
+		t.Fatalf("opciones = %+v, salida = %q", got, stdout)
+	}
+	stdout.Reset()
+	if code := app.Execute([]string{"forward", "--workspace", "api-fix", "postgres:5432", "--json"}); code != ExitOK || !strings.Contains(stdout.String(), `"service":"postgres"`) {
+		t.Fatalf("JSON = %q", stdout)
+	}
+}

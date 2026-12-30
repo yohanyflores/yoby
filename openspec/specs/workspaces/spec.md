@@ -745,7 +745,7 @@ Al conectarse a la sesión de zellij del workspace con `yoby open` (con o sin `-
 - **THEN** el yoby del target conecta la sesión con esos dos valores, leídos en el host
 
 ### Requirement: Apagar un workspace
-`yoby workspace stop <ws>` SHALL detener el contenedor del workspace en su target, local o remoto, sin eliminarlo ni preguntar, y MUST NOT cambiar las carpetas del workspace ni el catálogo. La salida SHALL avisar que se cerraron las sesiones y los procesos que tenía. `yoby open <ws>` lo vuelve a arrancar. Si Docker no lo detiene, MUST fallar con código 1 y `workspace.stop_failed`.
+`yoby workspace stop <ws>` SHALL detener el contenedor del workspace y los de sus servicios, también los encendidos a pedido, en su target, local o remoto, sin eliminarlos ni preguntar, y MUST NOT cambiar las carpetas del workspace, los datos de los servicios ni el catálogo. La salida SHALL avisar que se cerraron las sesiones y los procesos que tenía. `yoby open <ws>` lo vuelve a arrancar. Si Docker no detiene alguno, MUST fallar con código 1 y `workspace.stop_failed`.
 
 #### Scenario: Apagar y volver a abrir
 - **WHEN** el contenedor de `api-fix` está en marcha, el usuario creó `~/nota` dentro de él, y ejecuta `yoby workspace stop api-fix` y después `yoby open api-fix`
@@ -756,12 +756,20 @@ Al conectarse a la sesión de zellij del workspace con `yoby open` (con o sin `-
 - **WHEN** el contenedor de `api-fix` está en marcha en el target remoto `server` y el usuario ejecuta `yoby workspace stop api-fix`
 - **THEN** el comando termina con código 0 y el contenedor queda detenido en `server`
 
+#### Scenario: Servicio a pedido encendido
+- **WHEN** `api-fix` tiene encendidos `postgres` y `oracle`, que es a pedido, y el usuario ejecuta `yoby workspace stop api-fix`
+- **THEN** quedan detenidos los tres contenedores, y los datos de los dos servicios siguen
+
 ### Requirement: Apagar un workspace que no está en marcha
-Si el contenedor del workspace ya está detenido o no existe, `yoby workspace stop` SHALL terminar con código 0, sin modificar nada salvo cerrar sus ventanas en este host, e informar cuál de los dos casos encontró.
+Si el contenedor del workspace ya está detenido o no existe, `yoby workspace stop` SHALL terminar con código 0, sin modificar nada salvo detener los servicios que sigan encendidos y cerrar sus ventanas en este host, e informar cuál de los dos casos encontró.
 
 #### Scenario: Ya estaba apagado
 - **WHEN** el contenedor de `api-fix` está detenido y el usuario ejecuta `yoby workspace stop api-fix`
 - **THEN** el comando termina con código 0 e informa que ya estaba apagado
+
+#### Scenario: Servicios que quedaron encendidos
+- **WHEN** el contenedor de `api-fix` ya no existe, `postgres` sigue encendido, y el usuario ejecuta `yoby workspace stop api-fix`
+- **THEN** `postgres` queda detenido, y el comando termina con código 0 y lo informa
 
 ### Requirement: Listar los workspaces
 `yoby workspace list` SHALL mostrar todos los workspaces del catálogo, ordenados por identificador, con su proyecto, las labels de su proyecto, su target, su perfil de identidad, su última apertura en este host y su estado: `running`, `stopped`, `not_created` si no tiene contenedor, `foreign` si el que hay es de otra raíz, o `unknown`. Con `--json` SHALL incluir además su ícono. MUST NOT modificar nada, salvo la copia del binario en un target remoto, ni esperar la exclusión de un workspace.
@@ -794,7 +802,7 @@ Si `yoby workspace list` no puede consultar un target, porque es inalcanzable, n
 - **THEN** `yoby workspace list` espera la subida y muestra el estado real de sus workspaces
 
 ### Requirement: Borrar un workspace
-`yoby workspace delete <ws>`, una vez confirmado, SHALL eliminar el contenedor del workspace y su red, la carpeta `<raíz>/workspaces/<ws>/` con todo su contenido, y `workspaces/<ws>.toml`, con un commit local. MUST NOT tocar `user/`, los demás workspaces ni nada fuera de esa carpeta, aunque dentro haya enlaces simbólicos. El nombre SHALL ser siempre un argumento, sin tomarlo de `YOBY_WORKSPACE`.
+`yoby workspace delete <ws>`, una vez confirmado, SHALL eliminar el contenedor del workspace, los de sus servicios con sus datos, y su red, la carpeta `<raíz>/workspaces/<ws>/` con todo su contenido, y `workspaces/<ws>.toml`, con un commit local. MUST NOT tocar `user/`, los demás workspaces ni nada fuera de esa carpeta, aunque dentro haya enlaces simbólicos. El nombre SHALL ser siempre un argumento, sin tomarlo de `YOBY_WORKSPACE`.
 
 #### Scenario: Borrar y volver a crear
 - **WHEN** el usuario confirma el borrado de `api-fix` y después ejecuta `yoby workspace create api-fix --project api`
@@ -812,6 +820,10 @@ Si `yoby workspace list` no puede consultar un target, porque es inalcanzable, n
 #### Scenario: Ya se borró desde otro host
 - **WHEN** `api-fix` está en el catálogo de este host, en el target no quedan ni su contenedor ni su carpeta, y el usuario confirma el borrado
 - **THEN** el comando termina con código 0 y `workspaces/api-fix.toml` no existe
+
+#### Scenario: Workspace con una base
+- **WHEN** `api-fix` tiene el servicio `postgres` con datos, `api-main`, del mismo proyecto, también, y el usuario confirma el borrado de `api-fix`
+- **THEN** no quedan el contenedor ni los datos de `postgres` de `api-fix`, y los de `api-main` siguen
 
 ### Requirement: Revisión antes de borrar
 Antes de confirmar, `yoby workspace delete` SHALL mostrar el workspace, su target, si tiene contenedor y si está en marcha, los repositorios, las lanes y los worktrees que se borrarían, cuántos archivos hay en `inbox/`, si `sandbox/` o `services/` tienen contenido, y el trabajo en riesgo de cada repositorio. SHALL indicar también cuántas entradas ignoradas por Git tiene cada checkout, donde una carpeta ignorada entera cuenta como una, sin contarlas como trabajo en riesgo.
@@ -1230,3 +1242,10 @@ En Hyprland, `yoby workspace list` SHALL decir si cada workspace tiene su ventan
 #### Scenario: No se pudo revisar
 - **WHEN** `repositories/api/.git` está dañado y el usuario ejecuta `yoby workspace repos api-fix`
 - **THEN** la salida informa que `api` no se pudo revisar, sin darlo por limpio
+
+### Requirement: Datos de los servicios en la revisión
+La revisión de `yoby workspace delete` SHALL nombrar los servicios cuyos datos se borrarían, sin contarlos como trabajo en riesgo.
+
+#### Scenario: Base con datos
+- **WHEN** `postgres` de `api-fix` tiene datos, no hay trabajo en riesgo, y el usuario ejecuta `yoby workspace delete api-fix`
+- **THEN** la revisión dice que se borrarían los datos de `postgres`, y pide confirmar con un sí o no

@@ -7,12 +7,12 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/yohanyflores/yoby/internal/config"
+	"github.com/yohanyflores/yoby/internal/interaction"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/terminal"
 )
@@ -70,7 +70,7 @@ func (r ForwardWindowResult) Text() string {
 	if len(r.Live) > 0 {
 		addrs := make([]string, len(r.Live))
 		for i, l := range r.Live {
-			addrs[i] = fmt.Sprintf("%d → 127.0.0.1:%d", l.Port, l.Local)
+			addrs[i] = fmt.Sprintf("%s → 127.0.0.1:%d", interaction.PortLabel(l.Service, l.Port), l.Local)
 		}
 		live = strings.Join(addrs, ", ")
 	}
@@ -126,7 +126,7 @@ func forwardWindowAt(ctx context.Context, catalogDir, localFile string, opts For
 	// Lo que ya se reenvía no se lanza otra vez (tomaría otro puerto local
 	// y pisaría su registro): se lanza solo lo nuevo, y si no hay nada
 	// nuevo, se enfoca el panel del primero (ADR-0044, ADR-0045).
-	records := deps.listRecords(deps.recordsDir(), wsID.String())
+	records := deps.liveForwards(wsID.String(), specs[0].Service)
 	var ports []string
 	var live []LiveForward
 	for i, s := range specs {
@@ -136,16 +136,16 @@ func forwardWindowAt(ctx context.Context, catalogDir, localFile string, opts For
 			continue
 		}
 		if s.LocalGiven && s.Local != r.Local {
-			return ForwardWindowResult{}, alreadyForwarded(wsID, s.Port, r.Local)
+			return ForwardWindowResult{}, alreadyForwarded(wsID, s.Service, s.Port, r.Local)
 		}
-		live = append(live, LiveForward{Port: r.Port, Local: r.Local, PID: r.PID, State: r.State})
+		live = append(live, LiveForward{Service: r.Service, Port: r.Port, Local: r.Local, PID: r.PID, State: r.State})
 	}
 	res := ForwardWindowResult{Workspace: wsID.String(), Ports: ports, Terminal: string(choice.Name), Place: ForwardInWindow, Live: live}
 	if len(ports) == 0 {
 		res.Place = ""
 		if choice.Name == config.TerminalKitty {
 			if socket, ok := deps.findKittySocket(terminal.KittySocketDir(deps.getenv("XDG_RUNTIME_DIR")), wsID.String()); ok {
-				focus := terminal.PlanFocusForwardTab(choice, socket, []string{strconv.Itoa(int(live[0].Port))})
+				focus := terminal.PlanFocusForwardTab(choice, socket, []string{interaction.PortLabel(live[0].Service, live[0].Port)})
 				if deps.open.hostApplier.Apply(ctx, focus) == nil {
 					res.Place, res.Focused = ForwardInTab, true
 				}
@@ -243,13 +243,13 @@ type recordsHook struct {
 
 func (h recordsHook) retrying(ports []ForwardedPort) {
 	for _, p := range ports {
-		_ = local.WriteForwardRecord(h.dir, h.ws, local.ForwardRecord{Port: p.Port, Local: p.Local, PID: h.pid, State: local.ForwardRetrying})
+		_ = local.WriteForwardRecord(h.dir, h.ws, local.ForwardRecord{Service: p.Service, Port: p.Port, Local: p.Local, PID: h.pid, State: local.ForwardRetrying})
 	}
 }
 
 func (h recordsHook) remove(ports []ForwardedPort) {
 	for _, p := range ports {
-		local.RemoveForwardRecord(h.dir, h.ws, p.Port, h.pid)
+		local.RemoveForwardRecord(h.dir, h.ws, p.Service, p.Port, h.pid)
 	}
 }
 
@@ -272,7 +272,7 @@ func forwardKeep(ctx context.Context, opts ForwardOptions, run forwardRun, after
 			// sigue en la misma dirección.
 			fixed := make([]string, len(r.Ports))
 			for i, p := range r.Ports {
-				fixed[i] = fmt.Sprintf("%d:%d", p.Port, p.Local)
+				fixed[i] = fmt.Sprintf("%s:%d", interaction.PortLabel(p.Service, p.Port), p.Local)
 			}
 			ports, last = fixed, r.Ports
 			onReady(r)

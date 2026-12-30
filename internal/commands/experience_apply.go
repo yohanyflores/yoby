@@ -12,6 +12,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/experience"
 	"github.com/yohanyflores/yoby/internal/plan"
+	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -153,6 +154,9 @@ func applyWorkspaceExperience(ctx context.Context, deps openDeps, change *worksp
 		}
 	}
 	if change.observed != nil {
+		if err := settleTunnels(ctx, port, change.root, change.dir, change.id, []local.ContainerInfo{*change.observed}); err != nil {
+			return err
+		}
 		var p plan.Plan
 		p.Add(plan.ContainerRemoveStep{Container: change.observed.ID})
 		if err := port.Apply(ctx, p); err != nil {

@@ -29,7 +29,8 @@ func TestDeleteNoRisk(t *testing.T) {
 				Checkouts: []workspace.CheckoutWork{{Repository: "api-repo", Path: "repositories/api-repo", Ignored: 4}},
 				Lanes:     []string{"login"},
 				Inbox:     2,
-			}}
+				// «Base que se pierde».
+			}, ServicesData: []string{"postgres"}}
 			f.gate("review:api")
 			h := newHarness(t, f, size[0], size[1])
 			h.choose("api")
@@ -55,7 +56,7 @@ func TestDeleteNoRisk(t *testing.T) {
 			h.settle()
 
 			h.menuDo("borrar")
-			h.mustShow("Contenedor: en marcha", "Repositorios: api-repo", "Lanes: login", "api-repo: 4", "inbox/ (2)", "No hay trabajo en riesgo.", "cancelar", "borrar")
+			h.mustShow("Contenedor: en marcha", "Repositorios: api-repo", "Lanes: login", "api-repo: 4", "inbox/ (2)", "Datos de sus servicios: postgres", "No hay trabajo en riesgo.", "cancelar", "borrar")
 			if h.m.del.yes {
 				t.Fatal("empieza con borrar elegida")
 			}

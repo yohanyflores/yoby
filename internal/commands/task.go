@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -242,13 +243,34 @@ func listWorkspaceTasks(ctx context.Context, s *transferSession, dir string) ([]
 		return nil, t
 	}
 	if err != nil {
-		return nil, WrapError(CategoryGeneral, "task.list_failed", fmt.Sprintf("mise no pudo listar las tareas de %s: %v", s.wsID, err), err)
+		return nil, s.hidePassword(WrapError(CategoryGeneral, "task.list_failed", fmt.Sprintf("mise no pudo listar las tareas de %s: %v", s.wsID, err), err))
 	}
 	tasks, err := workspace.ParseMiseTasks(out)
 	if err != nil {
-		return nil, WrapError(CategoryGeneral, "task.list_failed", err.Error(), err)
+		return nil, s.hidePassword(WrapError(CategoryGeneral, "task.list_failed", err.Error(), err))
 	}
 	return tasks, nil
+}
+
+// hidePassword oculta la contraseña de los servicios en un error que cita a un
+// programa del contenedor, que la tiene en su entorno. Si no se puede leer, no
+// se sabe qué ocultar: el error queda sin la cita.
+func (s *transferSession) hidePassword(err error) error {
+	secret, readErr := readServicesSecret(s.port, s.wsDir, s.wsID)
+	if readErr == nil && secret.Zero() && s.services {
+		// Su archivo se perdió, y la capa de mise puede tenerla todavía.
+		readErr = errors.New("falta su archivo; `yoby open` lo vuelve a crear")
+	}
+	if readErr != nil {
+		if t := findTransport(readErr); t != nil {
+			return t
+		}
+		if e, ok := AsError(err); ok {
+			return NewError(e.Category, e.Code, fmt.Sprintf("falló un programa en %s, y su mensaje no se muestra porque no se pudo leer la contraseña de sus servicios: %v", s.wsID, readErr))
+		}
+		return err
+	}
+	return hidePassword(err, secret)
 }
 
 // readTaskRecords lee el último resultado de cada tarea en el contenedor.

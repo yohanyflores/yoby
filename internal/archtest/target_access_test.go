@@ -112,6 +112,11 @@ var targetPortRule = accessRule{
 		// revisión de los repositorios es de su versión local
 		// (target_review.go).
 		"internal/commands/workspace_lifecycle.go",
+		// Servicios y túneles (ADR-0049, ADR-0050): el target, por el puerto.
+		"internal/commands/service.go",
+		"internal/commands/service_run.go",
+		"internal/commands/service_open.go",
+		"internal/commands/tunnel.go",
 		"internal/commands/workspace_list.go",
 		"internal/commands/workspace_delete.go",
 	},

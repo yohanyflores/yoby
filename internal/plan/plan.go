@@ -29,6 +29,7 @@ const (
 	KindCheckpoint      StepKind = "checkpoint"
 	KindTerminalLaunch  StepKind = "terminal_launch"
 	KindKittyTab        StepKind = "kitty_tab"
+	KindKittyTabColor   StepKind = "kitty_tab_color"
 
 	// Motor con Docker Compose (ADR-0013).
 	KindComposeUp StepKind = "compose_up"
@@ -52,6 +53,10 @@ const (
 	KindContainerStop StepKind = "container_stop"
 	KindNetworkRemove StepKind = "network_remove"
 	KindDiscardDir    StepKind = "discard_dir"
+
+	// Servicios de un workspace (ADR-0049).
+	KindComposeServiceUp StepKind = "compose_service_up"
+	KindVolumeRemove     StepKind = "volume_remove"
 
 	// Publicación anclada de la capa de gestión del workspace (ADR-0019).
 	KindAnchoredMkdir  StepKind = "anchored_mkdir"
@@ -332,6 +337,9 @@ type KittyTabStep struct {
 	// MarkVar es la variable de la marca; vacía, yoby_forward (la de un
 	// reenvío). La pestaña de un worktree usa yoby_worktree (ADR-0046).
 	MarkVar string `json:"mark_var,omitempty"`
+	// Keys son los puertos del reenvío, uno por variable
+	// (yoby_forward_<clave>): con cualquiera se encuentra el panel.
+	Keys []string `json:"keys,omitempty"`
 	// FocusOnly solo enfoca: no abre una pestaña si no la encuentra.
 	FocusOnly bool `json:"focus_only,omitempty"`
 	// FocusPrevious enfoca la pestaña que tuvo el foco antes de la actual
@@ -350,6 +358,22 @@ func (s KittyTabStep) Describe() string {
 	return fmt.Sprintf("kitty_tab %s %q", s.Socket, s.Title)
 }
 func (s KittyTabStep) isStep() {}
+
+// KittyTabColorStep cambia el color de las pestañas que llevan alguna de las
+// variables Vars en la ventana de kitty que escucha en Socket, o les devuelve
+// el suyo con Red en false (ADR-0050).
+type KittyTabColorStep struct {
+	Binary string   `json:"binary"`
+	Socket string   `json:"socket"`
+	Vars   []string `json:"vars"`
+	Red    bool     `json:"red"`
+}
+
+func (s KittyTabColorStep) Kind() StepKind { return KindKittyTabColor }
+func (s KittyTabColorStep) Describe() string {
+	return fmt.Sprintf("kitty_tab_color %s red=%t", s.Socket, s.Red)
+}
+func (s KittyTabColorStep) isStep() {}
 
 // WindowFocusStep enfoca la ventana del escritorio de dirección Address,
 // también en otro escritorio virtual (ADR-0041). No tiene deshacer.
@@ -444,6 +468,9 @@ type MiseLockStep struct {
 	UID     int      `json:"uid"`
 	GID     int      `json:"gid"`
 	PassEnv []string `json:"pass_env,omitempty"`
+	// Env son variables con su valor, para lo que el mise.toml espere del
+	// workspace (ADR-0049).
+	Env map[string]string `json:"env,omitempty"`
 }
 
 func (s MiseLockStep) Kind() StepKind   { return KindMiseLock }
@@ -672,15 +699,19 @@ func (s GitLaneIntegrateStep) isStep() {}
 // descargada no es un cambio que haya que revertir.
 type ImagePullStep struct {
 	Image string `json:"image"`
+	// Platform es la plataforma que pide un servicio; vacía, la del motor.
+	Platform string `json:"platform,omitempty"`
 }
 
 func (s ImagePullStep) Kind() StepKind   { return KindImagePull }
 func (s ImagePullStep) Describe() string { return fmt.Sprintf("image_pull %s", s.Image) }
 func (s ImagePullStep) isStep()          {}
 
-// ContainerRemoveStep elimina por ID el contenedor observado. No tiene deshacer.
+// ContainerRemoveStep elimina por ID el contenedor observado. Con Volumes,
+// también sus volúmenes anónimos. No tiene deshacer.
 type ContainerRemoveStep struct {
 	Container string `json:"container"`
+	Volumes   bool   `json:"volumes,omitempty"`
 }
 
 func (s ContainerRemoveStep) Kind() StepKind { return KindContainerRemove }
@@ -709,6 +740,36 @@ type NetworkRemoveStep struct {
 func (s NetworkRemoveStep) Kind() StepKind   { return KindNetworkRemove }
 func (s NetworkRemoveStep) Describe() string { return fmt.Sprintf("network_remove %s", s.Project) }
 func (s NetworkRemoveStep) isStep()          {}
+
+// ComposeServiceUpStep levanta solo Service, del archivo de los servicios de un
+// workspace, sin esperar a que esté sano y sin tocar los demás contenedores del
+// proyecto (ADR-0049). Con Recreate reemplaza el que haya. No tiene deshacer.
+type ComposeServiceUpStep struct {
+	Project    string `json:"project"`
+	File       string `json:"file"`
+	EnvFile    string `json:"env_file"`
+	ProjectDir string `json:"project_dir"`
+	Service    string `json:"service"`
+	Recreate   bool   `json:"recreate,omitempty"`
+}
+
+func (s ComposeServiceUpStep) Kind() StepKind { return KindComposeServiceUp }
+func (s ComposeServiceUpStep) Describe() string {
+	return fmt.Sprintf("compose_service_up %s %s", s.Project, s.Service)
+}
+func (s ComposeServiceUpStep) isStep() {}
+
+// VolumeRemoveStep borra un volumen de Docker si lleva todas las etiquetas de
+// Labels: uno con otras no se toca, y falla. Que no exista no es un error. No
+// tiene deshacer.
+type VolumeRemoveStep struct {
+	Volume string            `json:"volume"`
+	Labels map[string]string `json:"labels"`
+}
+
+func (s VolumeRemoveStep) Kind() StepKind   { return KindVolumeRemove }
+func (s VolumeRemoveStep) Describe() string { return fmt.Sprintf("volume_remove %s", s.Volume) }
+func (s VolumeRemoveStep) isStep()          {}
 
 // DiscardDirStep borra la carpeta Name de Root y todo su contenido, sin seguir
 // enlaces: primero la aparta como Aside, en la misma Root, y después borra lo
@@ -896,6 +957,7 @@ type stepEnvelope struct {
 	Label                  string            `json:"label,omitempty"`
 	Mark                   string            `json:"mark,omitempty"`
 	FocusOnly              bool              `json:"focus_only,omitempty"`
+	Red                    bool              `json:"red,omitempty"`
 	FocusPrevious          bool              `json:"focus_previous,omitempty"`
 	Group                  string            `json:"group,omitempty"`
 	GroupTitle             string            `json:"group_title,omitempty"`
@@ -948,6 +1010,10 @@ type stepEnvelope struct {
 	NewAccount             string            `json:"new_account,omitempty"`
 	Print                  string            `json:"print,omitempty"`
 	Session                string            `json:"session,omitempty"`
+	Platform               string            `json:"platform,omitempty"`
+	Volumes                bool              `json:"volumes,omitempty"`
+	Labels                 map[string]string `json:"labels,omitempty"`
+	Keys                   []string          `json:"keys,omitempty"`
 }
 
 // accountEnvelope es la parte común de los pasos de las cuentas.
@@ -1077,7 +1143,9 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case CheckpointStep:
 		return stepEnvelope{Kind: KindCheckpoint, Label: s.Label}, nil
 	case KittyTabStep:
-		return stepEnvelope{Kind: KindKittyTab, Binary: s.Binary, Address: s.Socket, Label: s.Title, Args: s.Args, Env: s.Env, Mark: s.Mark, MarkVar: s.MarkVar, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle}, nil
+		return stepEnvelope{Kind: KindKittyTab, Binary: s.Binary, Address: s.Socket, Label: s.Title, Args: s.Args, Env: s.Env, Mark: s.Mark, MarkVar: s.MarkVar, Keys: s.Keys, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle}, nil
+	case KittyTabColorStep:
+		return stepEnvelope{Kind: KindKittyTabColor, Binary: s.Binary, Address: s.Socket, Keys: s.Vars, Red: s.Red}, nil
 	case TerminalLaunchStep:
 		return stepEnvelope{
 			Kind:   KindTerminalLaunch,
@@ -1127,6 +1195,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			UID:     &uid,
 			GID:     &gid,
 			PassEnv: s.PassEnv,
+			Env:     s.Env,
 		}, nil
 	case WriteBytesStep:
 		return stepEnvelope{Kind: KindWriteBytes, Path: s.Path, Data: s.Data, Perm: s.Perm}, nil
@@ -1173,9 +1242,14 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			Message:                s.Message,
 		}, nil
 	case ImagePullStep:
-		return stepEnvelope{Kind: KindImagePull, Image: s.Image}, nil
+		return stepEnvelope{Kind: KindImagePull, Image: s.Image, Platform: s.Platform}, nil
 	case ContainerRemoveStep:
-		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container}, nil
+		return stepEnvelope{Kind: KindContainerRemove, Container: s.Container, Volumes: s.Volumes}, nil
+	case ComposeServiceUpStep:
+		return stepEnvelope{Kind: KindComposeServiceUp, Project: s.Project, File: s.File, EnvFile: s.EnvFile,
+			ProjectDir: s.ProjectDir, Name: s.Service, Recreate: s.Recreate}, nil
+	case VolumeRemoveStep:
+		return stepEnvelope{Kind: KindVolumeRemove, Name: s.Volume, Labels: s.Labels}, nil
 	case ContainerStopStep:
 		return stepEnvelope{Kind: KindContainerStop, Container: s.Container}, nil
 	case NetworkRemoveStep:
@@ -1251,7 +1325,9 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindCheckpoint:
 		return CheckpointStep{Label: env.Label}, nil
 	case KindKittyTab:
-		return KittyTabStep{Binary: env.Binary, Socket: env.Address, Title: env.Label, Args: env.Args, Env: env.Env, Mark: env.Mark, MarkVar: env.MarkVar, FocusOnly: env.FocusOnly, FocusPrevious: env.FocusPrevious, Group: env.Group, GroupTitle: env.GroupTitle}, nil
+		return KittyTabStep{Binary: env.Binary, Socket: env.Address, Title: env.Label, Args: env.Args, Env: env.Env, Mark: env.Mark, MarkVar: env.MarkVar, Keys: env.Keys, FocusOnly: env.FocusOnly, FocusPrevious: env.FocusPrevious, Group: env.Group, GroupTitle: env.GroupTitle}, nil
+	case KindKittyTabColor:
+		return KittyTabColorStep{Binary: env.Binary, Socket: env.Address, Vars: env.Keys, Red: env.Red}, nil
 	case KindTerminalLaunch:
 		return TerminalLaunchStep{
 			Binary: env.Binary,
@@ -1298,6 +1374,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			UID:     *env.UID,
 			GID:     *env.GID,
 			PassEnv: env.PassEnv,
+			Env:     env.Env,
 		}, nil
 	case KindWriteBytes:
 		data := env.Data
@@ -1350,9 +1427,14 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			Message:                env.Message,
 		}, nil
 	case KindImagePull:
-		return ImagePullStep{Image: env.Image}, nil
+		return ImagePullStep{Image: env.Image, Platform: env.Platform}, nil
 	case KindContainerRemove:
-		return ContainerRemoveStep{Container: env.Container}, nil
+		return ContainerRemoveStep{Container: env.Container, Volumes: env.Volumes}, nil
+	case KindComposeServiceUp:
+		return ComposeServiceUpStep{Project: env.Project, File: env.File, EnvFile: env.EnvFile,
+			ProjectDir: env.ProjectDir, Service: env.Name, Recreate: env.Recreate}, nil
+	case KindVolumeRemove:
+		return VolumeRemoveStep{Volume: env.Name, Labels: env.Labels}, nil
 	case KindContainerStop:
 		return ContainerStopStep{Container: env.Container}, nil
 	case KindNetworkRemove:

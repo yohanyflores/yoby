@@ -808,3 +808,35 @@ func TestProjectLockCancelledInsideCommit(t *testing.T) {
 		t.Fatalf("el catálogo quedó a medias: %q", status)
 	}
 }
+
+// «Fijar herramientas con la contraseña de los servicios»: el valor ficticio no
+// llega al lockfile.
+func TestProjectLockServicesPassword(t *testing.T) {
+	files := map[string]string{"projects/api/mise.toml": "[tools]\njq = \"{{ env.YOBY_PASSWORD }}\"\n"}
+	for _, broken := range []func(fx *lockFixture){
+		func(fx *lockFixture) {
+			fx.lockOutput = strings.Replace(resolvedLockJQ, "1.7.1", strings.ToLower(catalog.ServicesPasswordStandIn), 1)
+		},
+		func(fx *lockFixture) {
+			fx.lockErr = &local.CommandError{Op: "docker run", ExitCode: 1, Output: "no existe jq@" + catalog.ServicesPasswordStandIn}
+		},
+	} {
+		fx := newLockFixture(t, files)
+		before := fx.head(t)
+		broken(fx)
+		_, err := lockAt(context.Background(), fx.catalogDir, fx.localFile, "api", true, fx.deps)
+		if e := requireCode(t, err, "mise.lock_failed", CategoryGeneral); !strings.Contains(e.Message, "YOBY_PASSWORD") || strings.Contains(e.Message, catalog.ServicesPasswordStandIn) {
+			t.Errorf("mensaje = %q", e.Message)
+		}
+		if fx.head(t) != before || pathExists(filepath.Join(fx.catalogDir, "projects", "api", "mise.lock")) {
+			t.Error("cambió el lockfile")
+		}
+	}
+	fx := newLockFixture(t, map[string]string{"projects/api/mise.toml": "[tools]\njq = \"1\"\n[env]\nDATABASE_URL = \"x:{{ env.YOBY_PASSWORD }}\"\n"})
+	if _, err := lockAt(context.Background(), fx.catalogDir, fx.localFile, "api", true, fx.deps); err != nil {
+		t.Fatal(err)
+	}
+	if got := fx.lockSteps[0].Env["YOBY_PASSWORD"]; got != catalog.ServicesPasswordStandIn {
+		t.Errorf("YOBY_PASSWORD = %q", got)
+	}
+}

@@ -159,18 +159,21 @@ func (AttachResult) Text() string { return "" }
 // openDeps centraliza las observaciones y aplicadores de Open, Attach y Lanes
 // para poder probar toda la orquestación sin Docker ni terminales reales.
 type openDeps struct {
-	targetApplier         planApplier
-	hostApplier           planApplier
-	hasInteractiveTTY     func() bool
-	detectTerminals       func() local.InstalledTerminals
-	dockerCheck           func(ctx context.Context) error
-	dockerCheckCompose    func(ctx context.Context) error
-	dockerInspectImage    func(ctx context.Context, imageRef string) (string, error)
-	dockerImageDetails    func(ctx context.Context, imageRef string) (local.ImageInfo, error)
-	dockerReadImageFile   func(ctx context.Context, imageRef, file string) ([]byte, error)
-	dockerFindContainers  func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
-	dockerExec            func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
-	dockerExecStream      func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
+	targetApplier        planApplier
+	hostApplier          planApplier
+	hasInteractiveTTY    func() bool
+	detectTerminals      func() local.InstalledTerminals
+	dockerCheck          func(ctx context.Context) error
+	dockerCheckCompose   func(ctx context.Context) error
+	dockerInspectImage   func(ctx context.Context, imageRef string) (string, error)
+	dockerImageDetails   func(ctx context.Context, imageRef string) (local.ImageInfo, error)
+	dockerReadImageFile  func(ctx context.Context, imageRef, file string) ([]byte, error)
+	dockerFindContainers func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error)
+	dockerExec           func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
+	dockerExecStream     func(ctx context.Context, container, user, workDir string, env map[string]string, stdout io.Writer, args ...string) error
+	// services son las consultas a Docker de los servicios del workspace; las
+	// que faltan (tests que no las inyectan) responden que no hay ninguno.
+	services              serviceDocker
 	readGlobalGitIdentity func(ctx context.Context) (local.GitRelayIdentity, error)
 	// readHostGitIdentity lee la identidad global de git de la máquina que
 	// ejecuta yoby (ADR-0027); nil equivale a un host sin identidad.
@@ -302,7 +305,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		recoverWindow = w
 		windowWarnings = append(windowWarnings, searchWarnings...)
 		if found {
-			recoverSocket, recoverChoice = windowMissingWorkspaceTab(ctx, deps, localCfg, wsID, w)
+			recoverSocket, recoverChoice = windowMissingWorkspaceTab(ctx, deps, wsID, w)
 		}
 		if found && recoverSocket == "" {
 			windowWarnings = append(windowWarnings, applyDesktopEntry(ctx, deps, wsID, ws.Icon(proj), "")...)
@@ -458,6 +461,11 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// Observar antes de adoptar una imagen o permitir que compose use el contenedor.
 	beforeContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
 	if err != nil {
+		return OpenResult{}, err
+	}
+	// Tampoco se entra en la red de los servicios de otra raíz, aunque este
+	// proyecto no declare ninguno (ADR-0049).
+	if _, err := observeServicesState(ctx, port, resolvedTarget.RootDir, project, wsID); err != nil {
 		return OpenResult{}, err
 	}
 	// Un contenedor con montajes anidados no se usa ni se arranca (ADR-0022);
@@ -739,8 +747,18 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "workspace.plan_failed", err.Error(), err)
 	}
-	if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+	// La contraseña de los servicios, antes que las capas que la usan.
+	secret, err := publishServicesSecret(ctx, port, resolvedTarget.RootDir, wsDir, wsID, proj.Services().Declared())
+	if err != nil {
 		return OpenResult{}, err
+	}
+	if opts.Recreate {
+		if err := settleTunnels(ctx, port, resolvedTarget.RootDir, wsDir, wsID, beforeContainers); err != nil {
+			return OpenResult{}, err
+		}
+	}
+	if err := applyTargetPlan(ctx, deps, publish, &warnings); err != nil {
+		return OpenResult{}, hidePassword(err, secret)
 	}
 
 	afterContainers, err := observeWorkspaceContainers(ctx, deps, project, wsDir, wsID)
@@ -770,13 +788,21 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			_, _ = fmt.Fprintln(opts.Progress, "Aplicando las capas de mise…")
 		}
 		if err := port.Apply(ctx, layersPlan); err != nil {
-			return OpenResult{}, mapLayersError(err, wsID, proj)
+			return OpenResult{}, hidePassword(mapLayersError(err, wsID, proj), secret)
 		}
 	} else {
 		warnings = append(warnings, fmt.Sprintf(
 			"las capas de mise no se aplicaron porque el contenedor de %s usa otra imagen de experiencia; ejecuta `yoby open %s --recreate` para recrearlo",
 			wsID, wsID,
 		))
+	}
+
+	// Los servicios se encienden al final, sin la exclusión: la ventana no los
+	// espera (ADR-0049).
+	startServices := func() []string {
+		releaseLock()
+		return startServicesOnOpen(ctx, connectedWorkspace{port: port, id: wsID, root: resolvedTarget.RootDir, dir: wsDir, project: project, deps: deps},
+			proj, secret, bootOfContainer(afterContainers, ready.ID), opts.Progress)
 	}
 
 	clonedNames := make([]string, 0, len(planRes.ClonedRepos))
@@ -801,6 +827,11 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		}
 		// Soltar el lock antes de bloquear en la sesión interactiva de zellij.
 		releaseLock()
+		// Quien se conecta aquí mismo los espera: la terminal es esta.
+		for _, w := range startServices() {
+			printWarning(opts.Progress, w)
+			warnings = append(warnings, w)
+		}
 		// Este open es la ventana: conserva su referencia, y en remoto publica
 		// el agente por su propia conexión.
 		window := &agentWindow{place: agent, ref: ref}
@@ -826,6 +857,16 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			Warnings:    warnings,
 			here:        true,
 		}, nil
+	}
+
+	// Al recrear, el tab del workspace se fue con su contenedor, y su ventana
+	// sigue si tiene el control: se le devuelve ese tab, en vez de abrir otra.
+	if opts.Recreate && !opts.NewWindow {
+		w, socket, choice, searchWarnings := windowAfterRecreate(ctx, deps, wsID)
+		warnings = append(warnings, searchWarnings...)
+		if socket != "" {
+			recoverWindow, recoverSocket, termChoice = w, socket, choice
+		}
 	}
 
 	yobyExec, err := deps.executable()
@@ -883,6 +924,8 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 		warnings = append(warnings, w)
 	}
 
+	warnings = append(warnings, startServices()...)
+
 	return OpenResult{
 		Workspace:   wsID.String(),
 		Target:      ws.Target().String(),
@@ -917,23 +960,62 @@ func controlAlive(deps openDeps, wsID catalog.ID) bool {
 // el tab del workspace (ADR-0045): es de kitty, su socket responde y tiene el
 // tab `control` sin el del workspace. Devuelve su socket y la terminal con
 // que se le habla, o "" si no le falta o no se puede saber (solo se enfoca).
-func windowMissingWorkspaceTab(ctx context.Context, deps openDeps, localCfg config.LocalConfig, wsID catalog.ID, w terminal.Window) (string, terminal.Choice) {
-	if deps.liveSocket == nil || deps.kittyTabs == nil || deps.detectTerminals == nil {
+func windowMissingWorkspaceTab(ctx context.Context, deps openDeps, wsID catalog.ID, w terminal.Window) (string, terminal.Choice) {
+	socket, choice, tabs := windowTabs(ctx, deps, wsID, w)
+	if !terminal.NeedsWorkspaceTab(tabs) {
 		return "", terminal.Choice{}
+	}
+	return socket, choice
+}
+
+// recreatedTabWait es lo que `open --recreate` espera a que se cierre el tab
+// del workspace, que termina con el contenedor viejo.
+var recreatedTabWait = 5 * time.Second
+
+// windowAfterRecreate es la ventana de wsID que quedó solo con el control al
+// recrear su contenedor; sin socket, no hay y se abre otra.
+func windowAfterRecreate(ctx context.Context, deps openDeps, wsID catalog.ID) (terminal.Window, string, terminal.Choice, []string) {
+	for deadline := time.Now().Add(recreatedTabWait); ; {
+		w, found, warnings := findOpenWindow(ctx, deps, wsID)
+		if !found {
+			return terminal.Window{}, "", terminal.Choice{}, warnings
+		}
+		socket, choice, tabs := windowTabs(ctx, deps, wsID, w)
+		if terminal.NeedsWorkspaceTab(tabs) {
+			return w, socket, choice, warnings
+		}
+		// Sin tabs del workspace, no hay nada que esperar.
+		if !slices.ContainsFunc(tabs, func(t terminal.KittyTabInfo) bool { return t.Vars[terminal.TabVar] == terminal.TabWorkspace }) ||
+			!time.Now().Before(deadline) {
+			return terminal.Window{}, "", terminal.Choice{}, warnings
+		}
+		select {
+		case <-ctx.Done():
+			return terminal.Window{}, "", terminal.Choice{}, warnings
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// windowTabs son los tabs de la ventana w de wsID, con su socket y la terminal
+// con que se le habla; sin tabs si no es de kitty o su socket no responde.
+func windowTabs(ctx context.Context, deps openDeps, wsID catalog.ID, w terminal.Window) (string, terminal.Choice, []terminal.KittyTabInfo) {
+	if deps.liveSocket == nil || deps.kittyTabs == nil || deps.detectTerminals == nil {
+		return "", terminal.Choice{}, nil
 	}
 	socket := terminal.KittyWindowSocket(terminal.KittySocketDir(runtimeDirOf(deps)), wsID, w.PID)
 	if socket == "" || !deps.liveSocket(socket) {
-		return "", terminal.Choice{}
+		return "", terminal.Choice{}, nil
 	}
 	kitty := deps.detectTerminals().KittyPath
 	if kitty == "" {
-		return "", terminal.Choice{}
+		return "", terminal.Choice{}, nil
 	}
 	tabs, err := deps.kittyTabs(ctx, kitty, socket)
-	if err != nil || !terminal.NeedsWorkspaceTab(tabs) {
-		return "", terminal.Choice{}
+	if err != nil {
+		return "", terminal.Choice{}, nil
 	}
-	return socket, terminal.Choice{Name: config.TerminalKitty, BinaryPath: kitty}
+	return socket, terminal.Choice{Name: config.TerminalKitty, BinaryPath: kitty}, tabs
 }
 
 // findOpenWindow busca la ventana principal de wsID. Sin Hyprland no hay

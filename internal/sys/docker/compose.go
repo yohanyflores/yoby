@@ -70,10 +70,14 @@ func ComposeUpArgs(opts ComposeUpOptions) []string {
 // durante la consulta, el error es el del contexto; si la consulta agota su
 // plazo, queda el error de compose.
 func ComposeUp(ctx context.Context, opts ComposeUpOptions) error {
+	return composeUp(ctx, composeEnv(os.Environ()), ComposeUpArgs(opts))
+}
+
+func composeUp(ctx context.Context, env, args []string) error {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return fmt.Errorf("%w: no se encontró el binario docker en el PATH", ErrUnavailable)
 	}
-	stdout, stderr, err := runDockerEnv(ctx, composeEnv(os.Environ()), ComposeUpArgs(opts)...)
+	stdout, stderr, err := runDockerEnv(ctx, env, args...)
 	if err == nil {
 		return nil
 	}

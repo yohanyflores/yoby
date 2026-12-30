@@ -31,7 +31,7 @@ func fichaFake() *fake {
 	return f
 }
 
-// Entrar y volver: → abre cuentas, → pasa a experiencia, después a red y a
+// Entrar y volver: → abre cuentas, → pasa a experiencia, después a puertos y a
 // inbox, esc vuelve con api.
 func TestFichaEnterAndBack(t *testing.T) {
 	for _, size := range sizes {
@@ -46,9 +46,9 @@ func TestFichaEnterAndBack(t *testing.T) {
 			// de experiencia.
 			exp := "experiencia"
 			if size[0] < 120 {
-				exp = "exper."
+				exp = "exp"
 			}
-			h.mustShow("ficha", "cuentas", exp, "red", "inbox", "ajustes", "identidad trabajo", "personal", "trabajo", "codex")
+			h.mustShow("ficha", "cuentas", exp, "puertos", "inbox", "ajustes", "identidad trabajo", "personal", "trabajo", "codex")
 			// El último uso va junto a la identidad, si entra; si no, nada
 			// de él, ni cortado.
 			row := strings.Split(h.screen(), "\n")[h.lineOf("identidad trabajo")]
@@ -70,7 +70,7 @@ func TestFichaEnterAndBack(t *testing.T) {
 			h.mustShow("Hay una experiencia nueva")
 			h.keys("right")
 			if h.m.ficha.tab != tabNetwork {
-				t.Fatalf("→ no pasó a red: %v", h.m.ficha.tab)
+				t.Fatalf("→ no pasó a puertos: %v", h.m.ficha.tab)
 			}
 			h.mustShow("No escucha ningún puerto TCP")
 			h.keys("right")

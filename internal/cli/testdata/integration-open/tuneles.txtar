@@ -1,0 +1,178 @@
+# Túneles de un workspace con Docker real y un bastión de prueba (ADR-0050):
+# abrir, cortar el bastión y volver, dos a la vez, un script, producción,
+# cerrar uno, cambiar de destino en un mismo puerto con el reenvío al host
+# abierto, un túnel directo a un servicio apagado, recrear, y la configuración que no se cuela en el ssh del
+# workspace. El cliente de zellij es un `script` dentro del contenedor.
+trackws $IT_WS_TUN
+
+exec mkdir -p $WORK/repos/api/scripts
+cp tunel.sh $WORK/repos/api/scripts/tunel.sh
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+exec ssh-keygen -t ed25519 -N '' -C '' -f $WORK/host_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp tunnels.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/tunnels.toml
+cp services.yaml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/services.yaml
+exec yoby workspace create $IT_WS_TUN --project $IT_PROJ
+exitcode 1 yoby tunnel up $IT_WS_TUN pedidos --json
+stdout '"code":"workspace.not_running"'
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_TUN --json
+exitcode 1 yoby tunnel up $IT_WS_TUN pedidos --json
+stdout '"code":"tunnel.no_session"'
+
+# El target conoce el bastión; el agente es el del perfil.
+exec mkdir -p $HOME/.ssh
+exec bash -c 'printf "[bastion]:2222 %s\n" "$(cat host_key.pub)" > "$HOME/.ssh/known_hosts"'
+bastion start $IT_WS_TUN cliente_key.pub host_key
+testagent start $YOBY_TEST_ROOT/user/ssh-agents/cliente cliente_key
+dexec $IT_WS_TUN sh -c 'TERM=xterm-256color setsid script -qfc "stty cols 160 rows 45; zellij attach --create $1" /dev/null </dev/null >/dev/null 2>&1 & for i in $(seq 100); do [ "$(zellij --session $1 action list-clients 2>/dev/null | wc -l)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1' sh $IT_WS_TUN
+
+# Escenario: Abrir un túnel. Por 127.0.0.1 se llega a lo que ve el bastión.
+exec yoby tunnel up $IT_WS_TUN pedidos --json
+stdout '"tunnel":"pedidos","port":15432'
+stdout '"state":"open"'
+dexec $IT_WS_TUN bash -c 'exec 3<>/dev/tcp/127.0.0.1/15432; head -c 8 <&3'
+stdout '^SSH-2.0-'
+dexec $IT_WS_TUN sh -c 'zellij --session $1 action list-panes -a -j' sh $IT_WS_TUN
+stdout '"tab_name": *"túneles"'
+
+# Escenario: Ya abierto. No abre otro panel.
+exec yoby tunnel up $IT_WS_TUN pedidos --json
+stdout '"state":"open"'
+
+# Escenarios: Cliente gráfico en el host, Un solo túnel por puerto y Servicio
+# apagado. El mismo reenvío lleva al que esté abierto; el directo se abre con su
+# servicio apagado, y sirve cuando se enciende.
+freeport PF
+exec yoby forward --workspace $IT_WS_TUN 15432:$PF &fwd&
+exec bash -c 'for i in $(seq 100); do if exec 3<>/dev/tcp/127.0.0.1/$PF; then head -c 8 <&3; exit; fi 2>/dev/null; sleep 0.1; done; exit 1'
+stdout '^SSH-2.0-'
+exec yoby tunnel up $IT_WS_TUN local --json
+stdout '"state":"open"'
+stdout '"replaced":"pedidos"'
+stdout 'redis está apagado'
+exec yoby tunnel list $IT_WS_TUN --json
+stdout '"name":"pedidos",[^}]*"state":"closed"'
+stdout '"name":"local",[^}]*"service":"redis","service_off":true,"state":"open"'
+exec yoby service start $IT_WS_TUN redis --json
+exec yoby tunnel list $IT_WS_TUN --json
+! stdout 'service_off'
+exec bash -c 'for i in $(seq 50); do if exec 3<>/dev/tcp/127.0.0.1/$PF; then printf "PING\r\n" >&3; read -r -t 2 l <&3; case "$l" in *PONG*) echo "$l"; exit;; esac; fi 2>/dev/null; sleep 0.2; done; exit 1'
+stdout 'PONG'
+exec yoby tunnel up $IT_WS_TUN pedidos --json
+stdout '"replaced":"local"'
+exec bash -c 'for i in $(seq 50); do if exec 3<>/dev/tcp/127.0.0.1/$PF; then read -r -t 2 l <&3; case "$l" in SSH-*) echo "$l"; exit;; esac; fi 2>/dev/null; sleep 0.2; done; exit 1'
+stdout '^SSH-2.0-'
+kill -INT fwd
+wait fwd
+
+# Escenarios: Producción sin confirmar y Dos túneles a la vez, en la misma
+# pestaña.
+exitcode 1 yoby tunnel up $IT_WS_TUN prod --json
+stdout '"code":"tunnel.confirmation_required"'
+exec yoby tunnel up $IT_WS_TUN prod --yes --json
+stdout '"state":"open"'
+exec yoby tunnel up $IT_WS_TUN guion --json
+stdout '"state":"open"'
+dexec $IT_WS_TUN bash -c 'exec 3<>/dev/tcp/127.0.0.1/18080; head -c 8 <&3'
+stdout '^SSH-2.0-'
+dexec $IT_WS_TUN sh -c 'zellij --session $1 action list-tabs --json | grep -c "\"name\": *\"túneles\""' sh $IT_WS_TUN
+stdout '^1$'
+dexec $IT_WS_TUN sh -c 'zellij --session $1 action list-panes -a -j | grep -c "yoby-tunnel"' sh $IT_WS_TUN
+stdout '^[1-9]'
+# Escenario: Clave de un bastión nuevo. Su panel pregunta y nadie responde;
+# `up` termina a los 30 s, y la lista dice que puede esperar una respuesta.
+exec yoby tunnel up $IT_WS_TUN pregunta --json
+stdout '"state":"connecting"'
+stdout '"waiting":true'
+exec yoby tunnel list $IT_WS_TUN --json
+stdout '"name":"pregunta",[^}]*"waiting":true'
+! stdout '"name":"prod",[^}]*"waiting"'
+exec yoby tunnel down $IT_WS_TUN pregunta --json
+# Cada panel dice cuál es, adónde lleva y si es de producción, aunque su
+# comando no escriba nada.
+dexec $IT_WS_TUN sh -c 'for p in $(sed -n "s/^start .* //p" ~/.local/state/yoby/tunnels/*); do zellij --session $1 action dump-screen --pane-id $p; done' sh $IT_WS_TUN
+stdout 'prod, túnel de .*PRODUCCIÓN'
+stdout 'pedidos, túnel de '
+stdout '127.0.0.1:15432 lleva a '
+stdout 'ya escucha'
+
+# Escenario: El ssh del workspace no recoge nada de los túneles.
+dexec $IT_WS_TUN ssh -G git@github.com
+! stdout '15432'
+! stdout 'tunnel-'
+! stdout 'localforward'
+
+# Escenario: Se corta y vuelve.
+bastion cut $IT_WS_TUN
+exec bash -c 'for i in $(seq 100); do yoby tunnel list "$1" --json | grep -Eq "\"name\":\"pedidos\"[^}]*\"state\":\"(retrying|connecting)\"" && exit 0; sleep 0.3; done; yoby tunnel list "$1"; exit 1' bash $IT_WS_TUN
+bastion back $IT_WS_TUN
+exec bash -c 'for i in $(seq 250); do yoby tunnel list "$1" --json | grep -q "\"name\":\"pedidos\"[^}]*\"state\":\"open\"" && exit 0; sleep 0.3; done; yoby tunnel list "$1"; exit 1' bash $IT_WS_TUN
+dexec $IT_WS_TUN bash -c 'exec 3<>/dev/tcp/127.0.0.1/15432; head -c 8 <&3'
+stdout '^SSH-2.0-'
+
+# Escenario: Varios abiertos. Van apilados, y el título de cada uno dice cuál
+# es, su estado y adónde lleva.
+dexec $IT_WS_TUN sh -c 'zellij --session $1 action list-panes -a -j | grep "\"title\""' sh $IT_WS_TUN
+stdout '● pedidos · abierto · 127.0.0.1:15432 → 127.0.0.1:2222 por deploy@bastion:2222'
+stdout '● prod · PRODUCCIÓN · abierto · 127.0.0.1:15433 → '
+dexec $IT_WS_TUN sh -c 'zellij --session $1 action dump-layout' sh $IT_WS_TUN
+stdout 'stacked=true'
+
+# Escenario: Cerrar uno. Su puerto queda libre y los otros siguen.
+exec yoby tunnel down $IT_WS_TUN prod --json
+exec yoby tunnel list $IT_WS_TUN --json
+stdout '"name":"prod",[^}]*"state":"closed"'
+stdout '"name":"pedidos",[^}]*"state":"open"'
+! dexec $IT_WS_TUN bash -c 'exec 3<>/dev/tcp/127.0.0.1/15433'
+
+# Escenario: Puerto ocupado por otro programa.
+dexec $IT_WS_TUN sh -c 'setsid python3 -m http.server --bind 127.0.0.1 15433 </dev/null >/dev/null 2>&1 & for i in $(seq 100); do grep -q "0100007F:3C49 00000000:0000 0A" /proc/net/tcp && exit 0; sleep 0.1; done; exit 1'
+exitcode 1 yoby tunnel up $IT_WS_TUN prod --yes --json
+stdout '"code":"tunnel.port_in_use"'
+
+# Escenario: Recrear con túneles abiertos. Quedan por volver a abrir.
+exec yoby open $IT_WS_TUN --recreate --json
+exec yoby tunnel list $IT_WS_TUN --json
+stdout '"name":"pedidos",[^}]*"state":"reopen"'
+stdout '"name":"prod",[^}]*"state":"closed"'
+
+-- tunel.sh --
+#!/bin/sh
+exec ssh -F /dev/null -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -L 127.0.0.1:18080:127.0.0.1:2222 -p 2222 deploy@bastion
+-- tunnels.toml --
+[tunnels.pregunta]
+command = ["sh", "-c", "printf '¿Sigo? '; read r"]
+port = 18099
+
+[tunnels.pedidos]
+via = "deploy@bastion:2222"
+to = "127.0.0.1:2222"
+port = 15432
+
+[tunnels.local]
+to = "redis:6379"
+port = 15432
+
+[tunnels.prod]
+via = "deploy@bastion:2222"
+to = "127.0.0.1:2222"
+port = 15433
+production = true
+
+[tunnels.guion]
+command = ["sh", "scripts/tunel.sh"]
+port = 18080
+-- services.yaml --
+services:
+  redis:
+    image: redis:8-alpine
+    x-yoby: {start: manual}

@@ -30,6 +30,9 @@ type entry struct {
 	lastOpened time.Time
 	// window dice si tiene su ventana abierta en este host (ADR-0041).
 	window bool
+	// production son sus túneles de producción abiertos, según la última
+	// consulta de su estado.
+	production []string
 	// estimated dice que lastOpened es la hora en que el manager lanzó la
 	// apertura, hasta que su target dé la que anotó yoby.
 	estimated bool
@@ -104,6 +107,15 @@ type failure struct {
 	catalog bool
 	// act es la acción que falló.
 	act *action
+}
+
+// inProduction son los túneles de producción que tiene abiertos, si está en
+// marcha (ADR-0050).
+func (e *entry) inProduction() []string {
+	if e.state != commands.WorkspaceRunning {
+		return nil
+	}
+	return e.production
 }
 
 // running dice si va en encendidos: en marcha, o abriéndose.

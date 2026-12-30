@@ -748,6 +748,16 @@ func TestValidateMiseFiles(t *testing.T) {
 		}
 	})
 
+	t.Run("fragmento de compose", func(t *testing.T) {
+		root := t.TempDir()
+		files := miseBaseCatalog()
+		files["projects/api/services.yaml"] = "services:\n  postgres:\n    build: .\n    inventada: 1\n"
+		writeCatalogFiles(t, root, files)
+		if _, err := Load(root); err != nil {
+			t.Fatalf("Load falló: %v", err)
+		}
+	})
+
 	invalid := []struct {
 		name, file, content string
 		wantLine            bool

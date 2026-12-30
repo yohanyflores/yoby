@@ -72,7 +72,7 @@ type Commands struct {
 	AgentList     func(ctx context.Context, opts commands.AgentListOptions) (commands.AgentListResult, error)
 	AgentInstall  func(ctx context.Context, opts commands.AgentInstallOptions) (commands.AgentResult, error)
 	AgentUpgrade  func(ctx context.Context, opts commands.AgentUpgradeOptions) (commands.AgentResult, error)
-	// Los de red, herramientas y perfil.
+	// Los de puertos, herramientas y perfil.
 	ForwardList       func(ctx context.Context, workspace string) (commands.ForwardListResult, error)
 	ForwardWindow     func(ctx context.Context, opts commands.ForwardOptions) (commands.ForwardWindowResult, error)
 	ProfileShow       func(ctx context.Context) (commands.ProfileShowResult, error)
@@ -86,6 +86,12 @@ type Commands struct {
 	ForwardOpen      func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardOpenResult, error)
 	WorkspacePort    func(ctx context.Context, opts commands.WorkspacePortOptions) (commands.WorkspacePortResult, error)
 	ProjectEditPorts func(ctx context.Context, project string) (commands.PortsEditResult, error)
+	// Los servicios y los túneles del proyecto (ADR-0049, ADR-0050).
+	ProjectEditServices func(ctx context.Context, project string) (commands.ProjectFileEditResult, error)
+	ProjectEditTunnels  func(ctx context.Context, project string) (commands.ProjectFileEditResult, error)
+	ProjectService      func(ctx context.Context, opts commands.ProjectServiceOptions) (commands.ProjectServiceResult, error)
+	ProjectTunnel       func(ctx context.Context, opts commands.ProjectTunnelOptions) (commands.ProjectTunnelResult, error)
+	ProjectTunnels      func(ctx context.Context, project string) (commands.ProjectTunnelsResult, error)
 
 	// El control del workspace (ADR-0045).
 	TaskList       func(ctx context.Context, opts commands.TaskListOptions) (commands.TaskListResult, error)
@@ -95,6 +101,22 @@ type Commands struct {
 	WorktreeOpen   func(ctx context.Context, opts commands.WorktreeOpenOptions) (commands.WorktreeOpenResult, error)
 	WorktreeDelete func(ctx context.Context, opts commands.WorktreeDeleteOptions) (commands.WorktreeDeleteResult, error)
 	Repos          func(ctx context.Context, opts commands.WorkspaceReposOptions) (commands.WorkspaceReposResult, error)
+	// Los servicios (ADR-0049) y los túneles (ADR-0050) del workspace.
+	ServiceList    func(ctx context.Context, ws string) (commands.ServiceListResult, error)
+	ServiceStart   func(ctx context.Context, opts commands.ServiceRunOptions) (commands.ServiceRunResult, error)
+	ServiceStop    func(ctx context.Context, opts commands.ServiceRunOptions) (commands.ServiceRunResult, error)
+	ServiceRestart func(ctx context.Context, opts commands.ServiceRunOptions) (commands.ServiceRunResult, error)
+	ServiceLogs    func(ctx context.Context, opts commands.ServiceLogsOptions) (commands.ServiceLogsResult, error)
+	ServiceConfig  func(ctx context.Context, ws string) (commands.ServiceConfigResult, error)
+	CopyText       func(ctx context.Context, text string) bool
+	ServiceReset   func(ctx context.Context, opts commands.ServiceResetOptions) (commands.ServiceResetResult, error)
+	TunnelList     func(ctx context.Context, ws string) (commands.TunnelListResult, error)
+	TunnelUp       func(ctx context.Context, opts commands.TunnelOptions) (commands.TunnelResult, error)
+	TunnelDown     func(ctx context.Context, opts commands.TunnelOptions) (commands.TunnelResult, error)
+	TunnelFocus    func(ctx context.Context, opts commands.TunnelOptions) (commands.TunnelResult, error)
+	// TabColor pinta de rojo los tabs de yoby en la ventana del workspace, o
+	// les devuelve su color.
+	TabColor func(ctx context.Context, ws string, red bool) error
 	// ControlRunning dice si el workspace tiene un control vivo en este
 	// host; nil, que no.
 	ControlRunning func(ws string) bool
@@ -169,6 +191,13 @@ func DefaultCommands() Commands {
 		ForwardOpen:      commands.ForwardOpen,
 		WorkspacePort:    commands.WorkspacePort,
 		ProjectEditPorts: commands.ProjectEditPorts,
+
+		ProjectEditServices: commands.ProjectEditServices,
+		ProjectEditTunnels:  commands.ProjectEditTunnels,
+		ProjectService:      commands.ProjectService,
+		ProjectTunnel:       commands.ProjectTunnel,
+		ProjectTunnels:      commands.ProjectTunnels,
+
 		ProfileShow: func(context.Context) (commands.ProfileShowResult, error) {
 			return commands.ProfileShow()
 		},
@@ -185,6 +214,19 @@ func DefaultCommands() Commands {
 		WorktreeOpen:   commands.WorktreeOpen,
 		WorktreeDelete: commands.WorktreeDelete,
 		Repos:          commands.WorkspaceRepos,
+		ServiceList:    commands.ServiceList,
+		ServiceStart:   commands.ServiceStart,
+		ServiceStop:    commands.ServiceStop,
+		ServiceRestart: commands.ServiceRestart,
+		ServiceLogs:    commands.ServiceLogs,
+		ServiceConfig:  commands.ServiceConfig,
+		CopyText:       commands.CopyText,
+		ServiceReset:   commands.ServiceReset,
+		TunnelList:     commands.TunnelList,
+		TunnelUp:       commands.TunnelUp,
+		TunnelDown:     commands.TunnelDown,
+		TunnelFocus:    commands.TunnelFocus,
+		TabColor:       commands.ControlTabColor,
 		ControlRunning: commands.ControlAlive,
 		Notify:         commands.ControlNotify,
 	}
@@ -222,6 +264,8 @@ const (
 	modeInfo
 	// modeImport es la ventana de importar o retirar una importación de mise.
 	modeImport
+	// modeTunnels es la ventana de los túneles de un proyecto.
+	modeTunnels
 )
 
 // model es el estado del manager. Todo lo que cambia lo cambia Update, en la
@@ -254,7 +298,7 @@ type model struct {
 	seq uint64
 	// every es cada cuánto se vuelve a consultar; cero, nunca solo.
 	every time.Duration
-	// netEvery es cada cuánto vuelve a consultar la pestaña red a la vista;
+	// netEvery es cada cuánto vuelve a consultar la pestaña puertos a la vista;
 	// cero, nunca sola.
 	netEvery time.Duration
 
@@ -372,15 +416,25 @@ type model struct {
 	// confirma; info, lo que dejó una acción de administrar.
 	admConfirm *adminConfirm
 	info       *infoWindow
+	// tunnels es la ventana de los túneles de un proyecto; nil, ninguna.
+	tunnels *tunnelsWindow
 	// admOps cuenta los guardados y borrados de administrar en curso.
 	admOps int
 	// checkLater es el servidor recién creado que se prueba si no se sale:
 	// se guardó mientras se preguntaba si salir.
 	checkLater string
 	// control dice que el modelo es el motor de la ficha dentro del control
-	// del workspace (ADR-0045): red se consulta y aplica «al aparecer»
+	// del workspace (ADR-0045): puertos se consulta y aplica «al aparecer»
 	// aunque muestre otra sección.
 	control bool
+	// tunnelAt es el túnel abierto que sirve un puerto del contenedor; solo lo
+	// sabe el control.
+	tunnelAt func(port uint16) *commands.TunnelInfo
+	// tunnelPort dice si ese puerto es de un túnel, abierto o declarado, y
+	// servicePort da el de un servicio, si se conoce; también los sabe el
+	// control.
+	tunnelPort  func(port uint16) bool
+	servicePort func(name string) (port uint16, ok bool)
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -604,6 +658,14 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		m.checked(msg)
 	case adminSavedMsg:
 		return m.adminSaved(msg)
+	case tunnelFormMsg:
+		return m.tunnelFormLoaded(msg)
+	case tunnelSavedMsg:
+		return m.tunnelSaved(msg)
+	case tunnelsReadMsg:
+		m.tunnelsRead(msg)
+	case tunnelGoneMsg:
+		return m.tunnelGone(msg)
 	case adminDeletedMsg:
 		return m.adminDeleted(msg)
 	}
@@ -662,6 +724,8 @@ func (m *model) home() mode {
 		return modeImport
 	case m.info != nil:
 		return modeInfo
+	case m.tunnels != nil:
+		return modeTunnels
 	case m.ficha != nil:
 		return modeFicha
 	case m.adminOn:
@@ -862,7 +926,7 @@ func (m *model) applyTarget(msg targetMsg) {
 			e.icon = item.Icon
 		}
 		if e.changed <= msg.seq {
-			e.state = item.State
+			e.state, e.production = item.State, item.Production
 			// Sin respuesta sobre las ventanas, se queda lo que se sabía.
 			if item.Window != nil {
 				e.window = *item.Window

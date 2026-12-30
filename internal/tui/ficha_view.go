@@ -448,7 +448,7 @@ var fichaHelpKeys = [][2]string{
 	{"↑↓  j k", "mover"},
 	{"⏎", "lo que dice la barra para la fila"},
 	{"", "  en experiencia: actualizar o volver, con confirmación"},
-	{"", "  en red: reenviar o abrir; espacio configura"},
+	{"", "  en puertos: reenviar o abrir; espacio configura"},
 	{"", "  en inbox: abrir el archivo en este host"},
 	{"y  Y", "en inbox: copiar la ruta interna o la local"},
 	{"u  p", "en inbox: subir un archivo o el portapapeles"},

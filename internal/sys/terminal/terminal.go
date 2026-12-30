@@ -113,7 +113,10 @@ type KittyTabSpec struct {
 	Mark string
 	// MarkVar es la variable de la marca; vacía, yoby_forward. Las variables
 	// por puerto son solo de los reenvíos.
-	MarkVar   string
+	MarkVar string
+	// Keys son los puertos del reenvío: cada uno es una variable
+	// yoby_forward_<clave>=1.
+	Keys      []string
 	Args      []string
 	Env       map[string]string
 	FocusOnly bool
@@ -128,7 +131,7 @@ type KittyTabSpec struct {
 // KittyTab enfoca, en la ventana de kitty que escucha en spec.Socket, la
 // pestaña con la marca spec.Mark o, si no hay ninguna y no es FocusOnly,
 // abre una con su título, su marca, su entorno y su comando (ADR-0043). La
-// pestaña lleva además una variable por puerto (yoby_forward_<puerto>=1). Con
+// pestaña lleva además una variable por spec.Keys (yoby_forward_<puerto>=1). Con
 // FocusOnly, spec.Mark es un puerto y vale la pestaña que lo reenvía entre
 // otros, por esa variable; si no hay ninguna, es un error. Usa el control
 // remoto de kitty (`kitty @ --to`), que no abre ventanas. Las búsquedas no
@@ -169,10 +172,8 @@ func KittyTab(ctx context.Context, spec KittyTabSpec) error {
 		return nil
 	}
 	launch := []string{"@", "--to", to, "launch", "--type=tab", "--tab-title", spec.Title, "--var", markVar + "=" + spec.Mark}
-	if spec.MarkVar == "" {
-		for _, port := range strings.Split(spec.Mark, "-") {
-			launch = append(launch, "--var", "yoby_forward_"+port+"=1")
-		}
+	for _, key := range spec.Keys {
+		launch = append(launch, "--var", "yoby_forward_"+key+"=1")
 	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
 		launch = append(launch, "--env", k+"="+spec.Env[k])
@@ -183,6 +184,34 @@ func KittyTab(ctx context.Context, spec KittyTabSpec) error {
 			return fmt.Errorf("kitty no abrió la pestaña %q: %s", spec.Title, msg)
 		}
 		return fmt.Errorf("kitty no abrió la pestaña %q: %w", spec.Title, err)
+	}
+	return nil
+}
+
+// kittyRed son los colores de una pestaña en rojo: con foco y sin él.
+var kittyRed = []string{"active_fg=#ffffff", "active_bg=#c62828", "inactive_fg=#ffffff", "inactive_bg=#7f1d1d"}
+
+// KittyTabColor pinta de rojo las pestañas con alguna de las variables vars en
+// la ventana de kitty que escucha en socket, o les devuelve su color. Las que
+// no llevan ninguna, que son del usuario, no cambian (ADR-0050).
+func KittyTabColor(ctx context.Context, binary, socket string, vars []string, red bool) error {
+	matches := make([]string, len(vars))
+	for i, v := range vars {
+		matches[i] = "var:^" + regexp.QuoteMeta(v) + "$"
+	}
+	args := []string{"@", "--to", "unix:" + socket, "set-tab-color", "--match", strings.Join(matches, " or ")}
+	for _, c := range kittyRed {
+		if !red {
+			name, _, _ := strings.Cut(c, "=")
+			c = name + "=NONE"
+		}
+		args = append(args, c)
+	}
+	if out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("kitty no cambió el color de las pestañas: %s", msg)
+		}
+		return fmt.Errorf("kitty no cambió el color de las pestañas: %w", err)
 	}
 	return nil
 }
@@ -421,10 +450,8 @@ func kittyPanel(ctx context.Context, spec KittyTabSpec, to, mark string) error {
 	}
 	group := varMatch("yoby_tab", spec.Group)
 	vars := []string{"--title", spec.Title, "--var", "yoby_tab=" + spec.Group, "--var", markVar + "=" + spec.Mark}
-	if spec.MarkVar == "" {
-		for _, port := range strings.Split(spec.Mark, "-") {
-			vars = append(vars, "--var", "yoby_forward_"+port+"=1")
-		}
+	for _, key := range spec.Keys {
+		vars = append(vars, "--var", "yoby_forward_"+key+"=1")
 	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
 		vars = append(vars, "--env", k+"="+spec.Env[k])

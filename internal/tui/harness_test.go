@@ -65,6 +65,9 @@ type fake struct {
 	// windows son los workspaces con una ventana abierta: abrirlos va a
 	// ella, salvo que se pida otra.
 	windows map[string]bool
+	// production son los túneles de producción abiertos de cada workspace en
+	// marcha.
+	production map[string][]string
 	// hyprland dice si la lista informa las ventanas (window).
 	hyprland bool
 	progress map[string][]string
@@ -146,7 +149,7 @@ type fake struct {
 	expCalls []string
 	// adm es lo de administrar (admin_fake_test.go).
 	adm *adminFake
-	// mise es lo de la red, las herramientas y el perfil (admin_fake_test.go).
+	// mise es lo de los puertos, las herramientas y el perfil (admin_fake_test.go).
 	mise *miseFake
 	// ctl es lo del control (control_fake_test.go).
 	ctl *ctlFake
@@ -333,6 +336,9 @@ func (f *fake) baseCommands() Commands {
 				} else {
 					it.State = f.state[it.Workspace]
 				}
+				if it.State == commands.WorkspaceRunning {
+					it.Production = f.production[it.Workspace]
+				}
 				res.Workspaces = append(res.Workspaces, withWindow(it))
 			}
 			if code != "" {
@@ -495,12 +501,19 @@ func (f *fake) baseCommands() Commands {
 		AgentInstall:  f.agentInstall,
 		AgentUpgrade:  f.agentUpgrade,
 
-		ForwardList:       f.forwardList,
-		ForwardWindow:     f.forwardWindow,
-		ForwardStop:       f.forwardStop,
-		ForwardOpen:       f.forwardOpen,
-		WorkspacePort:     f.workspacePort,
-		ProjectEditPorts:  f.projectEditPorts,
+		ForwardList:      f.forwardList,
+		ForwardWindow:    f.forwardWindow,
+		ForwardStop:      f.forwardStop,
+		ForwardOpen:      f.forwardOpen,
+		WorkspacePort:    f.workspacePort,
+		ProjectEditPorts: f.projectEditPorts,
+
+		ProjectEditServices: f.projectEditFile("services"),
+		ProjectEditTunnels:  f.projectEditFile("tunnels"),
+		ProjectService:      f.projectService,
+		ProjectTunnel:       f.projectTunnel,
+		ProjectTunnels:      f.projectTunnels,
+
 		ProfileShow:       f.profileShow,
 		ProjectLock:       f.projectLock,
 		ProfileLock:       f.profileLock,
@@ -925,6 +938,8 @@ func (f *fake) workspaceDelete(ctx context.Context, opts commands.WorkspaceDelet
 				return commands.WorkspaceDeleteResult{}, errors.New("descartar el trabajo pide el nombre del workspace")
 			}
 			key += " discard"
+		} else if opts.Reviewed == nil {
+			return commands.WorkspaceDeleteResult{}, errors.New("el manager borra lo que mostró su revisión")
 		}
 	}
 	f.note(&f.deletes, key)

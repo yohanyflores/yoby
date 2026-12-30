@@ -70,6 +70,8 @@ type parsedProject struct {
 	mise          MiseLayer
 	miseImport    MiseImport
 	ports         map[uint16]PortSettings
+	services      ServicesFragment
+	tunnels       []Tunnel
 	syntaxInvalid bool
 }
 
@@ -234,7 +236,7 @@ func LoadReservingAgents(dir string, reserved map[string]string) (Catalog, error
 		}
 
 		if rp.id.String() != "" {
-			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, labels: labels, icon: icon, mise: rp.mise, miseImport: rp.miseImport, ports: rp.ports}
+			projectMap[rp.id] = Project{id: rp.id, identities: allowed, repositories: repos, labels: labels, icon: icon, mise: rp.mise, miseImport: rp.miseImport, ports: rp.ports, services: rp.services, tunnels: rp.tunnels}
 		}
 	}
 
@@ -588,6 +590,10 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 		problems = append(problems, importProbs...)
 		ports, portProbs := loadProjectPorts(root, relDir)
 		problems = append(problems, portProbs...)
+		services, serviceProbs := loadProjectServices(root, relDir)
+		problems = append(problems, serviceProbs...)
+		tunnels, tunnelProbs := loadProjectTunnels(root, relDir)
+		problems = append(problems, tunnelProbs...)
 
 		if len(probs) == 0 || id.String() != "" {
 			projects = append(projects, parsedProject{
@@ -600,6 +606,8 @@ func loadProjects(root string) ([]parsedProject, []Problem) {
 				mise:          miseLayer,
 				miseImport:    miseImport,
 				ports:         ports,
+				services:      services,
+				tunnels:       tunnels,
 				syntaxInvalid: hasTOMLSyntaxError(probs),
 			})
 		}

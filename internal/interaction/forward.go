@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,24 +25,43 @@ const (
 
 // ErrInvalidPort indica un argumento de `forward` que no es
 // `<puerto>[:<local>]` con números entre 1 y 65535.
-var ErrInvalidPort = errors.New("puerto inválido: se espera <puerto>[:<local>], con números entre 1 y 65535")
+var ErrInvalidPort = errors.New("puerto inválido: se espera [<servicio>:]<puerto>[:<local>], con números entre 1 y 65535")
 
-// PortSpec es un puerto a reenviar: el del contenedor y, si el usuario lo
-// indicó, el local.
+// PortSpec es un puerto a reenviar: el del contenedor del workspace, o el de
+// uno de sus servicios (ADR-0049), y, si el usuario lo indicó, el local.
 type PortSpec struct {
+	Service    string
 	Port       uint16
 	Local      uint16
 	LocalGiven bool
 }
 
-// ParsePortSpec lee `<puerto>` o `<puerto>:<local>`.
+// forwardService reconoce el nombre de un servicio: empieza con una letra, así
+// que no se confunde con un puerto.
+var forwardService = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
+
+// PortLabel nombra un puerto del workspace (`5173`) o de un servicio
+// (`postgres:5432`), como lo recibe `forward`.
+func PortLabel(service string, port uint16) string {
+	if service == "" {
+		return strconv.Itoa(int(port))
+	}
+	return service + ":" + strconv.Itoa(int(port))
+}
+
+// ParsePortSpec lee `<puerto>` o `<puerto>:<local>`, con el servicio y `:`
+// antes si el puerto es de uno.
 func ParsePortSpec(s string) (PortSpec, error) {
-	portText, localText, hasLocal := strings.Cut(s, ":")
+	rest, service := s, ""
+	if name, after, ok := strings.Cut(s, ":"); ok && forwardService.MatchString(name) {
+		rest, service = after, name
+	}
+	portText, localText, hasLocal := strings.Cut(rest, ":")
 	port, ok := parsePortNumber(portText)
 	if !ok {
 		return PortSpec{}, fmt.Errorf("%w: %q", ErrInvalidPort, s)
 	}
-	spec := PortSpec{Port: port}
+	spec := PortSpec{Service: service, Port: port}
 	if hasLocal {
 		local, ok := parsePortNumber(localText)
 		if !ok {

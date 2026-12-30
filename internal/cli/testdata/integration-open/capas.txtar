@@ -149,6 +149,13 @@ dexec $IT_WS_CAPAS sh -c 'test ! -e /home/yoby/.local/share/mise/installs/taplo'
 # en marcha: el siguiente open los aplica sin recrear.
 cp proj-mise-2.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
 cp demo-2.toml $XDG_CONFIG_HOME/yoby/catalog/profile/demo/demo.toml
+# Y con el primer servicio del proyecto (ADR-0049): su contraseña llega a las
+# capas, también sin recrear, y el lockfile no la necesita.
+cp services.yaml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/services.yaml
+exec yoby project lock $IT_PROJ --json
+stdout '"status":"unchanged"'
+! grep YobyValorFicticio $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.lock
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CAPAS/mise/conf.d/00-yoby.toml
 exec yoby open $IT_WS_CAPAS --json
 stdout '"state":"running"'
 checkcid $IT_WS_CAPAS cid.txt
@@ -156,6 +163,19 @@ dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'echo "N=$NUEVA"'
 stdout '^N=1$'
 dexec $IT_WS_CAPAS cat /home/yoby/.config/demo/demo.toml
 stdout '^v = 2$'
+dexecw $IT_WS_CAPAS /workspace/repositories/api bash -ic 'echo "U=$DATABASE_URL"; [ "$DATABASE_URL" = "postgres://app:$YOBY_PASSWORD@postgres:5432/app" ] && echo misma'
+stdout '^U=postgres://app:[A-Za-z][A-Za-z0-9]*@postgres:5432/app$'
+stdout '^misma$'
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise run base
+stdout '^postgres://app:[A-Za-z][A-Za-z0-9]*@postgres:5432/app$'
+
+# Escenario: Proyecto sin servicios: la capa se quita.
+rm $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/services.yaml
+cp proj-mise.toml $XDG_CONFIG_HOME/yoby/catalog/projects/$IT_PROJ/mise.toml
+exec yoby open $IT_WS_CAPAS --json
+! exists $YOBY_TEST_ROOT/workspaces/$IT_WS_CAPAS/mise/conf.d/00-yoby.toml
+dexecw $IT_WS_CAPAS /workspace/repositories/api mise env
+! stdout YOBY_PASSWORD
 
 -- repo-mise.toml --
 [env]
@@ -185,9 +205,20 @@ actionlint = "1.7.4"
 [env]
 PUERTO = "8080"
 NUEVA = "1"
+DATABASE_URL = "postgres://app:{{ env.YOBY_PASSWORD }}@postgres:5432/app"
 
 [tasks.saludo]
 run = "echo hola"
+
+[tasks.base]
+run = "echo $DATABASE_URL"
+-- services.yaml --
+services:
+  postgres:
+    image: postgres:17
+    x-yoby: {start: manual}
+    environment:
+      POSTGRES_PASSWORD: ${YOBY_PASSWORD}
 -- profile-config.toml --
 [tools]
 actionlint = "1.7.1"

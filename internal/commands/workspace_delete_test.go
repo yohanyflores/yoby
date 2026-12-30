@@ -934,3 +934,53 @@ func TestWorkspaceDeleteWorktrees(t *testing.T) {
 		f.requireDeleted(t)
 	})
 }
+
+// «Datos de los servicios en la revisión» y «Workspace con una base»: los
+// nombra sin contarlos como riesgo, borra lo suyo antes que la red, y se puede
+// repetir si se cortó.
+func TestWorkspaceDeleteServices(t *testing.T) {
+	bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+		quickServices(t)
+		if err := os.Chmod(f.root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f.docker.containers[0].Health, f.docker.containers[0].StartedAt = workspace.HealthHealthy, "t0"
+		f.useServices(t, postgresFragment, "postgres:17")
+		reviewGit(t, f.fx.catalogDir, "add", ".")
+		reviewGit(t, f.fx.catalogDir, "commit", "-qm", "servicios")
+		if _, err := f.serviceStart(); err != nil {
+			t.Fatal(err)
+		}
+		// La base de otro workspace del mismo proyecto.
+		other := map[string]string{workspace.LabelComposeProject: "yoby-1000-api-main", workspace.LabelComposeService: "postgres", workspace.LabelService: "postgres"}
+		f.docker.containers = append(f.docker.containers, local.ContainerInfo{ID: "otra-pg", Running: true, Labels: other})
+		f.docker.volumes = append(f.docker.volumes, local.VolumeInfo{Name: "yoby-1000-api-main_pg", Labels: other})
+
+		res, err := f.delete(WorkspaceDeleteOptions{})
+		if err != nil || res.Deleted || res.AtRisk || !slices.Equal(res.ServicesData, []string{"postgres"}) || !strings.Contains(res.Text(), "Datos de sus servicios: postgres") {
+			t.Fatalf("revisión = %+v, %v", res, err)
+		}
+		// Confirmado en el manager sin haber visto la base: no borra ni apaga.
+		if _, err := f.delete(WorkspaceDeleteOptions{Yes: true, JSON: true, Reviewed: &WorkspaceDeleteResult{}}); !isCode(err, "workspace.delete_changed") ||
+			!strings.Contains(err.Error(), "postgres") || !f.docker.containers[0].Running || len(f.docker.volumes) != 2 {
+			t.Fatalf("sin haberla visto = %v", err)
+		}
+		reviewed := res
+		// Un fallo a la mitad: se repite y se completa.
+		f.docker.fail[plan.KindVolumeRemove] = errors.New("volumen en uso")
+		if _, err := f.delete(WorkspaceDeleteOptions{Yes: true}); !isCode(err, "workspace.delete_failed") {
+			t.Fatalf("cortado = %v", err)
+		}
+		delete(f.docker.fail, plan.KindVolumeRemove)
+		f.docker.steps = nil
+		if res, err = f.delete(WorkspaceDeleteOptions{Yes: true, JSON: true, Reviewed: &reviewed}); err != nil || !res.Deleted {
+			t.Fatalf("repetir = %+v, %v", res, err)
+		}
+		if v, n := slices.Index(f.docker.steps, plan.KindVolumeRemove), slices.Index(f.docker.steps, plan.KindNetworkRemove); v < 0 || n < v {
+			t.Errorf("orden = %v", f.docker.steps)
+		}
+		if len(f.docker.containers) != 1 || f.docker.containers[0].ID != "otra-pg" || !f.docker.containers[0].Running || len(f.docker.volumes) != 1 {
+			t.Errorf("quedaron %+v, %+v", f.docker.containers, f.docker.volumes)
+		}
+	})
+}

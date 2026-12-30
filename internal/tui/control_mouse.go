@@ -21,6 +21,8 @@ func (c *controlModel) mouse(msg tea.Msg) tea.Cmd {
 		case c.dlg != nil:
 			// Recorre la revisión del borrado o el menú del puerto.
 			return c.keyDialog(key)
+		case in.mode == modeForm && !in.picking():
+			return c.key(key)
 		case in.picking(), in.ficha.dlg != nil, c.fichaSection():
 			return in.mouse(msg)
 		}
@@ -57,6 +59,16 @@ func (c *controlModel) click(x, y int) tea.Cmd {
 		cmd, _ := in.clickFicha(x, y)
 		return cmd
 	}
+	if in.mode == modeForm {
+		in.lastClick.id = ""
+		if h, ok := in.hitAt(x, y, "key"); ok {
+			if k, ok := ctlPress(h.id); ok {
+				return c.key(k)
+			}
+			return nil
+		}
+		return in.clickForm(x, y)
+	}
 	if h, ok := in.hitAt(x, y, "key"); ok {
 		in.lastClick.id = ""
 		if k, ok := ctlPress(h.id); ok {
@@ -70,7 +82,7 @@ func (c *controlModel) click(x, y int) tea.Cmd {
 		return c.show(ctlSections[i])
 	}
 	if c.fichaSection() {
-		// Una fila de red, inbox o ajustes, como en la ficha.
+		// Una fila de puertos, inbox o ajustes, como en la ficha.
 		cmd, _ := in.clickFicha(x, y)
 		return cmd
 	}

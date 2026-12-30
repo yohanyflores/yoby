@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
@@ -262,6 +263,9 @@ func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.Ex
 				diagnostic = tail
 			}
 		}
+		if usesPasswordStandIn(diagnostic) {
+			return nil, lockUsesPassword(layer)
+		}
 		return nil, WrapError(CategoryGeneral, "mise.lock_failed", fmt.Sprintf(
 			"mise no pudo resolver las herramientas de %s:\n%s\n"+
 				"Sin GITHUB_TOKEN, GitHub limita las consultas sin autenticar; si el diagnóstico lo menciona, defínelo y vuelve a intentarlo.",
@@ -273,7 +277,21 @@ func resolveLock(ctx context.Context, layer catalog.MiseLayer, channel config.Ex
 		return nil, WrapError(CategoryGeneral, "mise.lock_failed",
 			fmt.Sprintf("mise lock terminó sin dejar el lockfile de %s: %v", layer.ConfigPath(), err), err)
 	}
+	if usesPasswordStandIn(string(data)) {
+		return nil, lockUsesPassword(layer)
+	}
 	return data, nil
+}
+
+// usesPasswordStandIn dice si s cita la contraseña ficticia de los servicios:
+// la versión de una herramienta depende de ella (ADR-0049).
+func usesPasswordStandIn(s string) bool {
+	return strings.Contains(strings.ToLower(s), strings.ToLower(catalog.ServicesPasswordStandIn))
+}
+
+func lockUsesPassword(layer catalog.MiseLayer) error {
+	return NewError(CategoryGeneral, "mise.lock_failed", fmt.Sprintf(
+		"la versión de una herramienta de %s depende de %s, que es distinta en cada workspace: no se puede fijar", layer.ConfigPath(), catalog.ServicesPasswordVar))
 }
 
 // applyCatalogPlan aplica un plan que modifica el catálogo y traduce sus

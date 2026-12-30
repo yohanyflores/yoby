@@ -253,3 +253,22 @@ func ControlAlive(ws string) bool {
 func ControlNotify(ctx context.Context, ws, body string, critical bool) error {
 	return clipboard.Notify(ctx, "yoby · "+ws, body, critical)
 }
+
+// ControlTabColor pinta de rojo los tabs que abrió yoby en las ventanas de
+// kitty de ws, o les devuelve su color: la señal de un túnel de producción
+// (ADR-0050). Sin una ventana, nada.
+func ControlTabColor(ctx context.Context, ws string, red bool) error {
+	return controlTabColor(ctx, ws, red, defaultOpenDeps())
+}
+
+func controlTabColor(ctx context.Context, ws string, red bool, deps openDeps) error {
+	wsID, err := catalog.ParseID(ws)
+	if err != nil {
+		return unknownExperienceWorkspace(ws)
+	}
+	kitty, sockets := kittyWindows(deps, wsID)
+	if len(sockets) == 0 {
+		return nil
+	}
+	return deps.hostApplier.Apply(ctx, terminal.PlanWorkspaceTabColor(kitty, sockets, red))
+}

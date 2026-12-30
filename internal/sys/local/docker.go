@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 
 	"github.com/yohanyflores/yoby/internal/plan"
@@ -23,6 +24,7 @@ var (
 
 type ContainerInfo = docker.ContainerInfo
 type ContainerMount = docker.ContainerMount
+type VolumeInfo = docker.VolumeInfo
 type ImageInfo = docker.ImageInfo
 type AttachError = docker.AttachError
 
@@ -71,6 +73,38 @@ func DockerReadImageFile(ctx context.Context, image, file string) ([]byte, error
 // DockerFindContainersByLabels lista e inspecciona los contenedores que coinciden con labels.
 func DockerFindContainersByLabels(ctx context.Context, labels map[string]string) ([]ContainerInfo, error) {
 	return docker.FindContainersByLabels(ctx, labels)
+}
+
+// DockerComposeConfig convierte un fragmento de compose en su forma canónica.
+func DockerComposeConfig(ctx context.Context, fragment []byte) ([]byte, error) {
+	return docker.ComposeConfigJSON(ctx, fragment)
+}
+
+// DockerComposeCheck valida un archivo de compose completo.
+func DockerComposeCheck(ctx context.Context, project string, file []byte) error {
+	return docker.ComposeConfigCheck(ctx, project, file)
+}
+
+// DockerProjectVolumes lista los volúmenes de un proyecto de compose.
+func DockerProjectVolumes(ctx context.Context, project string) ([]VolumeInfo, error) {
+	return docker.ProjectVolumes(ctx, project)
+}
+
+// DockerLogs devuelve las últimas líneas de la salida de un contenedor.
+func DockerLogs(ctx context.Context, container string, tail int) (string, error) {
+	return docker.Logs(ctx, container, tail)
+}
+
+// DockerFollowLogs sigue la salida de un contenedor hasta que termina, ctx se
+// cancela o w falla.
+func DockerFollowLogs(ctx context.Context, container string, tail int, w io.Writer) error {
+	return docker.FollowLogs(ctx, container, tail, w)
+}
+
+// RootHash es la identidad de una raíz de yoby en las etiquetas `yoby.root`
+// de sus contenedores y volúmenes (ADR-0021, ADR-0049).
+func RootHash(rootDir string) string {
+	return docker.RelayRootHash(resolveStructurePathForRelay(rootDir))
 }
 
 // DockerExec ejecuta un comando no interactivo de observación en un contenedor
@@ -141,28 +175,35 @@ func runExecStep(ctx context.Context, s plan.ExecStep) error {
 // experiencia, sin su entrypoint, con el UID y el GID del usuario y HOME=/tmp,
 // sobre la carpeta temporal montada en /lock (ADR-0014).
 func runMiseLockStep(ctx context.Context, s plan.MiseLockStep) error {
+	env := maps.Clone(s.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	env["HOME"] = "/tmp"
+	env["MISE_TRUSTED_CONFIG_PATHS"] = MiseLockMount
 	_, err := docker.RunEphemeral(ctx, docker.EphemeralOptions{
 		Image:      s.Image,
 		Entrypoint: "mise",
 		User:       fmt.Sprintf("%d:%d", s.UID, s.GID),
 		WorkDir:    MiseLockMount,
-		Env: map[string]string{
-			"HOME":                      "/tmp",
-			"MISE_TRUSTED_CONFIG_PATHS": MiseLockMount,
-		},
-		PassEnv: s.PassEnv,
-		Mounts:  []docker.Mount{{Source: s.Dir, Target: MiseLockMount}},
-		Args:    []string{"lock"},
+		Env:        env,
+		PassEnv:    s.PassEnv,
+		Mounts:     []docker.Mount{{Source: s.Dir, Target: MiseLockMount}},
+		Args:       []string{"lock"},
 	})
 	return err
 }
 
-// runImagePullStep descarga la imagen de experiencia con `docker pull` (ADR-0016).
+// runImagePullStep descarga una imagen con `docker pull`: la de experiencia
+// (ADR-0016) o la de un servicio (ADR-0049).
 func runImagePullStep(ctx context.Context, s plan.ImagePullStep) error {
-	return docker.Pull(ctx, s.Image)
+	return docker.PullPlatform(ctx, s.Image, s.Platform)
 }
 
 func runContainerRemoveStep(ctx context.Context, s plan.ContainerRemoveStep) error {
+	if s.Volumes {
+		return docker.RemoveContainerAndVolumes(ctx, s.Container)
+	}
 	return docker.RemoveContainer(ctx, s.Container)
 }
 

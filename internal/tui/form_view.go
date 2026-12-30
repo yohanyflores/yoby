@@ -100,6 +100,9 @@ func (m *model) formWindow(w, h int) (top string, x, y int) {
 // formHeader es la cabecera del formulario, como en el prototipo: el ícono
 // y, a su lado, el nombre y lo que se va a crear.
 func (m *model) formHeader(f *form, iw int) []string {
+	if f.loaded && f.kind == formTunnel {
+		return tunnelFormHead(f, iw)
+	}
 	if !f.loaded || adminForm(f) && f.kind != formProject {
 		return nil
 	}

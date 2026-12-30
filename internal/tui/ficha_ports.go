@@ -14,11 +14,11 @@ import (
 	"github.com/yohanyflores/yoby/internal/commands"
 )
 
-// netEvery es cada cuánto la pestaña red vuelve a consultar mientras está a
+// netEvery es cada cuánto la pestaña puertos vuelve a consultar mientras está a
 // la vista (ADR-0044).
 const netEvery = 5 * time.Second
 
-// netTickMsg pide volver a consultar la pestaña red, si nada la consultó
+// netTickMsg pide volver a consultar la pestaña puertos, si nada la consultó
 // desde seq.
 type netTickMsg struct {
 	ws    string
@@ -59,7 +59,7 @@ func forwardable(p commands.ListenedPort) bool {
 	return p.Forward == nil && (!p.Listening || p.Reachable)
 }
 
-// scheduleNet programa la próxima consulta de red tras la de seq.
+// scheduleNet programa la próxima consulta de los puertos tras la de seq.
 func (m *model) scheduleNet(seq uint64) tea.Cmd {
 	if m.netEvery == 0 || m.ficha == nil {
 		return nil
@@ -68,7 +68,7 @@ func (m *model) scheduleNet(seq uint64) tea.Cmd {
 	return tea.Tick(every, func(time.Time) tea.Msg { return netTickMsg{ws: ws, visit: visit, seq: seq} })
 }
 
-// netTick vuelve a consultar red si sigue a la vista y nada la consultó
+// netTick vuelve a consultar los puertos si siguen a la vista y nada los consultó
 // desde entonces. Mientras el workspace figura apagado no se conecta, pero
 // sigue mirando: cuando enciende, consulta sola.
 func (m *model) netTick(msg netTickMsg) tea.Cmd {
@@ -161,6 +161,11 @@ func (m *model) networkRead(st *tabState) tea.Cmd {
 		switch p.Config.OnAppear {
 		case "notify":
 			st.fresh[p.Port] = true
+			if p.Forward != nil && m.tunnelPort != nil && m.tunnelPort(p.Port) {
+				// Adónde lleva lo dice la notificación del túnel, que puede
+				// llegar después: la lista de túneles se consulta aparte.
+				continue
+			}
 			appeared = append(appeared, name)
 		case "forward", "open":
 			if controlAlive() {
@@ -300,7 +305,7 @@ func (m *model) forwardPort(port uint16, spec string) tea.Cmd {
 	})
 }
 
-// portActions son las acciones del puerto elegido en la pestaña red.
+// portActions son las acciones del puerto elegido en la pestaña puertos.
 func (m *model) portActions() []menuItem {
 	f := m.ficha
 	if f == nil || f.tab != tabNetwork || f.cur().acting || !f.cur().loaded {
@@ -388,7 +393,7 @@ func (m *model) doPort(id string) tea.Cmd {
 			intro: []string{"Puerto local fijo del " + n + " en este workspace (vacío cancela):", "Si está ocupado, el reenvío falla y lo dice."}}
 	case "port:appear":
 		d := &dialog{kind: dlgChoice, purpose: "appear", title: "cuando aparece el " + n, port: p.Port,
-			intro: []string{"Qué hace la pestaña red cuando el " + n + " empieza a escuchar:"}}
+			intro: []string{"Qué hace la pestaña puertos cuando el " + n + " empieza a escuchar:"}}
 		for _, v := range []string{"notify", "silent", "forward", "open", "ignore"} {
 			d.options = append(d.options, option{id: v, name: onAppearNames[v] + " (" + v + ")"})
 			if v == p.Config.OnAppear {
@@ -561,6 +566,15 @@ func (m *model) networkLines(w int) []bline {
 		if p.Config.Label != "" {
 			head = append(head, seg{p.Config.Label + "  ", sInfo})
 		}
+		if m.tunnelAt != nil {
+			if t := m.tunnelAt(p.Port); t != nil {
+				name := seg{"túnel " + t.Name + "  ", sInfo}
+				if t.Production {
+					name.st = sDanger
+				}
+				head = append(head, name)
+			}
+		}
 		if st.fresh[p.Port] {
 			head = append(head, seg{"nuevo  ", sInfo})
 		}
@@ -641,6 +655,15 @@ func (m *model) portDetail(p commands.ListenedPort, w int) []bline {
 		"Al aparecer: " + onAppearNames[p.Config.OnAppear] + " (" + fromText(p.Config.OnAppearFrom) + ").",
 	}
 	var out []bline
+	if m.tunnelAt != nil {
+		if t := m.tunnelAt(p.Port); t != nil {
+			st, text := sSub, "Lleva a "+t.Name
+			if t.Production {
+				st, text = sDanger, text+", de producción"
+			}
+			out = wrapped(st, text+": "+commands.DisplayText(t.Destination)+".", w)
+		}
+	}
 	for _, l := range lines {
 		out = append(out, wrapped(sSub, l, w)...)
 	}

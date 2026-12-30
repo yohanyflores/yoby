@@ -550,3 +550,124 @@ func TestAdminProjectRepoOwnName(t *testing.T) {
 		t.Fatalf("repositorios guardados = %v", names)
 	}
 }
+
+// Editar services.yaml y tunnels.toml desde administrar cede la terminal, y
+// al volver muestra los avisos y los errores. «Fragmento que no se admite».
+func TestEditServicesAndTunnelsProject(t *testing.T) {
+	f := miseFakeProjs()
+	h := newHarness(t, f, 120, 36)
+	h.runCeded()
+	h.toProjectTools("pagos")
+	h.keys("space")
+	h.pickMenu("adm:edit-tunnels")
+	h.settle()
+	if h.m.notice != "guardado: tunnels.toml de pagos" {
+		t.Fatalf("aviso: %q", h.m.notice)
+	}
+	f.mu.Lock()
+	f.mise.editFileWarn = []string{"no se validó con Docker"}
+	f.mu.Unlock()
+	h.keys("space")
+	h.pickMenu("adm:edit-services")
+	h.settle()
+	h.mustShow("guardado: services.yaml de pagos", "Aviso: no se validó con Docker")
+	h.keys("esc")
+
+	f.mu.Lock()
+	f.mise.editFileErr = cmdErr("services.unsupported", "postgres: build no se admite")
+	f.mu.Unlock()
+	h.keys("space")
+	h.pickMenu("adm:edit-services")
+	h.settle()
+	h.mustShow("No se pudo editar projects/pagos/services.yaml", "postgres: build no se admite")
+	h.keys("esc")
+	if got := f.list(&f.misef().editCalls); !slices.Equal(got, []string{"tunnels:pagos", "services:pagos", "services:pagos"}) {
+		t.Fatalf("ediciones: %v", got)
+	}
+}
+
+func (h *harness) clickWin(kind, id string) {
+	h.t.Helper()
+	h.screen()
+	for _, z := range h.m.hits {
+		if z.kind == kind && z.id == id {
+			h.send(tea.MouseClickMsg{X: (z.x0 + z.x1) / 2, Y: z.y0, Button: tea.MouseLeft})
+			return
+		}
+	}
+	h.t.Fatalf("no hay %s %q", kind, id)
+}
+
+// «Agregar el de QA»: la ventana de los túneles de un proyecto crea, edita y
+// borra con el mismo formulario, y no los abre ni los cierra.
+func TestAdminProjectTunnels(t *testing.T) {
+	f := projsFake()
+	h := newHarness(t, f, 120, 36)
+	h.toAdmin(kindProjects)
+	h.adminPick("pagos")
+	h.keys("space")
+	h.pickMenu("adm:tunnels")
+	h.settle()
+	h.mustShow("túneles de pagos", "No declara túneles: n crea uno.", "Se abren y se cierran")
+	h.keys("n")
+	h.settle()
+	h.mustShow("nuevo túnel de pagos", "por un bastión")
+	h.typeText("pedidos-qa")
+	h.keys("tab")
+	h.typeText("15432")
+	h.keys("tab", "tab")
+	h.typeText("yo@bastion")
+	h.keys("tab")
+	h.typeText("qa:5432")
+	h.keys("tab", "tab", "enter")
+	h.settle()
+	h.mustShow("túneles de pagos", "Túnel pedidos-qa de pagos", "pedidos-qa", "qa:5432 por yo@bastion")
+
+	// Editar con ⏎, y esc vuelve a la lista.
+	h.keys("enter")
+	h.settle()
+	h.mustShow("editar pedidos-qa")
+	h.keys("esc")
+	if h.m.mode != modeTunnels {
+		t.Fatalf("modo = %v", h.m.mode)
+	}
+	h.clickWin("trow", "0")
+	h.clickWin("trow", "0")
+	h.settle()
+	h.mustShow("editar pedidos-qa")
+	h.keys("esc")
+
+	// Borrar, solo con el teclado.
+	h.keys("x")
+	h.mustShow("¿Borrar pedidos-qa de pagos?", "sigue así hasta que lo cierres")
+	h.clickWin("key", "enter")
+	h.settle()
+	h.mustShow("¿Borrar pedidos-qa de pagos?")
+	h.keys("esc")
+	h.mustNotShow("¿Borrar")
+	h.keys("x", "enter")
+	h.settle()
+	h.mustShow("Túnel pedidos-qa borrado de pagos", "No declara túneles")
+	if got := f.list(&f.ctlf().saved); !slices.Equal(got, []string{"create pedidos-qa 15432 qa:5432 por yo@bastion false", "delete pedidos-qa"}) {
+		t.Fatalf("guardado = %q", got)
+	}
+	if got := f.list(&f.ctlf().calls); len(got) != 0 {
+		t.Fatalf("tocó un workspace: %q", got)
+	}
+
+	// Un fallo al borrar o al leer se muestra.
+	f.mu.Lock()
+	f.ctlfLocked().declared = []commands.ProjectTunnelInfo{{Name: "panel", Port: 1, Destination: "x:1", To: "x:1"}}
+	f.ctlfLocked().errs["project-tunnel"] = cmdErr("catalog.dirty", "hay cambios sin commitear")
+	f.mu.Unlock()
+	h.keys("esc")
+	if h.m.mode != modeAdmin || h.m.tunnels != nil {
+		t.Fatalf("modo = %v", h.m.mode)
+	}
+	h.keys("space")
+	h.pickMenu("adm:tunnels")
+	h.settle()
+	h.keys("x", "enter")
+	h.settle()
+	h.mustShow("hay cambios sin commitear", "panel")
+}

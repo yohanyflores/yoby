@@ -44,9 +44,13 @@ func ComposeProjectName(ownerUID int, wsID catalog.ID) string {
 	return fmt.Sprintf("yoby-%d-%s", ownerUID, wsID)
 }
 
+// ComposeFile es el nombre en .yoby/ del archivo de compose del contenedor del
+// workspace.
+const ComposeFile = "compose.json"
+
 // ComposeFilePath devuelve la ruta de `.yoby/compose.json` de un workspace.
 func ComposeFilePath(workspaceDir string) string {
-	return filepath.Join(workspaceDir, ".yoby", "compose.json")
+	return filepath.Join(workspaceDir, ".yoby", ComposeFile)
 }
 
 // ComposeEnvPath devuelve la ruta de `.yoby/compose.env`, el archivo de entorno

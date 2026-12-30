@@ -193,10 +193,10 @@ func miseEditAt(ctx context.Context, catalogDir, projectArg string, isProject bo
 }
 
 // catalogFileEdit es un archivo del catálogo que se edita con el editor:
-// mise.toml, profile/config.toml o ports.toml.
+// mise.toml, profile/config.toml, ports.toml, services.yaml o tunnels.toml.
 type catalogFileEdit struct {
 	rel string
-	// code es el prefijo de los códigos de error: mise o ports.
+	// code es el prefijo de los códigos de error: mise, ports…
 	code string
 	// lock dice si se toma el candado de project antes de guardar.
 	project  catalog.ID
@@ -208,6 +208,9 @@ type catalogFileEdit struct {
 	msg   string
 	// validate recibe el catálogo de la copia, ya válido, con lo editado.
 	validate func(cat catalog.Catalog) error
+	// failOnDiscard hace que descartar después de un error de validate con
+	// código (un *Error) termine con ese error, y no como descartado.
+	failOnDiscard bool
 }
 
 // editCatalogFileAt edita una copia de fe.rel fuera del catálogo y, si
@@ -260,6 +263,9 @@ func editCatalogFileAt(ctx context.Context, catalogDir string, fe catalogFileEdi
 			break
 		}
 		if !deps.again(ctx, problem.Error()) {
+			if coded, ok := AsError(problem); ok && fe.failOnDiscard {
+				return "", coded
+			}
 			return MiseEditDiscarded, nil
 		}
 	}

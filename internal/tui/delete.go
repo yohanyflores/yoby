@@ -186,7 +186,7 @@ func (m *model) keyDelete(k tea.KeyPressMsg) tea.Cmd {
 // confirmDelete borra el workspace de la ventana, sin bloquear el manager.
 // Con riesgo, el nombre escrito descarta todo, también lo posterior.
 func (m *model) confirmDelete(discard bool) tea.Cmd {
-	id := m.del.ws
+	id, reviewed := m.del.ws, m.del.review
 	m.closeDelete()
 	e := m.entries[id]
 	if !m.canDelete(e) || !m.isShown(e) {
@@ -195,7 +195,7 @@ func (m *model) confirmDelete(discard bool) tea.Cmd {
 	ctx, cancel := context.WithCancel(commands.WithoutPrompts(m.ctx))
 	act := &action{kind: actionDelete, cancel: cancel, started: m.now()}
 	e.action, e.failure, e.warnings = act, nil, nil
-	opts := commands.WorkspaceDeleteOptions{Workspace: id, JSON: true, Yes: true}
+	opts := commands.WorkspaceDeleteOptions{Workspace: id, JSON: true, Yes: true, Reviewed: reviewed}
 	if discard {
 		opts.Discard, opts.DiscardWork = true, id
 	}
@@ -398,6 +398,7 @@ func (m *model) reviewLines(r *commands.WorkspaceDeleteResult, w int) []string {
 	if r.Services {
 		folders = append(folders, "services/")
 	}
+	line("Datos de sus servicios", r.ServicesData)
 	line("Carpetas con contenido", folders)
 	if r.Leftover {
 		for _, l := range wrap("Quedan restos de un borrado anterior que se cortó: también se borran.", w) {

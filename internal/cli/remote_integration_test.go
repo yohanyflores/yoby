@@ -73,7 +73,7 @@ func TestRemoteSSH(t *testing.T) {
 	var copyName, toolCopy string
 
 	t.Cleanup(func() {
-		script := fmt.Sprintf(`docker compose -p %[1]s down --remove-orphans --timeout 1 >/dev/null 2>&1
+		script := fmt.Sprintf(`docker compose -p %[1]s down --remove-orphans --volumes --timeout 1 >/dev/null 2>&1
 for id in $(docker ps -aq --filter label=yoby.workspace=%[2]s); do docker rm -f "$id" >/dev/null; done
 rm -rf %[3]q %[4]q
 sed -i '/ %[5]s$/d' ~/.ssh/authorized_keys
@@ -637,6 +637,106 @@ for i in $(seq 100); do [ "$(zellij --session ` + ws + ` action list-clients 2>/
 			t.Fatalf("la sesión del servidor no tiene el tab de la tarea: %s", out)
 		}
 	})
+	t.Run("servicios y túneles en el servidor", func(t *testing.T) {
+		// ADR-0049 y ADR-0050: compose, la salida, el reenvío y los paneles de
+		// los túneles, por el puerto del target.
+		const image = "alpine:3"
+		if _, err := sshOut("docker image inspect " + image); err != nil {
+			defer func() { _, _ = sshOut("docker rmi " + image) }()
+		}
+		projDir := filepath.Join(xdgDir, "yoby", "catalog", "projects", "api")
+		for name, body := range map[string]string{
+			"services.yaml": `services:
+  eco:
+    image: alpine:3
+    command: ["sh", "-c", "echo listo >> /data/x; cat /data/x; exec nc -lk -p 7000 -e echo hola-eco"]
+    expose: ["7000"]
+    volumes: ["datos:/data"]
+volumes:
+  datos: {}
+`,
+			"tunnels.toml": "[tunnels.guion]\ncommand = [\"python3\", \"-m\", \"http.server\", \"--bind\", \"127.0.0.1\", \"18099\"]\nport = 18099\nproduction = true\n",
+		} {
+			if err := os.WriteFile(filepath.Join(projDir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out := yoby("service", "start", ws, "--json"); !strings.Contains(out, `"action":"started","services":["eco"]`) {
+			t.Fatalf("service start: %s", out)
+		}
+		if out := yoby("service", "list", ws, "--json"); !strings.Contains(out, `"name":"eco","image":"alpine:3","ports":[7000],"auto":true,"declared":true,"state":"running"`) {
+			t.Fatalf("service list: %s", out)
+		}
+		if out := yoby("service", "logs", ws, "eco"); !strings.Contains(out, "listo") {
+			t.Fatalf("service logs: %s", out)
+		}
+		follow := startForwardGroup(t, binPath, env, []string{"service", "logs", ws, "eco", "-f"})
+		for deadline := time.Now().Add(30 * time.Second); !strings.Contains(follow.output(), "listo"); time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("logs -f no mostró nada:\n%s", follow.output())
+			}
+		}
+		follow.interrupt(t)
+		follow.wait(t)
+		if out := sshMust("sleep 1; pgrep -af '[d]ocker logs.*" + ws + "' || true"); out != "" {
+			t.Fatalf("la salida siguió viva en el servidor: %s", out)
+		}
+
+		local := strconv.Itoa(freeHostPort(t))
+		fwd := startForwardGroup(t, binPath, env, []string{"forward", "--workspace", ws, "eco:7000:" + local})
+		got := ""
+		for deadline := time.Now().Add(30 * time.Second); got == "" && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			if c, err := net.DialTimeout("tcp4", "127.0.0.1:"+local, 2*time.Second); err == nil {
+				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				data, _ := io.ReadAll(c)
+				_ = c.Close()
+				got = string(data)
+			}
+		}
+		if got != "hola-eco\n" {
+			t.Fatalf("a través del reenvío: %q\n%s", got, fwd.output())
+		}
+		fwd.interrupt(t)
+		if code := fwd.wait(t); code != 0 {
+			t.Fatalf("forward terminó con %d:\n%s", code, fwd.output())
+		}
+
+		client := func() {
+			t.Helper()
+			sshMust("docker exec -u yoby " + cid(t) + ` sh -c 'TERM=xterm-256color setsid script -qfc "stty cols 160 rows 45; zellij attach --create ` + ws + `" /dev/null </dev/null >/dev/null 2>&1 &
+for i in $(seq 100); do [ "$(zellij --session ` + ws + ` action list-clients 2>/dev/null | wc -l)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1'`)
+		}
+		client()
+		cmd := exec.Command(binPath, "tunnel", "up", ws, "guion", "--json")
+		cmd.Env = env
+		if raw, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(raw), `"code":"tunnel.confirmation_required"`) {
+			t.Fatalf("producción sin confirmar: %v\n%s", err, raw)
+		}
+		if out := yoby("tunnel", "up", ws, "guion", "--yes", "--json"); !strings.Contains(out, `"state":"open"`) {
+			t.Fatalf("tunnel up: %s", out)
+		}
+		if out := yoby("tunnel", "down", ws, "guion", "--json"); !strings.Contains(out, `"state":"closed"`) {
+			t.Fatalf("tunnel down: %s", out)
+		}
+		if out := yoby("tunnel", "list", ws, "--json"); !strings.Contains(out, `"state":"closed"`) {
+			t.Fatalf("tunnel list: %s", out)
+		}
+		yoby("tunnel", "up", ws, "guion", "--yes", "--json")
+
+		// Apagar apaga el servicio; al abrir vuelve, con sus datos, y el túnel
+		// queda por volver a abrir.
+		yoby("workspace", "stop", ws, "--json")
+		if out := sshMust("docker ps -q --filter label=com.docker.compose.project=" + project); out != "" {
+			t.Fatalf("quedaron contenedores en marcha: %s", out)
+		}
+		runPTYDetachExpecting(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
+		if out := yoby("service", "logs", ws, "eco"); strings.Count(out, "listo") < 2 {
+			t.Fatalf("los datos no siguieron: %s", out)
+		}
+		if out := yoby("tunnel", "list", ws, "--json"); !strings.Contains(out, `"state":"reopen"`) {
+			t.Fatalf("tunnel list después de apagar: %s", out)
+		}
+	})
 	t.Run("borrar", func(t *testing.T) {
 		// ADR-0033: la revisión corre en el servidor, con la copia de yoby de
 		// ahí y los repositorios en solo lectura.
@@ -647,7 +747,7 @@ for i in $(seq 100); do [ "$(zellij --session ` + ws + ` action list-clients 2>/
 git config filter.x.clean 'sh -c "touch %[2]s/sandbox/ESCRITO %[2]s/lanes/ESCRITO; cat"'
 printf 'HOLA\n' > README.md`, repo, wsRemote))
 		out := yoby("workspace", "delete", ws, "--json")
-		if !strings.Contains(out, `"changes":2`) || !strings.Contains(out, `"at_risk":true,"deleted":false`) {
+		if !strings.Contains(out, `"changes":2`) || !strings.Contains(out, `"services_data":["eco"]`) || !strings.Contains(out, `"at_risk":true,"deleted":false`) {
 			t.Fatalf("revisión: %s", out)
 		}
 		if got := sshMust(fmt.Sprintf("ls %[1]q/sandbox/ESCRITO %[1]q/lanes/ESCRITO 2>/dev/null; true", wsRemote)); got != "" {
@@ -666,7 +766,8 @@ printf 'HOLA\n' > README.md`, repo, wsRemote))
 			t.Fatalf("workspace delete: %s", out)
 		}
 		left := sshMust(fmt.Sprintf(`ls -d %[1]q %[2]q/workspaces/.deleting-%[3]s 2>/dev/null
-docker ps -aq --filter label=yoby.workspace=%[3]s; docker network ls -q --filter label=com.docker.compose.project=%[4]s; true`, wsRemote, rootAbs, ws, project))
+docker ps -aq --filter label=yoby.workspace=%[3]s
+for w in ps\ -a network\ ls volume\ ls; do docker $w -q --filter label=com.docker.compose.project=%[4]s; done; true`, wsRemote, rootAbs, ws, project))
 		if left != "" {
 			t.Fatalf("quedaron restos del workspace en el servidor:\n%s", left)
 		}

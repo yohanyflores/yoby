@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 830 380" width="830" height="380" role="img" aria-label="Ventana que confirma abrir un túnel de producción, sobre la pantalla apagada" font-family="JetBrains Mono, DejaVu Sans Mono, monospace" font-size="15" xml:space="preserve"><rect width="830" height="380" rx="8" fill="#11111b"/><g transform="translate(10 10)"><text x="9" y="15" fill="#45475a" textLength="9">■</text>
+<text x="36" y="15" fill="#45475a" textLength="27">api</text>
+<text x="81" y="15" fill="#45475a" textLength="315">pagos en laptop · identidad trabajo</text>
+<text x="9" y="35" fill="#45475a" textLength="675">● en marcha · experiencia 111111111111 · inbox: 3 (último captura.png, 1 h)</text>
+<text x="81" y="55" fill="#ff8f5a" textLength="18">╭─</text>
+<text x="108" y="55" fill="#ff8f5a" font-weight="bold" textLength="297">abrir pedidos-prod, de producción</text>
+<text x="414" y="55" fill="#ff8f5a" textLength="315">──────────────────────────────────╮</text>
+<text x="9" y="75" fill="#45475a" textLength="72">1 puerto</text>
+<text x="81" y="75" fill="#ff8f5a" textLength="9">│</text>
+<text x="99" y="75" fill="#f38ba8" textLength="495">pedidos-prod lleva 127.0.0.1:15432 de api a producción:</text>
+<text x="720" y="75" fill="#ff8f5a" textLength="9">│</text>
+<text x="0" y="95" fill="#45475a" textLength="81">─────────</text>
+<text x="81" y="95" fill="#ff8f5a" textLength="9">│</text>
+<text x="117" y="95" fill="#cdd6f4" textLength="396">db.prod.example:5432 por ops@bastion.example</text>
+<text x="720" y="95" fill="#ff8f5a" textLength="9">│</text>
+<text x="729" y="95" fill="#45475a" textLength="81">─────────</text>
+<text x="9" y="115" fill="#45475a" textLength="72">puerto 1</text>
+<text x="81" y="115" fill="#ff8f5a" textLength="9">│</text>
+<text x="99" y="115" fill="#cdd6f4" textLength="342">Reemplaza a pedidos-qa, que se cierra.</text>
+<text x="720" y="115" fill="#ff8f5a" textLength="9">│</text>
+<text x="9" y="135" fill="#45475a" textLength="72">├─ ○ ped</text>
+<text x="81" y="135" fill="#ff8f5a" textLength="9">│</text>
+<text x="720" y="135" fill="#ff8f5a" textLength="9">│</text>
+<text x="9" y="155" fill="#45475a" textLength="9">│</text>
+<text x="72" y="155" fill="#45475a" textLength="9">p</text>
+<text x="81" y="155" fill="#ff8f5a" textLength="9">│</text>
+<text x="99" y="155" fill="#cdd6f4" textLength="522">Lo que use ese puerto se conectará ahí con el usuario y la</text>
+<text x="720" y="155" fill="#ff8f5a" textLength="9">│</text>
+<text x="9" y="175" fill="#45475a" textLength="72">├─ ● ped</text>
+<text x="81" y="175" fill="#ff8f5a" textLength="9">│</text>
+<text x="99" y="175" fill="#cdd6f4" textLength="261">contraseña que tenga puestos.</text>
+<text x="720" y="175" fill="#ff8f5a" textLength="9">│</text>
+<text x="9" y="195" fill="#45475a" textLength="9">│</text>
+<text x="72" y="195" fill="#45475a" textLength="9">d</text>
+<text x="81" y="195" fill="#ff8f5a" textLength="9">│</text>
+<text x="720" y="195" fill="#ff8f5a" textLength="9">│</text>
+<text x="0" y="215" fill="#45475a" textLength="81">▌└─ ○ ped</text>
+<text x="81" y="215" fill="#ff8f5a" textLength="9">│</text>
+<text x="99" y="215" fill="#cdd6f4" textLength="252">⏎ lo abre; esc no abre nada.</text>
+<text x="720" y="215" fill="#ff8f5a" textLength="9">│</text>
+<text x="72" y="235" fill="#45475a" textLength="9">d</text>
+<text x="81" y="235" fill="#ff8f5a" textLength="648">╰──────────────────────────────────────────────────────────────────────╯</text>
+<text x="9" y="255" fill="#45475a" textLength="63">◐ panel</text>
+<text x="198" y="255" fill="#45475a" textLength="252">127.0.0.1:18080 reintentando</text>
+<text x="45" y="275" fill="#45475a" textLength="360">panel.example:80 por ops@bastion.example</text>
+<rect x="0" y="340" width="27" height="20" fill="#313244"/>
+<text x="9" y="355" fill="#ff8f5a" font-weight="bold" textLength="9">⏎</text>
+<text x="36" y="355" fill="#a6adc8" textLength="45">abrir</text>
+<rect x="99" y="340" width="27" height="20" fill="#313244"/>
+<text x="108" y="355" fill="#ff8f5a" font-weight="bold" textLength="9">n</text>
+<text x="135" y="355" fill="#a6adc8" textLength="45">nuevo</text>
+<rect x="198" y="340" width="27" height="20" fill="#313244"/>
+<text x="207" y="355" fill="#ff8f5a" font-weight="bold" textLength="9">m</text>
+<text x="234" y="355" fill="#a6adc8" textLength="72">acciones</text>
+<rect x="324" y="340" width="27" height="20" fill="#313244"/>
+<text x="333" y="355" fill="#ff8f5a" font-weight="bold" textLength="9">r</text>
+<text x="360" y="355" fill="#a6adc8" textLength="81">consultar</text>
+<rect x="459" y="340" width="36" height="20" fill="#313244"/>
+<text x="468" y="355" fill="#ff8f5a" font-weight="bold" textLength="18">←→</text>
+<text x="504" y="355" fill="#a6adc8" textLength="63">sección</text>
+<rect x="585" y="340" width="27" height="20" fill="#313244"/>
+<text x="594" y="355" fill="#ff8f5a" font-weight="bold" textLength="9">a</text>
+<text x="621" y="355" fill="#a6adc8" textLength="63">ajustes</text>
+<rect x="702" y="340" width="72" height="20" fill="#313244"/>
+<text x="711" y="355" fill="#ff8f5a" font-weight="bold" textLength="54">ctrl+c</text>
+<text x="783" y="355" fill="#a6adc8" textLength="27">ce…</text></g></svg>

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
+	"github.com/yohanyflores/yoby/internal/plan"
 )
 
 func reposWithURLs(t *testing.T, urls ...string) []catalog.Repository {
@@ -124,5 +125,84 @@ func TestRenderSSHConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "globalknownhostsfile /etc/ssh/ssh_config.d/known_hosts\n") {
 		t.Errorf("ssh -G no usa el known_hosts generado:\n%s", out)
+	}
+}
+
+// «Llave y servidor de un túnel»: con el bastión conocido, solo sus claves
+// valen; si falta, ssh pregunta y la recuerda en el contenedor (ADR-0050).
+func TestPlanTunnelSSH(t *testing.T) {
+	files := func(tunnel catalog.Tunnel, lines ...string) (config, keys string) {
+		pattern, _ := TunnelHostPattern(tunnel)
+		p := PlanTunnelSSH("/r", mustID(t, "api-fix"), tunnel, KnownHostMatch{Pattern: pattern, Lines: lines})
+		if len(p.Steps) != 2 {
+			t.Fatalf("pasos = %+v", p.Steps)
+		}
+		for _, s := range p.Steps {
+			w := s.(plan.AnchoredWriteStep)
+			if strings.HasSuffix(w.Rel, ".conf") || !strings.HasPrefix(w.Rel, "workspaces/api-fix/ssh/tunnel-pedidos.") {
+				t.Errorf("ruta = %s", w.Rel)
+			}
+			if strings.HasSuffix(w.Rel, ".config") {
+				config = string(w.Data)
+			} else {
+				keys = string(w.Data)
+			}
+		}
+		return config, keys
+	}
+	known := declaredTunnel(t, "pedidos", "via = \"deploy@Bastion.example.com:2222\"\nto = \"db:5432\"\nport = 15432\n")
+	if p, _ := TunnelHostPattern(known); p != "[bastion.example.com]:2222" {
+		t.Errorf("patrón = %s", p)
+	}
+	// Dos claves discordantes: valen las dos que tiene el target, y ninguna
+	// otra, ni otros nombres de sus líneas.
+	config, keys := files(known, "[bastion.example.com]:2222,otro ssh-ed25519 AAAA uno", "[bastion.example.com]:2222 ssh-ed25519 BBBB", "# comentario")
+	if keys != "[bastion.example.com]:2222 ssh-ed25519 AAAA\n[bastion.example.com]:2222 ssh-ed25519 BBBB\n" {
+		t.Errorf("claves = %q", keys)
+	}
+	unknownConfig, keys := files(known)
+	if keys != "" {
+		t.Errorf("sin claves = %q", keys)
+	}
+	if _, ok := TunnelHostPattern(declaredTunnel(t, "panel", "command = [\"x\"]\nport = 1\n")); ok {
+		t.Error("un comando propio no tiene bastión")
+	}
+
+	dir := t.TempDir()
+	parsed := func(content string) string {
+		t.Helper()
+		file := filepath.Join(dir, "config")
+		if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("ssh", "-F", file, "-G", "--", "Bastion.example.com").CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh -G: %v\n%s", err, out)
+		}
+		return "\n" + string(out)
+	}
+	both := []string{"hostname bastion.example.com", "user deploy", "port 2222", "identityfile none", "identityagent /run/yoby/agent/agent.sock",
+		"controlmaster false", "passwordauthentication no", "preferredauthentications publickey,keyboard-interactive", "exitonforwardfailure yes",
+		"connecttimeout 15", "serveraliveinterval 15", "serveralivecountmax 2", "globalknownhostsfile /dev/null", "forwardagent no"}
+	for name, c := range map[string]struct {
+		config string
+		want   []string
+	}{
+		"conocido":    {config, []string{"stricthostkeychecking true", "userknownhostsfile /etc/ssh/ssh_config.d/tunnel-pedidos.known_hosts"}},
+		"desconocido": {unknownConfig, []string{"stricthostkeychecking ask", "userknownhostsfile /home/yoby/.ssh/known_hosts"}},
+	} {
+		out := parsed(c.config)
+		for _, want := range append(c.want, both...) {
+			if !strings.Contains(out, "\n"+want+"\n") {
+				t.Errorf("%s: falta %q en\n%s", name, want, out)
+			}
+		}
+		if strings.Contains(out, "\ncontrolpath ") {
+			t.Errorf("%s: usa una conexión maestra", name)
+		}
+	}
+	v6 := declaredTunnel(t, "pedidos", "via = \"[fd00::1]:22\"\nto = \"db:5432\"\nport = 15432\n")
+	if p, _ := TunnelHostPattern(v6); p != "fd00::1" {
+		t.Errorf("IPv6 = %s", p)
 	}
 }

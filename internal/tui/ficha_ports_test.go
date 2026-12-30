@@ -198,7 +198,7 @@ func TestFichaPortsNotify(t *testing.T) {
 	}
 }
 
-// tickNet manda el tick de la consulta periódica de red a la vista.
+// tickNet manda el tick de la consulta periódica de los puertos a la vista.
 func (h *harness) tickNet() {
 	h.t.Helper()
 	h.send(netTickMsg{ws: h.m.ficha.ws, visit: h.m.ficha.visit, seq: h.m.ficha.cur().seq})
@@ -319,7 +319,7 @@ func TestFichaPortsKeepsPolling(t *testing.T) {
 	}
 	h.m.netEvery = 0
 
-	// Pasa a inbox; llega tarde una respuesta de red con un puerto nuevo
+	// Pasa a inbox; llega tarde una respuesta de los puertos con un puerto nuevo
 	// que se reenvía al aparecer.
 	h.keys("right")
 	if h.m.ficha.tab == tabNetwork {
@@ -365,7 +365,7 @@ func TestFichaPortsAppearOpenLiveAndNotify(t *testing.T) {
 	}
 }
 
-// Si el workspace se apaga con red a la vista, lo dice y deja de ofrecer
+// Si el workspace se apaga con puertos a la vista, lo dice y deja de ofrecer
 // los puertos de antes; ⏎ no reenvía nada.
 func TestFichaPortsWorkspaceStops(t *testing.T) {
 	f := redFake()

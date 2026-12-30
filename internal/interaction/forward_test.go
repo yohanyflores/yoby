@@ -15,6 +15,9 @@ func TestParsePortSpec(t *testing.T) {
 		"65535":      {Port: 65535},
 		"5173:15173": {Port: 5173, Local: 15173, LocalGiven: true},
 		"80:8080":    {Port: 80, Local: 8080, LocalGiven: true},
+		// Un servicio (ADR-0049); su nombre empieza con una letra.
+		"postgres:5432":      {Service: "postgres", Port: 5432},
+		"mi-pg-2:5432:15432": {Service: "mi-pg-2", Port: 5432, Local: 15432, LocalGiven: true},
 	}
 	for in, want := range ok {
 		got, err := ParsePortSpec(in)
@@ -22,7 +25,8 @@ func TestParsePortSpec(t *testing.T) {
 			t.Errorf("ParsePortSpec(%q) = %+v, %v; quería %+v", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"0", "70000", "65536", "abc", "", "5173:", ":5173", "5173:0", "5173:abc", "+80", "-1", " 80", "80 ", "5173:1:2", "000080"} {
+	for _, in := range []string{"0", "70000", "65536", "abc", "", "5173:", ":5173", "5173:0", "5173:abc", "+80", "-1", " 80", "80 ", "5173:1:2", "000080",
+		"postgres", "postgres:", "postgres:x", "postgres:5432:", "postgres:0", "Postgres:5432", "mi_pg:5432", "-pg:5432", "pg-:5432"} {
 		if _, err := ParsePortSpec(in); !errors.Is(err, ErrInvalidPort) {
 			t.Errorf("ParsePortSpec(%q) = %v; quería ErrInvalidPort", in, err)
 		}

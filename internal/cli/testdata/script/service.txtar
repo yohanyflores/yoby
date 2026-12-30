@@ -1,0 +1,99 @@
+# yoby service y yoby project edit-services sin Docker (ADR-0049): la ayuda,
+# los errores de uso, editar el fragmento y lo que necesita el target. Con
+# contenedores reales, en la integración (servicios.txtar).
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+exec yoby --help
+stdout 'service'
+exec yoby service --help
+stdout 'list'
+stdout 'start'
+stdout 'stop'
+stdout 'restart'
+stdout 'logs'
+stdout 'config'
+stdout 'reset'
+stdout 'edit-services'
+exec yoby service reset --help
+stdout '--yes'
+exec yoby service logs --help
+stdout '--follow'
+exec yoby service config --help
+stdout 'compose'
+
+# Sin Docker en este host, el fragmento se guarda con un aviso.
+chmod 755 editor.sh
+env EDITOR=$WORK/editor.sh
+env FRAGMENTO=$WORK/postgres.yaml
+exec yoby project edit-services api
+stdout 'services.yaml'
+stdout '(?i)aviso'
+cmp $XDG_CONFIG_HOME/yoby/catalog/projects/api/services.yaml postgres.yaml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog show --pretty=format:%s --name-only HEAD
+stdout '^projects/api/services.yaml$'
+exec yoby catalog validate
+
+# Cuándo arranca uno, sin editor: cambia solo eso.
+exec yoby project service api postgres --start manual
+stdout 'a pedido'
+exec grep -c 'x-yoby: {start: manual}' $XDG_CONFIG_HOME/yoby/catalog/projects/api/services.yaml
+stdout '^1$'
+exec yoby project service api postgres --start auto --json
+stdout '"start":"auto"'
+stdout '"changed":true'
+exitcode 2 yoby project service api postgres
+exitcode 1 yoby project service api otro --start manual --json
+stdout '"code":"service.not_found"'
+cp postgres.yaml $XDG_CONFIG_HOME/yoby/catalog/projects/api/services.yaml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -qam 'como antes'
+
+# Lo que se ve en el propio YAML se rechaza también sin Docker, sin cambiar
+# nada.
+env FRAGMENTO=$WORK/build.yaml
+exitcode 1 yoby project edit-services api
+stderr 'build'
+stderr 'postgres'
+cmp $XDG_CONFIG_HOME/yoby/catalog/projects/api/services.yaml postgres.yaml
+exitcode 2 yoby project edit-services api --json
+stdout '"code":"cli.usage"'
+
+# Sin Docker en el target no hay servicios que manejar.
+exitcode 1 yoby service list api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby service start api-fix postgres --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby service list nada --json
+stdout '"code":"workspace.not_found"'
+
+# Errores de uso.
+exitcode 2 yoby service list --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby service logs api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby service logs --follow api-fix postgres --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby service reset api-fix --json
+stdout '"code":"cli.usage"'
+
+-- ws.toml --
+id = "api-fix"
+project = "api"
+target = "laptop"
+identity = "cliente"
+-- editor.sh --
+#!/bin/sh
+cp "$FRAGMENTO" "$1"
+-- postgres.yaml --
+services:
+  postgres:
+    image: postgres:17
+-- build.yaml --
+services:
+  postgres:
+    build: .

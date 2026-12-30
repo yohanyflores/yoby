@@ -38,6 +38,11 @@ type ContainerInfo struct {
 	Running       bool
 	Status        string
 	RestartPolicy string
+	// StartedAt es la hora de su último arranque, tal como la da Docker: con
+	// el ID identifica un arranque (ADR-0050).
+	StartedAt string
+	// ExitCode es el código con que terminó, si no está en marcha.
+	ExitCode int
 	// Networks son las redes del contenedor con una IP asignada: nombre de la
 	// red → IPv4 (o, sin ella, IPv6 global). Un contenedor detenido conserva
 	// sus redes con la IP vacía: no aparecen.
@@ -47,7 +52,9 @@ type ContainerInfo struct {
 // ContainerMount es un montaje observado, con su origen, destino y modo de
 // escritura reales.
 type ContainerMount struct {
-	Type        string `json:"Type"`
+	Type string `json:"Type"`
+	// Name es el nombre del volumen; vacío en un bind.
+	Name        string `json:"Name,omitempty"`
 	Source      string `json:"Source"`
 	Destination string `json:"Destination"`
 	RW          bool   `json:"RW"`
@@ -249,9 +256,11 @@ type rawContainerInspect struct {
 	Image  string           `json:"Image"`
 	Mounts []ContainerMount `json:"Mounts"`
 	State  struct {
-		Status  string `json:"Status"`
-		Running bool   `json:"Running"`
-		Health  *struct {
+		Status    string `json:"Status"`
+		Running   bool   `json:"Running"`
+		StartedAt string `json:"StartedAt"`
+		ExitCode  int    `json:"ExitCode"`
+		Health    *struct {
 			Status string `json:"Status"`
 		} `json:"Health"`
 	} `json:"State"`
@@ -308,6 +317,8 @@ func parseInspectOutput(data []byte) ([]ContainerInfo, error) {
 			Labels:        labels,
 			Running:       c.State.Running,
 			Status:        c.State.Status,
+			StartedAt:     c.State.StartedAt,
+			ExitCode:      c.State.ExitCode,
 			RestartPolicy: c.HostConfig.RestartPolicy.Name,
 			Networks:      networks,
 		})

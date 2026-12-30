@@ -176,6 +176,13 @@ func TestComposeUpArgs(t *testing.T) {
 	if got, want := ComposeUpArgs(opts), append(slices.Clone(base), "--force-recreate"); !slices.Equal(got, want) {
 		t.Errorf("con Recreate:\n got  %q\n want %q", got, want)
 	}
+	// Los servicios van en otro archivo: para compose son huérfanos, y quitarlos
+	// borraría la base del usuario (ADR-0049).
+	for _, args := range [][]string{ComposeUpArgs(opts), ServiceUpArgs(ServiceUpOptions{Project: "p", File: "f", Service: "postgres"})} {
+		if slices.Contains(args, "--remove-orphans") {
+			t.Errorf("quita los servicios: %q", args)
+		}
+	}
 }
 
 func TestComposeUpWithoutComposeEnv(t *testing.T) {

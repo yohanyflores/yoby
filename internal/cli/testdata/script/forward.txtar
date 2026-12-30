@@ -9,7 +9,7 @@ cp ws-local.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
 
 # La ayuda.
 exec yoby forward --help
-stdout 'yoby forward \[<puerto>\[:<local>\]…\]'
+stdout 'yoby forward \[\[<servicio>:\]<puerto>\[:<local>\]…\]'
 stdout '--workspace'
 stdout '--list'
 stdout '127.0.0.1'

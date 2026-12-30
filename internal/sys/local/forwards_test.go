@@ -83,8 +83,25 @@ func TestForwardRecords(t *testing.T) {
 	if WriteForwardRecord(dir, "../x", ForwardRecord{Port: 1, PID: 1}) == nil || len(ListForwardRecords(dir, "..")) != 0 {
 		t.Fatal("aceptó un workspace fuera de la carpeta")
 	}
+	// El mismo puerto de un servicio es otro reenvío (ADR-0049).
+	if err := WriteForwardRecord(dir, "api", ForwardRecord{Service: "mi-pg", Port: 5173, Local: 15173, PID: live.Process.Pid, State: ForwardReady}); err != nil {
+		t.Fatal(err)
+	}
+	if svc := ListServiceForwards(dir, "api"); len(svc) != 1 || svc[0].Service != "mi-pg" || svc[0].Local != 15173 {
+		t.Fatalf("de servicios = %+v", svc)
+	}
+	if got := ListForwardRecords(dir, "api"); len(got) != 1 || got[5173].Local != 5174 {
+		t.Fatalf("los del workspace = %+v", got)
+	}
+	if WriteForwardRecord(dir, "api", ForwardRecord{Service: "../x", Port: 1, PID: 1}) == nil || WriteForwardRecord(dir, "api", ForwardRecord{Service: "a_b", Port: 1, PID: 1}) == nil {
+		t.Fatal("aceptó un servicio con un nombre inválido")
+	}
+	RemoveForwardRecord(dir, "api", "mi-pg", 5173, live.Process.Pid)
+	if len(ListServiceForwards(dir, "api")) != 0 || len(ListForwardRecords(dir, "api")) != 1 {
+		t.Fatal("borrar el del servicio tocó el del workspace")
+	}
 	// Otro PID no lo borra.
-	RemoveForwardRecord(dir, "api", 5173, live.Process.Pid+100000)
+	RemoveForwardRecord(dir, "api", "", 5173, live.Process.Pid+100000)
 	if len(ListForwardRecords(dir, "api")) != 1 {
 		t.Fatal("borró el registro de otro proceso")
 	}

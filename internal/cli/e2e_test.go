@@ -389,6 +389,7 @@ info)
   if [ "$3" = '{{json .SecurityOptions}}' ]; then echo '["name=seccomp,profile=builtin","name=cgroupns"]'; else echo 29.10.0; fi
   exit 0 ;;
 version) echo '[{"Name":"Engine","Version":"29.10.0"},{"Name":"containerd","Version":"v2.2.0"}]'; exit 0 ;;
+volume) [ "$2" = ls ] && exit 0 ;; # sin datos de servicios
 %s
 esac
 echo "fakedocker: comando inesperado: $*" >&2

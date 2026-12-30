@@ -125,6 +125,9 @@ func (m *model) click(x, y int) tea.Cmd {
 		if m.mode == modeDelete && h.id != "esc" {
 			return nil
 		}
+		if m.mode == modeTunnels && m.tunnels.deleting != "" && h.id == "enter" {
+			return nil
+		}
 		if m.mode == modeBatch && h.id != "esc" && h.id != "↑" && h.id != "↓" {
 			return nil
 		}
@@ -159,16 +162,11 @@ func (m *model) click(x, y int) tea.Cmd {
 		return cmd
 	}
 	switch m.mode {
-	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeForm, modeDelete, modeBatch, modeAdminConfirm, modeInfo, modeImport:
-		// Un clic en un campo del formulario lo elige.
-		if h, ok := m.hitAt(x, y, "ffield"); ok && m.mode == modeForm {
-			if f := m.form; f != nil && f.loaded && !f.busy {
-				if i, err := strconv.Atoi(h.id); err == nil && (i == len(f.fields) || i < len(f.fields) && !f.fields[i].fixed) {
-					f.at = i
-				}
-			}
-			return nil
-		}
+	case modeForm:
+		return m.clickForm(x, y)
+	case modeTunnels:
+		return m.clickTunnels(x, y)
+	case modeMenu, modeFilter, modeConfirmStop, modeQuit, modeHelp, modeDelete, modeBatch, modeAdminConfirm, modeInfo, modeImport:
 		if h, ok := m.hitAt(x, y, "menu"); ok && m.mode == modeMenu {
 			m.menuSel = h.id
 			return m.keyMenu(tea.KeyPressMsg{Code: tea.KeyEnter})

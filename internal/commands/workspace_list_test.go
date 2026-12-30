@@ -440,3 +440,58 @@ func TestWorkspaceListIcon(t *testing.T) {
 		t.Errorf("el texto no lleva el ícono:\n%s", res.Text())
 	}
 }
+
+// «Producción en la lista»: solo con el registro del target, del arranque
+// actual, y sin entrar al contenedor.
+func TestWorkspaceListProduction(t *testing.T) {
+	bothTunnelWorlds(t, twoTunnels, func(t *testing.T, w *tunnelsWorld) {
+		if err := os.Remove(filepath.Join(w.fx.catalogDir, "workspaces", "api-remoto.toml")); err != nil && w.ws != "api-remoto" {
+			t.Fatal(err)
+		}
+		production := func() (string, []string) {
+			t.Helper()
+			execs := w.execs
+			res, err := workspaceListAt(context.Background(), w.fx.catalogDir, w.fx.localFile, WorkspaceListOptions{Target: w.target}, w.deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.execs != execs {
+				t.Fatal("la lista entró al contenedor")
+			}
+			for _, i := range res.Workspaces {
+				if i.Workspace == w.ws {
+					return strings.Join(i.Production, ","), res.Warnings
+				}
+			}
+			t.Fatalf("sin %s: %+v", w.ws, res)
+			return "", nil
+		}
+		check := func(when, want string) {
+			t.Helper()
+			if got, warnings := production(); got != want || len(warnings) != 0 {
+				t.Fatalf("%s = %q, %q", when, got, warnings)
+			}
+		}
+		w.mustUp("panel")
+		check("uno que no es de producción", "")
+		w.mustUp("pedidos")
+		check("abierto", "pedidos")
+		// Lo era al abrirlo, aunque ya no se declare.
+		w.declare("")
+		check("sin declarar", "pedidos")
+		w.declare(twoTunnels)
+		w.reboot("")
+		check("otro arranque", "")
+		w.mustUp("pedidos")
+		if _, err := w.stop(); err != nil {
+			t.Fatal(err)
+		}
+		check("apagado", "")
+		// Un registro ilegible avisa y no oculta el estado.
+		w.reboot("")
+		writeFixture(t, filepath.Join(w.wsDir, ".yoby", "tunnels.json"), "{", 0o600)
+		if got, warnings := production(); got != "" || len(warnings) != 1 {
+			t.Fatalf("ilegible = %q, %q", got, warnings)
+		}
+	})
+}

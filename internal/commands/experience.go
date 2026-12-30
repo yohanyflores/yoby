@@ -161,6 +161,7 @@ func experienceImageDeps(deps openDeps, progress io.Writer) imageDeps {
 }
 
 type workspaceExperienceChange struct {
+	root      string
 	dir       string
 	id        catalog.ID
 	project   string
@@ -395,7 +396,7 @@ func collectExperienceChanges(ctx context.Context, scope experienceContext, deps
 	var firstError error
 	for _, id := range scope.selected {
 		change := workspaceExperienceChange{
-			id: id, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.port().Info().UID, id),
+			id: id, root: scope.target.RootDir, dir: scope.target.WorkspaceDir(id), project: workspace.ComposeProjectName(deps.port().Info().UID, id),
 			output: ExperienceWorkspaceResult{Workspace: id.String(), Status: ExperiencePending},
 		}
 		if err := reviewWorkspaceExperience(ctx, deps, &change); err != nil {

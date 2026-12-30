@@ -187,7 +187,7 @@ func TestControlOpens(t *testing.T) {
 	f := ctlFakeAPI()
 	h := newCtlHarness(t, f, 100, 30)
 	h.mustShow("api pagos en laptop · identidad", "● en marcha", "experiencia "+expShort("1"),
-		"inbox: 3 (último captura.png", "1 red", "2 tareas", "3 worktrees", "4 repos", "5 inbox", "8000", "ctrl+c cerrar")
+		"inbox: 3 (último captura.png", "1 puertos", "2 tareas", "3 worktrees", "4 repos", "5 inbox", "8000", "ctrl+c cerrar")
 	if p := h.f.list(&h.f.ctlf().prompts); len(p) > 0 {
 		t.Fatalf("corrió con preguntas: %v", p)
 	}
@@ -247,7 +247,7 @@ func TestControlPortsAppearInAnySection(t *testing.T) {
 	if !slices.Contains(got, "window api 5173") || slices.Contains(got, "window api 8000") || !mf.lastOpenBrowser["5173"] {
 		t.Fatalf("llamadas %v, navegador %v", got, mf.lastOpenBrowser)
 	}
-	// Volver a red no pierde la base: el 5173 no se reenvía otra vez.
+	// Volver a puertos no pierde la base: el 5173 no se reenvía otra vez.
 	h.keys("1")
 	h.tickNet()
 	if n := len(slices.DeleteFunc(f.list(&mf.fwdCalls), func(c string) bool { return c != "window api 5173" })); n != 1 {
@@ -255,7 +255,7 @@ func TestControlPortsAppearInAnySection(t *testing.T) {
 	}
 }
 
-// Reenviar desde el control: ⏎ en red, como la pestaña de la ficha.
+// Reenviar desde el control: ⏎ en puertos, como la pestaña de la ficha.
 func TestControlForward(t *testing.T) {
 	f := ctlFakeAPI()
 	f.misef().ports["api"][0].Config.OnAppear = "notify"

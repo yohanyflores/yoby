@@ -1,6 +1,6 @@
 # ADR-0049: Servicios del workspace
 
-- **Estado:** Propuesto
+- **Estado:** Aceptado
 - **Fecha:** 2026-12-29
 
 ## Contexto
@@ -38,7 +38,7 @@ Elegimos **un fragmento de compose** y **volúmenes de Docker**.
 - **El entorno del target no entra.** Una variable de `environment` tiene que traer su valor: compose toma del entorno la que no lo trae.
 - **`depends_on` lo resuelve yoby,** con `service_started` y `service_healthy`: ordena, descarga, levanta cada servicio por separado y espera. Encender un servicio, también al abrir, enciende aquellos de los que depende, aunque sean a pedido. Uno sin *healthcheck* cuenta como sano si corre.
 - **Una red por workspace:** la del proyecto de compose. La aplicación usa `postgres:5432`, igual en todos los workspaces, y uno no ve los servicios de otro.
-- **Contraseña:** una por workspace, al azar, guardada en su `.yoby/` del target con `0600`, y nunca en el catálogo. El fragmento la nombra `${YOBY_PASSWORD}`, escrita así, la única variable que se admite, y solo en `environment`, `command`, `entrypoint`, `healthcheck` y `configs`. Empieza con una letra y solo tiene letras y números, para que valga en cualquier motor y dentro de una URL. No rota sola: los motores solo la leen al crear sus datos. Tiene un identificador al azar, que no es secreto, y cada volumen lleva el de la contraseña con que se creó (`yoby.password`): así yoby reconoce los datos de una contraseña que ya no existe y no los enciende.
+- **Contraseña:** una por workspace, al azar, de hasta 30 caracteres (el tope de Oracle hasta la 21), guardada en su `.yoby/` del target con `0600`, y nunca en el catálogo. El fragmento la nombra `${YOBY_PASSWORD}`, escrita así, la única variable que se admite, y solo en `environment`, `command`, `entrypoint`, `healthcheck` y `configs`. Empieza con una letra y solo tiene letras y números, para que valga en cualquier motor y dentro de una URL. No rota sola: los motores solo la leen al crear sus datos. Tiene un identificador al azar, que no es secreto, y cada volumen lleva el de la contraseña con que se creó (`yoby.password`): así yoby reconoce los datos de una contraseña que ya no existe y no los enciende.
 - **La aplicación la recibe** como `YOBY_PASSWORD`, por `conf.d/00-yoby.toml` de la capa del proyecto, que mise lee antes que `config.toml`. Así el `mise.toml` del proyecto arma su `DATABASE_URL`, sin recrear el contenedor.
 - **Un segundo archivo,** `.yoby/services.json`, en el mismo proyecto de compose. El contenedor del workspace se sigue creando solo con `compose.json`, así que agregar o cambiar un servicio no lo toca ni lo marca desactualizado, y recrearlo no toca los servicios.
 - **Arranque:** `x-yoby.start` vale `auto` (por defecto) o `manual`. Los servicios se levantan aparte y después del contenedor del workspace: uno que falla es un aviso y nunca impide abrir.

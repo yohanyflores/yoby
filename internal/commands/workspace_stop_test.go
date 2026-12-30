@@ -27,7 +27,8 @@ type dockerWorld struct {
 	// after corre después de cada paso de Docker.
 	after func(plan.StepKind)
 	// onExec, si no es nil, recibe cada `docker exec` de un plan.
-	onExec func(plan.ExecStep)
+	onExec func(plan.ExecStep) error
+	servicesWorld
 }
 
 // add agrega el contenedor de ws, que monta repositories/ de wsDir.
@@ -66,6 +67,9 @@ func (d *dockerWorld) Apply(ctx context.Context, p plan.Plan) error {
 		d.steps = append(d.steps, step.Kind())
 		err := d.fail[step.Kind()]
 		if err == nil {
+			err = d.applyServiceStep(d, step)
+		}
+		if err == nil {
 			switch s := step.(type) {
 			case plan.ContainerStopStep:
 				for j := range d.containers {
@@ -77,7 +81,7 @@ func (d *dockerWorld) Apply(ctx context.Context, p plan.Plan) error {
 				d.containers = slices.DeleteFunc(d.containers, func(c local.ContainerInfo) bool { return c.ID == s.Container })
 			case plan.ExecStep:
 				if d.onExec != nil {
-					d.onExec(s)
+					err = d.onExec(s)
 				}
 			}
 		}
@@ -330,4 +334,41 @@ func closeSteps(rec *openRecordingApplier) []plan.Step {
 		}
 	}
 	return out
+}
+
+// «Servicios que quedaron encendidos», «Servicio a pedido encendido» y repetir
+// después de un fallo a la mitad.
+func TestWorkspaceStopServices(t *testing.T) {
+	bothLifecycleFixtures(t, func(t *testing.T, f *lifecycleFixture) {
+		runningServices(t, f, stackFragment, stackImages()...)
+		if _, err := f.serviceStart("postgres", "oracle"); err != nil {
+			t.Fatal(err)
+		}
+		// Falla al segundo: el workspace queda apagado y un servicio, no.
+		stops := 0
+		f.docker.after = func(k plan.StepKind) {
+			if stops++; k == plan.KindContainerStop && stops == 1 {
+				f.docker.fail[plan.KindContainerStop] = errors.New("se negó")
+			}
+		}
+		if _, err := f.stop(); !isCode(err, "workspace.stop_failed") || !f.serviceRunning("oracle") {
+			t.Fatalf("fallo a la mitad = %v", err)
+		}
+		f.docker.after = nil
+		delete(f.docker.fail, plan.KindContainerStop)
+		res, err := f.stop()
+		if err != nil || res.Stopped || res.Previous != WorkspaceStopped || !slices.Equal(res.Services, []string{"oracle", "postgres"}) || !strings.Contains(res.Text(), "Servicios apagados: oracle, postgres.") {
+			t.Fatalf("repetir = %+v, %v", res, err)
+		}
+		if len(f.docker.volumes) != 2 {
+			t.Error("apagar tocó los datos")
+		}
+		// Sin el contenedor del workspace.
+		f.docker.containers = f.docker.containers[1:]
+		f.docker.containers[0].Running = true
+		res, err = f.stop()
+		if err != nil || res.Previous != WorkspaceNotCreated || len(res.Services) != 1 {
+			t.Fatalf("sin contenedor = %+v, %v", res, err)
+		}
+	})
 }

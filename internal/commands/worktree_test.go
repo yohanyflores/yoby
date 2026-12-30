@@ -291,7 +291,7 @@ type zellijWorld struct {
 
 func newZellijWorld(f *worktreeFixture) *zellijWorld {
 	z := &zellijWorld{refs: map[string]string{}, alive: map[string]string{}}
-	f.docker.onExec = z.apply
+	f.docker.onExec = func(s plan.ExecStep) error { z.apply(s); return nil }
 	f.setDocker(func(d *openDeps) { d.dockerExec = z.exec })
 	return z
 }

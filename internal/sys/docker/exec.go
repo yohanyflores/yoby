@@ -145,8 +145,15 @@ func RunEphemeral(ctx context.Context, opts EphemeralOptions) (string, error) {
 // el error envuelve ErrUnavailable; si falla con el daemon en marcha (sin red,
 // por ejemplo), envuelve ErrPullFailed y el *CommandError con la salida. Como
 // en Exec, ante un fallo ambiguo le pregunta al daemon.
-func Pull(ctx context.Context, imageRef string) error {
-	_, err := runCaptured(ctx, "docker pull", []string{"pull", "--quiet", imageRef})
+func Pull(ctx context.Context, imageRef string) error { return PullPlatform(ctx, imageRef, "") }
+
+// PullPlatform es Pull con la plataforma indicada; vacía, la del motor.
+func PullPlatform(ctx context.Context, imageRef, platform string) error {
+	args := []string{"pull", "--quiet"}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
+	_, err := runCaptured(ctx, "docker pull", append(args, imageRef))
 	if err == nil || ctx.Err() != nil || errors.Is(err, ErrUnavailable) {
 		return err
 	}
