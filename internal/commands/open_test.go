@@ -207,9 +207,15 @@ func (a windowApplier) Apply(ctx context.Context, p plan.Plan) error {
 	return nil
 }
 
-// launchedHandoff es la marca del traspaso de la ventana que lanza p, o vacío.
+// launchedHandoff es la marca del traspaso de la ventana, o del tab del
+// workspace (ADR-0045), que lanza p, o vacío.
 func launchedHandoff(p plan.Plan) string {
 	for _, s := range p.Steps {
+		if k, ok := s.(plan.KittyTabStep); ok {
+			if i := slices.Index(k.Args, "--agent-handoff"); i >= 0 {
+				return k.Args[i+1]
+			}
+		}
 		if l, ok := s.(plan.TerminalLaunchStep); ok {
 			if i := slices.Index(l.Args, "--agent-handoff"); i >= 0 {
 				return l.Args[i+1]
@@ -286,7 +292,10 @@ func makeTestDeps(fx openFixture, targetApplier, hostApplier planApplier) openDe
 		hostState: defaultHostState(),
 		// Sin Hyprland: los tests de ir a la ventana ponen el suyo.
 		windows: func(context.Context) ([]terminal.Window, error) { return nil, desktop.ErrUnavailable },
-		dataDir: config.DefaultDataDir,
+		// Ni los sockets de las ventanas de kitty del usuario, que apagar
+		// cerraría (ADR-0045).
+		kittySockets: func(string, string) []string { return nil },
+		dataDir:      config.DefaultDataDir,
 	}
 }
 
@@ -2925,6 +2934,59 @@ func TestOpenAndAttachLanesCompatibilityAndMounts(t *testing.T) {
 		}
 	})
 
+	// ADR-0046: con worktrees y ninguna lane, la misma comprobación da
+	// worktree.git_incompatible; con lanes y worktrees, lane.git_incompatible.
+	// Un contenedor reutilizado sin el montaje de worktrees/ da
+	// worktree.needs_recreate en open y attach.
+	worktreeMounts := func(wsDir string, withWorktrees bool) []local.ContainerMount {
+		m := []local.ContainerMount{
+			{Type: "bind", Source: filepath.Join(wsDir, "repositories"), Destination: workspace.ContainerRepositoriesDir, RW: true},
+			{Type: "bind", Source: filepath.Join(wsDir, "lanes"), Destination: workspace.ContainerLanesDir, RW: true},
+		}
+		if withWorktrees {
+			m = append(m, local.ContainerMount{Type: "bind", Source: filepath.Join(wsDir, "worktrees"), Destination: workspace.ContainerWorktreesDir, RW: true})
+		}
+		return m
+	}
+	worktreeCases := []struct {
+		name          string
+		lane          bool
+		image         string
+		withWorktrees bool
+		code          string
+	}{
+		{"imagen observada antigua con un worktree", false, oldImageID, true, "worktree.git_incompatible"},
+		{"imagen observada antigua con lanes y worktrees", true, oldImageID, true, "lane.git_incompatible"},
+		{"contenedor sin el montaje de worktrees", false, newImageID, false, "worktree.needs_recreate"},
+	}
+	for _, tc := range worktreeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, deps, targetApp, hostApp := setup(t, true, tc.lane, newImageID, &local.ContainerInfo{
+				ID: "cid-wt", ImageID: tc.image, Running: true, Health: workspace.HealthHealthy,
+			})
+			writeFixture(t, filepath.Join(fx.wsDir, "worktrees", "fix-login", "api", "README.md"), "x", 0o644)
+			origFind := deps.dockerFindContainers
+			deps.dockerFindContainers = func(ctx context.Context, labels map[string]string) ([]local.ContainerInfo, error) {
+				list, _ := origFind(ctx, labels)
+				list[0].Mounts = worktreeMounts(fx.wsDir, tc.withWorktrees)
+				return list, nil
+			}
+			_, err := openAt(context.Background(), fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			cmdErr := requireCode(t, err, tc.code, CategoryGeneral)
+			if !strings.Contains(cmdErr.Message, "yoby open api-fix --recreate") {
+				t.Errorf("open mensaje = %q", cmdErr.Message)
+			}
+			if len(targetApp.plans)+len(hostApp.plans) != 0 {
+				t.Error("open no debe tocar el contenedor ni el registro")
+			}
+			_, err = attachAt(context.Background(), fx.catalogDir, fx.localFile, AttachOptions{Workspace: "api-fix"}, deps)
+			requireCode(t, err, tc.code, CategoryGeneral)
+			if len(hostApp.plans) != 0 {
+				t.Error("attach no debe conectar")
+			}
+		})
+	}
+
 	mountCases := []struct {
 		name  string
 		mount func(wsDir string) []local.ContainerMount
@@ -3480,7 +3542,7 @@ func openFormatFixture(t *testing.T) (openFixture, *openRecordingApplier, openDe
 // Spec targets, «Formato de la raíz del target», en la máquina actual.
 func TestOpenRootFormat(t *testing.T) {
 	for name, c := range map[string]struct{ content, code string }{
-		"Raíz de una versión más nueva": {"format = 2\n", "target.format_unsupported"},
+		"Raíz de una versión más nueva": {"format = 3\n", "target.format_unsupported"},
 		"Declaración inválida":          {"format = \"uno\"\n", "target.format_invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -3539,7 +3601,7 @@ func TestRootFormatConcurrentCreation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f, err := target.ParseRootFormat(data); err != nil || f != target.RootFormat {
+		if f, err := target.ParseRootFormat(data); err != nil || f != target.InitialRootFormat {
 			t.Fatalf("declaración = %q: %d, %v", data, f, err)
 		}
 	}
@@ -3940,7 +4002,7 @@ func newRemoteOpenEnv(t *testing.T, projectTOML, branch string) *remoteOpenEnv {
 		e.conn = connectRemote(t, e.port)
 		conn := e.conn
 		rt := conn.port
-		rt.alias, rt.copyPath, rt.runner = r.SSH, "/home/u/.cache/yoby/bin/yoby-ab", e.fwd
+		rt.alias, rt.copyPath, rt.runner = r.SSH, "/home/u/.cache/yoby/bin/yoby-ab", &relayAwareRunner{Runner: e.fwd, uid: e.port.info.UID}
 		rt.publishRunner = e.pub
 		var once sync.Once
 		rt.closeConn = func() error {
@@ -4255,7 +4317,7 @@ func TestOpenRemote(t *testing.T) {
 
 	t.Run("Primera operación sobre una raíz incompatible", func(t *testing.T) {
 		e := newRemoteOpenEnv(t, "", "")
-		writeFixture(t, filepath.Join(e.rootDir, "yoby.toml"), "format = 2\n", 0o600)
+		writeFixture(t, filepath.Join(e.rootDir, "yoby.toml"), "format = 3\n", 0o600)
 		before := rootTree(t, e.rootDir)
 		_, err := e.open(t, OpenOptions{})
 		requireCode(t, err, "target.format_unsupported", CategoryGeneral)
@@ -5632,5 +5694,223 @@ func TestOpenDesktopEntryUsesWorkspaceIcon(t *testing.T) {
 	writeCatalog(t, fx, map[string]string{"workspaces/api-fix.toml": card + "icon = \"rings:remoto\"\n"})
 	if entrySVG(t, fx) != want(t, "rings", "remoto") {
 		t.Error("debía usar el ícono declarado")
+	}
+}
+
+// La ventana de kitty con el tab del control, y la ventana abierta que quedó
+// solo con él (ADR-0045).
+func TestOpenControlTab(t *testing.T) {
+	ctx := context.Background()
+	launchStep := func(t *testing.T, plans []plan.Plan) plan.TerminalLaunchStep {
+		t.Helper()
+		for _, p := range plans {
+			for _, s := range p.Steps {
+				if l, ok := s.(plan.TerminalLaunchStep); ok {
+					return l
+				}
+			}
+		}
+		t.Fatalf("sin lanzamiento: %#v", plans)
+		return plan.TerminalLaunchStep{}
+	}
+	const controlTab = "new_tab ⚙️ control\nlaunch --var yoby_tab=control '/abs/yoby' 'control' 'api-fix'\n"
+
+	t.Run("primera ventana: con el control y el foco en el workspace", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.runtimeDir = func() string { return "/run/user/1000" }
+		deps.controlRunning = func(ws string) (bool, error) {
+			if ws != "api-fix" {
+				t.Errorf("consultó el control de %q", ws)
+			}
+			return false, nil
+		}
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		l := launchStep(t, hostApp.plans)
+		if res.Window != WindowOpened || !strings.Contains(l.Stdin, controlTab) ||
+			!strings.Contains(l.Stdin, "os_window_title yoby · api-fix\n") || !strings.HasSuffix(l.Stdin, "focus\n") ||
+			!strings.Contains(l.Stdin, "new_tab 💻 api-fix\nlaunch --var yoby_tab=workspace '/abs/yoby' 'attach' 'api-fix'") {
+			t.Fatalf("sesión:\n%s", l.Stdin)
+		}
+		if !slices.Contains(l.Args, "map ctrl+alt+y launch --type=background /abs/yoby control --toggle") {
+			t.Fatalf("sin el atajo del control: %q", l.Args)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		running func(string) (bool, error)
+	}{
+		{"segunda ventana: el control ya está vivo", func(string) (bool, error) { return true, nil }},
+		{"no se puede saber si hay control: sin el tab", func(string) (bool, error) { return false, errors.New("permission denied") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := readyFixture(t)
+			hostApp := &openRecordingApplier{}
+			deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+			deps.runtimeDir = func() string { return "/run/user/1000" }
+			deps.controlRunning = tc.running
+			if _, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix", NewWindow: true}, deps); err != nil {
+				t.Fatalf("openAt: %v", err)
+			}
+			l := launchStep(t, hostApp.plans)
+			if strings.Contains(l.Stdin, "control") || !strings.Contains(l.Stdin, "launch --var yoby_tab=workspace") {
+				t.Fatalf("sesión:\n%s", l.Stdin)
+			}
+		})
+	}
+
+	t.Run("ghostty: sin el control", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.runtimeDir = func() string { return "/run/user/1000" }
+		deps.detectTerminals = func() local.InstalledTerminals { return local.InstalledTerminals{GhosttyPath: "/fake/ghostty"} }
+		if _, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		l := launchStep(t, hostApp.plans)
+		if l.Stdin != "" || slices.ContainsFunc(l.Args, func(a string) bool { return strings.Contains(a, "control") }) {
+			t.Fatalf("ghostty: %+v", l)
+		}
+	})
+
+	t.Run("sin socket: sin el control ni el atajo", func(t *testing.T) {
+		fx := readyFixture(t)
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, &openRecordingApplier{}, hostApp)
+		deps.runtimeDir = func() string { return "" }
+		if _, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps); err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		l := launchStep(t, hostApp.plans)
+		if strings.Contains(l.Stdin, "control") || slices.ContainsFunc(l.Args, func(a string) bool { return strings.Contains(a, "control --toggle") }) {
+			t.Fatalf("sin socket: %+v", l)
+		}
+	})
+
+	// withWindow prepara api-fix con su ventana principal abierta, de PID
+	// 4242, con los tabs dados y un socket que responde o no.
+	withWindow := func(t *testing.T, tabs []terminal.KittyTabInfo, tabsErr error, live bool) (openFixture, openDeps, *openRecordingApplier, *openRecordingApplier) {
+		t.Helper()
+		fx := readyFixture(t)
+		targetApp := &openRecordingApplier{}
+		hostApp := &openRecordingApplier{}
+		deps := makeTestDeps(fx, targetApp, hostApp)
+		deps.runtimeDir = func() string { return "/run/user/1000" }
+		w := mainWindowOf("api-fix", "0xa", 1)
+		w.PID = 4242
+		deps.windows = func(context.Context) ([]terminal.Window, error) { return []terminal.Window{w}, nil }
+		socket := "/run/user/1000/yoby/kitty/api-fix-4242.sock"
+		deps.liveSocket = func(p string) bool {
+			if p != socket {
+				t.Errorf("socket = %q, esperaba %q", p, socket)
+			}
+			return live
+		}
+		deps.kittyTabs = func(_ context.Context, bin, s string) ([]terminal.KittyTabInfo, error) {
+			if bin != "/fake/kitty" || s != socket {
+				t.Errorf("kitty @ ls con %q en %q", bin, s)
+			}
+			return tabs, tabsErr
+		}
+		return fx, deps, targetApp, hostApp
+	}
+	tab := func(v string, active bool) terminal.KittyTabInfo {
+		return terminal.KittyTabInfo{Active: active, Vars: map[string]string{"yoby_tab": v}}
+	}
+
+	t.Run("ventana con solo el control: abre el tab del workspace y la enfoca", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := withWindow(t, []terminal.KittyTabInfo{tab("control", true)}, nil, true)
+		res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		if err != nil {
+			t.Fatalf("openAt: %v", err)
+		}
+		if res.Window != WindowTabOpened || res.Container == nil || res.Terminal != "kitty" || launches(hostApp.plans) != 0 {
+			t.Fatalf("resultado %+v, planes del host %#v", res, hostApp.plans)
+		}
+		if len(targetApp.plans) == 0 {
+			t.Fatal("debía hacer el arranque normal en el target")
+		}
+		n := len(hostApp.plans)
+		tabStep, ok := hostApp.plans[n-2].Steps[0].(plan.KittyTabStep)
+		if !ok || tabStep.Mark != "workspace" || tabStep.MarkVar != "yoby_tab" || tabStep.Binary != "/fake/kitty" ||
+			!strings.HasSuffix(tabStep.Socket, "/yoby/kitty/api-fix-4242.sock") ||
+			!slices.Equal(tabStep.Args[:3], []string{"/abs/yoby", "attach", "api-fix"}) {
+			t.Fatalf("plan del tab: %#v", hostApp.plans[n-2])
+		}
+		if f := hostApp.plans[n-1]; len(f.Steps) != 1 || f.Steps[0] != (plan.WindowFocusStep{Address: "0xa"}) {
+			t.Fatalf("plan del foco: %#v", f)
+		}
+		if got := res.Text(); !strings.HasPrefix(got, "Workspace api-fix abierto en el target laptop, en un tab nuevo de su ventana") {
+			t.Errorf("Text() = %q", got)
+		}
+		if slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "no se conectó a tiempo") }) {
+			t.Errorf("el tab debía confirmar el agente: %v", res.Warnings)
+		}
+		raw, _ := json.Marshal(res)
+		if !strings.Contains(string(raw), `"window":"tab_opened"`) {
+			t.Errorf("JSON: %s", raw)
+		}
+	})
+
+	t.Run("recuperar el tab durante una actualización: workspace.busy sin tocar nada", func(t *testing.T) {
+		fx, deps, targetApp, hostApp := withWindow(t, []terminal.KittyTabInfo{tab("control", true)}, nil, true)
+		release, err := deps.localTarget().LockWorkspace(testProject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		_, err = openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Code != "workspace.busy" {
+			t.Fatalf("err = %v, esperaba workspace.busy", err)
+		}
+		if len(targetApp.plans) != 0 {
+			t.Fatalf("no debía aplicar nada en el target: %#v", targetApp.plans)
+		}
+		for _, p := range hostApp.plans {
+			if hasStep(p, plan.KindKittyTab) || hasStep(p, plan.KindTerminalLaunch) {
+				t.Fatalf("no debía abrir nada: %#v", hostApp.plans)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		tabs    []terminal.KittyTabInfo
+		tabsErr error
+		live    bool
+	}{
+		{"ventana normal con el control enfocado: solo se enfoca", []terminal.KittyTabInfo{tab("control", true), tab("workspace", false)}, nil, true},
+		{"ventana abierta antes del control: solo se enfoca", []terminal.KittyTabInfo{{Active: true, Vars: map[string]string{}}}, nil, true},
+		{"el socket no responde: solo se enfoca", []terminal.KittyTabInfo{tab("control", true)}, nil, false},
+		{"kitty @ ls falla: solo se enfoca", nil, errors.New("timeout"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, deps, targetApp, hostApp := withWindow(t, tc.tabs, tc.tabsErr, tc.live)
+			// Una actualización tiene el candado: ir a la ventana no lo toma.
+			release, err := deps.localTarget().LockWorkspace(testProject)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			res, err := openAt(ctx, fx.catalogDir, fx.localFile, OpenOptions{Workspace: "api-fix"}, deps)
+			if err != nil {
+				t.Fatalf("openAt: %v", err)
+			}
+			if res.Window != WindowFocused || len(targetApp.plans) != 0 || launches(hostApp.plans) != 0 {
+				t.Fatalf("resultado %+v, planes %#v", res, hostApp.plans)
+			}
+			for _, p := range hostApp.plans {
+				if hasStep(p, plan.KindKittyTab) {
+					t.Fatalf("no debía abrir un tab: %#v", hostApp.plans)
+				}
+			}
+		})
 	}
 }

@@ -14,7 +14,7 @@ import (
 // Los argumentos no llevan nombres ni rutas del usuario: solo la copia y el
 // subcomando fijo, con una conexión propia sin terminal.
 func TestTransferArgs(t *testing.T) {
-	args, err := TransferArgs("srv", "/home/u/.cache/yoby/bin/yoby-abc", "__target-send")
+	args, err := TransferArgs("srv", "/home/u/.cache/yoby/bin/yoby-abc", "__target-send", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,8 +31,16 @@ func TestTransferArgs(t *testing.T) {
 	if !strings.HasSuffix(cmd, " sh '/home/u/.cache/yoby/bin/yoby-abc' '__target-send'") {
 		t.Fatalf("línea remota: %q", cmd)
 	}
-	if _, err := TransferArgs("srv", "/tmp/co'pia", "__target-send"); err == nil {
+	if _, err := TransferArgs("srv", "/tmp/co'pia", "__target-send", false); err == nil {
 		t.Fatal("aceptó una copia con comillas")
+	}
+	// Con batch, ssh no pregunta nada: la opción va antes de `--`.
+	args, err = TransferArgs("srv", "/c/yoby", "__target-send", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(args[:len(args)-1], " "); got != "-T -a -o ControlPath=none -o BatchMode=yes -- srv" {
+		t.Fatalf("con batch: %q", got)
 	}
 }
 
@@ -152,7 +160,7 @@ func TestTransferOutputConRuido(t *testing.T) {
 	_, _ = cw.Write([]byte("DATA"))
 	_ = cw.Close()
 	r := &fakeTransferRunner{noise: "Bienvenido a srv\nÚltimo acceso: ayer\n", out: payload.Bytes()}
-	tr, err := StartTransfer(context.Background(), r, "srv", "/c/yoby", "__target-receive")
+	tr, err := StartTransfer(context.Background(), r, "srv", "/c/yoby", "__target-receive", false)
 	if err != nil {
 		t.Fatal(err)
 	}

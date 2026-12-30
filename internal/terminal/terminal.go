@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
@@ -96,6 +98,46 @@ func LaneWindowTitle(wsID, laneID catalog.ID) string {
 	return "yoby · " + wsID.String() + " · " + laneID.String()
 }
 
+// WorktreeWindowTitle devuelve el título de la ventana aparte de un worktree
+// en ghostty (`yoby · <ws> · <nombre>`): no es el de la principal.
+func WorktreeWindowTitle(wsID, name catalog.ID) string {
+	return "yoby · " + wsID.String() + " · " + name.String()
+}
+
+// WorktreeTabVar es la variable de kitty que marca la pestaña de un worktree
+// con su nombre (ADR-0046).
+const WorktreeTabVar = "yoby_worktree"
+
+// worktreeAttachArgs es el comando de la pestaña o la ventana de un worktree.
+func worktreeAttachArgs(yobyExecutable string, wsID, name catalog.ID) []string {
+	return []string{yobyExecutable, "attach", wsID.String(), "--worktree", name.String()}
+}
+
+// PlanWorktreeTab arma el plan del host que enfoca, en la ventana de kitty
+// que escucha en socket, la pestaña del worktree name, o la abre con
+// `yoby attach <ws> --worktree <nombre>` (ADR-0046).
+func PlanWorktreeTab(choice Choice, socket string, wsID, name catalog.ID, yobyExecutable string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{
+		Binary:  choice.BinaryPath,
+		Socket:  socket,
+		Title:   tabTitle(TabEmojiWorktree, name.String()),
+		Mark:    name.String(),
+		MarkVar: WorktreeTabVar,
+		Args:    worktreeAttachArgs(yobyExecutable, wsID, name),
+		Env:     map[string]string{"YOBY_WORKSPACE": wsID.String()},
+	})
+	return p
+}
+
+// PlanWorktreeLaunch arma el plan del host que abre el worktree name en una
+// ventana aparte: la vía de ghostty, que no tiene control remoto. Lleva la
+// clase del workspace y otro título, que no cuenta como la principal.
+func PlanWorktreeLaunch(choice Choice, wsID, name catalog.ID, yobyExecutable string) plan.Plan {
+	return planLaunchWithArgs(choice, wsID, WorktreeWindowTitle(wsID, name), worktreeAttachArgs(yobyExecutable, wsID, name),
+		map[string]string{"YOBY_WORKSPACE": wsID.String()}, nil)
+}
+
 // ForwardWindowTitle devuelve el título de la ventana de un reenvío
 // (`yoby · <ws> · reenvío <puertos>`).
 func ForwardWindowTitle(wsID catalog.ID, ports []string) string {
@@ -134,22 +176,199 @@ func PlanLaunch(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys 
 // carpeta, solo para el usuario. Una ruta que no entra en un socket Unix se
 // omite: la ventana se abre igual, sin control remoto.
 func PlanLaunchWithSocket(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey, agentHandoff, socketDir string) plan.Plan {
+	return PlanWorkspaceWindow(choice, wsID, yobyExecutable, pathKeys, WindowOptions{AgentHandoff: agentHandoff, SocketDir: socketDir})
+}
+
+// WindowOptions son las opciones de la ventana del workspace.
+type WindowOptions struct {
+	// AgentHandoff es la marca con que la ventana confirma que sostiene el
+	// agente SSH (ADR-0035); vacía, sin marca.
+	AgentHandoff string
+	// SocketDir es la carpeta del socket de control remoto de kitty; vacía,
+	// sin socket.
+	SocketDir string
+	// Control abre la ventana de kitty con el tab `control` además del del
+	// workspace, que queda con el foco (ADR-0045). Solo vale con socket.
+	Control bool
+}
+
+// Marcas de los tabs de la ventana de kitty de yoby (ADR-0045): la variable
+// yoby_tab de su ventana.
+const (
+	TabVar       = "yoby_tab"
+	TabControl   = "control"
+	TabWorkspace = "workspace"
+	// TabForwards es la pestaña de los reenvíos: cada reenvío es un panel
+	// de ella, y todos llevan esta marca.
+	TabForwards = "forwards"
+)
+
+// Emoji delante del título de cada tab de kitty que abre yoby, para
+// distinguirlos de un vistazo; ningún tab se reconoce por su título, sino
+// por sus variables (ADR-0045).
+const (
+	TabEmojiControl   = "⚙️"
+	TabEmojiWorkspace = "💻"
+	TabEmojiWorktree  = "🌿"
+	TabEmojiForward   = "🔌"
+
+	controlTabTitle  = TabEmojiControl + " control"
+	forwardsTabTitle = TabEmojiForward + " reenvíos"
+)
+
+// tabTitle es el título de un tab de yoby: su emoji y su nombre.
+func tabTitle(emoji, name string) string { return emoji + " " + name }
+
+// PlanWorkspaceWindow arma el plan del host que abre la ventana del
+// workspace, conectada a su sesión con `<yoby> attach <ws>`. En kitty con
+// socket, el tab del workspace se marca con yoby_tab=workspace, la ventana
+// trae el atajo del control (con un binario de ruta segura) y, con
+// opts.Control, nace con el tab `control` (`<yoby> control <ws>`) y el del
+// workspace con el foco. En ghostty, o sin socket, como siempre.
+func PlanWorkspaceWindow(choice Choice, wsID catalog.ID, yobyExecutable string, pathKeys map[config.KeyAction]config.KittyKey, opts WindowOptions) plan.Plan {
+	attach := workspaceAttachArgs(yobyExecutable, wsID, opts.AgentHandoff)
+	extra := PathKeyMaps(yobyExecutable, pathKeys)
+	var p plan.Plan
+	spec := kittySocketSpec(opts.SocketDir, wsID)
+	if choice.Name != config.TerminalKitty || spec == "" {
+		launch := planLaunchWithArgs(choice, wsID, WindowTitle(wsID), attach,
+			map[string]string{"YOBY_WORKSPACE": wsID.String()}, extra)
+		p.Add(launch.Steps...)
+		return p
+	}
+	p.Add(plan.MkdirStep{Path: opts.SocketDir, Perm: 0o700})
+	extra = append([]string{"--listen-on", "unix:" + spec, "-o", "allow_remote_control=socket-only"}, extra...)
+	extra = append(extra, ControlKeyMap(yobyExecutable, pathKeys[config.KeyControl])...)
+	var control []string
+	if opts.Control {
+		control = []string{yobyExecutable, "control", wsID.String()}
+	}
+	launch := planLaunchWithArgs(choice, wsID, WindowTitle(wsID), attach,
+		map[string]string{"YOBY_WORKSPACE": wsID.String()}, extra)
+	for _, step := range launch.Steps {
+		if t, ok := step.(plan.TerminalLaunchStep); ok {
+			t.Stdin = KittyWorkspaceSession(WindowClass(wsID), WindowTitle(wsID), attach, control)
+			step = t
+		}
+		p.Add(step)
+	}
+	return p
+}
+
+func workspaceAttachArgs(yobyExecutable string, wsID catalog.ID, agentHandoff string) []string {
 	attach := []string{yobyExecutable, "attach", wsID.String()}
 	if agentHandoff != "" {
 		attach = append(attach, "--agent-handoff", agentHandoff)
 	}
-	extra := PathKeyMaps(yobyExecutable, pathKeys)
-	var p plan.Plan
-	if spec := kittySocketSpec(socketDir, wsID); choice.Name == config.TerminalKitty && spec != "" {
-		p.Add(plan.MkdirStep{Path: socketDir, Perm: 0o700})
-		extra = append([]string{"--listen-on", "unix:" + spec, "-o", "allow_remote_control=socket-only"}, extra...)
+	return attach
+}
+
+// KittyWorkspaceSession es la sesión de kitty de la ventana del workspace
+// con socket: el tab del workspace, con su título y marcado con
+// yoby_tab=workspace y, con
+// control, antes el tab `control` (yoby_tab=control) y `focus` al final, que
+// deja el foco en el del workspace. La clase y el título van en la sesión,
+// así que ni los tabs ni los programas cambian el título de la ventana.
+func KittyWorkspaceSession(class, title string, attach, control []string) string {
+	var b strings.Builder
+	b.WriteString("os_window_class " + class + "\nos_window_title " + title + "\n")
+	if len(control) > 0 {
+		b.WriteString("new_tab " + controlTabTitle + "\n")
+		b.WriteString("launch --var " + TabVar + "=" + TabControl + " " + quoteWords(control) + "\n")
 	}
-	launch := planLaunchWithArgs(choice, wsID, WindowTitle(wsID),
-		attach,
-		map[string]string{"YOBY_WORKSPACE": wsID.String()},
-		extra)
-	p.Add(launch.Steps...)
+	b.WriteString("new_tab " + workspaceTabTitle(class) + "\n")
+	b.WriteString("launch --var " + TabVar + "=" + TabWorkspace + " " + quoteWords(attach) + "\n")
+	if len(control) > 0 {
+		b.WriteString("focus\n")
+	}
+	return b.String()
+}
+
+// workspaceTabTitle es el nombre del tab del workspace: el del workspace, de
+// la clase de la ventana.
+func workspaceTabTitle(class string) string {
+	return tabTitle(TabEmojiWorkspace, strings.TrimPrefix(class, "dev.yoby.ws-"))
+}
+
+func quoteWords(args []string) string {
+	words := make([]string, len(args))
+	for i, a := range args {
+		words[i] = kittyQuote(a)
+	}
+	return strings.Join(words, " ")
+}
+
+// ControlKeyMap es el `-o map` del atajo del control (`<yoby> control
+// --toggle`, en segundo plano), o nada con el atajo desactivado o un binario
+// de ruta insegura. Como corre en segundo plano, el proceso es hijo del kitty
+// de la ventana y da con su socket por el PPID.
+func ControlKeyMap(yoby string, key config.KittyKey) []string {
+	if key == "" || !SafeBinaryPath(yoby) {
+		return nil
+	}
+	return []string{"-o", "map " + string(key) + " launch --type=background " + yoby + " control --toggle"}
+}
+
+// PlanWorkspaceTab arma el plan del host que abre, en la ventana de kitty que
+// escucha en socket, el tab del workspace (yoby_tab=workspace) que le falta, o
+// lo enfoca si ya está (ADR-0045).
+func PlanWorkspaceTab(choice Choice, socket string, wsID catalog.ID, yobyExecutable, agentHandoff string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{
+		Binary:  choice.BinaryPath,
+		Socket:  socket,
+		Title:   tabTitle(TabEmojiWorkspace, wsID.String()),
+		Mark:    TabWorkspace,
+		MarkVar: TabVar,
+		Args:    workspaceAttachArgs(yobyExecutable, wsID, agentHandoff),
+		Env:     map[string]string{"YOBY_WORKSPACE": wsID.String()},
+	})
 	return p
+}
+
+// PlanControlTab arma el plan del host que abre, en la ventana de kitty que
+// escucha en socket, el tab `control` (yoby_tab=control), o lo enfoca si ya
+// está.
+func PlanControlTab(choice Choice, socket string, wsID catalog.ID, yobyExecutable string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{
+		Binary:  choice.BinaryPath,
+		Socket:  socket,
+		Title:   controlTabTitle,
+		Mark:    TabControl,
+		MarkVar: TabVar,
+		Args:    []string{yobyExecutable, "control", wsID.String()},
+		Env:     map[string]string{"YOBY_WORKSPACE": wsID.String()},
+	})
+	return p
+}
+
+// KittyTabInfo es un tab de una ventana de kitty: si es el activo y las
+// variables de sus ventanas.
+type KittyTabInfo struct {
+	Active bool
+	Vars   map[string]string
+}
+
+// NeedsWorkspaceTab dice si a la ventana le falta el tab del workspace: tiene
+// el tab `control` y ninguno del workspace. Una ventana sin marcas (abierta
+// antes del control) no cuenta.
+func NeedsWorkspaceTab(tabs []KittyTabInfo) bool {
+	control, ws := false, false
+	for _, t := range tabs {
+		control = control || t.Vars[TabVar] == TabControl
+		ws = ws || t.Vars[TabVar] == TabWorkspace
+	}
+	return control && !ws
+}
+
+// KittyWindowSocket es el socket de control remoto de la ventana de kitty de
+// wsID con el proceso pid, en dir; vacío sin carpeta o sin pid.
+func KittyWindowSocket(dir string, wsID catalog.ID, pid int) string {
+	if dir == "" || pid <= 0 {
+		return ""
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%d.sock", wsID, pid))
 }
 
 // maxSocketPath es lo que admite la ruta de un socket Unix, con margen para
@@ -179,8 +398,8 @@ func kittySocketSpec(dir string, wsID catalog.ID) string {
 	return spec
 }
 
-// ForwardTabTitle es el título de la pestaña de un reenvío en la ventana del
-// workspace (`reenvío <puertos>`).
+// ForwardTabTitle es el título del panel de un reenvío, dentro de la
+// pestaña `🔌 reenvíos` de la ventana del workspace (`reenvío <puertos>`).
 func ForwardTabTitle(ports []string) string {
 	return "reenvío " + strings.Join(ports, " ")
 }
@@ -211,7 +430,8 @@ func ForwardTabMark(ports []string) string {
 // de ports, si la encuentra: el reenvío ya está vivo (ADR-0044).
 func PlanFocusForwardTab(choice Choice, socket string, ports []string) plan.Plan {
 	var p plan.Plan
-	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, Title: ForwardTabTitle(ports), Mark: ForwardTabMark(ports), FocusOnly: true})
+	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, Title: ForwardTabTitle(ports), Mark: ForwardTabMark(ports), FocusOnly: true,
+		Group: TabForwards, GroupTitle: forwardsTabTitle})
 	return p
 }
 
@@ -225,8 +445,11 @@ func PlanForwardTab(choice Choice, socket string, wsID catalog.ID, ports []strin
 		Socket: socket,
 		Mark:   ForwardTabMark(ports),
 		Title:  ForwardTabTitle(ports),
-		Args:   forwardArgs(yobyExecutable, wsID, ports, openBrowser),
-		Env:    map[string]string{"YOBY_WORKSPACE": wsID.String()},
+		// Un panel de la pestaña de los reenvíos, no una pestaña propia.
+		Group:      TabForwards,
+		GroupTitle: forwardsTabTitle,
+		Args:       forwardArgs(yobyExecutable, wsID, ports, openBrowser),
+		Env:        map[string]string{"YOBY_WORKSPACE": wsID.String()},
 	})
 	return p
 }
@@ -392,6 +615,8 @@ type Window struct {
 	Title   string
 	// FocusHistoryID: cuanto más bajo, más reciente fue su último foco.
 	FocusHistoryID int
+	// PID es el proceso de la ventana (0 si no se conoce).
+	PID int
 }
 
 // MainWindow elige, entre windows, la ventana principal de wsID: la de su
@@ -408,6 +633,58 @@ func MainWindow(wsID catalog.ID, windows []Window) (w Window, ok bool) {
 		}
 	}
 	return w, ok
+}
+
+// PlanCloseWindows arma el plan del host que cierra las ventanas de wsID al
+// apagarlo (ADR-0045): con kittyBinary, en cada instancia de kitty del
+// workspace por su socket (sockets, `<ws>-<pid>.sock`), las ventanas del SO
+// de la clase de wsID; y termina cada otro proceso de windows cuya única
+// ventana es de esa clase. Un proceso con varias ventanas queda: una ventana
+// nueva de ghostty hereda la clase de la de yoby (ADR-0041), así que no se
+// sabe si alguna es del usuario; shared son esos procesos, para avisarlo.
+// Sin nada que cerrar, el plan está vacío.
+func PlanCloseWindows(wsID catalog.ID, kittyBinary string, sockets []string, windows []Window) (p plan.Plan, shared int) {
+	step := plan.WindowsCloseStep{Binary: kittyBinary, Class: WindowClass(wsID), Workspace: wsID.String()}
+	closed := map[int]bool{}
+	if kittyBinary != "" {
+		prefix := wsID.String() + "-"
+		for _, s := range sockets {
+			name := filepath.Base(s)
+			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".sock") {
+				continue
+			}
+			pid, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".sock"))
+			if err != nil || pid <= 0 {
+				continue
+			}
+			step.Sockets = append(step.Sockets, s)
+			closed[pid] = true
+		}
+	}
+	own, count := map[int]bool{}, map[int]int{}
+	for _, w := range windows {
+		if w.PID <= 1 {
+			continue
+		}
+		count[w.PID]++
+		if w.Class == step.Class {
+			own[w.PID] = true
+		}
+	}
+	for pid := range own {
+		switch {
+		case closed[pid]:
+		case count[pid] == 1:
+			step.PIDs = append(step.PIDs, pid)
+		default:
+			shared++
+		}
+	}
+	slices.Sort(step.PIDs)
+	if len(step.Sockets) > 0 || len(step.PIDs) > 0 {
+		p.Add(step)
+	}
+	return p, shared
 }
 
 // PlanFocus arma el plan del host que enfoca w.
@@ -484,4 +761,20 @@ func PlanRemoveDesktopEntry(wsID catalog.ID, dataDir string) (plan.Plan, error) 
 	var p plan.Plan
 	p.Add(plan.RemoveStep{Path: entryPath}, plan.RemoveStep{Path: iconDir, Recursive: true}, plan.RemoveStep{Path: legacy})
 	return p, nil
+}
+
+// PlanPreviousTab arma el plan que vuelve, en la ventana de kitty que escucha
+// en socket, al tab que tuvo el foco antes (ADR-0045).
+func PlanPreviousTab(choice Choice, socket string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, FocusPrevious: true})
+	return p
+}
+
+// PlanFocusControlTab arma el plan que solo enfoca el tab `control` de la
+// ventana de kitty que escucha en socket.
+func PlanFocusControlTab(choice Choice, socket string) plan.Plan {
+	var p plan.Plan
+	p.Add(plan.KittyTabStep{Binary: choice.BinaryPath, Socket: socket, Title: controlTabTitle, Mark: TabControl, MarkVar: TabVar, FocusOnly: true})
+	return p
 }

@@ -63,8 +63,10 @@ const (
 	opWaitForwardSocket    = "wait_forward_socket"
 	opRemoveForward        = "remove_forward"
 	opListInbox            = "list_inbox"
+	opReadInbox            = "read_inbox"
 	opRemoveInbox          = "remove_inbox"
 	opReviewWork           = "review_work"
+	opListWorktreeDirs     = "list_worktree_dirs"
 	opPublishAgent         = "publish_agent"
 	opObserveKnownHosts    = "observe_known_hosts"
 	opObserveAgentAccounts = "observe_agent_accounts"
@@ -592,6 +594,15 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 			return nil, err
 		}
 		return p.ListInbox(a.Root, id)
+	case opReadInbox:
+		id, err := wsID()
+		if err != nil {
+			return nil, err
+		}
+		if len(a.Inbox) != 1 || a.N <= 0 {
+			return nil, fmt.Errorf("%s necesita un archivo y un tope", opReadInbox)
+		}
+		return p.ReadInbox(ctx, a.Root, id, a.Inbox[0], a.N)
 	case opRemoveInbox:
 		id, err := wsID()
 		if err != nil {
@@ -604,6 +615,12 @@ func (s *targetServer) dispatch(ctx context.Context, op string, a targetArgs) (a
 			return nil, err
 		}
 		return p.ReviewWork(ctx, a.Root, id, a.Image)
+	case opListWorktreeDirs:
+		id, err := wsID()
+		if err != nil {
+			return nil, err
+		}
+		return p.ListWorktreeDirs(a.Root, id)
 	}
 	return nil, fmt.Errorf("operación desconocida: %s", op)
 }

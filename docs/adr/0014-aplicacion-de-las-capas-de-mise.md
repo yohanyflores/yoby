@@ -1,6 +1,6 @@
 # ADR-0014: Aplicación de las capas de mise
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0018](./0018-experiencia-de-cada-workspace.md) y [ADR-0019](./0019-importacion-mise-al-catalogo.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0018](./0018-experiencia-de-cada-workspace.md), [ADR-0019](./0019-importacion-mise-al-catalogo.md) y [ADR-0046](./0046-worktrees-del-workspace.md)
 - **Fecha:** 2026-12-02
 
 ## Contexto

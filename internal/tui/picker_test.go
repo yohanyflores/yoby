@@ -429,3 +429,72 @@ func TestPickerAbsolute(t *testing.T) {
 		t.Fatalf("elegidas = %v, quiero %v", got, want)
 	}
 }
+
+// u abre el selector de archivos: también muestra los `.pub`, sube el elegido
+// y lo deja elegido en el inbox; esc no sube nada. También con el inbox vacío.
+func TestPickerUpload(t *testing.T) {
+	home := pickerHome(t, "fotos")
+	for _, name := range []string{"foto.png", "llave.pub"} {
+		if err := os.WriteFile(filepath.Join(home, "fotos", name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := fichaFake()
+	f.setInbox()
+	h := newHarness(t, f, 200, 50)
+	h.toInbox()
+	h.keys("u")
+	h.mustShow("subir al inbox de api")
+	h.keys("esc")
+	h.keys("u")
+	pickTo(t, h, "fotos")
+	h.keys("enter")
+	h.mustShow("foto.png", "llave.pub")
+	h.mustNotShow("usar esta carpeta")
+	pickTo(t, h, "foto.png")
+	h.keys("enter")
+	if s := f.inboxf().sent; len(s) != 1 || !slices.Equal(s[0].Confirmed, []commands.ClipboardFile{{Listed: filepath.Join(home, "fotos", "foto.png"), Real: filepath.Join(home, "fotos", "foto.png")}}) || !s[0].NoDeliver {
+		t.Fatalf("envío %+v", s)
+	}
+	h.mustShow("Subido:", "/workspace/inbox/foto.png")
+
+	// Un contenido que ya estaba: lo dice y elige ese.
+	f.setInbox(commands.InboxFile{Name: "nueva.txt", Size: 1, ModTime: now}, commands.InboxFile{Name: "foto.png", Size: 1, ModTime: now.Add(-1)})
+	f.inboxf().same["llave.pub"] = "foto.png"
+	h.keys("r", "up", "u")
+	pickTo(t, h, "fotos")
+	h.keys("enter")
+	pickTo(t, h, "llave.pub")
+	h.keys("enter")
+	h.mustShow("Ya estaba en el inbox:", "/workspace/inbox/foto.png")
+	if r, _ := h.m.selectedRow(); r.file == nil || r.file.Name != "foto.png" || len(f.inbox["api"]) != 2 {
+		t.Fatalf("elegido %+v de %v", r.file, f.inbox["api"])
+	}
+
+	// Un enlace se confirma con el archivo que se leería, solo con el teclado.
+	link := commands.ClipboardFile{Listed: filepath.Join(home, "fotos", "foto.png"), Real: "/home/u/.ssh/id_ed25519"}
+	f.inboxf().links = map[string]string{link.Listed: link.Real}
+	n := len(f.inboxf().sent)
+	pick := func() {
+		h.keys("u")
+		pickTo(t, h, "fotos")
+		h.keys("enter")
+		pickTo(t, h, "foto.png")
+		h.keys("enter")
+		h.mustShow("Es un enlace", "/home/u/.ssh/id_ed25519", "⏎ subir")
+	}
+	pick()
+	h.keys("esc")
+	if len(f.inboxf().sent) != n {
+		t.Fatalf("subió un enlace sin confirmar: %+v", f.inboxf().sent[n:])
+	}
+	pick()
+	h.keys("enter")
+	if s := f.inboxf().sent; len(s) != n+1 || !slices.Equal(s[n].Confirmed, []commands.ClipboardFile{link}) {
+		t.Fatalf("envío %+v", s[n:])
+	}
+
+	// Escribir la ruta dice que es de un archivo.
+	h.keys("u", "e")
+	h.mustShow("Ruta del archivo, absoluta o con ~/")
+}

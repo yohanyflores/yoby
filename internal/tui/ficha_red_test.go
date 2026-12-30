@@ -100,7 +100,7 @@ func TestFichaNetworkUnreachable(t *testing.T) {
 	f.misef().ports["api"] = []commands.ListenedPort{{Port: 9000, Scope: "other", Listening: true}}
 	h := newHarness(t, f, 120, 36)
 	h.toNetwork()
-	h.fichaShows("9000 otra dirección: forward no llega a ella")
+	h.fichaShows("◐ 9000 otra dirección", "○ forward no llega a esa dirección")
 	if strings.Contains(h.fichaText(), "reenvía el elegido") {
 		t.Fatalf("la ficha ofrece ⏎: %s", h.fichaText())
 	}
@@ -138,7 +138,7 @@ func TestFichaNetworkLateAnswer(t *testing.T) {
 	h.mustNotShow("5173")
 }
 
-// Reenviar un puerto: queda en una pestaña de la ventana del workspace, sin
+// Reenviar un puerto: queda en un panel de la pestaña de reenvíos, sin
 // bloquear el manager.
 func TestFichaNetworkForward(t *testing.T) {
 	f := redFake()
@@ -158,7 +158,7 @@ func TestFichaNetworkForward(t *testing.T) {
 	if got := f.list(&f.misef().fwdCalls); !slices.Contains(got, "window api 5173") {
 		t.Fatalf("llamadas %v", got)
 	}
-	h.fichaShows("El reenvío del 5173 quedó en una pestaña de la ventana del workspace; se vuelve a levantar si se cae.")
+	h.fichaShows("El reenvío del 5173 quedó en un panel de la pestaña de reenvíos de la ventana del workspace; se vuelve a levantar si se cae.")
 }
 
 // Sin la ventana del workspace abierta: el error dice qué hacer.

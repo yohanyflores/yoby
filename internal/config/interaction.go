@@ -35,7 +35,8 @@ func ParseOpenIn(raw string) (OpenIn, error) {
 	return "", fmt.Errorf("valor inválido %q para open_in (valores aceptados: \"floating\", \"right\", \"down\", \"tab\")", raw)
 }
 
-// KeyAction nombra un atajo de rutas de la ventana de kitty.
+// KeyAction nombra un atajo de la ventana de kitty: los de rutas y el del
+// control.
 type KeyAction string
 
 const (
@@ -49,13 +50,16 @@ const (
 	KeyViewClipboard         KeyAction = "view_clipboard"
 	KeyDownloadOpenClipboard KeyAction = "download_open_clipboard"
 	KeyDownloadCopyClipboard KeyAction = "download_copy_clipboard"
+	// KeyControl alterna el control del workspace (ADR-0045).
+	KeyControl KeyAction = "control"
 )
 
-// KeyActions son los atajos de rutas, en el orden en que se declaran.
+// KeyActions son los atajos, en el orden en que se declaran.
 var KeyActions = []KeyAction{
 	KeyView, KeyViewFloating, KeyViewRight, KeyViewDown, KeyViewTab,
 	KeyDownloadOpen, KeyDownloadCopy,
 	KeyViewClipboard, KeyDownloadOpenClipboard, KeyDownloadCopyClipboard,
+	KeyControl,
 }
 
 // defaultKeys son los atajos sin configuración.
@@ -70,6 +74,7 @@ var defaultKeys = map[KeyAction]KittyKey{
 	KeyViewClipboard:         "ctrl+alt+shift+o",
 	KeyDownloadOpenClipboard: "ctrl+alt+shift+d",
 	KeyDownloadCopyClipboard: "ctrl+alt+shift+c",
+	KeyControl:               "ctrl+alt+y",
 }
 
 // KittyKey es un atajo que puede ir en una línea `-o map` de kitty: válido
@@ -173,6 +178,7 @@ type rawInteractionKeys struct {
 	ViewClipboard         *string `toml:"view_clipboard"`
 	DownloadOpenClipboard *string `toml:"download_open_clipboard"`
 	DownloadCopyClipboard *string `toml:"download_copy_clipboard"`
+	Control               *string `toml:"control"`
 }
 
 func (k rawInteractionKeys) byAction() map[KeyAction]*string {
@@ -181,6 +187,7 @@ func (k rawInteractionKeys) byAction() map[KeyAction]*string {
 		KeyViewDown: k.ViewDown, KeyViewTab: k.ViewTab, KeyDownloadOpen: k.DownloadOpen,
 		KeyDownloadCopy: k.DownloadCopy, KeyViewClipboard: k.ViewClipboard,
 		KeyDownloadOpenClipboard: k.DownloadOpenClipboard, KeyDownloadCopyClipboard: k.DownloadCopyClipboard,
+		KeyControl: k.Control,
 	}
 }
 

@@ -1,0 +1,30 @@
+# yoby control --toggle fuera de una ventana de yoby (ADR-0045): falla con
+# control.no_window. Ir, volver, abrir y avisar se prueban en
+# internal/commands/control_test.go, con un kitty y un notify-send falsos.
+exec yoby --help
+stdout 'control'
+exec yoby control --help
+stdout 'ctrl\+alt\+y'
+stdout '--toggle'
+
+env YOBY_WORKSPACE=
+exitcode 1 yoby control --toggle --json
+stdout '"code":"control.no_window"'
+
+# Con YOBY_WORKSPACE pero sin un socket de esa ventana.
+env YOBY_WORKSPACE=api-fix
+env XDG_RUNTIME_DIR=$WORK/run
+exitcode 1 yoby control --toggle --json
+stdout '"code":"control.no_window"'
+
+# yoby control <ws> es interactivo: --json falla con código 2, y un
+# workspace que no existe, con workspace.not_found.
+exitcode 2 yoby control api-fix --json
+stdout '"code":"cli.usage"'
+exec yoby init
+exitcode 1 yoby control nada
+stderr 'no existe en el catálogo'
+
+# --toggle no recibe un workspace.
+exitcode 2 yoby control api-fix --toggle --json
+stdout '"code":"cli.usage"'

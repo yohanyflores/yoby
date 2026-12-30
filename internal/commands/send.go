@@ -27,6 +27,83 @@ type SendOptions struct {
 	Files        []string
 	Notify       bool
 	ActiveWindow bool
+
+	// Lo que sigue lo usa la TUI (ADR-0048); el CLI no lo expone.
+
+	// Confirmed, si no es nil, son los archivos del portapapeles que el
+	// usuario ya confirmó, como los dio HostClipboard: se envían exactamente
+	// esos, sin leer el portapapeles ni preguntar.
+	Confirmed []ClipboardFile
+	// ImageOnly envía el portapapeles solo si sigue teniendo una imagen y no
+	// una lista de archivos: sin confirmar, no se envía otra cosa.
+	ImageOnly bool
+	// NoDeliver no escribe las rutas en la sesión ni en el portapapeles.
+	NoDeliver bool
+}
+
+// ClipboardFile es un archivo del host por enviar: de una lista del
+// portapapeles, o el que da HostFile.
+type ClipboardFile struct {
+	// Listed es la ruta como está en la lista, y Real, la efectiva, sin
+	// enlaces: la que se lee.
+	Listed, Real string
+}
+
+// Display es el archivo como se muestra para confirmarlo: su ruta y, si es
+// otra, la real.
+func (f ClipboardFile) Display() string {
+	s := interaction.DisplayPath(f.Listed)
+	if f.Linked() {
+		s += " → " + interaction.DisplayPath(f.Real)
+	}
+	return s
+}
+
+// Linked dice si se lee otro archivo que el que se nombra: hay que
+// confirmarlo.
+func (f ClipboardFile) Linked() bool { return f.Real != f.Listed }
+
+// HostFile es el archivo path de este host, listo para SendOptions.Confirmed.
+// Si es un enlace, Linked lo dice: pudo ponerlo un workspace en un repositorio
+// montado, y lo que se lee es su destino.
+func HostFile(_ context.Context, path string) (ClipboardFile, error) {
+	return hostFileAt(defaultSendDeps(), path)
+}
+
+func hostFileAt(deps sendDeps, path string) (ClipboardFile, error) {
+	files, err := resolveClipboardFiles(deps, []string{path})
+	if err != nil {
+		return ClipboardFile{}, err
+	}
+	// Una carpeta que se alcanza por un enlace no cambia el archivo elegido.
+	dir, err := deps.resolveHostPath(filepath.Dir(path))
+	if err != nil {
+		return ClipboardFile{}, WrapError(CategoryGeneral, "send.invalid_file", fmt.Sprintf("%s no se puede enviar: %v", interaction.DisplayPath(path), err), err)
+	}
+	return ClipboardFile{Listed: filepath.Join(dir, filepath.Base(path)), Real: files[0].Real}, nil
+}
+
+// HostClipboardResult es qué se podría enviar del portapapeles del host: los
+// archivos de una lista, que el usuario debe confirmar, o una imagen. Sin
+// ninguno de los dos, no hay nada que enviar.
+type HostClipboardResult struct {
+	Files []ClipboardFile
+	Image bool
+}
+
+// HostClipboard dice qué hay en el portapapeles del host, sin enviarlo: la
+// TUI lo muestra y confirma antes de Send.
+func HostClipboard(ctx context.Context) (HostClipboardResult, error) {
+	return hostClipboardAt(ctx, defaultSendDeps())
+}
+
+func hostClipboardAt(ctx context.Context, deps sendDeps) (HostClipboardResult, error) {
+	_, _, choice, err := clipboardChoice(ctx, deps)
+	if err != nil {
+		return HostClipboardResult{}, err
+	}
+	files, err := resolveClipboardFiles(deps, choice.Files)
+	return HostClipboardResult{Files: files, Image: choice.Kind == interaction.ChoiceImage}, err
 }
 
 // Dónde quedaron las rutas de un envío.
@@ -161,6 +238,14 @@ type sendDeps struct {
 	desktopOpenAsImage func(ctx context.Context, path string) error
 	desktopShowFolder  func(ctx context.Context, dir string) error
 	notifyChoose       func(ctx context.Context, summary, body string, critical bool, actions []clipboard.Action) (string, error)
+	// worktreeTab dice si el comando lo lanzó un atajo desde el tab de un
+	// worktree enfocado en la ventana de kitty de ws (ADR-0046).
+	worktreeTab func(ctx context.Context, ws string) bool
+}
+
+// inWorktreeTab es worktreeTab, o false sin ella.
+func (d sendDeps) inWorktreeTab(ctx context.Context, ws string) bool {
+	return d.worktreeTab != nil && d.worktreeTab(ctx, ws)
 }
 
 // Send envía archivos, o el portapapeles del host, a inbox/ del workspace y
@@ -234,16 +319,21 @@ func sendRun(ctx context.Context, catalogDir, localFile string, opts SendOptions
 	if err != nil {
 		return SendResult{}, err
 	}
+	// El tab de un worktree enfocado cuenta como una ventana de lane.
+	ambiguous = ambiguous || !opts.NoDeliver && deps.inWorktreeTab(ctx, wsID.String())
 
 	// 2. Lo que se envía, todo validado antes de conectarse: los archivos
 	// indicados o el portapapeles, con la confirmación de una lista antes de
 	// tomar la exclusión.
 	var cb sendClipboard
 	var items []sendItem
-	if len(opts.Files) > 0 {
+	switch {
+	case opts.Confirmed != nil:
+		items, err = openClipboardFiles(deps, opts.Confirmed)
+	case len(opts.Files) > 0:
 		items, err = openSendFiles(deps.openHostFile, opts.Files, opts.Files)
-	} else {
-		cb, items, err = clipboardItems(ctx, deps)
+	default:
+		cb, items, err = clipboardItems(ctx, deps, opts.ImageOnly)
 	}
 	defer closeItems(items)
 	if err != nil {
@@ -276,6 +366,11 @@ func sendRun(ctx context.Context, catalogDir, localFile string, opts SendOptions
 		}
 		reused := i < len(sent.Reused) && sent.Reused[i]
 		res.Files = append(res.Files, SentFile{Source: items[i].source, Path: p, Size: items[i].size, Reused: reused})
+	}
+
+	if opts.NoDeliver {
+		res.Delivery = DeliveryNone
+		return res, nil
 	}
 
 	// 4. Las rutas: en la sesión si es inequívoca; si no, al portapapeles.
@@ -329,54 +424,87 @@ func openSendFiles(open func(string) (io.ReadCloser, int64, error), paths, sourc
 	return items, nil
 }
 
-// clipboardItems lee el portapapeles del host: los archivos de una lista,
-// después de que el usuario los confirme, o la imagen.
-func clipboardItems(ctx context.Context, deps sendDeps) (sendClipboard, []sendItem, error) {
+// clipboardChoice lee del portapapeles del host qué se enviaría, con los
+// tipos que ofrece.
+func clipboardChoice(ctx context.Context, deps sendDeps) (sendClipboard, []string, interaction.Choice, error) {
+	fail := func(err error) (sendClipboard, []string, interaction.Choice, error) {
+		return nil, nil, interaction.Choice{}, WrapError(CategoryGeneral, "clipboard.unavailable", err.Error(), err)
+	}
 	cb, err := deps.openClipboard()
 	if err != nil {
-		return nil, nil, WrapError(CategoryGeneral, "clipboard.unavailable", err.Error(), err)
+		return fail(err)
 	}
 	types, err := cb.Types(ctx)
 	if err != nil {
-		return nil, nil, WrapError(CategoryGeneral, "clipboard.unavailable", err.Error(), err)
+		return fail(err)
 	}
 	var uriList []byte
 	if interaction.HasURIList(types) {
 		if uriList, err = cb.Read(ctx, interaction.URIListType); err != nil {
-			return nil, nil, WrapError(CategoryGeneral, "clipboard.unavailable", err.Error(), err)
+			return fail(err)
 		}
 	}
-	choice := interaction.Choose(types, uriList)
+	return cb, types, interaction.Choose(types, uriList), nil
+}
+
+// resolveClipboardFiles da la ruta efectiva de cada archivo de una lista del
+// portapapeles. La lista puede venir del workspace (un enlace plantado en
+// inbox/, por ejemplo): se confirma la ruta efectiva y se lee ese archivo.
+func resolveClipboardFiles(deps sendDeps, listed []string) ([]ClipboardFile, error) {
+	var files []ClipboardFile
+	for _, p := range listed {
+		real, err := deps.resolveHostPath(p)
+		if err != nil {
+			msg := fmt.Sprintf("%s no se puede enviar: %v", interaction.DisplayPath(p), err)
+			if errors.Is(err, fs.ErrNotExist) {
+				msg = fmt.Sprintf("%s no existe", interaction.DisplayPath(p))
+			}
+			return nil, WrapError(CategoryGeneral, "send.invalid_file", msg, err)
+		}
+		files = append(files, ClipboardFile{Listed: p, Real: real})
+	}
+	return files, nil
+}
+
+// openClipboardFiles abre los archivos confirmados de una lista: cada ruta
+// real, sin seguir enlaces, con el nombre que tenía en la lista.
+func openClipboardFiles(deps sendDeps, files []ClipboardFile) ([]sendItem, error) {
+	var real, shown []string
+	for _, f := range files {
+		real, shown = append(real, f.Real), append(shown, f.Display())
+	}
+	items, err := openSendFiles(deps.openResolvedFile, real, shown)
+	for i := range items {
+		items[i].name = filepath.Base(files[i].Listed)
+	}
+	return items, err
+}
+
+// clipboardItems lee el portapapeles del host: los archivos de una lista,
+// después de que el usuario los confirme, o la imagen. Con imageOnly, solo
+// una imagen: cualquier otra cosa es clipboard.changed.
+func clipboardItems(ctx context.Context, deps sendDeps, imageOnly bool) (sendClipboard, []sendItem, error) {
+	cb, types, choice, err := clipboardChoice(ctx, deps)
+	if err != nil {
+		return nil, nil, err
+	}
+	if imageOnly && choice.Kind != interaction.ChoiceImage {
+		return nil, nil, NewError(CategoryGeneral, "clipboard.changed", "el portapapeles cambió y ya no tiene una imagen: no se envió nada")
+	}
 	switch choice.Kind {
 	case interaction.ChoiceFiles:
-		// La lista puede venir del workspace (un enlace plantado en inbox/,
-		// por ejemplo): se confirma la ruta efectiva y se lee ese archivo.
-		resolved := make([]string, len(choice.Files))
-		shown := make([]string, len(choice.Files))
-		for i, p := range choice.Files {
-			real, err := deps.resolveHostPath(p)
-			if err != nil {
-				msg := fmt.Sprintf("%s no se puede enviar: %v", interaction.DisplayPath(p), err)
-				if errors.Is(err, fs.ErrNotExist) {
-					msg = fmt.Sprintf("%s no existe", interaction.DisplayPath(p))
-				}
-				return nil, nil, WrapError(CategoryGeneral, "send.invalid_file", msg, err)
-			}
-			resolved[i] = real
-			shown[i] = interaction.DisplayPath(p)
-			if real != p {
-				shown[i] += " → " + interaction.DisplayPath(real)
-			}
+		files, err := resolveClipboardFiles(deps, choice.Files)
+		if err != nil {
+			return nil, nil, err
+		}
+		shown := make([]string, len(files))
+		for i, f := range files {
+			shown[i] = f.Display()
 		}
 		if err := confirmFiles(ctx, deps, shown); err != nil {
 			return nil, nil, err
 		}
-		items, err := openSendFiles(deps.openResolvedFile, resolved, shown)
-		if err == nil {
-			for i := range items {
-				items[i].name = filepath.Base(choice.Files[i])
-			}
-		}
+		items, err := openClipboardFiles(deps, files)
 		return cb, items, err
 	case interaction.ChoiceImage:
 		data, err := cb.Read(ctx, choice.ImageType)

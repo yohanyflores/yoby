@@ -313,7 +313,7 @@ Sin `--yes`, con terminal interactiva, `yoby inbox clean` SHALL mostrar los arch
 - **THEN** el comando falla con `view.failed` y no queda ningún panel nuevo en la sesión
 
 ### Requirement: Rutas señaladas
-En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una ruta señalada SHALL resolverse en el contenedor. Una ruta absoluta se usa tal cual. Una relativa se busca en la carpeta del panel con foco del único cliente de la sesión, si lo hay y no es una lane: si ahí es un archivo regular, se usa ese. Si no, se busca dentro de cada repositorio del workspace.
+En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una ruta señalada SHALL resolverse en el contenedor. Una ruta absoluta se usa tal cual. Una relativa se busca en la carpeta del panel con foco del único cliente de la sesión, si lo hay y no es una lane: si ahí es un archivo regular, se usa ese. Si no, se busca dentro de cada repositorio del workspace. La excepción es `yoby receive` lanzado desde el tab de un worktree enfocado: ahí una ruta relativa MUST fallar con código 1 y `path.ambiguous`, pidiendo la ruta absoluta, sin buscar en la copia principal.
 
 #### Scenario: Relativa a la carpeta del panel
 - **WHEN** el panel con foco está en `/workspace/repositories/api` y el usuario ejecuta `yoby view internal/x.go`
@@ -326,6 +326,18 @@ En `yoby view`, y en `yoby receive` con `--from-pane` o `--from-clipboard`, una 
 #### Scenario: La carpeta del panel gana a los repositorios
 - **WHEN** el panel con foco está en `/workspace/repositories/api`, y `api` y `web` tienen `README.md`
 - **THEN** `yoby view README.md` abre `/workspace/repositories/api/README.md`
+
+#### Scenario: Relativa desde el tab de un worktree
+- **WHEN** el usuario está en el tab `fix-login`, `worktrees/fix-login/api/informe.pdf` y `repositories/api/informe.pdf` existen, y el atajo lanza `yoby receive --from-pane` con `informe.pdf` señalado
+- **THEN** el comando falla con código 1 y `path.ambiguous`, y no trae ningún archivo
+
+#### Scenario: Absoluta desde el tab de un worktree
+- **WHEN** el usuario está en el tab `fix-login` y el atajo lanza `yoby receive --from-clipboard` con `/workspace/worktrees/fix-login/api/informe.pdf` copiado
+- **THEN** trae ese archivo
+
+#### Scenario: Relativa del portapapeles desde el tab de un worktree
+- **WHEN** el usuario está en el tab `fix-login`, `worktrees/fix-login/api/informe.pdf` y `repositories/api/informe.pdf` existen, y el atajo lanza `yoby receive --from-clipboard` con `informe.pdf` copiado
+- **THEN** el comando falla con código 1 y `path.ambiguous`, y no trae ningún archivo
 
 ### Requirement: Ruta señalada que no se resuelve
 Si ningún candidato de una ruta señalada es un archivo regular, MUST fallar con `path.not_found`. Si en los repositorios lo es más de uno, MUST fallar con `path.ambiguous`, nombrando los candidatos.
@@ -595,34 +607,38 @@ Si un puerto escucha en el contenedor solo en `127.0.0.1` o `::1`, `forward` SHA
 - **THEN** el listado se muestra sin fallar con `workspace.busy`
 
 ### Requirement: Reenviar en la ventana del workspace
-`yoby forward --window <puerto>[:<local>]…` SHALL abrir el reenvío en la ventana del workspace y terminar con código 0 en cuanto lo abrió ([ADR-0043](../../../docs/adr/0043-reenvios-en-la-ventana-del-workspace.md)):
-- con kitty, en una pestaña de la ventana del workspace, titulada `reenvío <puertos>`; si esa pestaña ya existe, SHALL enfocarla en vez de abrir otra;
-- un puerto pedido que ya tiene un reenvío vivo en este host MUST NOT lanzarse otra vez: se lanzan solo los demás, y si no queda ninguno, SHALL enfocar la pestaña del reenvío vivo, si la encuentra, y decir dónde se reenvía, sin afirmar que enfocó una pestaña que no encontró; pedirlo con otro puerto local SHALL fallar con `forward.already_forwarded`;
+`yoby forward --window <puerto>[:<local>]…` SHALL abrir el reenvío en la ventana del workspace y terminar con código 0 en cuanto lo abrió ([ADR-0043](../../../docs/adr/0043-reenvios-en-la-ventana-del-workspace.md), [ADR-0045](../../../docs/adr/0045-control-del-workspace.md)):
+- con kitty, en un panel titulado `reenvío <puertos>` dentro de la pestaña `🔌 reenvíos` de la ventana del workspace, que agrupa todos sus reenvíos y se abre con el primero; si ese panel ya existe, SHALL enfocarlo en vez de abrir otro, y MUST NOT abrir una pestaña por reenvío;
+- un puerto pedido que ya tiene un reenvío vivo en este host MUST NOT lanzarse otra vez: se lanzan solo los demás, y si no queda ninguno, SHALL enfocar el panel del reenvío vivo, si lo encuentra, y decir dónde se reenvía, sin afirmar que enfocó un panel que no encontró; pedirlo con otro puerto local SHALL fallar con `forward.already_forwarded`;
 - con ghostty, en una ventana aparte con la clase de la ventana del workspace, que MUST NOT contar como su ventana principal.
 
 Para eso, `yoby open` SHALL lanzar la ventana de kitty con un socket de control remoto propio. Si la ventana del workspace no está abierta o no tiene ese socket, `--window` con kitty SHALL fallar con `forward.no_window` cuando tiene que abrir un reenvío, y pedir que se abra, o se reabra, con `yoby open`; si todos los pedidos ya se reenvían, SHALL decir dónde, sin fallar. Un `yoby forward` de un puerto que otro `forward` de este host ya reenvía SHALL fallar con `forward.already_forwarded`, sin tocar el registro del primero.
 
-El reenvío corre como `yoby forward` y SHALL volver a empezar solo si termina con error, tras unos segundos y con los mismos puertos locales, hasta que el usuario lo corte con Ctrl+C o cierre la pestaña o la ventana. El workspace, la terminal y los errores de uso se resuelven como en `forward` y en `open`, antes de abrir nada. `--window` con `--list` o con `--json` MUST fallar con código 2 y `cli.usage`.
+El reenvío corre como `yoby forward` y SHALL volver a empezar solo si termina con error, tras unos segundos y con los mismos puertos locales, hasta que el usuario lo corte con Ctrl+C o cierre su panel o la ventana. El workspace, la terminal y los errores de uso se resuelven como en `forward` y en `open`, antes de abrir nada. `--window` con `--list` o con `--json` MUST fallar con código 2 y `cli.usage`.
 
 #### Scenario: Reenvío en una pestaña
 - **WHEN** la ventana de `api-fix` está abierta en kitty, y el usuario ejecuta `yoby forward --window --workspace api-fix 5173`
-- **THEN** la ventana de `api-fix` tiene una pestaña `reenvío 5173` que reenvía el 5173, y el comando termina con código 0
+- **THEN** la ventana de `api-fix` tiene la pestaña `🔌 reenvíos` con un panel `reenvío 5173` que reenvía el 5173, y el comando termina con código 0
+
+#### Scenario: Dos reenvíos
+- **WHEN** la pestaña `🔌 reenvíos` de `api-fix` tiene el panel `reenvío 5173`, y el usuario ejecuta `yoby forward --window --workspace api-fix 8000`
+- **THEN** la misma pestaña suma un panel `reenvío 8000`, y la ventana no tiene otra pestaña de reenvíos
 
 #### Scenario: Pedirlo otra vez
-- **WHEN** la pestaña `reenvío 5173` de `api-fix` ya existe, y el usuario vuelve a ejecutar `yoby forward --window --workspace api-fix 5173`
-- **THEN** yoby enfoca esa pestaña y no abre otra
+- **WHEN** el panel `reenvío 5173` de `api-fix` ya existe, y el usuario vuelve a ejecutar `yoby forward --window --workspace api-fix 5173`
+- **THEN** yoby enfoca ese panel y no abre otro
 
 #### Scenario: Uno vivo y uno nuevo
 - **WHEN** un `forward` reenvía el 8000 de `api-fix` en el 8001, y el usuario ejecuta `yoby forward --window --workspace api-fix 8000 5173`
-- **THEN** yoby abre una pestaña solo para el 5173, dice que el 8000 ya se reenviaba en `127.0.0.1:8001`, y el registro del 8000 sigue siendo del primer `forward`
+- **THEN** yoby abre un panel solo para el 5173, dice que el 8000 ya se reenviaba en `127.0.0.1:8001`, y el registro del 8000 sigue siendo del primer `forward`
 
 #### Scenario: Sin la ventana del workspace
 - **WHEN** la ventana de `api-fix` no está abierta, la terminal es kitty, y el usuario ejecuta `yoby forward --window --workspace api-fix 5173`
 - **THEN** el comando falla con `forward.no_window`, sin abrir nada, y dice que se abra con `yoby open api-fix`
 
 #### Scenario: El reenvío se cae
-- **WHEN** la pestaña reenvía el 5173 en el puerto local 5173, y el contenedor de `api-fix` se detiene
-- **THEN** la pestaña muestra el error y vuelve a intentar cada pocos segundos, y cuando el contenedor vuelve, reenvía otra vez en el puerto local 5173
+- **WHEN** el panel reenvía el 5173 en el puerto local 5173, y el contenedor de `api-fix` se detiene
+- **THEN** el panel muestra el error y vuelve a intentar cada pocos segundos, y cuando el contenedor vuelve, reenvía otra vez en el puerto local 5173
 
 #### Scenario: Puerto mal escrito
 - **WHEN** el usuario ejecuta `yoby forward --window 70000`
@@ -638,12 +654,12 @@ Cada `yoby forward` SHALL registrar, al quedar listo, cada puerto que reenvía c
 - **THEN** el reenvío escucha en `127.0.0.1:9000`, y si ese puerto está ocupado, falla y lo dice
 
 #### Scenario: Ver un reenvío vivo
-- **WHEN** una pestaña reenvía el 5173 de `api` en el 5174, y el usuario ejecuta `yoby forward --list --workspace api`
+- **WHEN** un panel reenvía el 5173 de `api` en el 5174, y el usuario ejecuta `yoby forward --list --workspace api`
 - **THEN** el 5173 figura reenviado a `127.0.0.1:5174` y listo
 
 #### Scenario: Cortar un reenvío
-- **WHEN** una pestaña reenvía el 5173 de `api` con `--keep`, y el usuario ejecuta `yoby forward --stop --workspace api 5173`
-- **THEN** el reenvío termina sin volver a intentar, su pestaña se cierra, y el 5173 deja de figurar reenviado
+- **WHEN** un panel reenvía el 5173 de `api` con `--keep`, y el usuario ejecuta `yoby forward --stop --workspace api 5173`
+- **THEN** el reenvío termina sin volver a intentar, su panel se cierra, y el 5173 deja de figurar reenviado
 
 #### Scenario: Registro de un proceso muerto
 - **WHEN** quedó el registro del 5173 de un `forward` que se mató con SIGKILL

@@ -44,7 +44,7 @@ func (a *App) newWorkspaceCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&icon, "icon", "", workspaceIconFlagHelp)
 	_ = createCmd.MarkFlagRequired("project")
 
-	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd(), a.newWorkspaceEditCmd(), a.newWorkspacePortCmd())
+	wsCmd.AddCommand(createCmd, a.newWorkspaceListCmd(), a.newWorkspaceStopCmd(), a.newWorkspaceReposCmd(), a.newWorkspaceDeleteCmd(), a.newWorkspaceSettingsCmd(), a.newWorkspaceEditCmd(), a.newWorkspacePortCmd())
 	return wsCmd
 }
 
@@ -142,6 +142,25 @@ func (a *App) newWorkspaceStopCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runResult(func() (commands.Result, error) {
 				return commands.WorkspaceStop(cmd.Context(), commands.WorkspaceStopOptions{Workspace: args[0]})
+			})
+		},
+	}
+}
+
+// newWorkspaceReposCmd muestra el estado de los repos de un workspace
+// (ADR-0046).
+func (a *App) newWorkspaceReposCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "repos <ws>",
+		Short: "Muestra el estado de los repositorios y los worktrees de un workspace",
+		Long: "Muestra cada repositorio de repositories/ y cada worktree de worktrees/ con su rama, sus cambios\n" +
+			"sin commitear y sus commits sin subir; por repositorio, las otras ramas con commits sin subir y los\n" +
+			"stashes. No modifica nada y no necesita el contenedor en marcha: Git corre en un contenedor\n" +
+			"desechable con la imagen del workspace.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.runResult(func() (commands.Result, error) {
+				return commands.WorkspaceRepos(cmd.Context(), commands.WorkspaceReposOptions{Workspace: args[0]})
 			})
 		},
 	}

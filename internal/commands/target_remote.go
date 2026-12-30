@@ -473,6 +473,12 @@ func (t *remoteTarget) ResolveCloneOrigins(repos []cloneRepo, rootDir string) (m
 	return out, err
 }
 
+func (t *remoteTarget) ListWorktreeDirs(rootDir string, wsID catalog.ID) ([]worktreeDir, error) {
+	var out []worktreeDir
+	err := t.call(context.Background(), opListWorktreeDirs, targetArgs{Root: rootDir, Workspace: wsID.String()}, &out)
+	return out, err
+}
+
 func (t *remoteTarget) ReadRootFormat(rootDir string) ([]byte, error) {
 	var data *[]byte
 	if err := t.call(context.Background(), opReadRootFormat, targetArgs{Root: rootDir}, &data); err != nil {
@@ -491,6 +497,14 @@ func (t *remoteTarget) ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry,
 	}
 	if out == nil {
 		out = []inboxEntry{}
+	}
+	return out, nil
+}
+
+func (t *remoteTarget) ReadInbox(ctx context.Context, rootDir string, wsID catalog.ID, entry inboxEntry, limit int) ([]byte, error) {
+	var out []byte
+	if err := t.call(ctx, opReadInbox, targetArgs{Root: rootDir, Workspace: wsID.String(), Inbox: []inboxEntry{entry}, N: limit}, &out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

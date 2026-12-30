@@ -128,6 +128,10 @@ func (m *model) click(x, y int) tea.Cmd {
 		if m.mode == modeBatch && h.id != "esc" && h.id != "↑" && h.id != "↓" {
 			return nil
 		}
+		// Subir los archivos del portapapeles, también (ADR-0048).
+		if m.mode == modeFicha && m.ficha.dlg != nil && m.ficha.dlg.purpose == "upload" && h.id == "enter" {
+			return nil
+		}
 		if k, ok := pressOf(h.id); ok {
 			return m.key(k)
 		}

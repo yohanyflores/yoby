@@ -1,6 +1,6 @@
 # ADR-0044: Puertos del workspace: configuración y reenvíos vivos
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0045](./0045-control-del-workspace.md)
 - **Fecha:** 2026-12-27
 
 ## Contexto

@@ -33,8 +33,8 @@ func (m *model) actions() []menuItem {
 
 // dayActions son las acciones del día a día sobre el workspace elegido.
 func (m *model) dayActions() []menuItem {
-	// En la pestaña red, primero lo del puerto elegido.
-	out := m.portActions()
+	// En las pestañas red e inbox, primero lo del puerto o el archivo elegido.
+	out := append(m.portActions(), m.inboxActions()...)
 	e := m.selectedEntry()
 	if failedCreate(e) {
 		out = append(out, menuItem{id: "act:reform", key: "enter", name: "volver al formulario de " + e.id})
@@ -316,6 +316,9 @@ func (m *model) do(id string) tea.Cmd {
 	}
 	if strings.HasPrefix(id, "port:") {
 		return m.doPort(id)
+	}
+	if strings.HasPrefix(id, "inbox:") {
+		return m.doInbox(id)
 	}
 	e := m.selectedEntry()
 	switch id {

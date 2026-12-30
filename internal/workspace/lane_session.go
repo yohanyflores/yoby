@@ -100,20 +100,22 @@ func ParseZellijSessions(output, sessionName string) (state ZellijSessionState, 
 	return state, liveCount
 }
 
+// laneSession es la sesión privada de la lane; workDir puede faltar en los
+// planes que no la abren.
+func laneSession(lane catalog.ID, workDir string) PrivateSession {
+	return PrivateSession{Name: LaneSessionName(lane), StateFile: LaneSessionStateFile(lane), WorkDir: workDir}
+}
+
+// LaneSession es la sesión privada de zellij de la lane (ADR-0017).
+func LaneSession(project catalog.Project, lane catalog.ID) PrivateSession {
+	return laneSession(lane, ContainerLaneWorkDir(project, lane))
+}
+
 // PlanLaneAttach arma el plan de conexión interactiva únicamente a la sesión
 // viva de lane dentro de su socketDir verificado (`zellij attach --index 0`).
 // ownZellijConfig agrega la configuración de zellij del perfil (ADR-0025).
 func PlanLaneAttach(container string, project catalog.Project, lane catalog.ID, socketDir string, ownZellijConfig bool) plan.Plan {
-	var p plan.Plan
-	p.Add(plan.AttachStep{
-		Container:   container,
-		User:        ContainerRemoteUser,
-		WorkDir:     ContainerLaneWorkDir(project, lane),
-		SessionName: LaneSessionName(lane),
-		Env:         zellijEnv(ownZellijConfig, map[string]string{"ZELLIJ_SOCKET_DIR": socketDir}),
-		LiveOnly:    true,
-	})
-	return p
+	return LaneSession(project, lane).PlanAttach(container, socketDir, ownZellijConfig)
 }
 
 // PlanLanePrepareSession reserva el ZELLIJ_SOCKET_DIR privado, guarda su
@@ -121,71 +123,23 @@ func PlanLaneAttach(container string, project catalog.Project, lane catalog.ID, 
 // principal de la lane con el layout normal de zellij (ADR-0017).
 // ownZellijConfig agrega la configuración de zellij del perfil (ADR-0025).
 func PlanLanePrepareSession(container string, project catalog.Project, lane catalog.ID, socketDir string, ownZellijConfig bool) plan.Plan {
-	stateFile := LaneSessionStateFile(lane)
-	var p plan.Plan
-	p.Add(
-		plan.ExecStep{
-			Container: container,
-			User:      ContainerRemoteUser,
-			Args: []string{
-				"sh", "-c",
-				`set -e; umask 077; mkdir -p /tmp/yl "$1" /home/yoby/.local/state/yoby/lanes; chmod 0700 /tmp/yl "$1" /home/yoby/.local/state/yoby/lanes; tmp="$2.tmp.$$"; printf '%s\n' "$1" > "$tmp"; mv -f "$tmp" "$2"`,
-				"sh", socketDir, stateFile,
-			},
-		},
-		plan.ExecStep{
-			Container: container,
-			User:      ContainerRemoteUser,
-			WorkDir:   ContainerLaneWorkDir(project, lane),
-			Env:       zellijEnv(ownZellijConfig, map[string]string{"ZELLIJ_SOCKET_DIR": socketDir}),
-			Args:      []string{"zellij", "attach", "--create-background", LaneSessionName(lane)},
-		},
-	)
-	return p
+	return LaneSession(project, lane).PlanPrepare(container, socketDir, ownZellijConfig)
 }
 
 // PlanLaneKillSession solicita el cierre de la sesión viva de la lane.
 func PlanLaneKillSession(container string, lane catalog.ID, socketDir string) plan.Plan {
-	var p plan.Plan
-	p.Add(plan.ExecStep{
-		Container: container,
-		User:      ContainerRemoteUser,
-		Env:       map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
-		Args:      []string{"zellij", "kill-session", LaneSessionName(lane)},
-	})
-	return p
+	return laneSession(lane, "").PlanKill(container, socketDir)
 }
 
 // PlanLaneDeleteSession elimina el registro resucitable de una sesión ya
 // terminada, sin usar --force.
 func PlanLaneDeleteSession(container string, lane catalog.ID, socketDir string) plan.Plan {
-	var p plan.Plan
-	p.Add(plan.ExecStep{
-		Container: container,
-		User:      ContainerRemoteUser,
-		Env:       map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
-		Args:      []string{"zellij", "delete-session", LaneSessionName(lane)},
-	})
-	return p
+	return laneSession(lane, "").PlanDelete(container, socketDir)
 }
 
 // PlanLaneClearSessionRef elimina el archivo de referencia y, solo si pertenece
 // a LaneSocketBaseDir (`/tmp/yl/<id>`) y no es un enlace, el directorio de
 // sockets privado de la instancia previa dentro del contenedor.
 func PlanLaneClearSessionRef(container string, lane catalog.ID, socketDir string) plan.Plan {
-	safeSocketDir := ""
-	if IsValidLaneSocketDir(socketDir) {
-		safeSocketDir = socketDir
-	}
-	var p plan.Plan
-	p.Add(plan.ExecStep{
-		Container: container,
-		User:      ContainerRemoteUser,
-		Args: []string{
-			"sh", "-c",
-			`set -e; rm -f -- "$1"; case "$2" in /tmp/yl/*) base=${2#/tmp/yl/}; case "$base" in ""|*/*|.|..) ;; *) if [ ! -L /tmp/yl ] && [ ! -L "$2" ]; then rm -rf -- "$2"; fi ;; esac ;; esac`,
-			"sh", LaneSessionStateFile(lane), safeSocketDir,
-		},
-	})
-	return p
+	return laneSession(lane, "").PlanClearRef(container, socketDir)
 }

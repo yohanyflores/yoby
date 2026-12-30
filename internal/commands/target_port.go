@@ -128,6 +128,10 @@ type targetPort interface {
 	// ListInbox lista los archivos regulares de primer nivel de inbox/ del
 	// workspace, sin seguir enlaces (ADR-0029); sin inbox/, una lista vacía.
 	ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry, error)
+	// ReadInbox lee como mucho limit bytes del comienzo de un archivo de
+	// inbox/, sin seguir enlaces y solo si sigue siendo entry (nombre,
+	// `dev:ino`, tamaño y fecha); si no, inbox.changed (ADR-0048).
+	ReadInbox(ctx context.Context, rootDir string, wsID catalog.ID, entry inboxEntry, limit int) ([]byte, error)
 	// RemoveInbox borra de inbox/ cada entrada que sigue siendo la elegida
 	// (mismo nombre y `dev:ino`), con un resultado por entrada. Solo falla
 	// entera si no se puede abrir inbox/ o, en remoto, si se corta el
@@ -139,6 +143,16 @@ type targetPort interface {
 	// (ADR-0033). Lo que no se puede revisar vuelve como tal; que falle Docker
 	// o el contenedor de Git es un error.
 	ReviewWork(ctx context.Context, rootDir string, wsID catalog.ID, image string) (workspace.WorkReview, error)
+
+	// ListWorktreeDirs lista worktrees/ del workspace por el recorrido
+	// anclado: cada entrada y, si es una carpeta, sus entradas (ADR-0046).
+	ListWorktreeDirs(rootDir string, wsID catalog.ID) ([]worktreeDir, error)
+
+	// OpenGitRelay abre el relevo de Git del workspace en el target: el
+	// contenedor desechable de su imagen, con repositories/, lanes/ y
+	// worktrees/ montadas si existen (ADR-0021, ADR-0046). En remoto, por un
+	// `ssh` propio.
+	OpenGitRelay(ctx context.Context, req gitRelayRequest) (*local.GitRelaySession, error)
 
 	// Close termina la conexión con el target (nada en la máquina actual).
 	Close() error
@@ -192,23 +206,32 @@ type retainedPlan interface {
 // comando la lea o la escriba: ilegible o inválida da target.format_invalid
 // y más nueva que la del binario, target.format_unsupported.
 func checkRootFormat(port targetPort, rootDir string) error {
-	path := target.RootFormatPath(rootDir)
 	data, err := port.ReadRootFormat(rootDir)
 	if err != nil {
-		if _, ok := AsError(err); ok {
-			return err
-		}
-		return WrapError(CategoryGeneral, "target.format_invalid",
-			fmt.Sprintf("no se pudo leer la declaración de formato de la raíz %s: %v", path, err), err)
+		return rootFormatReadError(rootDir, err)
 	}
 	if _, err := target.ParseRootFormat(data); err != nil {
-		code := "target.format_invalid"
-		if errors.Is(err, target.ErrRootFormatUnsupported) {
-			code = "target.format_unsupported"
-		}
-		return WrapError(CategoryGeneral, code, fmt.Sprintf("%s: %v", path, err), err)
+		return rootFormatError(rootDir, err)
 	}
 	return nil
+}
+
+// rootFormatReadError es el error de no poder leer la declaración de la raíz.
+func rootFormatReadError(rootDir string, err error) error {
+	if _, ok := AsError(err); ok {
+		return err
+	}
+	return WrapError(CategoryGeneral, "target.format_invalid",
+		fmt.Sprintf("no se pudo leer la declaración de formato de la raíz %s: %v", target.RootFormatPath(rootDir), err), err)
+}
+
+// rootFormatError es el error de una declaración que no se entiende.
+func rootFormatError(rootDir string, err error) error {
+	code := "target.format_invalid"
+	if errors.Is(err, target.ErrRootFormatUnsupported) {
+		code = "target.format_unsupported"
+	}
+	return WrapError(CategoryGeneral, code, fmt.Sprintf("%s: %v", target.RootFormatPath(rootDir), err), err)
 }
 
 // cloneRepo es un repositorio que se va a clonar: su nombre y su origen.

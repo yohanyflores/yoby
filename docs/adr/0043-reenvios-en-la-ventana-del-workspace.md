@@ -1,6 +1,6 @@
 # ADR-0043: Reenvíos en una pestaña de la ventana del workspace
 
-- **Estado:** Aceptado
+- **Estado:** Reemplazado en parte por [ADR-0045](./0045-control-del-workspace.md)
 - **Fecha:** 2026-12-27
 
 ## Contexto

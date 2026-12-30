@@ -126,6 +126,17 @@ dexecw $IT_WS_CAPAS /workspace/lanes/l1 mise trust
 dexecw $IT_WS_CAPAS /workspace/lanes/l1 mise env
 ! stdout DE_LANE
 
+# Escenario: Repositorio dentro de un worktree. El compose fija las variables
+# de mise, así que vale también con una imagen anterior a los worktrees.
+dexec $IT_WS_CAPAS sh -c 'mkdir -p /workspace/worktrees/fix/api/mise-tasks && printf "[env]\nDEL_WT = \"1\"\n[tasks.deploy]\nrun = \"echo deploy\"\n" > /workspace/worktrees/fix/api/mise.toml && printf "#!/bin/sh\necho wt-build\n" > /workspace/worktrees/fix/api/mise-tasks/build && chmod 0755 /workspace/worktrees/fix/api/mise-tasks/build'
+dexecw $IT_WS_CAPAS /workspace/worktrees/fix/api mise trust
+dexecw $IT_WS_CAPAS /workspace/worktrees/fix/api mise env
+! stdout DEL_WT
+dexecw $IT_WS_CAPAS /workspace/worktrees/fix/api mise tasks ls
+! stdout deploy
+! stdout build
+dexec $IT_WS_CAPAS sh -c 'rm -rf /workspace/worktrees/fix'
+
 # Escenario: Herramienta declarada pero no instalada (mise exec no instala).
 ! dexecw $IT_WS_CAPAS /workspace/repositories/api mise exec taplo@0.9.3 -- taplo --version
 dexec $IT_WS_CAPAS sh -c 'test ! -e /home/yoby/.local/share/mise/installs/taplo'

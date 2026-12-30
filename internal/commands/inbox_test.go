@@ -13,6 +13,7 @@ import (
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/sys/svg"
 	"github.com/yohanyflores/yoby/internal/target"
 )
 
@@ -44,6 +45,7 @@ func newInboxCmdFixture(t *testing.T, remote bool) *inboxCmdFixture {
 		return nil, errors.New("inbox no debe consultar los contenedores")
 	}
 	f.deps = inboxDeps{
+		drawSVG:     func(context.Context, []byte, int) ([]byte, error) { return nil, svg.ErrUnavailable },
 		open:        sf.deps.open,
 		connect:     connectAnyTarget,
 		getenv:      func(k string) string { return sf.env[k] },

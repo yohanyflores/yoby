@@ -2528,7 +2528,7 @@ func TestReviewCheckoutAndRefs(t *testing.T) {
 	t.Run("limpio y subido", func(t *testing.T) {
 		repo := pushed(t)
 		res := checkout(t, repo)
-		if res.Changes != 0 || res.Hidden != 0 || res.Ignored != 0 || res.Detached || res.CommonDir != filepath.Join(repo, ".git") {
+		if res.Changes != 0 || res.Hidden != 0 || res.Ignored != 0 || res.Detached || res.Branch == "" || res.CommonDir != filepath.Join(repo, ".git") {
 			t.Fatalf("checkout = %+v", res)
 		}
 		if r := refs(t, repo); len(r.Unpushed) != 0 || r.Stashes != 0 || len(r.Worktrees) != 1 {
@@ -2597,7 +2597,7 @@ func TestReviewCheckoutAndRefs(t *testing.T) {
 	t.Run("HEAD separado", func(t *testing.T) {
 		repo := pushed(t)
 		laneGit(t, repo, "switch", "-q", "--detach")
-		if res := checkout(t, repo); !res.Detached || res.DetachedUnpushed != 0 {
+		if res := checkout(t, repo); !res.Detached || res.DetachedUnpushed != 0 || res.Branch != "" {
 			t.Fatalf("en un commit subido: %+v", res)
 		}
 		commitFilesMap(t, repo, map[string]string{"s.txt": "1"}, "suelto")
@@ -2616,7 +2616,7 @@ func TestReviewCheckoutAndRefs(t *testing.T) {
 		commitFilesMap(t, wt, map[string]string{"w.txt": "1"}, "de la lane")
 		writeRepoFiles(t, wt, map[string]string{"sin-rastrear": "1"})
 		res := checkout(t, wt)
-		if res.Changes != 1 || res.Detached || res.CommonDir != filepath.Join(repo, ".git") {
+		if res.Changes != 1 || res.Detached || res.Branch != "lane/x" || res.CommonDir != filepath.Join(repo, ".git") {
 			t.Fatalf("worktree = %+v", res)
 		}
 		if res := checkout(t, repo); res.Changes != 0 {

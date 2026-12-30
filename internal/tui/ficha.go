@@ -94,6 +94,12 @@ type tabState struct {
 	acting bool
 	// notice es lo que dejó la última acción, con textos del manager.
 	notice []note
+	// retry es la última acción, si falló en la conexión con el target.
+	retry *tabRetry
+	// selFile es el archivo elegido del inbox, para seguirlo cuando cambia la
+	// lista; pick, el nombre de lo recién subido, que queda elegido.
+	selFile *commands.InboxFile
+	pick    string
 }
 
 // note es una línea de un aviso. Lo que puede nombrar algo que el filtro
@@ -120,7 +126,7 @@ const (
 )
 
 func errNote(err error) note {
-	return note{st: sDanger, kind: noteError, fail: newFailure("", err, false, nil)}
+	return note{st: sDanger, kind: noteError, fail: plainFailure(err)}
 }
 
 // loginWait es la espera de un inicio de sesión de `use --new` (decisión 5).
@@ -164,6 +170,16 @@ type (
 		visit  uint64
 		tab    fichaTab
 		notice []note
+		// Lo del inbox. keep dice que la pestaña no se vuelve a consultar;
+		// changed, que la lista cambió; pick es lo que se subió, y confirm,
+		// los archivos que hay que confirmar: los del portapapeles o el
+		// enlace link, elegido con el selector.
+		keep, changed bool
+		pick          string
+		confirm       []commands.ClipboardFile
+		link          string
+		// retry es la acción, si se puede repetir en la terminal.
+		retry *tabRetry
 	}
 	signedOutMsg struct {
 		ws   string
@@ -258,7 +274,7 @@ func (m *model) showTab(tab fichaTab) tea.Cmd {
 	st := &tabState{}
 	if old != nil {
 		// Lo que dijo la última acción sigue a la vista en esta visita.
-		st.notice, st.acting = old.notice, old.acting
+		st.notice, st.acting, st.retry, st.pick, st.selFile = old.notice, old.acting, old.retry, old.pick, old.selFile
 	}
 	f.tabs[tab] = st
 	// Red no se conecta sola a un workspace que el manager sabe apagado.
@@ -354,6 +370,9 @@ func (m *model) fichaRead(msg fichaReadMsg) tea.Cmd {
 	}
 	st.err, st.loaded = nil, true
 	st.accounts, st.inbox, st.settings, st.experience, st.ports = msg.accounts, msg.inbox, msg.settings, msg.experience, msg.ports
+	if msg.tab == tabInbox {
+		m.inboxListed(st)
+	}
 	if msg.tab == f.tab {
 		for i, r := range m.tabRows() {
 			if keep != 0 && r.port != nil && r.port.Port == keep {
@@ -378,8 +397,20 @@ func (m *model) fichaDone(msg fichaDoneMsg) tea.Cmd {
 		return nil
 	}
 	st := f.state(msg.tab)
-	st.acting, st.notice = false, msg.notice
-	if msg.tab != f.tab {
+	st.acting, st.notice, st.retry = false, msg.notice, msg.retry
+	if len(msg.confirm) > 0 {
+		m.confirmUpload(msg.confirm, msg.link)
+	}
+	if msg.pick != "" {
+		// Lo subido, elegido en la lista nueva, también si se ve otra cosa.
+		st.pick = msg.pick
+		return m.readTab(msg.tab, false)
+	}
+	if msg.tab != f.tab && msg.changed {
+		// El control no vuelve a leer una sección al mostrarla.
+		return m.readTab(msg.tab, false)
+	}
+	if msg.tab != f.tab || msg.keep {
 		return nil
 	}
 	// Lo que dejó la acción, a la vista: la pestaña desde arriba.
@@ -391,7 +422,7 @@ func (m *model) fichaDone(msg fichaDoneMsg) tea.Cmd {
 func (m *model) act(tab fichaTab, run func(ctx context.Context) []note) tea.Cmd {
 	f := m.ficha
 	st := f.state(tab)
-	st.acting, st.notice = true, nil
+	st.acting, st.notice, st.retry = true, nil, nil
 	ws, visit := f.ws, f.visit
 	ctx := commands.WithoutPrompts(m.ctx)
 	return m.background(func() tea.Msg {
@@ -529,7 +560,7 @@ func (m *model) enterLabel() string {
 			return "usar"
 		}
 	case "file":
-		return "limpiar…"
+		return "abrir"
 	case "openin", "downloads":
 		return "cambiar…"
 	case "upgrade":
@@ -596,6 +627,11 @@ func (m *model) keyFicha(k tea.KeyPressMsg) tea.Cmd {
 		if m.canRetryTab() {
 			return m.readTab(f.tab, true)
 		}
+		if m.canRepeat() {
+			return m.cedeTab(f.cur().retry)
+		}
+	case "y", "Y", "u", "p":
+		return m.keyInbox(k.String())
 	case "s":
 		if r, ok := m.selectedRow(); ok && m.canSave(r) {
 			agent := r.agent.Agent
@@ -648,7 +684,7 @@ func (m *model) fichaEnter() tea.Cmd {
 			return m.useAccount(r.agent.Agent, r.account.Name)
 		}
 	case "file":
-		f.dlg = m.inboxDialog()
+		return m.openInboxFile(*r.file)
 	case "openin":
 		st := f.cur().settings
 		d := &dialog{kind: dlgChoice, purpose: "openin", title: "abrir rutas en",
@@ -883,10 +919,10 @@ func humanSize(n int64) string {
 // cleanInbox borra lo confirmado, y nada más (decisión 8).
 func (m *model) cleanInbox(files []commands.InboxFile) tea.Cmd {
 	ws, cmds := m.ficha.ws, m.cmds
-	return m.act(tabInbox, func(ctx context.Context) []note {
+	return m.inboxAct("limpiar el inbox", func(ctx context.Context) (fichaDoneMsg, error) {
 		res, err := cmds.InboxClean(ctx, commands.InboxOptions{Workspace: ws, Yes: true, Files: files})
 		if err != nil && errorCode(err) != "inbox.clean_failed" {
-			return []note{errNote(err)}
+			return fichaDoneMsg{}, err
 		}
 		removed := 0
 		var out []note
@@ -900,14 +936,14 @@ func (m *model) cleanInbox(files []commands.InboxFile) tea.Cmd {
 			case commands.InboxFailed:
 				// El motivo viene del target: pasa por la regla del filtro.
 				out = append(out, note{st: sDanger, kind: noteError,
-					fail: &failure{message: "No se pudo borrar " + name + ": " + reasonOr(f.Reason, "sin motivo") + "."}})
+					fail: &failure{message: noControls("No se pudo borrar " + name + ": " + reasonOr(f.Reason, "sin motivo") + ".")}})
 			}
 		}
 		what := fmt.Sprintf("Se borraron %d archivos.", removed)
 		if removed == 1 {
 			what = "Se borró 1 archivo."
 		}
-		return append([]note{{st: sOK, text: what}}, out...)
+		return fichaDoneMsg{changed: true, notice: append([]note{{st: sOK, text: what}}, out...)}, nil
 	})
 }
 
@@ -976,6 +1012,10 @@ type dialog struct {
 	top   int
 	agent string
 	files []commands.InboxFile
+	// clip son los archivos que se confirman para subirlos, y clipWhat, cómo
+	// se nombran.
+	clip     []commands.ClipboardFile
+	clipWhat string
 	// port es el puerto de una ventana de la pestaña red.
 	port uint16
 }
@@ -1013,12 +1053,21 @@ func (m *model) keyDialog(k tea.KeyPressMsg) tea.Cmd {
 		}
 	case dlgConfirm:
 		if k.String() == "enter" {
+			if d.purpose == "upload" {
+				// Sin ver qué se sube no se confirma.
+				if _, ok := m.uploadLines(d, windowWidth(m.width), m.height); !ok {
+					return nil
+				}
+			}
 			f.dlg = nil
 			switch d.purpose {
 			case "upgrade":
 				return m.applyExperience(false)
 			case "rollback":
 				return m.applyExperience(true)
+			case "upload":
+				// Exactamente los que se mostraron.
+				return m.upload("subir "+d.clipWhat, commands.SendOptions{Confirmed: d.clip})
 			}
 			return m.cleanInbox(d.files)
 		}

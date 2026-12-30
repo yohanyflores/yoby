@@ -1,0 +1,38 @@
+# yoby task sin Docker (ADR-0047): la ayuda, los errores de uso y que
+# necesitan el contenedor. El PATH de la prueba no tiene docker; las tareas
+# con mise y zellij reales se prueban en internal/commands y en la integración.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+exec yoby --help
+stdout 'task'
+exec yoby task --help
+stdout 'list'
+stdout 'run'
+exec yoby task run --help
+stdout 'tarea <tarea>'
+stdout 'Ctrl\+C'
+
+# Sin Docker no hay contenedor: fallan sin abrir nada.
+exitcode 1 yoby task list api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby task run api-fix test --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby task list nada --json
+stdout '"code":"workspace.not_found"'
+
+# Los argumentos son obligatorios.
+exitcode 2 yoby task list --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby task run api-fix --json
+stdout '"code":"cli.usage"'
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"

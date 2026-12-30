@@ -17,13 +17,18 @@ import (
 // TransferArgs son los argumentos de `ssh` de una transferencia: una conexión
 // propia, sin terminal, sin la maestra ni el agente, que ejecuta la copia de
 // yoby (copyPath) con subcommand. Un 255 de la copia sale como 1
-// (serverScript), así que un 255 de `ssh` es de SSH.
-func TransferArgs(alias, copyPath, subcommand string) ([]string, error) {
+// (serverScript), así que un 255 de `ssh` es de SSH. Con batch, ssh no
+// pregunta nada (ADR-0038).
+func TransferArgs(alias, copyPath, subcommand string, batch bool) ([]string, error) {
 	cmd, err := RemoteCommand(serverScript, copyPath, subcommand)
 	if err != nil {
 		return nil, err
 	}
-	return []string{"-T", "-a", "-o", "ControlPath=none", "--", alias, cmd}, nil
+	args := []string{"-T", "-a", "-o", "ControlPath=none"}
+	if batch {
+		args = append(args, "-o", "BatchMode=yes")
+	}
+	return append(args, "--", alias, cmd), nil
 }
 
 // Transfer es una transferencia en curso.
@@ -33,9 +38,10 @@ type Transfer struct {
 	out   *bufio.Reader
 }
 
-// StartTransfer arranca la transferencia con runner.
-func StartTransfer(ctx context.Context, runner Runner, alias, copyPath, subcommand string) (*Transfer, error) {
-	args, err := TransferArgs(alias, copyPath, subcommand)
+// StartTransfer arranca la transferencia con runner; batch es el de
+// TransferArgs.
+func StartTransfer(ctx context.Context, runner Runner, alias, copyPath, subcommand string, batch bool) (*Transfer, error) {
+	args, err := TransferArgs(alias, copyPath, subcommand, batch)
 	if err != nil {
 		return nil, err
 	}

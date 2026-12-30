@@ -28,6 +28,7 @@ const (
 	ComposeService           = "workspace"
 	ContainerRepositoriesDir = "/workspace/repositories"
 	ContainerLanesDir        = "/workspace/lanes"
+	ContainerWorktreesDir    = "/workspace/worktrees"
 
 	// HealthHealthy es el estado del healthcheck de un contenedor listo.
 	HealthHealthy = "healthy"
@@ -170,10 +171,16 @@ func renderComposeJSON(in ComposeConfigInput, legacyImageRef string) (content, c
 			"HISTFILE":      "/persistent/state/bash_history",
 			// El envoltorio de cada agente arma con él la carpeta de su sesión (ADR-0015).
 			agent.IdentityEnv: composeLiteral(profile),
+			// Mise ignora la configuración y las tareas de los repositorios,
+			// también en las lanes y los worktrees. Pisa el ENV de la imagen,
+			// para no exigir una experiencia nueva (ADR-0046).
+			"MISE_IGNORED_CONFIG_PATHS": experience.MiseIgnoredPaths,
+			"MISE_TASK_DISABLE_PATHS":   experience.MiseIgnoredPaths,
 		},
 		Volumes: []composeVolume{
 			bind(filepath.Join(in.WorkspaceDir, "repositories"), ContainerRepositoriesDir),
 			bind(filepath.Join(in.WorkspaceDir, "lanes"), ContainerLanesDir),
+			bind(filepath.Join(in.WorkspaceDir, "worktrees"), ContainerWorktreesDir),
 			bind(filepath.Join(in.WorkspaceDir, "inbox"), "/workspace/inbox"),
 			bind(filepath.Join(in.WorkspaceDir, "sandbox"), "/workspace/sandbox"),
 			bind(filepath.Join(in.WorkspaceDir, "state"), "/persistent/state"),

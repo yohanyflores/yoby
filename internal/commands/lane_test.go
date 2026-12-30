@@ -197,6 +197,9 @@ func openInProcessGitRelay(ctx context.Context, opts local.GitRelaySessionOption
 	if opts.MountLanes {
 		mountPaths = append(mountPaths, filepath.Clean(opts.LanesDir))
 	}
+	if opts.MountWorktrees {
+		mountPaths = append(mountPaths, filepath.Clean(opts.WorktreesDir))
+	}
 	srvInR, srvInW := io.Pipe()
 	srvOutR, srvOutW := io.Pipe()
 	srvDone := make(chan error, 1)

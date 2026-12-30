@@ -21,6 +21,10 @@ func TestCheckoutWorkAtRisk(t *testing.T) {
 			[]string{"2 commits de arreglo-login sin subir", "1 commit de un HEAD separado sin subir", "1 stash"}},
 		{"lane", CheckoutWork{Repository: "api", Lane: "fix-login", Path: "lanes/fix-login/api", Changes: 1},
 			"api (lane fix-login)", []string{"1 archivo sin commitear"}},
+		{"worktree de worktrees/", CheckoutWork{Repository: "api", Worktree: "arreglo", Path: "worktrees/arreglo/api", Stashes: 1},
+			"api (worktree arreglo)", []string{"1 stash"}},
+		{"worktree de worktrees/ en otra ruta", CheckoutWork{Repository: "api", Worktree: "arreglo", Path: "worktrees/otro/api", Changes: 1},
+			"api (worktree arreglo) (worktrees/otro/api)", []string{"1 archivo sin commitear"}},
 		{"worktree dentro del repositorio", CheckoutWork{Repository: "api", Path: "repositories/api/.wt/x", Changes: 1},
 			"api (repositories/api/.wt/x)", []string{"1 archivo sin commitear"}},
 		{"no revisado", CheckoutWork{Repository: "api", Path: "repositories/api", Unreviewed: "está dañado"}, "api",
@@ -79,16 +83,18 @@ func TestDecideDelete(t *testing.T) {
 }
 
 func TestHostCheckoutPath(t *testing.T) {
-	const repos, lanes = "/r/workspaces/w/repositories", "/r/workspaces/w/lanes"
+	const repos, lanes, wts = "/r/workspaces/w/repositories", "/r/workspaces/w/lanes", "/r/workspaces/w/worktrees"
 	for in, want := range map[string][2]string{
 		repos + "/api":                     {repos + "/api", "repositories/api"},
 		"/workspace/repositories/api/.w/x": {repos + "/api/.w/x", "repositories/api/.w/x"},
 		"/workspace/lanes/fix/api":         {lanes + "/fix/api", "lanes/fix/api"},
+		"/workspace/worktrees/fix/api":     {wts + "/fix/api", "worktrees/fix/api"},
+		wts + "/fix/web":                   {wts + "/fix/web", "worktrees/fix/web"},
 		"/workspace/sandbox/x":             {},
 		repos:                              {},
 		repos + "/../../otro/api":          {},
 	} {
-		host, rel, ok := HostCheckoutPath(in, repos, lanes)
+		host, rel, ok := HostCheckoutPath(in, repos, lanes, wts)
 		if ok != (want[0] != "") || host != want[0] || rel != want[1] {
 			t.Errorf("HostCheckoutPath(%q) = %q, %q, %v", in, host, rel, ok)
 		}

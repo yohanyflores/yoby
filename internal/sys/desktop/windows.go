@@ -31,6 +31,9 @@ type Window struct {
 	// FocusHistoryID es su lugar en el historial de foco: 0 es la que tiene
 	// el foco, y cuanto más bajo, más reciente.
 	FocusHistoryID int
+	// PID es el proceso de la ventana: en kitty, el que da nombre a su
+	// socket de control remoto (0 si Hyprland no lo dio).
+	PID int
 }
 
 // Windows lista las ventanas de Hyprland con `hyprctl clients -j`. Sin
@@ -50,6 +53,7 @@ func Windows(ctx context.Context) ([]Window, error) {
 		Class          string `json:"class"`
 		Title          string `json:"title"`
 		FocusHistoryID int    `json:"focusHistoryID"`
+		PID            int    `json:"pid"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(out), &raw); err != nil {
 		return nil, fmt.Errorf("respuesta de hyprctl inválida: %w", err)
@@ -59,7 +63,7 @@ func Windows(ctx context.Context) ([]Window, error) {
 		if !validAddress(w.Address) {
 			continue
 		}
-		windows = append(windows, Window{Address: w.Address, Class: w.Class, Title: w.Title, FocusHistoryID: w.FocusHistoryID})
+		windows = append(windows, Window{Address: w.Address, Class: w.Class, Title: w.Title, FocusHistoryID: w.FocusHistoryID, PID: w.PID})
 	}
 	return windows, nil
 }

@@ -584,16 +584,21 @@ func (m *model) footer(w int) string {
 				keys = append(keys, k{"enter", "actualizar"}, k{"esc", "cancelar"})
 			case "rollback":
 				keys = append(keys, k{"enter", "volver"}, k{"esc", "cancelar"})
+			case "upload":
+				keys = append(keys, k{"enter", "subir"}, k{"esc", "cancelar"})
 			default:
 				keys = append(keys, k{"enter", "borrar"}, k{"esc", "cancelar"})
 			}
 		}
-		if d := m.ficha.dlg; d.purpose == "confirm" || d.purpose == "inbox" {
+		if d := m.ficha.dlg; d.purpose == "confirm" || d.purpose == "inbox" || d.purpose == "upload" {
 			keys = append(keys, k{"avpág", "archivos"})
 		}
 	case m.mode == modeFicha:
 		if what := m.enterLabel(); what != "" {
 			keys = append(keys, k{"enter", what})
+		}
+		if m.canRepeat() && !m.canRetryTab() {
+			keys = append(keys, k{"t", "terminal"})
 		}
 		if r, ok := m.selectedRow(); ok {
 			if m.canSave(r) {
@@ -608,6 +613,11 @@ func (m *model) footer(w int) string {
 			keys = append(keys, k{"esc", "dejar de esperar"}, k{"←", "lista"})
 		} else {
 			keys = append(keys, k{"←→", "pestañas"}, k{"esc", "lista"})
+		}
+		for _, it := range m.inboxActions() {
+			if what := inboxKeys[it.key]; what != "" {
+				keys = append(keys, k{it.key, what})
+			}
 		}
 		if m.canRetryTab() {
 			keys = append(keys, k{"t", "terminal"})
@@ -1267,7 +1277,7 @@ func (m *model) window(w, h int) (top string, x, y int) {
 	var title string
 	var lines []string
 	var marks []mark
-	bw := min(56, w-8)
+	bw := windowWidth(w)
 	switch m.mode {
 	case modeMenu:
 		title = "acciones"
@@ -1379,6 +1389,9 @@ type mark struct {
 	line     int
 	kind, id string
 }
+
+// windowWidth es el ancho de una ventana en una pantalla de w columnas.
+func windowWidth(w int) int { return min(56, w-8) }
 
 // placeWindow arma la ventana con su título y sus líneas, de bw de ancho, y
 // la ubica en la pantalla; registra sus zonas de clic.

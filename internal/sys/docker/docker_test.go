@@ -1236,7 +1236,7 @@ func TestRelayRunArgs(t *testing.T) {
 	t.Run("solo lectura", func(t *testing.T) {
 		opts := RelayRunOptions{
 			Image: "img", Workspace: "ws", WorkspaceDir: "/home/u/ws", RootHash: rootHash, UID: 1000, GID: 1000,
-			RepositoriesDir: "/home/u/ws/repositories", LanesDir: "/home/u/ws/lanes",
+			RepositoriesDir: "/home/u/ws/repositories", LanesDir: "/home/u/ws/lanes", WorktreesDir: "/home/u/ws/worktrees",
 			BinaryPath: "/usr/local/bin/yoby", PID: 10, PIDStart: "100", PIDNS: "200", ContainerName: "yoby-relay-ws-3",
 		}
 		writable, err := RelayRunArgs(opts)
@@ -1250,12 +1250,46 @@ func TestRelayRunArgs(t *testing.T) {
 		}
 		want := slices.Clone(writable)
 		for i, a := range want {
-			if strings.HasSuffix(a, "dst=/home/u/ws/repositories") || strings.HasSuffix(a, "dst=/home/u/ws/lanes") {
+			if strings.HasSuffix(a, "dst=/home/u/ws/repositories") || strings.HasSuffix(a, "dst=/home/u/ws/lanes") || strings.HasSuffix(a, "dst=/home/u/ws/worktrees") {
 				want[i] = a + ",readonly"
 			}
 		}
 		if slices.Equal(want, writable) || !slices.Equal(got, want) {
 			t.Fatalf("argumentos en solo lectura = %q, quería %q", got, want)
+		}
+	})
+
+	// ADR-0046: worktrees/ se monta en su misma ruta, después de lanes/.
+	t.Run("con worktrees/", func(t *testing.T) {
+		args, err := RelayRunArgs(RelayRunOptions{
+			Image: "img", Workspace: "ws", WorkspaceDir: "/home/u/ws", RootHash: rootHash, UID: 1000, GID: 1000,
+			RepositoriesDir: "/home/u/ws/repositories", LanesDir: "/home/u/ws/lanes", WorktreesDir: "/home/u/ws/worktrees",
+			BinaryPath: "/usr/local/bin/yoby", PID: 10, PIDStart: "100", PIDNS: "200", ContainerName: "yoby-relay-ws-4",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mounts []string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--mount" {
+				mounts = append(mounts, args[i+1])
+			}
+		}
+		wantMounts := []string{
+			"type=bind,src=/home/u/ws/repositories,dst=/home/u/ws/repositories",
+			"type=bind,src=/home/u/ws/lanes,dst=/home/u/ws/lanes",
+			"type=bind,src=/home/u/ws/worktrees,dst=/home/u/ws/worktrees",
+			"type=bind,src=/usr/local/bin/yoby,dst=/opt/yoby/yoby-relay,readonly",
+		}
+		if !slices.Equal(mounts, wantMounts) {
+			t.Fatalf("montajes con worktrees = %q, quería %q", mounts, wantMounts)
+		}
+		if _, err := RelayRunArgs(RelayRunOptions{
+			Image: "img", Workspace: "ws", WorkspaceDir: "/home/u/ws", RootHash: rootHash, UID: 1000, GID: 1000,
+			WorktreesDir: "relativa/worktrees",
+			BinaryPath:   "/usr/local/bin/yoby", PID: 10, PIDStart: "100", PIDNS: "200",
+		}); err == nil {
+			t.Fatal("una ruta de worktrees relativa debe rechazarse")
 		}
 	})
 

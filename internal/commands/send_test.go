@@ -434,6 +434,10 @@ func TestSendRutas(t *testing.T) {
 			sf.clients = oneClient + "5          terminal_1     N/A\n"
 		},
 		"YOBY_LANE": func(sf *sendFixture) { sf.env["YOBY_LANE"] = "ui" },
+		// ADR-0046: el tab de un worktree enfocado cuenta como una lane.
+		"Tab de un worktree": func(sf *sendFixture) {
+			sf.deps.worktreeTab = func(_ context.Context, ws string) bool { return ws == "api-fix" }
+		},
 		"Plugin con foco": func(sf *sendFixture) {
 			sf.clients = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n4          plugin_2       session-manager\n"
 		},
@@ -829,4 +833,167 @@ func TestSendSinEntregaConEscritorFallido(t *testing.T) {
 	if strings.Contains(text, "no hay una sesión") || !strings.Contains(text, "no se pegaron en la sesión ni se copiaron al portapapeles") {
 		t.Fatalf("texto:\n%s", text)
 	}
+}
+
+// HostClipboard dice qué hay, sin enviar ni preguntar.
+func TestHostClipboard(t *testing.T) {
+	sf := newSendFixture(t)
+	real := hostFile(t, "id_ed25519", "SECRETO")
+	link := filepath.Join(sf.inbox, "foto.png")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	look := func(types []string, list string) (HostClipboardResult, error) {
+		sf.cb.types, sf.cb.data = types, map[string][]byte{"text/uri-list": []byte(list)}
+		return hostClipboardAt(context.Background(), sf.deps)
+	}
+	res, err := look([]string{"text/uri-list", "image/png"}, "file://"+link+"\r\n")
+	if err != nil || res.Image || !slices.Equal(res.Files, []ClipboardFile{{Listed: link, Real: real}}) {
+		t.Fatalf("lista: %+v, %v", res, err)
+	}
+	if got := res.Files[0].Display(); got != link+" → "+real {
+		t.Fatalf("se muestra %q", got)
+	}
+	if res, err = look([]string{"image/png"}, ""); err != nil || !res.Image || len(res.Files) != 0 {
+		t.Fatalf("imagen: %+v, %v", res, err)
+	}
+	if res, err = look([]string{"text/plain"}, ""); err != nil || res.Image || len(res.Files) != 0 {
+		t.Fatalf("texto: %+v, %v", res, err)
+	}
+	_, err = look([]string{"text/uri-list"}, "file:///no/existe.png\r\n")
+	requireCode(t, err, "send.invalid_file", CategoryGeneral)
+	sf.deps.openClipboard = func() (sendClipboard, error) { return nil, clipboard.ErrUnavailable }
+	_, err = look(nil, "")
+	requireCode(t, err, "clipboard.unavailable", CategoryGeneral)
+	if len(sf.confirms) != 0 || len(sf.execs) != 0 {
+		t.Fatalf("preguntó o tocó el contenedor: %q %q", sf.confirms, sf.execs)
+	}
+}
+
+// Las opciones de la TUI (ADR-0048): la lista ya confirmada, solo una imagen
+// y sin entregar las rutas.
+func TestSendDesdeLaTUI(t *testing.T) {
+	noClipboard := func(t *testing.T, sf *sendFixture) {
+		sf.deps.openClipboard = func() (sendClipboard, error) {
+			t.Error("leyó el portapapeles")
+			return sf.cb, nil
+		}
+	}
+	noAsk := func(t *testing.T, sf *sendFixture) {
+		sf.deps.interactive = func() bool { return true }
+		sf.deps.terminalConfirm = func(string) (bool, error) { t.Error("preguntó en la terminal"); return false, nil }
+		sf.deps.notifyConfirm = func(context.Context, string, string) (bool, error) {
+			t.Error("preguntó con una notificación")
+			return false, nil
+		}
+		sf.deps.worktreeTab = func(context.Context, string) bool { t.Error("miró la ventana"); return false }
+	}
+	t.Run("Lista confirmada", func(t *testing.T) {
+		sf := newSendFixture(t)
+		noClipboard(t, sf)
+		noAsk(t, sf)
+		real, link := hostFile(t, "real.pdf", "PDF"), filepath.Join(t.TempDir(), "a.pdf")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Confirmed: []ClipboardFile{{Listed: link, Real: real}}, NoDeliver: true})
+		if err != nil || res.Delivery != DeliveryNone || !slices.Equal(res.Paths, []string{"/workspace/inbox/a.pdf"}) {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+		if data, _ := os.ReadFile(filepath.Join(sf.inbox, "a.pdf")); string(data) != "PDF" {
+			t.Fatalf("contenido = %q", data)
+		}
+		if len(sf.execs) != 0 || len(sf.cb.written) != 0 {
+			t.Fatalf("tocó la sesión o el portapapeles: %q %q", sf.execs, sf.cb.written)
+		}
+	})
+	t.Run("Lista vacía", func(t *testing.T) {
+		sf := newSendFixture(t)
+		noClipboard(t, sf)
+		noAsk(t, sf)
+		res, err := sf.send(SendOptions{Workspace: "api-fix", Confirmed: []ClipboardFile{}, NoDeliver: true})
+		if err != nil || len(res.Files) != 0 {
+			t.Fatalf("res = %+v, err = %v", res, err)
+		}
+	})
+	t.Run("Enlace cambiado después de confirmar", func(t *testing.T) {
+		sf := newSendFixture(t)
+		noAsk(t, sf)
+		real, secret := hostFile(t, "a.pdf", "PDF"), hostFile(t, "id_ed25519", "SECRETO")
+		if err := os.Remove(real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secret, real); err != nil {
+			t.Fatal(err)
+		}
+		_, err := sf.send(SendOptions{Workspace: "api-fix", Confirmed: []ClipboardFile{{Listed: real, Real: real}}, NoDeliver: true})
+		requireCode(t, err, "send.invalid_file", CategoryGeneral)
+		if names := sf.inboxNames(t); len(names) != 0 {
+			t.Fatalf("se envió: %v", names)
+		}
+	})
+	t.Run("Solo una imagen", func(t *testing.T) {
+		sf := newSendFixture(t)
+		noAsk(t, sf)
+		sf.cb.types, sf.cb.data = []string{"image/png"}, map[string][]byte{"image/png": []byte("PNG")}
+		opts := SendOptions{Workspace: "api-fix", ImageOnly: true, NoDeliver: true}
+		res, err := sf.send(opts)
+		if err != nil || !slices.Equal(res.Paths, []string{"/workspace/inbox/clipboard-20261220-090507.png"}) || len(sf.cb.written) != 0 || len(sf.execs) != 0 {
+			t.Fatalf("res = %+v, err = %v, portapapeles = %q, contenedor = %q", res, err, sf.cb.written, sf.execs)
+		}
+		// Entre mirar y enviar, el portapapeles pasó a tener una lista.
+		sf.cb.types = []string{"text/uri-list", "image/png"}
+		sf.cb.data["text/uri-list"] = []byte("file://" + hostFile(t, "secreto", "S") + "\r\n")
+		_, err = sf.send(opts)
+		requireCode(t, err, "clipboard.changed", CategoryGeneral)
+		if names := sf.inboxNames(t); len(names) != 1 {
+			t.Fatalf("se envió: %v", names)
+		}
+	})
+}
+
+// Con WithoutPrompts, el ssh de las transferencias tampoco pregunta.
+func TestTransferenciasSinPreguntas(t *testing.T) {
+	batch := func(r *transferRunner) []bool {
+		var out []bool
+		for _, args := range r.args {
+			out = append(out, slices.Contains(args, "BatchMode=yes"))
+		}
+		return out
+	}
+	r := &transferRunner{handler: func(io.Reader, io.Writer) error { return errors.New("cortado") }}
+	port := transferTarget(r)
+	for _, ctx := range []context.Context{context.Background(), WithoutPrompts(context.Background())} {
+		_, _ = port.SendFiles(ctx, sendRequest{}, nil)
+		_ = port.ReceiveFile(ctx, receiveRequest{}, func(int64) (io.Writer, error) { return io.Discard, nil })
+	}
+	if got := batch(r); !slices.Equal(got, []bool{false, false, true, true}) {
+		t.Fatalf("BatchMode = %v", got)
+	}
+}
+
+// HostFile dice si el archivo elegido es un enlace; una carpeta que se alcanza
+// por uno no cuenta.
+func TestHostFile(t *testing.T) {
+	sf := newSendFixture(t)
+	real := hostFile(t, "id_ed25519", "SECRETO")
+	dir := t.TempDir()
+	link := filepath.Join(dir, "foto.png")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := hostFileAt(sf.deps, link)
+	if err != nil || !got.Linked() || got != (ClipboardFile{Listed: link, Real: real}) {
+		t.Fatalf("enlace: %+v, %v", got, err)
+	}
+	through := filepath.Join(dir, "carpeta")
+	if err := os.Symlink(filepath.Dir(real), through); err != nil {
+		t.Fatal(err)
+	}
+	got, err = hostFileAt(sf.deps, filepath.Join(through, "id_ed25519"))
+	if err != nil || got.Linked() || got.Real != real {
+		t.Fatalf("por una carpeta enlazada: %+v, %v", got, err)
+	}
+	_, err = hostFileAt(sf.deps, filepath.Join(dir, "falta"))
+	requireCode(t, err, "send.invalid_file", CategoryGeneral)
 }

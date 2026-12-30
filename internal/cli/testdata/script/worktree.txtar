@@ -1,0 +1,68 @@
+# yoby worktree y attach --worktree sin Docker (ADR-0046): la ayuda, los
+# errores de uso y que necesitan el target. El PATH de la prueba no tiene
+# docker; los worktrees con Git real se prueban en internal/commands y en la
+# integración.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+# La ayuda.
+exec yoby --help
+stdout 'worktree'
+exec yoby worktree --help
+stdout 'create'
+stdout 'list'
+stdout 'open'
+stdout 'delete'
+exec yoby worktree delete --help
+stdout '--yes'
+stdout '--discard-work'
+stdout 'nombre del worktree'
+exec yoby attach --help
+stdout '--worktree'
+
+# Sin Docker no se puede correr Git: create, list y delete fallan sin cambiar
+# nada.
+exitcode 1 yoby worktree create api-fix fix-login --json
+stdout '"code":"docker.unavailable"'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix/worktrees/fix-login
+exitcode 1 yoby worktree list api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby worktree delete api-fix fix-login --yes --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby worktree open api-fix fix-login --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby worktree list nada --json
+stdout '"code":"workspace.not_found"'
+
+# Los argumentos son obligatorios.
+exitcode 2 yoby worktree create api-fix --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby worktree list --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby worktree delete api-fix --yes --json
+stdout '"code":"cli.usage"'
+
+# --discard-work sin --yes, o con otro nombre, es un error de uso antes de
+# tocar el target.
+exitcode 2 yoby worktree delete api-fix fix-login --discard-work fix-login --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby worktree delete api-fix fix-login --yes --discard-work otro --json
+stdout '"code":"cli.usage"'
+
+# Escenario: attach --worktree con --json, o junto con --lane, falla con
+# código 2 antes de hacer nada.
+exitcode 2 yoby attach api-fix --worktree fix-login --json
+stdout '"code":"cli.usage"'
+exitcode 2 yoby attach api-fix --worktree fix-login --lane ui
+stderr 'no se pueden combinar'
+! exists $YOBY_TEST_ROOT/workspaces/api-fix
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"

@@ -388,5 +388,54 @@ printf 'informe\n' > /tmp/informe.txt`)
 		}
 	})
 
+	checkInboxFromTUI(t, binPath, wsName, baseEnv, inContainer, zj)
+
 	_ = exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "kill-session", wsName).Run()
+}
+
+// checkInboxFromTUI prueba lo que la TUI hace con el inbox (ADR-0048): subir
+// con una sesión conectada no escribe nada en ella, a diferencia de `yoby
+// send`, y la vista previa funciona con el workspace apagado.
+func checkInboxFromTUI(t *testing.T, binPath, wsName string, env []string, inContainer func(string, ...string) string, zj func(...string) string) {
+	t.Helper()
+	tool, _ := inboxTool(t, env)
+	captura := writeTestPNG(t, "captura.png", 30, 20)
+	inContainer(`printf '\033[31mrojo\nfin\n' > /workspace/inbox/log.txt`)
+	runPTYWhileAttached(t, binPath, []string{"attach", wsName}, env, "/workspace/repositories", func(*os.File) {
+		screens := func() string {
+			var all []zellijPaneInfo
+			if err := json.Unmarshal([]byte(zj("list-panes", "-a", "-j")), &all); err != nil {
+				t.Fatalf("list-panes: %v", err)
+			}
+			var b strings.Builder
+			for _, p := range all {
+				if !p.IsPlugin && !p.Exited {
+					b.WriteString(zj("dump-screen", "--pane-id", p.name()))
+				}
+			}
+			return b.String()
+		}
+		checkInboxUpload(t, tool, wsName, captura)
+		time.Sleep(time.Second)
+		if s := screens(); strings.Contains(s, "captura.png") {
+			t.Fatalf("subir escribió en la sesión:\n%s", s)
+		}
+		// El mismo control, con `yoby send`, sí ve la ruta.
+		cmd := exec.Command(binPath, "send", "--workspace", wsName, "--json", captura)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), `"delivery":"session"`) {
+			t.Fatalf("yoby send: %v\n%s", err, out)
+		}
+		for deadline := time.Now().Add(10 * time.Second); !strings.Contains(screens(), "captura.png"); time.Sleep(250 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("yoby send no escribió en la sesión:\n%s", screens())
+			}
+		}
+	})
+	cmd := exec.Command(binPath, "workspace", "stop", wsName, "--json")
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("workspace stop: %v\n%s", err, out)
+	}
+	checkInboxPreviewStopped(t, tool, wsName, "captura.png", "log.txt")
 }

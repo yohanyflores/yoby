@@ -378,7 +378,7 @@ func Connect(ctx context.Context, o Options) (*Conn, error) {
 		o.HostArch = runtime.GOARCH
 	}
 	if o.Fingerprint == "" {
-		fp, err := FileFingerprint(o.Binary)
+		fp, err := binaryFingerprint.of(o.Binary)
 		if err != nil {
 			return nil, err
 		}
@@ -565,6 +565,48 @@ func (o Options) serve(ctx context.Context, copyPath string) (*Conn, int, error)
 	}
 	return nil, code, o.fail(ErrBinaryMismatch, proc.Stderr(), err,
 		"la copia de yoby %s en %s terminó sin responder (código %d); bórrala y vuelve a intentarlo", copyPath, o.Alias, code)
+}
+
+// binaryFingerprint guarda la huella del binario de este proceso: leer sus
+// decenas de MB en cada conexión gasta CPU sin parar en un control abierto, que
+// se conecta cada pocos segundos.
+var binaryFingerprint = fingerprintCache{hash: FileFingerprint}
+
+// fingerprintCache es la última huella calculada. Vale mientras el archivo sea
+// el mismo: si se reemplaza (una versión nueva de yoby), se vuelve a calcular.
+type fingerprintCache struct {
+	hash func(file string) (string, error)
+
+	mu   sync.Mutex
+	file string
+	stat fileStat
+	fp   string
+}
+
+// fileStat dice si un archivo es el mismo y sin cambios.
+type fileStat struct {
+	dev, ino     uint64
+	size         int64
+	mtime, ctime syscall.Timespec
+}
+
+func (c *fingerprintCache) of(file string) (string, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(file, &st); err != nil {
+		return "", fmt.Errorf("no se pudo leer el binario de yoby %s: %w", file, err)
+	}
+	now := fileStat{dev: uint64(st.Dev), ino: st.Ino, size: st.Size, mtime: st.Mtim, ctime: st.Ctim}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fp != "" && c.file == file && c.stat == now {
+		return c.fp, nil
+	}
+	fp, err := c.hash(file)
+	if err != nil {
+		return "", err
+	}
+	c.file, c.stat, c.fp = file, now, fp
+	return fp, nil
 }
 
 // FileFingerprint devuelve el SHA-256 en hex del archivo.

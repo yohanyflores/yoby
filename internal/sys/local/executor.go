@@ -607,6 +607,15 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 	case plan.GitWorktreeRemoveStep:
 		return runGitWorktreeRemoveStep(ctx, s)
 
+	case plan.GitWorktreeMarkStep:
+		return runGitWorktreeMarkStep(ctx, state, s, recordUndo)
+
+	case plan.GitWorktreeUnmarkStep:
+		return git.UnsetWorktreeMark(ctx, s.RepoDir, s.Branch)
+
+	case plan.GitBranchDeleteStep:
+		return git.DeleteBranchAt(ctx, s.RepoDir, s.Branch, s.ExpectedCommit)
+
 	case plan.GitLaneIntegrateStep:
 		return runGitLaneIntegrateStep(ctx, s)
 
@@ -623,10 +632,13 @@ func (e *Executor) applyStep(ctx context.Context, step plan.Step, state *runStat
 		return runTerminalLaunchStep(s)
 
 	case plan.KittyTabStep:
-		return systerm.KittyTab(ctx, systerm.KittyTabSpec{Binary: s.Binary, Socket: s.Socket, Title: s.Title, Mark: s.Mark, Args: s.Args, Env: s.Env, FocusOnly: s.FocusOnly})
+		return systerm.KittyTab(ctx, systerm.KittyTabSpec{Binary: s.Binary, Socket: s.Socket, Title: s.Title, Mark: s.Mark, MarkVar: s.MarkVar, Args: s.Args, Env: s.Env, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle})
 
 	case plan.WindowFocusStep:
 		return desktop.Focus(ctx, s.Address)
+
+	case plan.WindowsCloseStep:
+		return runWindowsCloseStep(ctx, s)
 
 	case plan.ComposeUpStep:
 		return runComposeUpStep(ctx, s)

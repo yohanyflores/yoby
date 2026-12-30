@@ -5499,3 +5499,58 @@ func TestDiscardDirStep(t *testing.T) {
 		intact(t, root, outside)
 	})
 }
+
+// ADR-0046: con Rel, la carpeta que contiene lo que se borra se recorre
+// anclada: un enlace en el camino, que el contenedor puede poner, se rechaza
+// sin borrar nada afuera.
+func TestDiscardDirStepAnchored(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeTestFile := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discard := func() error {
+		return NewExecutor().Apply(context.Background(), plan.Plan{Steps: []plan.Step{
+			plan.DiscardDirStep{Root: root, Rel: "workspaces/api/worktrees/fix", Name: "web", Aside: ".deleting-web"},
+		}})
+	}
+	// Normal: borra web y deja lo demás.
+	writeTestFile(filepath.Join(root, "workspaces/api/worktrees/fix/web/a.txt"))
+	writeTestFile(filepath.Join(root, "workspaces/api/worktrees/fix/api/b.txt"))
+	if err := discard(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "workspaces/api/worktrees/fix/web")); !os.IsNotExist(err) {
+		t.Errorf("quedó web: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "workspaces/api/worktrees/fix/api/b.txt")); err != nil {
+		t.Errorf("se borró api: %v", err)
+	}
+	// La carpeta del worktree reemplazada por un enlace hacia afuera.
+	writeTestFile(filepath.Join(outside, "web", "ajeno.txt"))
+	if err := os.RemoveAll(filepath.Join(root, "workspaces/api/worktrees/fix")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "workspaces/api/worktrees/fix")); err != nil {
+		t.Fatal(err)
+	}
+	if err := discard(); err == nil || !strings.Contains(err.Error(), "no es una carpeta real") {
+		t.Fatalf("con un enlace: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "web", "ajeno.txt")); err != nil {
+		t.Errorf("borró afuera: %v", err)
+	}
+	// Sin la carpeta: nada que hacer.
+	if err := os.Remove(filepath.Join(root, "workspaces/api/worktrees/fix")); err != nil {
+		t.Fatal(err)
+	}
+	if err := discard(); err != nil {
+		t.Errorf("sin la carpeta: %v", err)
+	}
+}

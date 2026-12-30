@@ -299,7 +299,7 @@ func TestWindows(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []Window{
-			{Address: "0x55d3f1a2b3c0", Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix", FocusHistoryID: 3},
+			{Address: "0x55d3f1a2b3c0", Class: "dev.yoby.ws-api-fix", Title: "yoby · api-fix", FocusHistoryID: 3, PID: 7},
 			{Address: "0xabc", Class: "kitty", Title: "~", FocusHistoryID: 0},
 		}
 		if !reflect.DeepEqual(got, want) {

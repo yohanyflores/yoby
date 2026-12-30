@@ -130,7 +130,8 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 							CreateHostPath *bool `json:"create_host_path"`
 						} `json:"bind"`
 					} `json:"volumes"`
-					Labels map[string]string `json:"labels"`
+					Labels      map[string]string `json:"labels"`
+					Environment map[string]string `json:"environment"`
 				} `json:"services"`
 			}
 			if err := json.Unmarshal([]byte(got), &doc); err != nil {
@@ -140,8 +141,15 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 			if !ok || len(doc.Services) != 1 {
 				t.Fatalf("esperaba un único servicio %q, obtuvo %v", ComposeService, doc.Services)
 			}
-			if len(svc.Volumes) != 13 {
-				t.Errorf("esperaba los ocho montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
+			if len(svc.Volumes) != 14 {
+				t.Errorf("esperaba los nueve montajes, los tres de las capas de mise y los dos de los agentes, obtuvo %d", len(svc.Volumes))
+			}
+			// Mise ignora los repositorios, las lanes y los worktrees aunque la
+			// imagen sea anterior a los worktrees (ADR-0046).
+			for _, k := range []string{"MISE_IGNORED_CONFIG_PATHS", "MISE_TASK_DISABLE_PATHS"} {
+				if got := svc.Environment[k]; got != "/workspace/repositories:/workspace/lanes:/workspace/worktrees" {
+					t.Errorf("%s = %q, esperaba las tres carpetas", k, got)
+				}
 			}
 			// Montajes de las capas de mise: instalaciones escribibles, el
 			// proyecto y el perfil en solo lectura. Los de los agentes: las
@@ -153,6 +161,7 @@ func TestRenderComposeJSONMatchesGolden(t *testing.T) {
 				readOnly bool
 			}{
 				"/workspace/lanes":                    {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/lanes"), false},
+				"/workspace/worktrees":                {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/worktrees"), false},
 				"/home/yoby/.local/share/mise":        {composeLiteral(tc.root + "/user/mise"), false},
 				"/workspace/.mise":                    {composeLiteral(tc.root + "/workspaces/" + tc.wsID + "/mise"), true},
 				"/home/yoby/.config/mise":             {composeLiteral(tc.root + "/user/profile"), true},
@@ -622,6 +631,30 @@ func TestIsStale(t *testing.T) {
 	if !IsStale(Container{ImageID: testImageID1}, testImageID1, hash, "") {
 		t.Errorf("sin la etiqueta yoby.config está desactualizado")
 	}
+
+	// ADR-0046: un contenedor creado sin el montaje de worktrees/ queda
+	// desactualizado, con la misma imagen.
+	content, _, err := RenderComposeJSON(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file composeFile
+	if err := json.Unmarshal([]byte(content), &file); err != nil {
+		t.Fatal(err)
+	}
+	svc := file.Services[ComposeService]
+	newHash := svc.Labels[LabelConfig]
+	delete(svc.Labels, LabelConfig)
+	svc.Image = "" // el hash no incluye la imagen
+	if h, _ := composeConfigHash(svc); h != newHash {
+		t.Fatalf("el hash del servicio sin la etiqueta = %s, quería %s", h, newHash)
+	}
+	svc.Volumes = slices.DeleteFunc(slices.Clone(svc.Volumes), func(v composeVolume) bool { return v.Target == ContainerWorktreesDir })
+	oldHash, _ := composeConfigHash(svc)
+	old := Container{ID: "x", ImageID: testImageID1, Labels: map[string]string{LabelConfig: oldHash}}
+	if !IsStale(old, testImageID1, newHash, "") {
+		t.Errorf("un contenedor sin el montaje de worktrees/ debía quedar desactualizado")
+	}
 }
 
 func TestLegacyComposeHashUsesContainerImageReference(t *testing.T) {
@@ -720,6 +753,7 @@ func TestPlanOpenMiseLayers(t *testing.T) {
 	}
 	want := []string{
 		"mkdir " + wsDir + "/lanes",
+		"mkdir " + wsDir + "/worktrees",
 		"checkpoint estructura",
 		"mkdir " + wsDir + "/mise",
 		"write " + wsDir + "/mise/config.toml",
@@ -799,7 +833,7 @@ func TestCheckWorkspacePaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/.yoby", "workspaces/api-fix/repositories", "workspaces/api-fix/lanes", "workspaces/api-fix/mise"} {
+	for _, rel := range []string{"workspaces", "workspaces/api-fix", "workspaces/api-fix/.yoby", "workspaces/api-fix/repositories", "workspaces/api-fix/lanes", "workspaces/api-fix/worktrees", "workspaces/api-fix/mise"} {
 		t.Run("enlace: "+rel, func(t *testing.T) {
 			root := t.TempDir()
 			full := filepath.Join(root, filepath.FromSlash(rel))

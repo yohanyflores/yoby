@@ -130,6 +130,30 @@ func TestStopWithConfirmation(t *testing.T) {
 	}
 }
 
+// Apagar cierra sus ventanas: la marca se va, salvo que algo no se pudo
+// cerrar, que queda en los avisos; apagado con su ventana todavía abierta,
+// se puede apagar otra vez para cerrarla (ADR-0045).
+func TestStopClosesWindows(t *testing.T) {
+	f := dayFake()
+	f.stopWarn["api"] = []string{"ventanas de api en este host: 1 terminal(es) con ventanas de api y otras quedaron abiertas"}
+	h := newHarness(t, f, 120, 36)
+	h.m.entries["api"].window = true
+	h.keys("space", "x", "enter", "enter")
+	h.mustShow("avisos", "1 terminal(es) con")
+	e := h.m.entries["api"]
+	if e.state != commands.WorkspaceStopped || !e.window || !h.m.canStop(e) {
+		t.Fatalf("con aviso: estado %q, ventana %v", e.state, e.window)
+	}
+	delete(f.stopWarn, "api")
+	h.keys("space", "x", "enter", "enter")
+	if got := f.list(&f.stopped); !slices.Equal(got, []string{"api", "api"}) {
+		t.Fatalf("apagados = %v", got)
+	}
+	if e := h.m.entries["api"]; e.window || len(e.warnings) != 0 || h.m.canStop(e) {
+		t.Fatalf("sin aviso: ventana %v, avisos %v", e.window, e.warnings)
+	}
+}
+
 // Apagar no está a un toque.
 func TestStopIsOnlyInTheMenu(t *testing.T) {
 	f := dayFake()

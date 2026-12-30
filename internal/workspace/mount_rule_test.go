@@ -124,7 +124,9 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindTerminalLaunch,
 	// Enfoca una ventana del host (ADR-0041).
 	plan.KindWindowFocus,
-	// Abre o enfoca una pestaña de la ventana del workspace (ADR-0043).
+	// Cierra las ventanas del workspace en el host al apagarlo (ADR-0045).
+	plan.KindWindowsClose,
+	// Abre o enfoca un panel de la pestaña de reenvíos de la ventana del workspace (ADR-0043, ADR-0045).
 	plan.KindKittyTab,
 	plan.KindComposeUp,
 	plan.KindAttach,
@@ -138,6 +140,9 @@ var noTargetWrites = []plan.StepKind{
 	plan.KindImageRemove,
 	plan.KindGitWorktreeAdd,
 	plan.KindGitWorktreeRemove,
+	plan.KindGitWorktreeMark,
+	plan.KindGitWorktreeUnmark,
+	plan.KindGitBranchDelete,
 	plan.KindGitLaneIntegrate,
 }
 

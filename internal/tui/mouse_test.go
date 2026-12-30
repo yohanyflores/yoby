@@ -169,15 +169,17 @@ func TestMouseFicha(t *testing.T) {
 		if got := f.list(&f.used); !slices.Equal(got, []string{"api claude trabajo"}) {
 			t.Fatalf("%v: doble clic: cambios %v", size, got)
 		}
-		// Inbox: el doble clic en un archivo y en una opción no borra.
+		// Inbox: el doble clic en un archivo lo abre, y en una opción de
+		// limpiar no borra.
 		h.clickOn("tab", "inbox")
 		clock = clock.Add(time.Second)
 		h.clickOn("frow", "0")
 		clock = clock.Add(100 * time.Millisecond)
 		h.clickOn("frow", "0")
-		if h.m.ficha.dlg == nil || h.m.ficha.dlg.kind != dlgChoice {
-			t.Fatalf("%v: doble clic en un archivo: %+v", size, h.m.ficha.dlg)
+		if got := f.list(&f.inboxf().calls); !slices.Equal(got, []string{"abrir api /workspace/inbox/captura.png"}) || h.m.ficha.dlg != nil {
+			t.Fatalf("%v: doble clic en un archivo: %v, ventana %+v", size, got, h.m.ficha.dlg)
 		}
+		h.menuDo("limpiar")
 		clock = clock.Add(time.Second)
 		h.clickOn("fopt", "0")
 		clock = clock.Add(100 * time.Millisecond)

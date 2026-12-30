@@ -27,12 +27,30 @@ func runDiscardDirStep(ctx context.Context, s plan.DiscardDirStep) error {
 			return fmt.Errorf("nombre de carpeta inválido %q", name)
 		}
 	}
-	root, err := syscall.Open(s.Root, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, syscall.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("no se pudo abrir %s: %w", s.Root, err)
+	shownRoot := s.Root
+	var root int
+	var err error
+	if s.Rel != "" {
+		var parts []string
+		if parts, err = anchoredParts(s.Rel); err != nil {
+			return err
+		}
+		shownRoot = path.Join(s.Root, s.Rel)
+		root, err = anchoredDir(s.Root, parts, false, 0)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return nil
+			}
+			return err
+		}
+	} else {
+		root, err = syscall.Open(s.Root, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("no se pudo abrir %s: %w", s.Root, err)
+		}
 	}
 	defer syscall.Close(root)
 
@@ -41,14 +59,14 @@ func runDiscardDirStep(ctx context.Context, s plan.DiscardDirStep) error {
 	for _, name := range []string{s.Aside, s.Name} {
 		found, st, err := identityAt(root, name)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path.Join(s.Root, name), err)
+			return fmt.Errorf("%s: %w", path.Join(shownRoot, name), err)
 		}
 		if found && st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-			return fmt.Errorf("%s no es una carpeta real (¿un enlace simbólico?)", path.Join(s.Root, name))
+			return fmt.Errorf("%s no es una carpeta real (¿un enlace simbólico?)", path.Join(shownRoot, name))
 		}
 		exists[name] = found
 	}
-	aside := path.Join(s.Root, s.Aside)
+	aside := path.Join(shownRoot, s.Aside)
 	if exists[s.Aside] {
 		if err := removeTreeAt(ctx, root, s.Aside, aside); err != nil {
 			return err
@@ -61,7 +79,7 @@ func runDiscardDirStep(ctx context.Context, s plan.DiscardDirStep) error {
 		return err
 	}
 	if err := syscall.Renameat(root, s.Name, root, s.Aside); err != nil {
-		return fmt.Errorf("no se pudo apartar %s: %w", path.Join(s.Root, s.Name), err)
+		return fmt.Errorf("no se pudo apartar %s: %w", path.Join(shownRoot, s.Name), err)
 	}
 	return removeTreeAt(ctx, root, s.Aside, aside)
 }

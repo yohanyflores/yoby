@@ -261,7 +261,7 @@ func laneDiffAt(ctx context.Context, catalogDir, localFile string, opts LaneDiff
 	}
 
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
 	if err != nil {
 		return LaneDiffResult{}, err
@@ -338,7 +338,7 @@ func laneApplyAt(ctx context.Context, catalogDir, localFile string, opts LaneApp
 	}
 
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
 	if err != nil {
 		return LaneApplyResult{}, err

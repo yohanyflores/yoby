@@ -94,6 +94,9 @@ func TestStepRoundTripJSON(t *testing.T) {
 			Stdin:  "os_window_class dev.yoby.ws-api-fix\nlaunch '/usr/local/bin/yoby' 'attach' 'api-fix'\n",
 		},
 		WindowFocusStep{Address: "0x55d3f1a2b3c0"},
+		KittyTabStep{Binary: "/usr/bin/kitty", Socket: "/run/s.sock", Title: "reenvío 5173", Mark: "5173", Args: []string{"/abs/yoby", "forward", "--keep", "5173"},
+			Group: "forwards", GroupTitle: "🔌 reenvíos"},
+		WindowsCloseStep{Binary: "/usr/bin/kitty", Class: "dev.yoby.ws-api-fix", Workspace: "api-fix", Sockets: []string{"/run/user/1000/yoby/kitty/api-fix-42.sock"}, PIDs: []int{77}},
 		ExecStep{
 			Container: "c0ffee",
 			User:      "yoby",
@@ -212,6 +215,19 @@ func TestAttachStepJSONLiteral(t *testing.T) {
 	}
 }
 
+// El paso que cierra las ventanas es parte de la forma de `--json` del plan
+// (ADR-0045).
+func TestWindowsCloseStepJSONLiteral(t *testing.T) {
+	const literal = `{"kind":"windows_close","sockets":["/run/s/api-42.sock"],"class":"dev.yoby.ws-api","pids":[77,78],"binary":"/usr/bin/kitty"}`
+	raw, err := MarshalStep(WindowsCloseStep{Binary: "/usr/bin/kitty", Class: "dev.yoby.ws-api", Sockets: []string{"/run/s/api-42.sock"}, PIDs: []int{77, 78}})
+	if err != nil {
+		t.Fatalf("MarshalStep falló: %v", err)
+	}
+	if string(raw) != literal {
+		t.Errorf("JSON:\n got  %s\n want %s", raw, literal)
+	}
+}
+
 // El paso de foco es parte de la forma de `--json` del plan (ADR-0041).
 func TestWindowFocusStepJSONLiteral(t *testing.T) {
 	const literal = `{"kind":"window_focus","address":"0x55d3f1a2b3c0"}`
@@ -272,6 +288,11 @@ func TestMiseStepsJSONLiterals(t *testing.T) {
 			"git_worktree_remove",
 			GitWorktreeRemoveStep{RepoDir: "/r/ws/repositories/api", WorktreeDir: "/r/ws/lanes/fix/api"},
 			`{"kind":"git_worktree_remove","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api"}`,
+		},
+		{
+			"git_worktree_remove_locked",
+			GitWorktreeRemoveStep{RepoDir: "/r/ws/repositories/api", WorktreeDir: "/r/ws/worktrees/fix/api", Force: true, Locked: true},
+			`{"kind":"git_worktree_remove","force":true,"locked":true,"repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/worktrees/fix/api"}`,
 		},
 		{
 			"anchored_rmdir",
@@ -354,6 +375,27 @@ func TestLaneIntegrationStepsJSONAndDescribe(t *testing.T) {
 			kind:     KindGitWorktreeAdd,
 			describe: "git_worktree_add /r/ws/lanes/fix/api (lane/fix)",
 			literal:  `{"kind":"git_worktree_add","branch":"lane/fix","repo_dir":"/r/ws/repositories/api","worktree_dir":"/r/ws/lanes/fix/api"}`,
+		},
+		{
+			name:     "git_worktree_mark",
+			step:     GitWorktreeMarkStep{RepoDir: "/r/ws/repositories/api", Branch: "fix", Worktree: "fix"},
+			kind:     KindGitWorktreeMark,
+			describe: "git_worktree_mark /r/ws/repositories/api (fix)",
+			literal:  `{"kind":"git_worktree_mark","branch":"fix","mark":"fix","repo_dir":"/r/ws/repositories/api"}`,
+		},
+		{
+			name:     "git_worktree_unmark",
+			step:     GitWorktreeUnmarkStep{RepoDir: "/r/ws/repositories/api", Branch: "fix"},
+			kind:     KindGitWorktreeUnmark,
+			describe: "git_worktree_unmark /r/ws/repositories/api (fix)",
+			literal:  `{"kind":"git_worktree_unmark","branch":"fix","repo_dir":"/r/ws/repositories/api"}`,
+		},
+		{
+			name:     "git_branch_delete",
+			step:     GitBranchDeleteStep{RepoDir: "/r/ws/repositories/api", Branch: "fix", ExpectedCommit: "1111111111111111111111111111111111111111"},
+			kind:     KindGitBranchDelete,
+			describe: "git_branch_delete /r/ws/repositories/api (fix)",
+			literal:  `{"kind":"git_branch_delete","branch":"fix","repo_dir":"/r/ws/repositories/api","expected_commit":"1111111111111111111111111111111111111111"}`,
 		},
 		{
 			name: "git_lane_integrate completo",

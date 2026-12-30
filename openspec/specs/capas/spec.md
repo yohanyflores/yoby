@@ -107,7 +107,7 @@ Dos `yoby open` de workspaces distintos del mismo target que instalan a la vez l
 - **THEN** los dos comandos terminan con código 0, y `jq` funciona en los dos workspaces
 
 ### Requirement: Configuración de los repositorios ignorada
-Mise MUST ignorar la configuración y el descubrimiento de tareas bajo `/workspace/repositories` y `/workspace/lanes`, aunque el usuario las marque como confiables. Las herramientas, el entorno, los hooks y las tareas de esos orígenes MUST NOT aplicarse ni ofrecerse directamente. Se pueden ejecutar copias verificadas de scripts del checkout que el usuario haya aprobado como tareas de la capa del proyecto.
+Mise MUST ignorar la configuración y el descubrimiento de tareas bajo `/workspace/repositories`, `/workspace/lanes` y `/workspace/worktrees`, aunque el usuario las marque como confiables. Las herramientas, el entorno, los hooks y las tareas de esos orígenes MUST NOT aplicarse ni ofrecerse directamente. Se pueden ejecutar copias verificadas de scripts del checkout que el usuario haya aprobado como tareas de la capa del proyecto.
 
 #### Scenario: Repositorio con su propio mise.toml
 - **WHEN** el repositorio principal trae un `mise.toml` con la variable `DEL_REPO=1` y la tarea `deploy`, y el usuario ejecuta `mise trust` sobre ese archivo y después `mise env` y `mise tasks ls` en el repositorio
@@ -120,6 +120,10 @@ Mise MUST ignorar la configuración y el descubrimiento de tareas bajo `/workspa
 #### Scenario: Tarea del repositorio con el nombre de una del proyecto
 - **WHEN** el proyecto declara la tarea `saludo`, que imprime `hola`, el repositorio principal trae un `mise-tasks/saludo` ejecutable que imprime `repo`, y el usuario ejecuta `mise run saludo` en el repositorio
 - **THEN** la salida incluye `hola` y no incluye `repo`
+
+#### Scenario: Repositorio dentro de un worktree
+- **WHEN** el repositorio principal trae un `mise.toml` con la tarea `deploy`, el usuario crea el worktree `fix-login`, recrea el contenedor si hacía falta y ejecuta `mise tasks ls` en `/workspace/worktrees/fix-login/api`
+- **THEN** la salida no incluye `deploy`, también con una imagen de experiencia anterior a los worktrees
 
 ### Requirement: Tareas del proyecto
 Las tareas manuales y las tareas importadas de la capa efectiva del proyecto SHALL poder listarse y ejecutarse con `mise run` desde cualquier carpeta bajo `/workspace`.

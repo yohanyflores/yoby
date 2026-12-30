@@ -39,13 +39,20 @@ const RelativeWorktreesLabel = "dev.yoby.experience.relative-worktrees"
 // siempre (spec experiencia, "Herramientas declaradas por la experiencia").
 var RequiredTools = []string{"git", "mise", "zellij"}
 
+// MiseIgnoredPaths son las carpetas de los repositorios expuestos cuya
+// configuración y tareas mise ignora: los repositorios, las lanes y los
+// worktrees (ADR-0014, ADR-0046). El compose del workspace también lo fija,
+// para las imágenes anteriores a los worktrees.
+const MiseIgnoredPaths = "/workspace/repositories:/workspace/lanes:/workspace/worktrees"
+
 // MiseEnv es el entorno de mise que la imagen fija como parte del contrato
-// (ADR-0014): la configuración y las tareas de los repositorios y de las lanes
-// se ignoran, solo la capa del proyecto es confiable y mise nunca instala por
-// su cuenta. Debe coincidir con los ENV de experience/Dockerfile.
+// (ADR-0014): la configuración y las tareas de los repositorios, de las lanes
+// y de los worktrees se ignoran, solo la capa del proyecto es confiable y mise
+// nunca instala por su cuenta. Debe coincidir con los ENV de
+// experience/Dockerfile.
 var MiseEnv = map[string]string{
-	"MISE_IGNORED_CONFIG_PATHS":   "/workspace/repositories:/workspace/lanes",
-	"MISE_TASK_DISABLE_PATHS":     "/workspace/repositories:/workspace/lanes",
+	"MISE_IGNORED_CONFIG_PATHS":   MiseIgnoredPaths,
+	"MISE_TASK_DISABLE_PATHS":     MiseIgnoredPaths,
 	"MISE_TRUSTED_CONFIG_PATHS":   "/workspace/.mise",
 	"MISE_AUTO_INSTALL":           "false",
 	"MISE_EXEC_AUTO_INSTALL":      "false",

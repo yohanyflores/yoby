@@ -14,14 +14,16 @@ import (
 	"github.com/yohanyflores/yoby/internal/target"
 )
 
-// WorkspaceSubdirs enumera las once subcarpetas que forman la estructura de un
-// workspace (ADR-0004, ADR-0017, ADR-0026, ADR-0027 y ADR-0035): home/ guarda
-// las carpetas persistentes de nivel workspace; git/, la identidad de git, y
-// ssh/, las claves de los servidores Git.
+// WorkspaceSubdirs enumera las doce subcarpetas que forman la estructura de un
+// workspace (ADR-0004, ADR-0017, ADR-0026, ADR-0027, ADR-0035 y ADR-0046):
+// home/ guarda las carpetas persistentes de nivel workspace; git/, la
+// identidad de git; ssh/, las claves de los servidores Git, y worktrees/, los
+// worktrees del workspace.
 var WorkspaceSubdirs = []string{
 	".yoby",
 	"repositories",
 	"lanes",
+	"worktrees",
 	"inbox",
 	"sandbox",
 	"state",
@@ -30,6 +32,13 @@ var WorkspaceSubdirs = []string{
 	"home",
 	"git",
 	"ssh",
+}
+
+// anchoredSubdir dice si la subcarpeta se crea anclada a la raíz del target,
+// sin seguir enlaces: las que guardan worktrees de los repositorios
+// expuestos (ADR-0017, ADR-0046).
+func anchoredSubdir(sub string) bool {
+	return sub == "lanes" || sub == "worktrees"
 }
 
 var (
@@ -168,16 +177,17 @@ func PlanCreate(in CreatePlanInput) (CreatePlanResult, error) {
 
 	var p plan.Plan
 
-	// 2. Estructura de carpetas del workspace. `lanes/` se crea anclada a la
-	// raíz del target para no seguir enlaces simbólicos (ADR-0017).
+	// 2. Estructura de carpetas del workspace. `lanes/` y `worktrees/` se
+	// crean ancladas a la raíz del target para no seguir enlaces simbólicos
+	// (ADR-0017, ADR-0046).
 	// La carpeta del workspace se reserva en exclusiva: dos `create` del mismo
 	// ID no comparten `.yoby/clones/` ni se deshacen uno al otro (ADR-0021).
 	p.Add(plan.MkdirStep{Path: wsDir, Perm: 0o755, Exclusive: true})
 	for _, sub := range WorkspaceSubdirs {
-		if sub == "lanes" {
+		if anchoredSubdir(sub) {
 			p.Add(plan.AnchoredMkdirStep{
 				Root: rootDir,
-				Rel:  path.Join("workspaces", in.WorkspaceID.String(), "lanes"),
+				Rel:  path.Join("workspaces", in.WorkspaceID.String(), sub),
 				Perm: 0o755,
 			})
 			continue

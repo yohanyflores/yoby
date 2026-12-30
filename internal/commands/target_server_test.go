@@ -1890,6 +1890,65 @@ func TestTargetServerListInbox(t *testing.T) {
 	}
 }
 
+// La lectura da lo mismo en local y en remoto: los bytes hasta el tope, y
+// inbox.changed si el archivo ya no es el que se listó.
+func TestTargetServerReadInbox(t *testing.T) {
+	ws, ctx := testWsID("ws"), context.Background()
+	for name, port := range inboxPorts(t) {
+		t.Run(name, func(t *testing.T) {
+			root, inbox := inboxFixture(t)
+			content := "\x89PNG\x00\xff\n datos"
+			writeFixture(t, filepath.Join(inbox, "a\nb.png"), content, 0o644)
+			writeFixture(t, filepath.Join(inbox, "vacio.txt"), "", 0o644)
+			list, err := port.ListInbox(root, ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := inboxEntryNamed(t, list, "a\nb.png")
+			for limit, want := range map[int]string{4: content[:4], 1000: content} {
+				if got, err := port.ReadInbox(ctx, root, ws, e, limit); err != nil || string(got) != want {
+					t.Fatalf("tope %d: %q, %v", limit, got, err)
+				}
+			}
+			if got, err := port.ReadInbox(ctx, root, ws, inboxEntryNamed(t, list, "vacio.txt"), 10); err != nil || len(got) != 0 {
+				t.Fatalf("vacío: %q, %v", got, err)
+			}
+			if err := os.Remove(filepath.Join(inbox, "a\nb.png")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/etc/passwd", filepath.Join(inbox, "a\nb.png")); err != nil {
+				t.Fatal(err)
+			}
+			_, err = port.ReadInbox(ctx, root, ws, e, 10)
+			requireErrCode(t, err, "inbox.changed")
+			// Sin inbox/, tampoco está.
+			_, err = port.ReadInbox(ctx, t.TempDir(), ws, e, 10)
+			requireErrCode(t, err, "inbox.changed")
+		})
+	}
+}
+
+// Un corte durante la lectura es target.ssh_failed.
+func TestTargetServerCorteEnReadInbox(t *testing.T) {
+	p := blockingInboxPort{started: make(chan struct{}), release: make(chan struct{})}
+	conn := connectRemote(t, p)
+	t.Cleanup(func() { close(p.release) })
+	root, _ := inboxFixture(t)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := conn.port.ReadInbox(context.Background(), root, testWsID("ws"), inboxEntry{Name: "a.png", Dev: 1, Ino: 1}, 10)
+		errc <- err
+	}()
+	<-p.started
+	conn.cut()
+	select {
+	case err := <-errc:
+		requireErrCode(t, err, "target.ssh_failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("el host no vio el corte")
+	}
+}
+
 // Borrado, omitido y fallido en la misma llamada, igual en local y remoto.
 func TestTargetServerRemoveInbox(t *testing.T) {
 	ws := testWsID("ws")
@@ -1963,11 +2022,18 @@ func TestTargetServerInboxNoSeAbre(t *testing.T) {
 	}
 }
 
-// blockingInboxPort es un puerto cuyo RemoveInbox espera a que lo suelten.
+// blockingInboxPort es un puerto cuyos ReadInbox y RemoveInbox esperan a que
+// los suelten.
 type blockingInboxPort struct {
 	localTarget
 	started chan struct{}
 	release chan struct{}
+}
+
+func (p blockingInboxPort) ReadInbox(ctx context.Context, rootDir string, wsID catalog.ID, entry inboxEntry, limit int) ([]byte, error) {
+	close(p.started)
+	<-p.release
+	return p.localTarget.ReadInbox(ctx, rootDir, wsID, entry, limit)
 }
 
 func (p blockingInboxPort) RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error) {
@@ -2193,4 +2259,107 @@ func TestLocalGitCheckWithoutGit(t *testing.T) {
 	if err := local.GitCheckAvailable(context.Background()); !errors.Is(err, local.ErrGitUnavailable) {
 		t.Fatalf("sin git = %v", err)
 	}
+}
+
+// --- Relevo de Git remoto (ADR-0046) ---
+
+// inProcessBridge es el puente del relevo con el servidor en el proceso, en
+// lugar del contenedor.
+func inProcessBridge(got *local.GitRelaySessionOptions) relayBridge {
+	return func(ctx context.Context, opts local.GitRelaySessionOptions, in io.Reader, out io.Writer, ready func([]string) error) error {
+		*got = opts
+		var paths []string
+		for _, m := range []struct {
+			on  bool
+			dir string
+		}{{opts.MountRepositories, opts.RepositoriesDir}, {opts.MountLanes, opts.LanesDir}, {opts.MountWorktrees, opts.WorktreesDir}} {
+			if m.on {
+				paths = append(paths, m.dir)
+			}
+		}
+		if err := ready(paths); err != nil {
+			return err
+		}
+		return local.ServeGitRelay(ctx, in, out)
+	}
+}
+
+// Un paso de worktree, aplicado con el relevo que el target abre por su
+// `ssh` propio, crea el worktree en worktrees/ del target.
+func TestRemoteGitRelayWorktreeStep(t *testing.T) {
+	requireTestGitRelativeWorktrees(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", "ws")
+	repo := filepath.Join(wsDir, "repositories", "api")
+	head := initTestRepo(t, repo, "main")
+	if err := os.MkdirAll(filepath.Join(wsDir, "worktrees"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var got local.GitRelaySessionOptions
+	r := &transferRunner{noise: loginNoise, handler: func(in io.Reader, out io.Writer) error {
+		return serveTargetRelay(ctx, in, out, os.Getuid(), os.Getgid(), func(context.Context) (local.GitRelayIdentity, error) {
+			return local.GitRelayIdentity{UserName: "T", UserEmail: "t@example.test"}, nil
+		}, inProcessBridge(&got))
+	}}
+	port := transferTarget(r)
+	sess, err := port.OpenGitRelay(ctx, gitRelayRequest{Root: root, Workspace: "ws", Image: "sha256:img"})
+	if err != nil {
+		t.Fatalf("OpenGitRelay: %v", err)
+	}
+	if args := strings.Join(r.args[0], " "); !strings.HasSuffix(args, "'"+TargetRelayHiddenSubcommand+"'") {
+		t.Errorf("ssh no corre el subcomando del relevo: %s", args)
+	}
+	if !got.MountRepositories || got.MountLanes || !got.MountWorktrees || got.ReadOnly || got.Identity.UserEmail != "t@example.test" {
+		t.Errorf("opciones del relevo en el target = %+v", got)
+	}
+	wt := filepath.Join(wsDir, "worktrees", "fix", "api")
+	var p plan.Plan
+	p.Add(plan.GitWorktreeAddStep{RepoDir: got.RepositoriesDir + "/api", WorktreeDir: wt, Branch: "fix", CreateBranch: true, StartCommit: head})
+	if err := local.NewExecutor().Apply(sess.WithContext(ctx), p); err != nil {
+		t.Fatalf("aplicar el paso de worktree por el relevo remoto: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if branch := runGitTest(t, wt, "branch", "--show-current"); branch != "fix" {
+		t.Errorf("el worktree quedó en %q, quería fix", branch)
+	}
+}
+
+// Un pedido inválido o un relevo que no arranca vuelven como error tipado,
+// sin bytes del relevo.
+func TestRemoteGitRelayFails(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	failing := func(context.Context, local.GitRelaySessionOptions, io.Reader, io.Writer, func([]string) error) error {
+		return local.ErrDockerUnavailable
+	}
+	r := &transferRunner{noise: loginNoise, handler: func(in io.Reader, out io.Writer) error {
+		return serveTargetRelay(ctx, in, out, 1000, 1000, nil, failing)
+	}}
+	_, err := transferTarget(r).OpenGitRelay(ctx, gitRelayRequest{Root: root, Workspace: "ws", Image: "img", ReadOnly: true})
+	requireErrCode(t, err, "docker.unavailable")
+	_, err = transferTarget(r).OpenGitRelay(ctx, gitRelayRequest{Root: root, Workspace: "../x", Image: "img"})
+	requireErrCode(t, err, "git.relay")
+}
+
+// relayAwareRunner es el ssh de los tests remotos: el relevo de Git
+// (`__target-relay`) corre en el proceso, con el servidor del relevo en
+// lugar del contenedor; lo demás va al Runner de siempre.
+type relayAwareRunner struct {
+	remote.Runner
+	uid int
+}
+
+func (r *relayAwareRunner) Start(ctx context.Context, args []string) (remote.Proc, error) {
+	if len(args) == 0 || !strings.Contains(args[len(args)-1], TargetRelayHiddenSubcommand) {
+		return r.Runner.Start(ctx, args)
+	}
+	relay := &transferRunner{handler: func(in io.Reader, out io.Writer) error {
+		return serveTargetRelay(context.Background(), in, out, r.uid, r.uid, func(context.Context) (local.GitRelayIdentity, error) {
+			return local.GitRelayIdentity{}, nil
+		}, inProcessBridge(new(local.GitRelaySessionOptions)))
+	}}
+	return relay.Start(ctx, args)
 }

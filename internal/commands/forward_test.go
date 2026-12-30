@@ -1695,14 +1695,14 @@ func TestForwardWindow(t *testing.T) {
 		if res.Workspace != "api-fix" || res.Terminal != "kitty" || res.Place != ForwardInTab || !slices.Equal(res.Ports, []string{"5173"}) {
 			t.Fatalf("resultado = %+v", res)
 		}
-		if !strings.Contains(res.Text(), "una pestaña de la ventana de api-fix") {
+		if !strings.Contains(res.Text(), "un panel de la pestaña de reenvíos de la ventana de api-fix") {
 			t.Errorf("texto = %q", res.Text())
 		}
 		if len(rec.plans) != 1 || len(rec.plans[0].Steps) != 1 {
 			t.Fatalf("planes = %+v", rec.plans)
 		}
 		step := rec.plans[0].Steps[0].(plan.KittyTabStep)
-		if step.Binary != "/fake/kitty" || step.Socket != "/run/user/1000/yoby/kitty/api-fix-42.sock" || step.Title != "reenvío 5173" ||
+		if step.Binary != "/fake/kitty" || step.Socket != "/run/user/1000/yoby/kitty/api-fix-42.sock" || step.Title != "reenvío 5173" || step.Group != "forwards" || step.GroupTitle != "🔌 reenvíos" ||
 			!slices.Equal(step.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "5173"}) || step.Env["YOBY_WORKSPACE"] != "api-fix" {
 			t.Fatalf("paso = %+v", step)
 		}
@@ -2002,7 +2002,7 @@ func TestForwardWindowAlreadyForwarded(t *testing.T) {
 	f.records = map[uint16]local.ForwardRecord{8000: {Port: 8000, Local: 8001, PID: 9, State: local.ForwardReady}}
 	res, err := forwardWindowAt(context.Background(), f.sf.fx.catalogDir, f.sf.fx.localFile, ForwardOptions{Workspace: "api-fix", Ports: []string{"8000"}}, f.deps)
 	if err != nil || len(res.Live) != 1 || res.Live[0].Local != 8001 || len(res.Ports) != 0 || !res.Focused ||
-		res.Text() != "Ya se reenvía (8000 → 127.0.0.1:8001): enfocada su pestaña de la ventana de api-fix." {
+		res.Text() != "Ya se reenvía (8000 → 127.0.0.1:8001): enfocado su panel en la ventana de api-fix." {
 		t.Fatalf("resultado = %+v, %v, %q", res, err, res.Text())
 	}
 	if len(rec.plans) != 1 {

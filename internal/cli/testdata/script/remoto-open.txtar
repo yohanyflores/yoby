@@ -32,12 +32,12 @@ stdout '^1$'
 
 # Primera operación sobre una raíz incompatible: falla sin tocar la raíz.
 mkdir $WORK/target-home/yoby
-cp formato-2.toml $WORK/target-home/yoby/yoby.toml
+cp formato-3.toml $WORK/target-home/yoby/yoby.toml
 exitcode 1 yoby open api-fix --json
 stdout '"code":"target.format_unsupported"'
 exec ls -A $WORK/target-home/yoby
 cmp stdout arbol.txt
-cmp $WORK/target-home/yoby/yoby.toml formato-2.toml
+cmp $WORK/target-home/yoby/yoby.toml formato-3.toml
 
 -- ws-server.toml --
 id = "api-fix"
@@ -49,7 +49,7 @@ id = "api-cache"
 project = "api"
 target = "cache"
 identity = "cliente"
--- formato-2.toml --
-format = 2
+-- formato-3.toml --
+format = 3
 -- arbol.txt --
 yoby.toml

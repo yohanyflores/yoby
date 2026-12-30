@@ -110,3 +110,11 @@ func TestHelpAdmin(t *testing.T) {
 		}
 	}
 }
+
+// La ayuda de la ficha nombra las teclas del inbox.
+func TestHelpInbox(t *testing.T) {
+	h := newHarness(t, fichaFake(), 120, 40)
+	h.keys("right", "right", "right", "right", "?")
+	h.mustShow("en inbox: abrir el archivo en este host", "y Y en inbox: copiar la ruta interna o la local",
+		"u p en inbox: subir un archivo o el portapapeles")
+}

@@ -185,16 +185,22 @@ func TestPlanCreatePureAndOrdered(t *testing.T) {
 		t.Errorf("el MkdirStep de %s debe ser exclusivo", res.WorkspaceDir)
 	}
 
-	// lanes/ debe crearse anclada a la raíz del target con permisos 0755.
-	var hasAnchoredLanes bool
-	for _, s := range res.All().Steps {
-		if am, ok := s.(plan.AnchoredMkdirStep); ok &&
-			am.Root == resolved.RootDir && am.Rel == "workspaces/api-fix/lanes" && am.Perm == 0o755 {
-			hasAnchoredLanes = true
+	// lanes/ y worktrees/ deben crearse ancladas a la raíz del target con
+	// permisos 0755, y nunca por su ruta.
+	for _, sub := range []string{"lanes", "worktrees"} {
+		var anchored, byPath bool
+		for _, s := range res.All().Steps {
+			if am, ok := s.(plan.AnchoredMkdirStep); ok &&
+				am.Root == resolved.RootDir && am.Rel == "workspaces/api-fix/"+sub && am.Perm == 0o755 {
+				anchored = true
+			}
+			if mk, ok := s.(plan.MkdirStep); ok && mk.Path == filepath.Join(res.WorkspaceDir, sub) {
+				byPath = true
+			}
 		}
-	}
-	if !hasAnchoredLanes {
-		t.Errorf("el plan de creación debe crear workspaces/api-fix/lanes con AnchoredMkdirStep(0755)")
+		if !anchored || byPath {
+			t.Errorf("el plan de creación debe crear workspaces/api-fix/%s solo con AnchoredMkdirStep(0755)", sub)
+		}
 	}
 }
 
@@ -442,7 +448,7 @@ func TestPlanCreateDeclaresRootFormat(t *testing.T) {
 	if !ok || w.Path != filepath.Join(resolved.RootDir, "yoby.toml") || !w.IfMissing || w.Perm != 0o600 {
 		t.Fatalf("segundo paso = %#v, esperaba la declaración sin reemplazo", steps[1])
 	}
-	if f, err := target.ParseRootFormat([]byte(w.Content)); err != nil || f != target.RootFormat {
+	if f, err := target.ParseRootFormat([]byte(w.Content)); err != nil || f != target.InitialRootFormat {
 		t.Fatalf("la declaración escrita es %q: %d, %v", w.Content, f, err)
 	}
 }
@@ -544,8 +550,8 @@ func TestPlanCreateEnvironmentDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(WorkspaceSubdirs) != 11 {
-		t.Errorf("WorkspaceSubdirs = %v, se esperaban once carpetas", WorkspaceSubdirs)
+	if len(WorkspaceSubdirs) != 12 {
+		t.Errorf("WorkspaceSubdirs = %v, se esperaban doce carpetas", WorkspaceSubdirs)
 	}
 	want := map[string]os.FileMode{
 		WorkspaceHomeDir(res.WorkspaceDir):         0o755,

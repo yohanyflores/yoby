@@ -25,8 +25,8 @@ dexec $IT_WS_FWD sh -c 'for i in $(seq 100); do grep -q "0100007F:1435 00000000:
 # Escenario: Puertos con distinto alcance (--list), sin reenviar ni arrancar
 # nada.
 exec yoby forward --list --workspace $IT_WS_FWD --json
-stdout '\{"port":5173,"scope":"localhost","reachable":true\}'
-stdout '\{"port":8000,"scope":"all","reachable":true\}'
+stdout '\{"port":5173,"scope":"localhost","listening":true,"reachable":true,'
+stdout '\{"port":8000,"scope":"all","listening":true,"reachable":true,'
 exec yoby forward --list --workspace $IT_WS_FWD
 stdout '5173\s+solo localhost'
 stdout '8000\s+todas las interfaces'
@@ -45,7 +45,7 @@ stdout 'app-local'
 # Con el reenvío activo, --list sigue viendo la app de 5173 en localhost:
 # descuenta el puente.
 exec yoby forward --list --workspace $IT_WS_FWD --json
-stdout '\{"port":5173,"scope":"localhost","reachable":true\}'
+stdout '\{"port":5173,"scope":"localhost","listening":true,"reachable":true,'
 
 # Escenario: Cortar el reenvío con una conexión abierta a través del puente:
 # el puente y el hijo de esa conexión corren hasta el corte.

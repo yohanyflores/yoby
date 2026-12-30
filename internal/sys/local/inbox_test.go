@@ -503,3 +503,88 @@ func TestInboxAbortErrorAlObservar(t *testing.T) {
 		t.Fatalf("se borró: %v", err)
 	}
 }
+
+// Read lee solo el archivo que se listó, con un tope, y sin seguir lo que el
+// contenedor ponga en su lugar.
+func TestInboxRead(t *testing.T) {
+	root, inbox := inboxRoot(t)
+	p := filepath.Join(inbox, "nota.txt")
+	outside := filepath.Join(t.TempDir(), "secreto")
+	for path, content := range map[string]string{p: "0123456789", outside: "0123456789"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in, err := OpenInbox(root, "workspaces/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	entries, err := in.Entries()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, err = %v", entries, err)
+	}
+	e := entries[0]
+	for limit, want := range map[int64]string{4: "0123", 10: "0123456789", 100: "0123456789"} {
+		if got, err := in.Read(e, limit); err != nil || string(got) != want {
+			t.Fatalf("tope %d: %q, %v", limit, got, err)
+		}
+	}
+	if _, err := in.Read(InboxEntry{Name: "../nota.txt"}, 10); err == nil {
+		t.Fatal("aceptó un nombre que escapa")
+	}
+	// El nombre lo pone el contenedor: en un error va escapado.
+	if _, err := in.Read(InboxEntry{Name: "a\x1b[35m.txt"}, 10); err == nil || strings.Contains(err.Error(), "\x1b") || !strings.Contains(err.Error(), `a\x1b[35m.txt`) {
+		t.Fatalf("error con el nombre sin escapar: %q", err)
+	}
+	if got := shownName("captura uno ñ.png"); got != "captura uno ñ.png" {
+		t.Fatalf("un nombre normal cambió: %s", got)
+	}
+
+	restore := func() {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, put := range map[string]func() error{
+		"ausente":  func() error { return nil },
+		"enlace":   func() error { return os.Symlink(outside, p) },
+		"colgante": func() error { return os.Symlink("falta", p) },
+		"carpeta":  func() error { return os.Mkdir(p, 0o755) },
+		"fifo":     func() error { return syscall.Mkfifo(p, 0o644) },
+		// Mismo tamaño y misma fecha: lo distingue la identidad. El original
+		// sigue vivo en otro nombre, así que su inodo no se reutiliza.
+		"otro archivo": func() error {
+			if err := os.WriteFile(p, []byte("9876543210"), 0o644); err != nil {
+				return err
+			}
+			return os.Chtimes(p, e.ModTime, e.ModTime)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			keep := filepath.Join(root, "original")
+			if err := os.Rename(p, keep); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				restore()
+				if err := os.Rename(keep, p); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			if err := put(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := in.Read(e, 100); !errors.Is(err, ErrInboxChanged) || got != nil {
+				t.Fatalf("got %q, err = %v", got, err)
+			}
+		})
+	}
+	// El mismo archivo, escrito encima: cambian su tamaño y su fecha.
+	if err := os.WriteFile(p, []byte("otro contenido"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.Read(e, 100); !errors.Is(err, ErrInboxChanged) {
+		t.Fatalf("err = %v", err)
+	}
+}

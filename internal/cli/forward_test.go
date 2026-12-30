@@ -189,7 +189,7 @@ func TestForwardCLIWindow(t *testing.T) {
 		if code := app.Execute([]string{"forward", "--window", "--workspace", "api-fix", "5173"}); code != ExitOK {
 			t.Fatalf("código = %d, stderr = %q", code, stderr.String())
 		}
-		if got.Workspace != "api-fix" || strings.Join(got.Ports, ",") != "5173" || !strings.Contains(stdout.String(), "una pestaña de la ventana de api-fix") {
+		if got.Workspace != "api-fix" || strings.Join(got.Ports, ",") != "5173" || !strings.Contains(stdout.String(), "un panel de la pestaña de reenvíos de la ventana de api-fix") {
 			t.Fatalf("opciones = %+v, salida = %q", got, stdout.String())
 		}
 	})

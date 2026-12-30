@@ -51,12 +51,12 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 			"projects/<proyecto>/ports.toml), usa ese, como si se indicara.\n\n" +
 			"Con --list, muestra los puertos del workspace sin reenviar nada: los que escuchan en el contenedor,\n" +
 			"con su alcance, los configurados y los que se reenvían en este host, con su dirección local.\n\n" +
-			"Con --stop <puerto>, termina el reenvío vivo de ese puerto (y su pestaña); con --open <puerto>, abre\n" +
+			"Con --stop <puerto>, termina el reenvío vivo de ese puerto (y su panel); con --open <puerto>, abre\n" +
 			"su dirección local en el navegador.\n\n" +
-			"Con --window, abre el reenvío en una pestaña de la ventana del workspace (kitty; si ya existe, la\n" +
-			"enfoca) o en una ventana aparte (ghostty), y termina. Ahí el reenvío se vuelve a levantar solo si\n" +
-			"se cae, con los mismos puertos locales, hasta Ctrl+C o cerrar la pestaña. Con kitty, la ventana\n" +
-			"del workspace tiene que estar abierta.\n\n" +
+			"Con --window, abre el reenvío en un panel de la pestaña de reenvíos de la ventana del workspace\n" +
+			"(kitty; si ya existe, lo enfoca) o en una ventana aparte (ghostty), y termina. Ahí el reenvío se\n" +
+			"vuelve a levantar solo si se cae, con los mismos puertos locales, hasta Ctrl+C o cerrar el panel.\n" +
+			"Con kitty, la ventana del workspace tiene que estar abierta.\n\n" +
 			"El workspace es el de --workspace o, si no se indica, el de la ventana (YOBY_WORKSPACE).",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -130,7 +130,7 @@ func (a *App) newForwardCmd(h forwardHandlers) *cobra.Command {
 	})
 	cmd.Flags().StringVar(&workspace, "workspace", "", "Workspace de origen (por defecto, YOBY_WORKSPACE)")
 	cmd.Flags().BoolVar(&list, "list", false, "Mostrar los puertos que escuchan en el contenedor y su alcance")
-	cmd.Flags().BoolVar(&window, "window", false, "Abrir el reenvío en una pestaña de la ventana del workspace y terminar")
+	cmd.Flags().BoolVar(&window, "window", false, "Abrir el reenvío en un panel de la ventana del workspace y terminar")
 	cmd.Flags().BoolVar(&keep, "keep", false, "Volver a levantar el reenvío si se cae")
 	_ = cmd.Flags().MarkHidden("keep")
 	cmd.Flags().BoolVar(&stop, "stop", false, "Terminar el reenvío vivo de un puerto")

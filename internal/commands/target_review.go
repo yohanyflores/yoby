@@ -19,8 +19,8 @@ import (
 )
 
 // Revisión, en el target, de lo que se perdería al borrar un workspace
-// (ADR-0033). Git corre siempre en el contenedor desechable, con repositories/
-// y lanes/ en solo lectura (ADR-0021).
+// (ADR-0033). Git corre siempre en el contenedor desechable, con repositories/,
+// lanes/ y worktrees/ en solo lectura (ADR-0021, ADR-0046).
 
 // ReviewWork es la versión local de la revisión. image es la experiencia del
 // workspace, o "" si no se conoce: si falta o no sirve, los repositorios quedan
@@ -30,7 +30,7 @@ func (t localTarget) ReviewWork(ctx context.Context, rootDir string, wsID catalo
 	if err != nil {
 		return workspace.WorkReview{}, err
 	}
-	res := workspace.WorkReview{Checkouts: []workspace.CheckoutWork{}, Lanes: []string{}, Leftover: leftover}
+	res := workspace.WorkReview{Checkouts: []workspace.CheckoutWork{}, Lanes: []string{}, Worktrees: []string{}, Leftover: leftover}
 	paths := resolveWorkspaceStructurePaths(filepath.Join(rootDir, "workspaces", wsID.String()))
 	inbox, err := t.ListInbox(rootDir, wsID)
 	if err != nil {
@@ -46,8 +46,8 @@ func (t localTarget) ReviewWork(ctx context.Context, rootDir string, wsID catalo
 	}
 	res.Inbox, res.Sandbox, res.Services = len(inbox), sandbox, services
 
-	obs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
-	if res.Checkouts, res.Lanes, err = listCheckouts(obs); err != nil {
+	obs := paths.observer()
+	if res.Checkouts, res.Lanes, res.Worktrees, err = listCheckouts(obs); err != nil {
 		return workspace.WorkReview{}, reviewFailed(wsID, err)
 	}
 	if len(res.Checkouts) == 0 {
@@ -65,11 +65,7 @@ func (t localTarget) ReviewWork(ctx context.Context, rootDir string, wsID catalo
 		return res, nil
 	}
 
-	mountRepos, err := obs.ReposDirExists()
-	if err != nil {
-		return workspace.WorkReview{}, reviewFailed(wsID, err)
-	}
-	mountLanes, err := obs.LanesDirExists()
+	mountRepos, mountLanes, mountWorktrees, err := relayMounts(obs)
 	if err != nil {
 		return workspace.WorkReview{}, reviewFailed(wsID, err)
 	}
@@ -86,6 +82,8 @@ func (t localTarget) ReviewWork(ctx context.Context, rootDir string, wsID catalo
 		MountRepositories: mountRepos,
 		LanesDir:          paths.lanesDir,
 		MountLanes:        mountLanes,
+		WorktreesDir:      paths.worktreesDir,
+		MountWorktrees:    mountWorktrees,
 		ReadOnly:          true,
 		UID:               t.info.UID,
 		GID:               t.info.GID,
@@ -138,23 +136,24 @@ func hasEntries(dir string) (bool, error) {
 	return len(entries) > 0, err
 }
 
-// listCheckouts lista lo que hay en repositories/ y en cada lane, declarado o
-// no en el proyecto, y las lanes, también las vacías.
-func listCheckouts(obs workspace.AnchoredObserver) (out []workspace.CheckoutWork, laneNames []string, err error) {
-	out, laneNames = []workspace.CheckoutWork{}, []string{}
+// listCheckouts lista lo que hay en repositories/, en cada lane y en cada
+// worktree de worktrees/, declarado o no en el proyecto, y las lanes, también
+// las vacías.
+func listCheckouts(obs workspace.AnchoredObserver) (out []workspace.CheckoutWork, laneNames, worktreeNames []string, err error) {
+	out, laneNames, worktreeNames = []workspace.CheckoutWork{}, []string{}, []string{}
 	add := func(lane, repo, rel string) {
 		out = append(out, workspace.CheckoutWork{Repository: repo, Lane: lane, Path: rel, Unpushed: []workspace.UnpushedWork{}})
 	}
 	repos, err := obs.ListRepos()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, r := range repos {
 		add("", r.Name, path.Join("repositories", r.Name))
 	}
 	lanes, err := obs.ListLanes()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, l := range lanes {
 		if !l.IsDir {
@@ -164,14 +163,33 @@ func listCheckouts(obs workspace.AnchoredObserver) (out []workspace.CheckoutWork
 		laneNames = append(laneNames, l.Name)
 		_, _, entries, err := obs.ListLaneEntries(l.Name)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, e := range entries {
 			add(l.Name, e.Name, path.Join("lanes", l.Name, e.Name))
 		}
 	}
 	slices.Sort(laneNames)
-	return out, laneNames, nil
+	worktrees, err := obs.ListWorktrees()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, w := range worktrees {
+		if !w.IsDir {
+			add("", w.Name, path.Join("worktrees", w.Name))
+			continue
+		}
+		worktreeNames = append(worktreeNames, w.Name)
+		_, _, entries, err := obs.ListWorktreeEntries(w.Name)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, e := range entries {
+			out = append(out, workspace.CheckoutWork{Repository: e.Name, Worktree: w.Name, Path: path.Join("worktrees", w.Name, e.Name), Unpushed: []workspace.UnpushedWork{}})
+		}
+	}
+	slices.Sort(worktreeNames)
+	return out, laneNames, worktreeNames, nil
 }
 
 // reviewImageProblem dice por qué image no sirve para revisar; "" si sirve.
@@ -196,29 +214,64 @@ type checkoutReviewer struct {
 	ctx   context.Context
 	paths workspaceStructurePaths
 	// seen son las carpetas ya revisadas y refs, los repositorios (por su
-	// directorio de Git) cuyas ramas y stashes ya se informaron.
+	// directorio de Git) cuyas ramas y stashes ya se leyeron.
 	seen map[string]bool
 	refs map[string]bool
+	// repos son los repositorios en el orden en que aparecieron, con sus
+	// ramas sin subir y su primer checkout, que lleva lo del repositorio.
+	repos []*reviewedRepo
+}
+
+// reviewedRepo es lo que se leyó de las referencias de un repositorio.
+type reviewedRepo struct {
+	commonDir string
+	carrier   int // índice, en la salida, de su primer checkout
+	branches  []local.GitUnpushedBranch
+	// orphans son los commits de HEADs de worktrees que ya no están.
+	orphans []int
 }
 
 // reviewAll revisa checkouts y los worktrees que sus repositorios registran en
-// otras carpetas de repositories/ o lanes/, como los que crea un agente dentro
-// del propio repositorio. Solo falla si falla el relevo.
+// otras carpetas de repositories/, lanes/ o worktrees/, como los que crea un
+// agente dentro del propio repositorio. Después reparte los commits sin
+// subir: los de una rama, al checkout que la tiene activa; los demás y los
+// stashes, al repositorio. Solo falla si falla el relevo.
 func (r *checkoutReviewer) reviewAll(checkouts []workspace.CheckoutWork) ([]workspace.CheckoutWork, error) {
 	for _, c := range checkouts {
 		r.seen[r.dir(c.Path)] = true
 	}
 	out := make([]workspace.CheckoutWork, 0, len(checkouts))
+	commonDirs := []string{}
 	// La lista crece con los worktrees que aparecen.
 	for queue := checkouts; len(queue) > 0; {
 		c := queue[0]
 		queue = queue[1:]
-		extra, err := r.review(&c)
+		commonDir, extra, err := r.review(&c, len(out))
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, c)
+		commonDirs = append(commonDirs, commonDir)
 		queue = append(queue, extra...)
+	}
+	for _, repo := range r.repos {
+		for _, b := range repo.branches {
+			owner := -1
+			for i, c := range out {
+				if commonDirs[i] == repo.commonDir && c.Branch == b.Branch {
+					owner = i
+					break
+				}
+			}
+			if owner >= 0 {
+				out[owner].Unpushed = append(out[owner].Unpushed, workspace.UnpushedWork{Branch: b.Branch, Commits: b.Commits})
+				continue
+			}
+			out[repo.carrier].Unpushed = append(out[repo.carrier].Unpushed, workspace.UnpushedWork{Branch: b.Branch, Commits: b.Commits, OtherBranch: true})
+		}
+		for _, n := range repo.orphans {
+			out[repo.carrier].Unpushed = append(out[repo.carrier].Unpushed, workspace.UnpushedWork{Commits: n, OtherBranch: true})
+		}
 	}
 	return out, nil
 }
@@ -228,36 +281,43 @@ func (r *checkoutReviewer) dir(rel string) string {
 	if sub, ok := strings.CutPrefix(rel, "lanes/"); ok {
 		return filepath.Join(r.paths.lanesDir, sub)
 	}
+	if sub, ok := strings.CutPrefix(rel, "worktrees/"); ok {
+		return filepath.Join(r.paths.worktreesDir, sub)
+	}
 	return filepath.Join(r.paths.reposDir, strings.TrimPrefix(rel, "repositories/"))
 }
 
-func (r *checkoutReviewer) review(c *workspace.CheckoutWork) ([]workspace.CheckoutWork, error) {
+// review revisa c, que irá en la posición index de la salida. Devuelve el
+// directorio de Git de su repositorio ("" si no se pudo leer) y los
+// worktrees que aparecieron.
+func (r *checkoutReviewer) review(c *workspace.CheckoutWork, index int) (string, []workspace.CheckoutWork, error) {
 	dir := r.dir(c.Path)
 	co, err := local.GitReviewCheckout(r.ctx, dir)
 	c.Changes, c.Hidden, c.Ignored = co.Changes, co.Hidden, co.Ignored
+	c.Branch, c.Detached = co.Branch, co.Detached
 	if co.DetachedUnpushed > 0 {
 		c.Unpushed = append(c.Unpushed, workspace.UnpushedWork{Commits: co.DetachedUnpushed})
 	}
 	if err := r.note(c, err); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	// Las referencias son del repositorio: se informan una vez.
+	// Las referencias son del repositorio: se leen una vez.
 	if co.CommonDir == "" || r.refs[co.CommonDir] {
-		return nil, nil
+		return co.CommonDir, nil, nil
 	}
 	r.refs[co.CommonDir] = true
+	repo := &reviewedRepo{commonDir: co.CommonDir, carrier: index}
+	r.repos = append(r.repos, repo)
 	refs, err := local.GitReviewRefs(r.ctx, dir)
-	for _, b := range refs.Unpushed {
-		c.Unpushed = append(c.Unpushed, workspace.UnpushedWork{Branch: b.Branch, Commits: b.Commits})
-	}
+	repo.branches = refs.Unpushed
 	c.Stashes = refs.Stashes
 	if err := r.note(c, err); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
 	var extra []workspace.CheckoutWork
 	for _, wt := range refs.Worktrees {
-		host, rel, ok := workspace.HostCheckoutPath(wt.Path, r.paths.reposDir, r.paths.lanesDir)
+		host, rel, ok := workspace.HostCheckoutPath(wt.Path, r.paths.reposDir, r.paths.lanesDir, r.paths.worktreesDir)
 		if ok && r.seen[host] || wt.Bare {
 			continue
 		}
@@ -270,14 +330,14 @@ func (r *checkoutReviewer) review(c *workspace.CheckoutWork) ([]workspace.Checko
 			}
 			if err != nil {
 				if err := r.note(c, err); err != nil {
-					return nil, err
+					return "", nil, err
 				}
 				continue
 			}
 		}
 		if exists {
 			r.seen[host] = true
-			extra = append(extra, workspace.CheckoutWork{Repository: c.Repository, Lane: c.Lane, Path: rel, Unpushed: []workspace.UnpushedWork{}})
+			extra = append(extra, workspace.CheckoutWork{Repository: c.Repository, Lane: c.Lane, Worktree: c.Worktree, Path: rel, Unpushed: []workspace.UnpushedWork{}})
 			continue
 		}
 		// Un worktree que ya no está, o que está fuera de lo que se revisa,
@@ -285,14 +345,14 @@ func (r *checkoutReviewer) review(c *workspace.CheckoutWork) ([]workspace.Checko
 		if wt.Detached && strings.Trim(wt.HEAD, "0") != "" {
 			n, err := local.GitCountUnpushed(r.ctx, dir, wt.HEAD)
 			if err := r.note(c, err); err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			if n > 0 {
-				c.Unpushed = append(c.Unpushed, workspace.UnpushedWork{Commits: n})
+				repo.orphans = append(repo.orphans, n)
 			}
 		}
 	}
-	return extra, nil
+	return co.CommonDir, extra, nil
 }
 
 // note anota en c por qué no se pudo revisar entero. Un fallo del relevo o una

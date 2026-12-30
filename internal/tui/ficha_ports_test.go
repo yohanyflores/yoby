@@ -2,6 +2,7 @@ package tui
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,12 +34,19 @@ func portsFake() *fake {
 func TestFichaPortsStatus(t *testing.T) {
 	h := newHarness(t, portsFake(), 120, 40)
 	h.toNetwork()
-	h.fichaShows("3000 reenviado → 127.0.0.1:3000, sin aplicación detrás",
-		"4000 reintentando → 127.0.0.1:4001",
-		"5173 web reenviado → 127.0.0.1:5174",
+	h.fichaShows("→ ◐ 127.0.0.1:3000, sin aplicación detrás",
+		"→ ◐ 127.0.0.1:4001, reintentando",
+		"→ ● 127.0.0.1:5174",
 		"8000 todas las interfaces",
 		"1 escondido(s)")
 	h.mustNotShow("9229")
+	// Los dos puntos: origen y reenvío, con la leyenda.
+	h.fichaShows("contenedor → este host",
+		"○ 3000 no escucha",
+		"● 4000 todas las interfaces",
+		"● 5173 web solo localhost (con puente)",
+		"● 8000 todas las interfaces → ○ sin reenviar",
+		"→ ○ sin reenviar")
 	// El primero, el 3000: reenviado y roto.
 	h.fichaShows("Reenvío: reenviado a 127.0.0.1:3000, listo (proceso 7).")
 	// Hasta el 5173: su detalle y ⏎ abre.
@@ -78,7 +86,7 @@ func TestFichaPortsStop(t *testing.T) {
 	h.keys("down", "down", "space")
 	h.pickMenu("port:stop:5173")
 	h.settle()
-	h.fichaShows("Reenvío del 5173 (127.0.0.1:5174) terminado, con su pestaña.", "5173 web solo localhost (con puente)")
+	h.fichaShows("Reenvío del 5173 (127.0.0.1:5174) terminado.", "5173 web solo localhost (con puente)")
 	if got := f.list(&f.misef().fwdCalls); !slices.Contains(got, "stop api 5173") {
 		t.Fatalf("llamadas %v", got)
 	}
@@ -115,7 +123,7 @@ func TestFichaPortsConfigure(t *testing.T) {
 	h.typeText("api")
 	h.keys("enter")
 	h.settle()
-	h.fichaShows("Guardado en api: el 8000.", "8000 api definido, escucha y sin reenviar")
+	h.fichaShows("Guardado en api: el 8000.", "8000 api todas las interfaces", "→ ✕ sin reenviar (definido)")
 
 	h.keys("space")
 	h.pickMenu("port:local:8000")
@@ -240,7 +248,7 @@ func TestFichaPortsAdd(t *testing.T) {
 	h.keys("enter")
 	h.settle()
 	h.fichaShows("Definido el 3000 en api: ⏎ lo reenvía.",
-		"3000 definido, no escucha y sin reenviar",
+		"3000 no escucha", "→ ✕ sin reenviar (definido)",
 		"Definido: en el workspace.",
 		"⏎ lo reenvía cuando escuche")
 	if st, _ := portStatus(f.misef().ports["api"][0]); st.Render("x") != sDanger.Render("x") {
@@ -351,6 +359,10 @@ func TestFichaPortsAppearOpenLiveAndNotify(t *testing.T) {
 		t.Fatalf("llamadas %v", got)
 	}
 	h.fichaShows("Apareció el 6006.", "Apareció el 5173: abierto http://127.0.0.1:5174 en el navegador.")
+	// La ficha está a la vista: no hay notificación del escritorio.
+	if got := f.list(&f.ctlf().notified); len(got) > 0 {
+		t.Fatalf("notificó desde la ficha: %q", got)
+	}
 }
 
 // Si el workspace se apaga con red a la vista, lo dice y deja de ofrecer
@@ -420,5 +432,67 @@ func TestFichaPortsSelectionAfterError(t *testing.T) {
 	h.settle()
 	if r, ok := h.m.selectedRow(); !ok || r.port == nil || r.port.Port != 5173 {
 		t.Fatalf("fila elegida = %+v", r)
+	}
+}
+
+// Con el control de api vivo, la ficha no reenvía ni abre lo que aparece:
+// lo hace el control; solo lo marca como nuevo. notify sigue igual
+// (ADR-0045).
+func TestFichaPortsAppearWithControl(t *testing.T) {
+	f := fichaFake()
+	f.misef().ports["api"] = []commands.ListenedPort{}
+	f.ctlf().alive["api"] = true
+	h := newHarness(t, f, 120, 40)
+	h.toNetwork()
+	mf := f.misef()
+	f.mu.Lock()
+	mf.ports["api"] = []commands.ListenedPort{
+		{Port: 5173, Scope: "all", Listening: true, Reachable: true, Config: commands.PortConfig{OnAppear: "open"}},
+		{Port: 7000, Scope: "all", Listening: true, Reachable: true, Config: commands.PortConfig{OnAppear: "forward"}},
+		{Port: 6006, Scope: "all", Listening: true, Reachable: true, Config: commands.PortConfig{OnAppear: "notify"}},
+	}
+	f.mu.Unlock()
+	h.tickNet()
+	if got := f.list(&mf.fwdCalls); slices.ContainsFunc(got, func(c string) bool { return strings.HasPrefix(c, "window") || strings.HasPrefix(c, "open") }) {
+		t.Fatalf("la ficha reenvió con el control vivo: %v", got)
+	}
+	h.fichaShows("Apareció el 6006.", "5173 nuevo todas las interfaces", "7000 nuevo todas las interfaces")
+}
+
+// Reenviar a mano con el control vivo: como sin el control.
+func TestFichaPortsManualWithControl(t *testing.T) {
+	f := redFake()
+	f.ctlf().alive["api"] = true
+	h := newHarness(t, f, 120, 40)
+	h.toNetwork()
+	h.keys("enter")
+	h.settle()
+	if got := f.list(&f.misef().fwdCalls); !slices.ContainsFunc(got, func(c string) bool { return strings.HasPrefix(c, "window api ") }) {
+		t.Fatalf("llamadas %v", got)
+	}
+}
+
+// Cada punto, con su forma y su color: el origen en el contenedor y el
+// reenvío en este host.
+func TestPortDots(t *testing.T) {
+	ready := &commands.LiveForward{Port: 9000, Local: 9001, State: "ready"}
+	cases := []struct {
+		name           string
+		p              commands.ListenedPort
+		source, fwd    string
+		sStyle, fStyle string
+	}{
+		{"listo", commands.ListenedPort{Scope: "localhost", Listening: true, Reachable: true, Forward: ready}, "● ", "● ", "ok", "ok"},
+		{"otra dirección y no llega", commands.ListenedPort{Scope: "other", Listening: true, Forward: ready}, "◐ ", "✕ ", "warn", "danger"},
+		{"sin aplicación detrás", commands.ListenedPort{Scope: "none", Forward: ready}, "○ ", "◐ ", "muted", "warn"},
+		{"definido sin reenviar", commands.ListenedPort{Scope: "all", Listening: true, Reachable: true, Config: commands.PortConfig{Declared: true}}, "● ", "✕ ", "ok", "danger"},
+		{"sin reenviar", commands.ListenedPort{Scope: "all", Listening: true, Reachable: true}, "● ", "○ ", "ok", "muted"},
+	}
+	styles := map[string]string{"ok": sOK.Render("x"), "warn": sWarn.Render("x"), "danger": sDanger.Render("x"), "muted": sMuted.Render("x")}
+	for _, c := range cases {
+		s, f := sourceDot(c.p), forwardDot(c.p)
+		if s.t != c.source || f.t != c.fwd || s.st.Render("x") != styles[c.sStyle] || f.st.Render("x") != styles[c.fStyle] {
+			t.Errorf("%s: origen %q, reenvío %q", c.name, s.t, f.t)
+		}
 	}
 }

@@ -597,7 +597,7 @@ func TestPlanForwardTab(t *testing.T) {
 	wsID := mustID(t, "api-fix")
 	p := PlanForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", wsID, []string{"5173", "8000:8080"}, "/abs/yoby", false)
 	step := p.Steps[0].(plan.KittyTabStep)
-	if step.Binary != "/fake/kitty" || step.Socket != "/run/s.sock" || step.Title != "reenvío 5173 8000:8080" ||
+	if step.Binary != "/fake/kitty" || step.Socket != "/run/s.sock" || step.Title != "reenvío 5173 8000:8080" || step.Group != "forwards" || step.GroupTitle != "🔌 reenvíos" ||
 		!slices.Equal(step.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "5173", "8000:8080"}) ||
 		!maps.Equal(step.Env, map[string]string{"YOBY_WORKSPACE": "api-fix"}) {
 		t.Fatalf("paso = %+v", step)
@@ -606,5 +606,179 @@ func TestPlanForwardTab(t *testing.T) {
 	open := PlanForwardTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/s.sock", wsID, []string{"5173"}, "/abs/yoby", true).Steps[0].(plan.KittyTabStep)
 	if !slices.Equal(open.Args, []string{"/abs/yoby", "forward", "--workspace", "api-fix", "--keep", "--open-browser", "5173"}) {
 		t.Fatalf("con navegador = %q", open.Args)
+	}
+}
+
+// ADR-0046: el worktree, en una pestaña de kitty marcada con su nombre, o en
+// una ventana aparte de ghostty que no cuenta como la principal.
+func TestPlanWorktreeTabAndLaunch(t *testing.T) {
+	wsID, name := mustID(t, "api-fix"), mustID(t, "fix-login")
+	tab := PlanWorktreeTab(Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}, "/run/k.sock", wsID, name, "/abs/yoby").Steps[0].(plan.KittyTabStep)
+	want := plan.KittyTabStep{Binary: "/fake/kitty", Socket: "/run/k.sock", Title: "🌿 fix-login", Mark: "fix-login", MarkVar: "yoby_worktree",
+		Args: []string{"/abs/yoby", "attach", "api-fix", "--worktree", "fix-login"}, Env: map[string]string{"YOBY_WORKSPACE": "api-fix"}}
+	if !reflect.DeepEqual(tab, want) {
+		t.Fatalf("pestaña = %+v", tab)
+	}
+	stepG := PlanWorktreeLaunch(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, name, "/abs/yoby").Steps[0].(plan.TerminalLaunchStep)
+	wantArgsG := []string{"--class=dev.yoby.ws-api-fix", "--title=yoby · api-fix · fix-login",
+		"--clipboard-write=allow", "--clipboard-read=deny", "-e", "/abs/yoby", "attach", "api-fix", "--worktree", "fix-login"}
+	if !slices.Equal(stepG.Args, wantArgsG) {
+		t.Fatalf("ventana de ghostty = %q", stepG.Args)
+	}
+	windows := []Window{{Address: "0x9", Class: WindowClass(wsID), Title: WorktreeWindowTitle(wsID, name)}}
+	if _, ok := MainWindow(wsID, windows); ok {
+		t.Error("la ventana del worktree contó como la principal")
+	}
+}
+
+// La ventana de kitty con socket nace con el tab `control` y el del
+// workspace, con el foco en el segundo y el título fijo; con el control vivo,
+// solo con el del workspace (ADR-0045).
+func TestPlanWorkspaceWindowControl(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	kitty := Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}
+	dir := KittySocketDir("/run/user/1000")
+	keys := map[config.KeyAction]config.KittyKey{config.KeyControl: "ctrl+alt+y"}
+
+	p := PlanWorkspaceWindow(kitty, wsID, "/abs/yoby", keys, WindowOptions{AgentHandoff: "h1", SocketDir: dir, Control: true})
+	step := p.Steps[len(p.Steps)-1].(plan.TerminalLaunchStep)
+	want := "os_window_class dev.yoby.ws-api-fix\nos_window_title yoby · api-fix\n" +
+		"new_tab ⚙️ control\nlaunch --var yoby_tab=control '/abs/yoby' 'control' 'api-fix'\n" +
+		"new_tab 💻 api-fix\nlaunch --var yoby_tab=workspace '/abs/yoby' 'attach' 'api-fix' '--agent-handoff' 'h1'\n" +
+		"focus\n"
+	if step.Stdin != want {
+		t.Fatalf("sesión =\n%s\nesperaba\n%s", step.Stdin, want)
+	}
+	if !slices.Contains(step.Args, "map ctrl+alt+y launch --type=background /abs/yoby control --toggle") {
+		t.Fatalf("sin el atajo del control: %q", step.Args)
+	}
+
+	// Con el control vivo: solo el tab del workspace, marcado, y el atajo.
+	p = PlanWorkspaceWindow(kitty, wsID, "/abs/yoby", keys, WindowOptions{SocketDir: dir})
+	step = p.Steps[len(p.Steps)-1].(plan.TerminalLaunchStep)
+	if step.Stdin != "os_window_class dev.yoby.ws-api-fix\nos_window_title yoby · api-fix\nnew_tab 💻 api-fix\nlaunch --var yoby_tab=workspace '/abs/yoby' 'attach' 'api-fix'\n" {
+		t.Fatalf("sesión con el control vivo =\n%s", step.Stdin)
+	}
+	if !slices.Contains(step.Args, "map ctrl+alt+y launch --type=background /abs/yoby control --toggle") {
+		t.Fatalf("sin el atajo del control: %q", step.Args)
+	}
+
+	// Sin socket: como antes, sin tab de control ni atajo.
+	for _, d := range []string{"", "/" + strings.Repeat("x", 90)} {
+		p = PlanWorkspaceWindow(kitty, wsID, "/abs/yoby", keys, WindowOptions{SocketDir: d, Control: true})
+		if !reflect.DeepEqual(p, PlanLaunch(kitty, wsID, "/abs/yoby", keys, "")) {
+			t.Fatalf("sin socket (%q) = %+v", d, p)
+		}
+		step = p.Steps[0].(plan.TerminalLaunchStep)
+		if strings.Contains(step.Stdin, "control") || slices.ContainsFunc(step.Args, func(a string) bool { return strings.Contains(a, "control --toggle") }) {
+			t.Fatalf("sin socket trae el control: %+v", step)
+		}
+	}
+
+	// ghostty: como antes.
+	g := PlanWorkspaceWindow(Choice{Name: config.TerminalGhostty, BinaryPath: "/fake/ghostty"}, wsID, "/abs/yoby", keys, WindowOptions{SocketDir: dir, Control: true})
+	if len(g.Steps) != 1 || slices.ContainsFunc(g.Steps[0].(plan.TerminalLaunchStep).Args, func(a string) bool { return strings.Contains(a, "control") }) {
+		t.Fatalf("ghostty = %+v", g.Steps)
+	}
+
+	// Atajo cambiado o desactivado.
+	p = PlanWorkspaceWindow(kitty, wsID, "/abs/yoby", map[config.KeyAction]config.KittyKey{config.KeyControl: "ctrl+alt+k"}, WindowOptions{SocketDir: dir, Control: true})
+	args := p.Steps[1].(plan.TerminalLaunchStep).Args
+	if !slices.Contains(args, "map ctrl+alt+k launch --type=background /abs/yoby control --toggle") ||
+		slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "map ctrl+alt+y ") }) {
+		t.Fatalf("atajo cambiado = %q", args)
+	}
+	p = PlanWorkspaceWindow(kitty, wsID, "/abs/yoby", nil, WindowOptions{SocketDir: dir, Control: true})
+	if slices.ContainsFunc(p.Steps[1].(plan.TerminalLaunchStep).Args, func(a string) bool { return strings.Contains(a, "control --toggle") }) {
+		t.Fatal("el atajo desactivado sigue en la ventana")
+	}
+}
+
+func TestControlKeyMap(t *testing.T) {
+	if got := ControlKeyMap("/abs/yoby", "ctrl+alt+y"); !slices.Equal(got, []string{"-o", "map ctrl+alt+y launch --type=background /abs/yoby control --toggle"}) {
+		t.Fatalf("= %q", got)
+	}
+	if got := ControlKeyMap("/abs/yo by", "ctrl+alt+y"); got != nil {
+		t.Fatalf("binario inseguro = %q", got)
+	}
+	if got := ControlKeyMap("/abs/yoby", ""); got != nil {
+		t.Fatalf("desactivado = %q", got)
+	}
+}
+
+func TestPlanWorkspaceAndControlTab(t *testing.T) {
+	wsID := mustID(t, "api-fix")
+	kitty := Choice{Name: config.TerminalKitty, BinaryPath: "/fake/kitty"}
+	ws := PlanWorkspaceTab(kitty, "/run/s.sock", wsID, "/abs/yoby", "h1").Steps[0].(plan.KittyTabStep)
+	if ws.Socket != "/run/s.sock" || ws.Mark != "workspace" || ws.MarkVar != "yoby_tab" || ws.Title != "💻 api-fix" ||
+		!slices.Equal(ws.Args, []string{"/abs/yoby", "attach", "api-fix", "--agent-handoff", "h1"}) ||
+		!maps.Equal(ws.Env, map[string]string{"YOBY_WORKSPACE": "api-fix"}) {
+		t.Fatalf("tab del workspace = %+v", ws)
+	}
+	c := PlanControlTab(kitty, "/run/s.sock", wsID, "/abs/yoby").Steps[0].(plan.KittyTabStep)
+	if c.Mark != "control" || c.MarkVar != "yoby_tab" || c.Title != "⚙️ control" ||
+		!slices.Equal(c.Args, []string{"/abs/yoby", "control", "api-fix"}) {
+		t.Fatalf("tab del control = %+v", c)
+	}
+}
+
+func TestNeedsWorkspaceTab(t *testing.T) {
+	tab := func(v string) KittyTabInfo { return KittyTabInfo{Vars: map[string]string{"yoby_tab": v}} }
+	cases := []struct {
+		name string
+		tabs []KittyTabInfo
+		want bool
+	}{
+		{"solo el control", []KittyTabInfo{tab("control")}, true},
+		{"control y un reenvío", []KittyTabInfo{tab("control"), {Vars: map[string]string{"yoby_forward": "5173"}}}, true},
+		{"control y workspace", []KittyTabInfo{tab("control"), tab("workspace")}, false},
+		{"solo el workspace", []KittyTabInfo{tab("workspace")}, false},
+		{"ventana sin marcas", []KittyTabInfo{{Vars: map[string]string{}}}, false},
+		{"sin tabs", nil, false},
+	}
+	for _, c := range cases {
+		if got := NeedsWorkspaceTab(c.tabs); got != c.want {
+			t.Errorf("%s = %v", c.name, got)
+		}
+	}
+	if got := KittyWindowSocket("/run/user/1000/yoby/kitty", mustID(t, "api-fix"), 4242); got != "/run/user/1000/yoby/kitty/api-fix-4242.sock" {
+		t.Errorf("KittyWindowSocket = %q", got)
+	}
+	if KittyWindowSocket("", mustID(t, "api-fix"), 4242) != "" || KittyWindowSocket("/d", mustID(t, "api-fix"), 0) != "" {
+		t.Error("sin carpeta o sin pid debería ser vacío")
+	}
+}
+
+// Al apagar se cierran las ventanas del workspace: en cada instancia de
+// kitty por su socket, las de su clase, y los demás procesos cuya única
+// ventana es de su clase. Un proceso con varias ventanas queda y se cuenta:
+// una ventana nueva de ghostty hereda la clase (ADR-0041). Nunca los de otro
+// workspace.
+func TestPlanCloseWindows(t *testing.T) {
+	wsID := mustID(t, "api")
+	windows := []Window{
+		{Class: "dev.yoby.ws-api", PID: 42}, // kitty, con socket
+		{Class: "dev.yoby.ws-api", PID: 77}, // ghostty de un reenvío
+		{Class: "dev.yoby.ws-api", PID: 90}, // ghostty con otra ventana del usuario
+		{Class: "dev.yoby.ws-api", PID: 90},
+		{Class: "dev.yoby.ws-api", PID: 91}, // terminal compartida con otra clase
+		{Class: "com.mitchellh.ghostty", PID: 91},
+		{Class: "dev.yoby.ws-api-fix", PID: 55}, // otro workspace
+		{Class: "dev.yoby.ws-api", PID: 1},
+	}
+	sockets := []string{"/run/k/api-42.sock", "/run/k/api-fix-43.sock", "/run/k/api-x.sock"}
+	p, shared := PlanCloseWindows(wsID, "/usr/bin/kitty", sockets, windows)
+	want := plan.WindowsCloseStep{Binary: "/usr/bin/kitty", Class: "dev.yoby.ws-api", Workspace: "api", Sockets: []string{"/run/k/api-42.sock"}, PIDs: []int{77}}
+	if len(p.Steps) != 1 || !reflect.DeepEqual(p.Steps[0], want) || shared != 2 {
+		t.Fatalf("plan = %+v, compartidas %d", p.Steps, shared)
+	}
+	// Sin kitty, la ventana de kitty se cierra por su proceso.
+	p, _ = PlanCloseWindows(wsID, "", sockets, windows)
+	if want := (plan.WindowsCloseStep{Class: "dev.yoby.ws-api", Workspace: "api", PIDs: []int{42, 77}}); len(p.Steps) != 1 || !reflect.DeepEqual(p.Steps[0], want) {
+		t.Fatalf("sin kitty = %+v", p.Steps)
+	}
+	// Sin nada que cerrar, el plan está vacío.
+	if p, shared := PlanCloseWindows(wsID, "/usr/bin/kitty", nil, windows[6:7]); len(p.Steps) != 0 || shared != 0 {
+		t.Fatalf("sin ventanas = %+v", p.Steps)
 	}
 }

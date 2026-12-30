@@ -81,7 +81,9 @@ func TestE2E(t *testing.T) {
 				k, _, _ := strings.Cut(kv, "=")
 				switch k {
 				case "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
-					"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH":
+					"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH",
+					// Ni las ventanas del escritorio del usuario (ADR-0041, ADR-0045).
+					"HYPRLAND_INSTANCE_SIGNATURE":
 					continue
 				default:
 					filtered = append(filtered, kv)

@@ -1,0 +1,137 @@
+# Worktrees con Docker real (ADR-0046): crear con el contenedor apagado, verlo
+# desde el contenedor, abrirlo en una ventana aparte, que mise ignore su
+# configuración, ver su trabajo en `workspace repos` y borrarlo con trabajo en
+# riesgo. La sesión propia con `attach --worktree` va en una prueba con PTY.
+trackws $IT_WS_WT
+env WS=$YOBY_TEST_ROOT/workspaces/$IT_WS_WT
+
+exec mkdir -p $WORK/repos/api $WORK/repos/web
+cp readme.txt $WORK/repos/api/README.md
+cp api-mise.toml $WORK/repos/api/mise.toml
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+cp readme.txt $WORK/repos/web/README.md
+exec git -C $WORK/repos/web init
+exec git -C $WORK/repos/web add .
+exec git -C $WORK/repos/web commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api --repo $WORK/repos/web
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_WT --project $IT_PROJ
+exec yoby project import-mise $IT_PROJ --from $IT_WS_WT --yes
+
+# Sin abrirlo nunca no se conoce la imagen con la que correr Git.
+exitcode 1 yoby worktree create $IT_WS_WT fix-login --json
+stdout '"code":"experience.image_missing"'
+stdout 'yoby open'
+! exists $WS/worktrees/fix-login
+
+# Escenario: Crear con el contenedor apagado. Cada repositorio queda en la
+# rama nueva, marcada para el worktree.
+faketerm ghostty $WORK/ghostty.log
+exec yoby open $IT_WS_WT --json
+exec yoby workspace stop $IT_WS_WT --json
+exec yoby worktree create $IT_WS_WT fix-login --json
+stdout '"worktree":"fix-login"'
+exec git -C $WS/worktrees/fix-login/api rev-parse --abbrev-ref HEAD
+stdout '^fix-login$'
+exec git -C $WS/worktrees/fix-login/web rev-parse --abbrev-ref HEAD
+stdout '^fix-login$'
+exec git -C $WS/repositories/web config branch.fix-login.yobyWorktree
+stdout '^fix-login$'
+exec yoby worktree list $IT_WS_WT --json
+stdout '"name":"fix-login","complete":true,"branch":"fix-login"'
+stdout '"session":"unknown"'
+exitcode 1 yoby worktree create $IT_WS_WT fix-login --json
+stdout '"code":"worktree.exists"'
+exec docker ps -q --filter label=yoby.workspace=$IT_WS_WT
+! stdout .
+
+# Sin el contenedor en marcha, open no abre nada.
+exitcode 1 yoby worktree open $IT_WS_WT fix-login --json
+stdout '"code":"workspace.not_running"'
+
+# El contenedor monta worktrees/ y el worktree es válido adentro.
+exec yoby open $IT_WS_WT --json
+dexec $IT_WS_WT git -C /workspace/worktrees/fix-login/api rev-parse --abbrev-ref HEAD
+stdout '^fix-login$'
+dexec $IT_WS_WT git -C /workspace/worktrees/fix-login/web status --porcelain
+! stdout .
+
+# Escenario: Con ghostty, el worktree se abre en una ventana aparte que corre
+# `yoby attach <ws> --worktree <nombre>`.
+faketerm ghostty $WORK/ghostty-wt.log
+exec yoby worktree open $IT_WS_WT fix-login --json
+stdout '"terminal":"ghostty","place":"window"'
+waitfile ghostty-wt.log
+grep 'ARG=--worktree' ghostty-wt.log
+grep 'ARG=fix-login' ghostty-wt.log
+grep 'yoby · '$IT_WS_WT' · fix-login' ghostty-wt.log
+
+# Escenario: mise ignora la configuración y las tareas del repositorio dentro
+# del worktree; la tarea importada sigue disponible.
+cp intrusa-mise.toml $WS/worktrees/fix-login/api/mise.toml
+exec mkdir -p $WS/worktrees/fix-login/api/mise-tasks
+cp peligro.sh $WS/worktrees/fix-login/api/mise-tasks/peligro
+exec chmod 755 $WS/worktrees/fix-login/api/mise-tasks/peligro
+dexecw $IT_WS_WT /workspace/worktrees/fix-login/api mise tasks ls
+stdout 'ubicacion'
+! stdout 'peligro|intrusa'
+exec rm -rf $WS/worktrees/fix-login/api/mise-tasks
+exec git -C $WS/worktrees/fix-login/api checkout -- mise.toml
+
+# Escenario: El trabajo del worktree en `workspace repos`.
+cp cambio.txt $WS/worktrees/fix-login/web/nuevo.txt
+exec git -C $WS/worktrees/fix-login/api commit --allow-empty -m 'sin subir'
+exec yoby workspace repos $IT_WS_WT --json
+stdout '"worktree":"fix-login","path":"worktrees/fix-login/web","branch":"fix-login","changes":1'
+stdout '"worktree":"fix-login","path":"worktrees/fix-login/api","branch":"fix-login","changes":0,"hidden":0,"unpushed":1'
+exec yoby workspace repos $IT_WS_WT
+stdout 'fix-login/web: fix-login · 1 cambio sin commitear'
+stdout 'fix-login/api: fix-login · 1 commit sin subir'
+
+# Escenario: Borrar con trabajo en riesgo. Sin --yes solo informa; con --yes
+# falla; repitiendo el nombre, borra todo.
+exec yoby worktree delete $IT_WS_WT fix-login --json
+stdout '"at_risk":true,"deleted":false'
+exitcode 1 yoby worktree delete $IT_WS_WT fix-login --yes --json
+stdout '"code":"worktree.unsaved_work"'
+exists $WS/worktrees/fix-login/web/nuevo.txt
+exitcode 2 yoby worktree delete $IT_WS_WT fix-login --yes --discard-work otro --json
+exec yoby worktree delete $IT_WS_WT fix-login --yes --discard-work fix-login --json
+stdout '"deleted":true'
+! exists $WS/worktrees/fix-login
+! exec git -C $WS/repositories/api rev-parse --verify --quiet refs/heads/fix-login
+! exec git -C $WS/repositories/web config branch.fix-login.yobyWorktree
+exec git -C $WS/repositories/api worktree list --porcelain
+! stdout 'fix-login'
+exec yoby worktree list $IT_WS_WT --json
+stdout '"worktrees":\[\]'
+exec git -C $WS/repositories/api status --porcelain
+! stdout .
+
+# Escenario: Sin trabajo en riesgo alcanza --yes, también con el contenedor
+# apagado.
+exec yoby worktree create $IT_WS_WT fix-2 --json
+exec yoby workspace stop $IT_WS_WT --json
+exec yoby worktree delete $IT_WS_WT fix-2 --yes --json
+stdout '"at_risk":false,"deleted":true'
+! exists $WS/worktrees/fix-2
+
+-- readme.txt --
+inicial
+-- cambio.txt --
+CAMBIADO
+-- api-mise.toml --
+[tasks.ubicacion]
+run = "pwd"
+-- intrusa-mise.toml --
+[tasks.intrusa]
+run = "echo NO"
+-- peligro.sh --
+#!/bin/sh
+echo PELIGRO

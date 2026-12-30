@@ -46,8 +46,8 @@ const (
 )
 
 // ForwardWindowResult es el resultado de `yoby forward --window`: el reenvío
-// corre en una pestaña de la ventana del workspace (kitty) o en una ventana
-// aparte (ghostty).
+// corre en un panel de la pestaña de reenvíos de la ventana del workspace
+// (kitty) o en una ventana aparte (ghostty).
 type ForwardWindowResult struct {
 	Workspace string   `json:"workspace"`
 	Ports     []string `json:"ports"`
@@ -56,15 +56,15 @@ type ForwardWindowResult struct {
 	// Live son los pedidos que ya se reenviaban: no se lanzan otra vez.
 	// Ports son los que se lanzaron; vacía si todos se reenviaban.
 	Live []LiveForward `json:"live,omitempty"`
-	// Focused dice que, con todos ya reenviados, se enfocó su pestaña.
+	// Focused dice que, con todos ya reenviados, se enfocó su panel.
 	Focused bool `json:"focused,omitempty"`
 }
 
 // Text devuelve la representación legible del resultado.
 func (r ForwardWindowResult) Text() string {
-	where := "una pestaña de la ventana de " + r.Workspace
+	where, closing := "un panel de la pestaña de reenvíos de la ventana de "+r.Workspace, "su panel"
 	if r.Place == ForwardInWindow {
-		where = "una ventana aparte de " + r.Terminal + " (" + r.Workspace + ")"
+		where, closing = "una ventana aparte de "+r.Terminal+" ("+r.Workspace+")", "la ventana"
 	}
 	var live string
 	if len(r.Live) > 0 {
@@ -76,12 +76,12 @@ func (r ForwardWindowResult) Text() string {
 	}
 	switch {
 	case len(r.Ports) == 0 && r.Focused:
-		return fmt.Sprintf("Ya se reenvía (%s): enfocada su pestaña de la ventana de %s.", live, r.Workspace)
+		return fmt.Sprintf("Ya se reenvía (%s): enfocado su panel en la ventana de %s.", live, r.Workspace)
 	case len(r.Ports) == 0:
 		return fmt.Sprintf("Ya se reenvía (%s).", live)
 	}
-	text := fmt.Sprintf("Reenvío de %s en %s: se vuelve a levantar si se cae, y termina al cerrarla.",
-		strings.Join(r.Ports, ", "), where)
+	text := fmt.Sprintf("Reenvío de %s en %s: se vuelve a levantar si se cae, y termina al cerrar %s.",
+		strings.Join(r.Ports, ", "), where, closing)
 	if live != "" {
 		text += fmt.Sprintf(" Ya se reenviaba: %s.", live)
 	}
@@ -125,7 +125,7 @@ func forwardWindowAt(ctx context.Context, catalogDir, localFile string, opts For
 	}
 	// Lo que ya se reenvía no se lanza otra vez (tomaría otro puerto local
 	// y pisaría su registro): se lanza solo lo nuevo, y si no hay nada
-	// nuevo, se enfoca la pestaña del primero (ADR-0044).
+	// nuevo, se enfoca el panel del primero (ADR-0044, ADR-0045).
 	records := deps.listRecords(deps.recordsDir(), wsID.String())
 	var ports []string
 	var live []LiveForward
@@ -153,8 +153,9 @@ func forwardWindowAt(ctx context.Context, catalogDir, localFile string, opts For
 		}
 		return res, nil
 	}
-	// ghostty no tiene control remoto: una ventana aparte. kitty, una pestaña
-	// en la ventana del workspace, que tiene que estar abierta con su socket.
+	// ghostty no tiene control remoto: una ventana aparte. kitty, un panel de
+	// la pestaña de reenvíos de la ventana del workspace, que tiene que estar
+	// abierta con su socket (ADR-0045).
 	p := terminal.PlanForwardLaunch(choice, wsID, ports, yobyExec, opts.OpenBrowser)
 	if choice.Name == config.TerminalKitty {
 		socket, ok := deps.findKittySocket(terminal.KittySocketDir(deps.getenv("XDG_RUNTIME_DIR")), wsID.String())

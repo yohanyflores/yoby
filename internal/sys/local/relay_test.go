@@ -522,3 +522,150 @@ exit 0
 		}
 	})
 }
+
+// inProcessRelayRuntime es un runtime cuyo «contenedor» es el servidor del
+// relevo en el proceso; got recibe las opciones con que se arrancó.
+func inProcessRelayRuntime(got *docker.RelayRunOptions) relayRuntime {
+	return relayRuntime{
+		executable:   os.Executable,
+		getpid:       func() int { return 7777 },
+		readPIDStart: func(_ int) (string, error) { return "123456", nil },
+		readPIDNS:    func() (string, error) { return "4026531836", nil },
+		listRelays: func(_ context.Context, _ docker.RelayFilter) ([]docker.RelayContainerInfo, error) {
+			return nil, nil
+		},
+		removeRelay: func(_ context.Context, _ string) error { return nil },
+		startRelay: func(c context.Context, opts docker.RelayRunOptions) (relayProcessHandle, error) {
+			*got = opts
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			go func() {
+				_ = ServeGitRelay(c, inR, outW)
+				_ = outW.Close()
+				_ = inR.Close()
+			}()
+			return &fakeRelayProc{stdin: inW, stdout: outR}, nil
+		},
+		probeDaemon: func(_ context.Context) error { return nil },
+	}
+}
+
+// ADR-0046: el relevo monta worktrees/ en su misma ruta, solo si se pide, y
+// rechaza una ruta que no es la del workspace.
+func TestGitRelayWorktreesMount(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", "api-fix")
+	for _, d := range []string{"repositories", "lanes", "worktrees"} {
+		if err := os.MkdirAll(filepath.Join(wsDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := GitRelaySessionOptions{
+		Image: "img", RootDir: root, Workspace: "api-fix", WorkspaceDir: wsDir,
+		RepositoriesDir: filepath.Join(wsDir, "repositories"), MountRepositories: true,
+		LanesDir: filepath.Join(wsDir, "lanes"), MountLanes: true,
+		WorktreesDir: filepath.Join(wsDir, "worktrees"),
+	}
+	for _, tc := range []struct {
+		name  string
+		mount bool
+		want  string
+	}{
+		{"con worktrees/", true, filepath.Join(wsDir, "worktrees")},
+		{"sin worktrees/", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got docker.RelayRunOptions
+			opts := base
+			opts.MountWorktrees = tc.mount
+			sess, err := openGitRelaySessionWithRuntime(ctx, opts, inProcessRelayRuntime(&got))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			if got.WorktreesDir != tc.want {
+				t.Errorf("WorktreesDir = %q, quería %q", got.WorktreesDir, tc.want)
+			}
+		})
+	}
+	t.Run("ruta ajena", func(t *testing.T) {
+		var got docker.RelayRunOptions
+		opts := base
+		opts.MountWorktrees = true
+		opts.WorktreesDir = filepath.Join(root, "workspaces", "otro", "worktrees")
+		if _, err := openGitRelaySessionWithRuntime(ctx, opts, inProcessRelayRuntime(&got)); !errors.Is(err, ErrGitRelay) {
+			t.Errorf("esperaba ErrGitRelay con una carpeta de worktrees ajena, obtuvo %v", err)
+		}
+	})
+}
+
+// BridgeGitRelay le da al host las rutas montadas y le pasa los bytes del
+// relevo: un cliente del otro lado habla el protocolo como con un contenedor
+// local (ADR-0046).
+func TestBridgeGitRelay(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", "api-fix")
+	repoDir := filepath.Join(wsDir, "repositories", "api")
+	if err := os.MkdirAll(filepath.Join(wsDir, "worktrees"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "init", "-q", "-b", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	c := exec.Command("git", "-C", repoDir, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "x")
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, out)
+	}
+	opts := GitRelaySessionOptions{
+		Image: "img", RootDir: root, Workspace: "api-fix", WorkspaceDir: wsDir,
+		RepositoriesDir: filepath.Join(wsDir, "repositories"), MountRepositories: true,
+		WorktreesDir: filepath.Join(wsDir, "worktrees"), MountWorktrees: true,
+	}
+
+	hostToTargetR, hostToTargetW := io.Pipe()
+	targetToHostR, targetToHostW := io.Pipe()
+	mounts := make(chan []string, 1)
+	bridgeDone := make(chan error, 1)
+	var got docker.RelayRunOptions
+	go func() {
+		err := bridgeGitRelayWithRuntime(ctx, opts, hostToTargetR, targetToHostW, func(paths []string) error {
+			mounts <- paths
+			return nil
+		}, inProcessRelayRuntime(&got))
+		_ = targetToHostW.Close()
+		bridgeDone <- err
+	}()
+	var paths []string
+	select {
+	case paths = <-mounts:
+	case err := <-bridgeDone:
+		t.Fatalf("el puente terminó antes de arrancar el relevo: %v", err)
+	}
+	want := []string{filepath.Join(wsDir, "repositories"), filepath.Join(wsDir, "worktrees")}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("rutas montadas = %q, quería %q", paths, want)
+	}
+	sess, err := DialGitRelay(ctx, targetToHostR, hostToTargetW, GitRelayIdentity{}, paths, nil)
+	if err != nil {
+		t.Fatalf("DialGitRelay: %v", err)
+	}
+	if _, err := git.ResolveCommit(sess.WithContext(ctx), repoDir, "HEAD"); err != nil {
+		t.Fatalf("ResolveCommit por el puente: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-bridgeDone:
+		if err != nil {
+			t.Fatalf("el puente terminó con %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("el puente no terminó al cerrar la sesión")
+	}
+}

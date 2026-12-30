@@ -39,6 +39,14 @@ type ReceiveOptions struct {
 	Open bool
 	// Notify muestra el resultado y los errores como notificación.
 	Notify bool
+	// Kept, si no es nil, recibe la ruta de un archivo que no se abre, antes
+	// de esperar la respuesta a la notificación con botones. Lo usa la TUI; el
+	// CLI no lo expone.
+	Kept func(path string)
+	// Inbox, si no es nil, es el archivo de inbox/ que está en Path, tal como
+	// lo dio InboxList: si ya es otro, da inbox.changed sin traer nada. Lo usa
+	// la TUI; el CLI no lo expone.
+	Inbox *InboxFile
 }
 
 // ReceiveResult es el resultado de `yoby receive`.
@@ -121,6 +129,14 @@ func receiveRun(ctx context.Context, catalogDir, localFile string, opts ReceiveO
 		return ReceiveResult{}, err
 	}
 	res := ReceiveResult{Workspace: wsID.String()}
+	// Desde el tab de un worktree, una relativa podría ser de la copia
+	// principal: se pide la absoluta, sin buscarla (ADR-0046).
+	worktreeTab := pointed && deps.inWorktreeTab(ctx, wsID.String())
+	if worktreeTab && !strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "~") {
+		return res, NewError(CategoryGeneral, "path.ambiguous", fmt.Sprintf(
+			"desde el tab de un worktree, la ruta %s puede ser de la copia principal: señala o copia la ruta absoluta (/workspace/worktrees/…)",
+			interaction.DisplayPath(raw)))
+	}
 
 	// La carpeta de descargas, o el destino sin flags antes de conectarse.
 	var dir, file, downloads string
@@ -136,16 +152,23 @@ func receiveRun(ctx context.Context, catalogDir, localFile string, opts ReceiveO
 		}
 	}
 
-	s, err := openTransferSession(ctx, deps.open, cat, wsID, resolved, false)
+	// Lo que se comprobó en inbox/ del target es lo que se lee del contenedor
+	// solo si es la misma carpeta.
+	s, err := openTransferSession(ctx, deps.open, cat, wsID, resolved, opts.Inbox != nil)
 	if err != nil {
 		return res, err
 	}
 	defer s.Close()
 
+	if opts.Inbox != nil {
+		if err := checkInboxFile(s.port, s.rootDir, wsID, *opts.Inbox); err != nil {
+			return res, err
+		}
+	}
 	source := interaction.ContainerPath(raw)
 	if pointed {
 		cwd := ""
-		if deps.getenv("YOBY_LANE") == "" {
+		if deps.getenv("YOBY_LANE") == "" && !worktreeTab {
 			focus, err := observeFocus(ctx, s)
 			if err != nil {
 				return res, err
@@ -209,6 +232,12 @@ func receiveRun(ctx context.Context, catalogDir, localFile string, opts ReceiveO
 	// notificación con botones espera al usuario.
 	s.Close()
 	if opts.Open {
+		if choose := deps.notifyChoose; opts.Kept != nil {
+			deps.notifyChoose = func(ctx context.Context, summary, body string, critical bool, actions []clipboard.Action) (string, error) {
+				opts.Kept(res.Path)
+				return choose(ctx, summary, body, critical, actions)
+			}
+		}
 		kind, offered, err := openReceived(ctx, deps, res.Workspace, res.Path)
 		res.Open, res.offered = string(kind), offered
 		if err != nil {

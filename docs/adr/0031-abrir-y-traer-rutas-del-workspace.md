@@ -1,6 +1,6 @@
 # ADR-0031: Abrir y traer rutas del workspace
 
-- **Estado:** Aceptado
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0046](./0046-worktrees-del-workspace.md)
 - **Fecha:** 2026-12-20
 
 ## Contexto

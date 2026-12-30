@@ -148,6 +148,10 @@ func viewRun(ctx context.Context, catalogDir, localFile string, opts ViewOptions
 	if err != nil {
 		return ViewResult{}, err
 	}
+	if deps.inWorktreeTab(ctx, wsID.String()) {
+		return ViewResult{}, NewError(CategoryGeneral, "view.lane_unsupported",
+			"yoby view no abre rutas desde el tab de un worktree")
+	}
 	res := ViewResult{Workspace: wsID.String()}
 	if in == "" {
 		in, _ = localCfg.Interaction.OpenInFor(wsID.String())

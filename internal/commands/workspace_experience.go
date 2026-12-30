@@ -119,13 +119,17 @@ func ownsWorkspaceContainer(port targetPort, container local.ContainerInfo, repo
 // hasValidLanesMount comprueba que el contenedor monte `/workspace/lanes`
 // como bind escribible cuyo origen real coincide con `lanes/` de workspaceDir.
 func hasValidLanesMount(port targetPort, container local.ContainerInfo, workspaceDir string) (bool, error) {
-	lanesDir := filepath.Join(workspaceDir, "lanes")
+	return hasWritableMount(port, container, filepath.Join(workspaceDir, "lanes"), workspace.ContainerLanesDir)
+}
+
+// hasWritableMount dice si el contenedor monta source con escritura en dest.
+func hasWritableMount(port targetPort, container local.ContainerInfo, source, dest string) (bool, error) {
 	for _, mount := range container.Mounts {
-		if mount.Type == "bind" && mount.Destination == workspace.ContainerLanesDir {
+		if mount.Type == "bind" && mount.Destination == dest {
 			if !mount.RW {
 				return false, nil
 			}
-			return port.MountMatches(mount.Source, lanesDir)
+			return port.MountMatches(mount.Source, source)
 		}
 	}
 	return false, nil
@@ -211,10 +215,14 @@ func inspectContainerImageLabels(ctx context.Context, deps openDeps, imageID str
 	return details.Labels, nil
 }
 
-func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, wsID catalog.ID, wsDir string, format workspace.WorkspaceReposFormat, selected experienceImage, existing *local.ContainerInfo, recreate bool) error {
+func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, rootDir string, wsID catalog.ID, wsDir string, format workspace.WorkspaceReposFormat, selected experienceImage, existing *local.ContainerInfo, recreate bool) error {
+	worktrees, code, err := worktreeCompatCode(deps.port(), rootDir, wsID, format)
+	if err != nil {
+		return err
+	}
 	if format.UsesRelativeWorktrees {
 		if !experience.SupportsRelativeWorktrees(selected.Labels) {
-			return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+			return NewError(CategoryGeneral, code, fmt.Sprintf(
 				"la experiencia %s de %s no admite worktrees relativos usados por %s; ejecuta `yoby experience upgrade %s`",
 				selected.Identity.Ref(), wsID, strings.Join(format.RelativeRepos, ", "), wsID))
 		}
@@ -224,7 +232,7 @@ func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, wsID catalo
 				return err
 			}
 			if !experience.SupportsRelativeWorktrees(existingLabels) {
-				return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+				return NewError(CategoryGeneral, code, fmt.Sprintf(
 					"el contenedor actual de %s usa una experiencia (%s) incompatible con los worktrees relativos de %s; ejecuta `yoby open %s --recreate`",
 					wsID, existing.ImageID, strings.Join(format.RelativeRepos, ", "), wsID))
 			}
@@ -234,6 +242,9 @@ func checkOpenLanesCompatibility(ctx context.Context, deps openDeps, wsID catalo
 		if err := checkLanesMount(ctx, deps, *existing, wsDir, wsID); err != nil {
 			return err
 		}
+	}
+	if worktrees && !recreate && existing != nil {
+		return checkWorktreesMountOf(deps.port(), *existing, wsDir, wsID)
 	}
 	return nil
 }
@@ -247,6 +258,10 @@ func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, 
 		return WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
 	format, err := observeWorkspaceReposFormat(port, rootDir, wsID)
+	if err != nil {
+		return err
+	}
+	worktrees, code, err := worktreeCompatCode(port, rootDir, wsID, format)
 	if err != nil {
 		return err
 	}
@@ -267,7 +282,7 @@ func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, 
 					fix = fmt.Sprintf("ejecuta `yoby open %s --recreate`", wsID)
 				}
 			}
-			return NewError(CategoryGeneral, "lane.git_incompatible", fmt.Sprintf(
+			return NewError(CategoryGeneral, code, fmt.Sprintf(
 				"el contenedor actual de %s usa una experiencia (%s) incompatible con los worktrees relativos de %s; %s",
 				wsID, ready.ImageID, strings.Join(format.RelativeRepos, ", "), fix))
 		}
@@ -276,6 +291,9 @@ func checkAttachLanesCompatibility(ctx context.Context, deps openDeps, rootDir, 
 		if err := checkLanesMount(ctx, deps, ready, wsDir, wsID); err != nil {
 			return err
 		}
+	}
+	if worktrees {
+		return checkWorktreesMountOf(port, ready, wsDir, wsID)
 	}
 	return nil
 }
@@ -449,4 +467,34 @@ func resolveLaneGitImage(
 		Ref:    imageRef,
 		Labels: details.Labels,
 	}, nil
+}
+
+// worktreeCompatCode dice si el workspace tiene worktrees y con qué código
+// falla la comprobación de los worktrees relativos de open y attach:
+// worktree.git_incompatible si tiene worktrees y ninguna lane, y si no,
+// lane.git_incompatible (ADR-0046).
+func worktreeCompatCode(port targetPort, rootDir string, wsID catalog.ID, format workspace.WorkspaceReposFormat) (bool, string, error) {
+	dirs, err := port.ListWorktreeDirs(rootDir, wsID)
+	if err != nil {
+		return false, "", err
+	}
+	if len(dirs) > 0 && !format.HasRegisteredLanes {
+		return true, "worktree.git_incompatible", nil
+	}
+	return len(dirs) > 0, "lane.git_incompatible", nil
+}
+
+// checkWorktreesMountOf falla con worktree.needs_recreate si el contenedor
+// no monta worktrees/ con escritura (ADR-0046).
+func checkWorktreesMountOf(port targetPort, container local.ContainerInfo, wsDir string, wsID catalog.ID) error {
+	ok, err := hasWritableMount(port, container, filepath.Join(wsDir, "worktrees"), workspace.ContainerWorktreesDir)
+	if cut := findTransport(err); cut != nil {
+		return cut
+	}
+	if err != nil || !ok {
+		return WrapError(CategoryGeneral, "worktree.needs_recreate", fmt.Sprintf(
+			"el contenedor de %s no monta %s con escritura y el workspace tiene worktrees; recréalo con `yoby open %s --recreate`",
+			wsID, workspace.ContainerWorktreesDir, wsID), err)
+	}
+	return nil
 }

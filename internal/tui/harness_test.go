@@ -66,10 +66,12 @@ type fake struct {
 	// ella, salvo que se pida otra.
 	windows map[string]bool
 	// hyprland dice si la lista informa las ventanas (window).
-	hyprland   bool
-	progress   map[string][]string
-	stopped    []string
-	stopErr    map[string]error
+	hyprland bool
+	progress map[string][]string
+	stopped  []string
+	stopErr  map[string]error
+	// stopWarn son los avisos de apagar, como no poder cerrar sus ventanas.
+	stopWarn   map[string][]string
 	remembered []string
 	saved      [][]string
 	saveErr    error
@@ -146,12 +148,17 @@ type fake struct {
 	adm *adminFake
 	// mise es lo de la red, las herramientas y el perfil (admin_fake_test.go).
 	mise *miseFake
+	// ctl es lo del control (control_fake_test.go).
+	ctl *ctlFake
+	// ibx es lo de la vista previa y las acciones del inbox
+	// (inbox_fake_test.go).
+	ibx *inboxFake
 }
 
 func newFake() *fake {
 	return &fake{
 		state: map[string]string{}, down: map[string]string{}, gates: map[string]*gateState{},
-		openErr: map[string]error{}, openErrOnce: map[string]error{}, openWarn: map[string][]string{}, cancelErr: map[string]error{}, stopErr: map[string]error{}, progress: map[string][]string{},
+		openErr: map[string]error{}, openErrOnce: map[string]error{}, openWarn: map[string][]string{}, cancelErr: map[string]error{}, stopErr: map[string]error{}, stopWarn: map[string][]string{}, progress: map[string][]string{},
 		windows:  map[string]bool{},
 		accounts: map[string][]commands.AgentAccounts{}, sharedWith: map[string][]string{}, inbox: map[string][]commands.InboxFile{},
 		settings: map[string]commands.WorkspaceSettingsResult{}, readErr: map[string]error{}, useErr: map[string]error{},
@@ -267,6 +274,13 @@ func cmdErr(code, msg string) error {
 }
 
 func (f *fake) commands() Commands {
+	c := f.baseCommands()
+	f.ctlCommands(&c)
+	f.inboxCommands(&c)
+	return c
+}
+
+func (f *fake) baseCommands() Commands {
 	return Commands{
 		Projects: func(context.Context) (commands.ProjectListResult, error) {
 			if f.loadErr != nil {
@@ -380,8 +394,9 @@ func (f *fake) commands() Commands {
 			if err := f.stopErr[id]; err != nil {
 				return commands.WorkspaceStopResult{}, err
 			}
+			previous := f.state[id]
 			f.state[id] = commands.WorkspaceStopped
-			return commands.WorkspaceStopResult{Workspace: id, Previous: commands.WorkspaceRunning, Stopped: true}, nil
+			return commands.WorkspaceStopResult{Workspace: id, Previous: previous, Stopped: previous == commands.WorkspaceRunning, Warnings: f.stopWarn[id]}, nil
 		},
 		Icon: func(ctx context.Context, raw string, _ int) commands.IconResult {
 			f.note(&f.iconsAsked, raw)
@@ -418,6 +433,9 @@ func (f *fake) commands() Commands {
 		InboxClean: func(ctx context.Context, opts commands.InboxOptions) (commands.InboxCleanResult, error) {
 			if opts.Files == nil || !opts.Yes {
 				return commands.InboxCleanResult{}, errors.New("la ficha borra con Yes y una selección")
+			}
+			if err := f.inboxCall(ctx, "clean", fmt.Sprintf("limpiar %s %d", opts.Workspace, len(opts.Files))); err != nil {
+				return commands.InboxCleanResult{}, err
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -1156,7 +1174,7 @@ func newHarness(t *testing.T, f *fake, w, h int) *harness {
 		t.Setenv("HOME", t.TempDir())
 	}
 	m := newModel(context.Background(), f.commands())
-	m.every, m.netEvery = 0, 0
+	m.every, m.netEvery, m.previewWait = 0, 0, 0
 	hs := &harness{t: t, f: f, m: m, msgs: make(chan tea.Msg, 256)}
 	m.send = func(msg tea.Msg) { hs.msgs <- msg }
 	t.Cleanup(func() { m.cancel() })

@@ -8,6 +8,8 @@
       "restart": "no",
       "environment": {
         "HISTFILE": "/persistent/state/bash_history",
+        "MISE_IGNORED_CONFIG_PATHS": "/workspace/repositories:/workspace/lanes:/workspace/worktrees",
+        "MISE_TASK_DISABLE_PATHS": "/workspace/repositories:/workspace/lanes:/workspace/worktrees",
         "SSH_AUTH_SOCK": "/run/yoby/agent/agent.sock",
         "YOBY_GID": "1000",
         "YOBY_IDENTITY": "cliente",
@@ -26,6 +28,14 @@
           "type": "bind",
           "source": "/tmp/yb/workspaces/api-fix/lanes",
           "target": "/workspace/lanes",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "/tmp/yb/workspaces/api-fix/worktrees",
+          "target": "/workspace/worktrees",
           "bind": {
             "create_host_path": false
           }
@@ -126,7 +136,7 @@
         }
       ],
       "labels": {
-        "yoby.config": "27dcb9645cad1de9285642f19548c730e4ad92657d3bd3f14f42645f8a235676",
+        "yoby.config": "85570fed885792d391207ff40e47805d17153a4a780ed6625f7aee559443cecc",
         "yoby.owner": "1000",
         "yoby.project": "api",
         "yoby.workspace": "api-fix"

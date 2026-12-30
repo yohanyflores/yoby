@@ -376,11 +376,7 @@ func openLaneGitRelaySession(
 	wsObs workspace.AnchoredObserver,
 	imageID string,
 ) (*local.GitRelaySession, error) {
-	mountRepos, err := wsObs.ReposDirExists()
-	if err != nil {
-		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
-	}
-	mountLanes, err := wsObs.LanesDirExists()
+	mountRepos, mountLanes, mountWorktrees, err := relayMounts(wsObs)
 	if err != nil {
 		return nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
 	}
@@ -400,6 +396,8 @@ func openLaneGitRelaySession(
 		MountRepositories: mountRepos,
 		LanesDir:          paths.lanesDir,
 		MountLanes:        mountLanes,
+		WorktreesDir:      paths.worktreesDir,
+		MountWorktrees:    mountWorktrees,
 		UID:               deps.ownerUID,
 		GID:               deps.ownerGID,
 		Identity:          id,
@@ -440,18 +438,43 @@ func resolveStructurePath(p string) string {
 }
 
 type workspaceStructurePaths struct {
-	wsDir    string
-	reposDir string
-	lanesDir string
+	wsDir        string
+	reposDir     string
+	lanesDir     string
+	worktreesDir string
 }
 
 func resolveWorkspaceStructurePaths(rawWsDir string) workspaceStructurePaths {
 	resolvedWs := resolveStructurePath(rawWsDir)
 	return workspaceStructurePaths{
-		wsDir:    resolvedWs,
-		reposDir: resolveStructurePath(filepath.Join(resolvedWs, "repositories")),
-		lanesDir: resolveStructurePath(filepath.Join(resolvedWs, "lanes")),
+		wsDir:        resolvedWs,
+		reposDir:     resolveStructurePath(filepath.Join(resolvedWs, "repositories")),
+		lanesDir:     resolveStructurePath(filepath.Join(resolvedWs, "lanes")),
+		worktreesDir: resolveStructurePath(filepath.Join(resolvedWs, "worktrees")),
 	}
+}
+
+// observer es el observador anclado de las tres carpetas de repositorios
+// expuestos del workspace.
+func (p workspaceStructurePaths) observer() workspace.AnchoredObserver {
+	obs := workspace.NewAnchoredObserver(p.reposDir, p.lanesDir)
+	obs.WorktreesDir = filepath.Clean(p.worktreesDir)
+	return obs
+}
+
+// relayMounts dice qué carpetas existen y monta el relevo de Git: las que
+// faltan no se montan ni se crean (ADR-0021, ADR-0046).
+func relayMounts(obs workspace.AnchoredObserver) (repos, lanes, worktrees bool, err error) {
+	if repos, err = obs.ReposDirExists(); err != nil {
+		return false, false, false, err
+	}
+	if lanes, err = obs.LanesDirExists(); err != nil {
+		return false, false, false, err
+	}
+	if worktrees, err = obs.WorktreesDirExists(); err != nil {
+		return false, false, false, err
+	}
+	return repos, lanes, worktrees, nil
 }
 
 func canonicalLanesDir(wsDir string) string {
@@ -630,35 +653,19 @@ func observeLaneRepos(ctx context.Context, deps openDeps, paths workspaceStructu
 }
 
 func observeLaneSession(ctx context.Context, deps openDeps, container string, lane catalog.ID) (socketDir string, state workspace.ZellijSessionState, liveCount int, err error) {
-	stateFile := workspace.LaneSessionStateFile(lane)
-	// Comprobar cada ancestro desde /home hasta LaneSessionStateDir en orden para
-	// distinguir ausencia real (ENOENT -> salida vacía) de falta de permisos
-	// (EACCES en /home o cualquier subdirectorio), enlaces/tipos inválidos o un
-	// archivo de referencia existente pero vacío (exit 2 -> lane.session_failed).
-	const readStateScript = `for d in /home /home/yoby /home/yoby/.local /home/yoby/.local/state /home/yoby/.local/state/yoby /home/yoby/.local/state/yoby/lanes; do
-  if [ ! -e "$d" ] && [ ! -L "$d" ]; then
-    exit 0
-  fi
-  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
-    printf 'no se puede inspeccionar el directorio de sesiones %s\n' "$d" >&2
-    exit 2
-  fi
-done
-if [ -e "$1" ] || [ -L "$1" ]; then
-  if [ -L "$1" ] || [ ! -f "$1" ]; then
-    printf 'referencia de sesión inválida %s\n' "$1" >&2
-    exit 2
-  fi
-  content=$(cat -- "$1") || exit 2
-  trimmed=$(printf '%s' "$content" | tr -d '[:space:]')
-  if [ -z "$trimmed" ]; then
-    printf 'referencia de sesión vacía %s\n' "$1" >&2
-    exit 2
-  fi
-  printf '%s\n' "$content"
-fi`
-	rawDir, execErr := deps.dockerExec(ctx, container, workspace.ContainerRemoteUser, "", nil,
-		"sh", "-c", readStateScript, "sh", stateFile)
+	return observePrivateSession(ctx, deps.dockerExec, container, workspace.LaneSession(catalog.Project{}, lane), "de la lane "+lane.String())
+}
+
+// containerExec ejecuta un comando en el contenedor y devuelve su salida, como
+// DockerExec del puerto del target.
+type containerExec func(ctx context.Context, container, user, workDir string, env map[string]string, args ...string) (string, error)
+
+// observePrivateSession lee la referencia de la sesión privada s y su estado
+// en ese ZELLIJ_SOCKET_DIR (ADR-0017, ADR-0046). label nombra la sesión en los
+// errores («de la lane x»).
+func observePrivateSession(ctx context.Context, exec containerExec, container string, s workspace.PrivateSession, label string) (socketDir string, state workspace.ZellijSessionState, liveCount int, err error) {
+	rawDir, execErr := exec(ctx, container, workspace.ContainerRemoteUser, "", nil,
+		"sh", "-c", s.ReadStateScript(), "sh", s.StateFile)
 	if execErr != nil {
 		return "", workspace.SessionAbsent, 0, execErr
 	}
@@ -668,10 +675,10 @@ fi`
 	}
 	if !workspace.IsValidLaneSocketDir(socketDir) {
 		return "", workspace.SessionAbsent, 0, fmt.Errorf(
-			"referencia de sesión de la lane %s inválida (%q): debe pertenecer a %s/",
-			lane, socketDir, workspace.LaneSocketBaseDir)
+			"referencia de sesión %s inválida (%q): debe pertenecer a %s/",
+			label, socketDir, workspace.LaneSocketBaseDir)
 	}
-	out, listErr := deps.dockerExec(ctx, container, workspace.ContainerRemoteUser, "",
+	out, listErr := exec(ctx, container, workspace.ContainerRemoteUser, "",
 		map[string]string{"ZELLIJ_SOCKET_DIR": socketDir},
 		"zellij", "list-sessions", "--no-formatting")
 	if listErr != nil {
@@ -690,7 +697,7 @@ fi`
 		}
 		return socketDir, workspace.SessionAbsent, 0, listErr
 	}
-	state, liveCount = workspace.ParseZellijSessions(out, workspace.LaneSessionName(lane))
+	state, liveCount = workspace.ParseZellijSessions(out, s.Name)
 	return socketDir, state, liveCount, nil
 }
 
@@ -949,7 +956,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	// Asegurar `lanes/` con escrituras ancladas antes de abrir el relevo Git,
 	// para que el contenedor desechable monte tanto `repositories/` como `lanes/`.
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	hasLanes, lanesErr := wsObs.LanesDirExists()
 	if lanesErr != nil {
 		return LaneOpenResult{}, WrapError(CategoryGeneral, "workspace.observe_failed", lanesErr.Error(), lanesErr)
@@ -965,7 +972,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 			return LaneOpenResult{}, mapTargetApplyError(err)
 		}
 		paths = resolveWorkspaceStructurePaths(lc.wsDir)
-		wsObs = workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+		wsObs = paths.observer()
 	}
 
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, image.Identity.ID())
@@ -983,7 +990,7 @@ func laneOpenAt(ctx context.Context, catalogDir, localFile string, opts LaneOpen
 	// Preflight de Git ANTES de sincronizar perfil, confirmar registro, arrancar Compose o ejecutar mise.
 	planLane := func() (workspace.LaneOpenPlanResult, error) {
 		curPaths := resolveWorkspaceStructurePaths(lc.wsDir)
-		curObs := workspace.NewAnchoredObserver(curPaths.reposDir, curPaths.lanesDir)
+		curObs := curPaths.observer()
 		repos, err := observeLaneRepos(relayCtx, deps, curPaths, curObs, lc.proj, laneID, opts.From, !opts.Resume, relaySess)
 		if err != nil {
 			return workspace.LaneOpenPlanResult{}, err
@@ -1325,7 +1332,7 @@ func attachLaneAt(ctx context.Context, catalogDir, localFile string, opts Attach
 
 	// Validar que la lane exista y siga completa en las ramas esperadas mediante el relevo Git.
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
 	if err != nil {
 		return AttachResult{}, err
@@ -1403,7 +1410,7 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 	}
 
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, paths, wsObs, relayImg.ID)
 	if err != nil {
 		return LaneListResult{}, err
@@ -1459,7 +1466,7 @@ func laneListAt(ctx context.Context, catalogDir, localFile string, opts LaneList
 
 func observeAndPlanLaneClose(ctx context.Context, deps openDeps, lc laneContext, laneID catalog.ID, relaySess *local.GitRelaySession) (workspace.LaneClosePlanResult, []LaneCloseWorktree, error) {
 	paths := resolveWorkspaceStructurePaths(lc.wsDir)
-	wsObs := workspace.NewAnchoredObserver(paths.reposDir, paths.lanesDir)
+	wsObs := paths.observer()
 	names, _, err := listObservedRepoDirs(wsObs, lc.proj)
 	if err != nil {
 		return workspace.LaneClosePlanResult{}, nil, WrapError(CategoryGeneral, "workspace.observe_failed", err.Error(), err)
@@ -1649,7 +1656,7 @@ func laneCloseAt(ctx context.Context, catalogDir, localFile string, opts LaneClo
 	}
 
 	closePaths := resolveWorkspaceStructurePaths(lc.wsDir)
-	closeObs := workspace.NewAnchoredObserver(closePaths.reposDir, closePaths.lanesDir)
+	closeObs := closePaths.observer()
 	relaySess, err := openLaneGitRelaySession(ctx, deps, lc, closePaths, closeObs, relayImg.ID)
 	if err != nil {
 		return LaneCloseResult{}, err

@@ -100,7 +100,44 @@ func runGitWorktreeAddStep(ctx context.Context, state *runState, s plan.GitWorkt
 	return nil
 }
 
+// runGitWorktreeMarkStep escribe la marca de la rama; al deshacer la quita
+// solo si no estaba.
+func runGitWorktreeMarkStep(ctx context.Context, state *runState, s plan.GitWorktreeMarkStep, recordUndo bool) error {
+	_, existed, err := git.ReadWorktreeMark(ctx, s.RepoDir, s.Branch)
+	if err != nil {
+		return err
+	}
+	if err := git.WriteWorktreeMark(ctx, s.RepoDir, s.Branch, s.Worktree); err != nil {
+		return err
+	}
+	if recordUndo && !existed {
+		undoCtx := context.WithoutCancel(ctx)
+		state.undo = append(state.undo, undoAction{
+			path: s.RepoDir,
+			fn: func() error {
+				// Si la rama quedó (un worktree a medio crear la conserva),
+				// conserva también la marca: una rama de yoby nunca queda sin
+				// ella, y `worktree delete` termina de quitarla (ADR-0046).
+				if _, exists, err := git.LookupRef(undoCtx, s.RepoDir, "refs/heads/"+s.Branch); err != nil || exists {
+					if err != nil {
+						return err
+					}
+					return fmt.Errorf("se conserva la marca de la rama %s en %s, que quedó a medio crear", s.Branch, s.RepoDir)
+				}
+				return git.UnsetWorktreeMark(undoCtx, s.RepoDir, s.Branch)
+			},
+		})
+	}
+	return nil
+}
+
 func runGitWorktreeRemoveStep(ctx context.Context, s plan.GitWorktreeRemoveStep) error {
+	if s.Locked {
+		return git.WorktreeRemoveLocked(ctx, s.RepoDir, s.WorktreeDir)
+	}
+	if s.Force {
+		return git.WorktreeRemoveForce(ctx, s.RepoDir, s.WorktreeDir)
+	}
 	return git.WorktreeRemove(ctx, s.RepoDir, s.WorktreeDir)
 }
 

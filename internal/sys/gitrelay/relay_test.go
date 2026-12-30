@@ -1116,3 +1116,48 @@ func TestHelloRejectsRelativeMountPathAndProtectsChildEnv(t *testing.T) {
 		t.Errorf("PATH fue pisado por ExtraEnv: %q", lines[3])
 	}
 }
+
+// Los pasos de los worktrees de yoby (ADR-0046) por el relevo: la marca de
+// la rama, el recuento de lo que solo está en ella, el borrado de la rama en
+// su commit esperado y el retiro de la marca.
+func TestRelayWorktreeMarksAndBranch(t *testing.T) {
+	repo, headOID, _ := initTestRepo(t)
+	if resolved, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = filepath.Clean(resolved)
+	}
+	client, _ := startInProcessRelay(t, HelloConfig{
+		Identity: Identity{UserName: "Relay Test", UserEmail: "relay@example.test"},
+	}, ServerConfig{})
+	ctx := git.WithRunner(context.Background(), client)
+
+	if _, err := client.Run(ctx, git.RunOptions{Dir: repo, Args: []string{"branch", "fix-login", headOID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := git.WriteWorktreeMark(ctx, repo, "fix-login", "fix-login"); err != nil {
+		t.Fatalf("WriteWorktreeMark vía relevo: %v", err)
+	}
+	marks, err := git.ListAllWorktreeMarks(ctx, repo)
+	if err != nil || len(marks) != 1 || marks["fix-login"] != "fix-login" {
+		t.Fatalf("ListAllWorktreeMarks vía relevo = %v, %v", marks, err)
+	}
+	if n, err := git.CountOnlyOnBranch(ctx, repo, "fix-login"); err != nil || n != 0 {
+		t.Fatalf("CountOnlyOnBranch sin commits propios = %d, %v", n, err)
+	}
+	ops, err := git.InProgressOps(ctx, repo)
+	if err != nil || len(ops) != 0 {
+		t.Fatalf("InProgressOps vía relevo = %v, %v", ops, err)
+	}
+	// Otro commit esperado: la rama no se borra.
+	if err := git.DeleteBranchAt(ctx, repo, "fix-login", strings.Repeat("0", len(headOID))); err == nil {
+		t.Fatal("DeleteBranchAt con otro commit esperado no falló")
+	}
+	if err := git.DeleteBranchAt(ctx, repo, "fix-login", headOID); err != nil {
+		t.Fatalf("DeleteBranchAt vía relevo: %v", err)
+	}
+	if err := git.UnsetWorktreeMark(ctx, repo, "fix-login"); err != nil {
+		t.Fatalf("UnsetWorktreeMark vía relevo: %v", err)
+	}
+	if marks, err := git.ListAllWorktreeMarks(ctx, repo); err != nil || len(marks) != 0 {
+		t.Fatalf("quedaron marcas: %v, %v", marks, err)
+	}
+}

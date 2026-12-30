@@ -108,7 +108,10 @@ func TestIntegrationOpen(t *testing.T) {
 	wsView := runPrefix + "-view"
 	wsForward := runPrefix + "-fwd"
 	wsDelete := runPrefix + "-del"
-	allTestWS := []string{wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward, wsDelete}
+	wsWorktrees := runPrefix + "-wt"
+	wsWorktreePTY := runPrefix + "-wtpty"
+	wsTasks := runPrefix + "-task"
+	allTestWS := []string{wsTasks, wsOpen, wsAjeno, wsClon, wsClonTmp, wsRec, wsPTY, wsCapas, wsCapas2, wsExp, wsUpgrade, wsStay, wsAgentes, wsImport, wsLanes, wsLanePTY, wsZellij, wsEnv, wsEnv2, wsEnv3, wsSend, wsView, wsForward, wsDelete, wsWorktrees, wsWorktreePTY}
 
 	// Guarda previa (I1): fallar antes de crear nada si ya existe algún contenedor
 	// del usuario actual con uno de los nombres de workspace del test.
@@ -233,7 +236,9 @@ func TestIntegrationOpen(t *testing.T) {
 					switch k {
 					case "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
 						"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "HOME",
-						"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH":
+						"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PATH",
+						// Ni las ventanas del escritorio del usuario (ADR-0041, ADR-0045).
+						"HYPRLAND_INSTANCE_SIGNATURE":
 						continue
 					default:
 						filtered = append(filtered, kv)
@@ -275,6 +280,8 @@ func TestIntegrationOpen(t *testing.T) {
 					"IT_WS_SEND="+wsSend,
 					"IT_WS_FWD="+wsForward,
 					"IT_WS_DEL="+wsDelete,
+					"IT_WS_WT="+wsWorktrees,
+					"IT_WS_TASK="+wsTasks,
 				)
 				env.Vars = filtered
 				return nil
@@ -327,6 +334,12 @@ func TestIntegrationOpen(t *testing.T) {
 		serialMu.Lock()
 		defer serialMu.Unlock()
 		runIntegrationLanePTY(t, binPath, wsLanePTY, projName)
+	})
+
+	t.Run("pty_worktree_session", func(t *testing.T) {
+		serialMu.Lock()
+		defer serialMu.Unlock()
+		runIntegrationWorktreePTY(t, binPath, wsWorktreePTY, projName)
 	})
 
 	t.Run("pty_profile_zellij_config", func(t *testing.T) {
@@ -746,6 +759,7 @@ func cmdCheckMounts(ts *testscript.TestScript, neg bool, args []string) {
 	want := map[string]mount{
 		"/workspace/repositories": {filepath.Join(wsDir, "repositories"), true},
 		"/workspace/lanes":        {filepath.Join(wsDir, "lanes"), true},
+		"/workspace/worktrees":    {filepath.Join(wsDir, "worktrees"), true},
 		"/workspace/inbox":        {filepath.Join(wsDir, "inbox"), true},
 		"/workspace/sandbox":      {filepath.Join(wsDir, "sandbox"), true},
 		"/persistent/state":       {filepath.Join(wsDir, "state"), true},
@@ -2613,5 +2627,157 @@ func cmdCheckNoStart(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	if starts != 1 || firstDie < 0 || len(actions) == 0 || actions[len(actions)-1] != "destroy" {
 		ts.Fatalf("esperaba un start, un die y al final un destroy para %s, obtuvo %v", cid, actions)
+	}
+}
+
+// runIntegrationWorktreePTY prueba `attach --worktree` con Docker real
+// (ADR-0046): la sesión propia del worktree se crea en su carpeta, sobrevive a
+// la desconexión, se reutiliza al volver, y `worktree delete` la termina sin
+// tocar la sesión del workspace.
+func runIntegrationWorktreePTY(t *testing.T, binPath, wsName, projName string) {
+	work := t.TempDir()
+	xdgDir := filepath.Join(work, "xdg")
+	homeDir := filepath.Join(work, "home")
+	runDir := filepath.Join(work, "run")
+	cacheDir := filepath.Join(work, "cache")
+	for _, d := range []string{xdgDir, homeDir, runDir, cacheDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeLocalExperienceChannel(xdgDir); err != nil {
+		t.Fatal(err)
+	}
+	shortBase, err := os.MkdirTemp("", "yb-wpty-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+	shortRoot := filepath.Join(shortBase, "r")
+	gitCfgPath := filepath.Join(work, "gitconfig")
+	gitCfg := "[init]\n\tdefaultBranch = main\n[user]\n\tname = Yoby Test\n\temail = yoby@example.com\n"
+	if err := os.WriteFile(gitCfgPath, []byte(gitCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pathVal, err := buildIsolatedPath(filepath.Join(work, "bin"), isolatedPathOpts{
+		yobyBin:       binPath,
+		extraBinaries: []string{"docker", "bash"},
+	})
+	if err != nil {
+		t.Fatalf("buildIsolatedPath: %v", err)
+	}
+	baseEnv := []string{
+		"PATH=" + pathVal,
+		"HOME=" + homeDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runDir,
+		"GIT_CONFIG_GLOBAL=" + gitCfgPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"TERM=xterm-256color",
+	}
+	repoSrc := filepath.Join(work, "src-api")
+	if err := os.MkdirAll(repoSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoSrc
+		cmd.Env = baseEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	keyPath := filepath.Join(work, "cliente_key")
+	if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	runYoby := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = baseEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("yoby %v falló: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	t.Cleanup(func() { cleanupWorkspace(wsName) })
+
+	runYoby("init")
+	runYoby("identity", "add", "cliente", "--key", keyPath)
+	runYoby("project", "create", projName, "--identity", "cliente", "--repo", repoSrc)
+	runYoby("target", "add", "laptop", "--this-machine", "--root", shortRoot)
+	runYoby("workspace", "create", wsName, "--project", projName)
+
+	// La sesión del workspace, y después la del worktree, en su carpeta.
+	runPTYDetachExpecting(t, binPath, []string{"open", wsName, "--here"}, baseEnv, "src-api")
+	runYoby("worktree", "create", wsName, "fix-pty")
+	runPTYDetachExpecting(t, binPath, []string{"attach", wsName, "--worktree", "fix-pty"}, baseEnv, "src-api")
+
+	cid := wsContainerID(t, wsName)
+	const stateFile = "/home/yoby/.local/state/yoby/worktrees/fix-pty.sockdir"
+	sessions := func() string {
+		t.Helper()
+		out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c",
+			`ZELLIJ_SOCKET_DIR="$(cat `+stateFile+`)" zellij list-sessions --no-formatting`).CombinedOutput()
+		if err != nil {
+			t.Fatalf("listar las sesiones del worktree: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if out := sessions(); !strings.Contains(out, "worktree--fix-pty") || strings.Contains(out, "(EXITED") {
+		t.Fatalf("la sesión worktree--fix-pty debe seguir viva: %q", out)
+	}
+	// Los procesos de la sesión del worktree corren en su carpeta.
+	const cwdScript = `for d in /proc/[0-9]*; do
+  [ "$d" = "/proc/$$" ] && continue
+  { tr '\0' '\n' < "$d/environ"; } 2>/dev/null | grep -qx 'ZELLIJ_SESSION_NAME=worktree--fix-pty' && readlink "$d/cwd"
+done; true`
+	out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c", cwdScript).CombinedOutput()
+	cwds := strings.Fields(string(out))
+	if err != nil || len(cwds) == 0 {
+		t.Fatalf("procesos de la sesión del worktree: %v %q", err, out)
+	}
+	for _, cwd := range cwds {
+		if cwd != "/workspace/worktrees/fix-pty/src-api" {
+			t.Fatalf("la sesión del worktree corre en %q (todas: %v)", cwd, cwds)
+		}
+	}
+	if list := runYoby("worktree", "list", wsName, "--json"); !strings.Contains(list, `"session":"alive"`) {
+		t.Fatalf("worktree list: %s", list)
+	}
+
+	// Volver a conectarse reutiliza la misma sesión: una nueva tendría otra
+	// carpeta de sockets aleatoria en su referencia.
+	ref := func() string {
+		t.Helper()
+		out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "cat", stateFile).CombinedOutput()
+		if err != nil {
+			t.Fatalf("leer la referencia de la sesión: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	before := ref()
+	runPTYDetachExpecting(t, binPath, []string{"attach", wsName, "--worktree", "fix-pty"}, baseEnv, "src-api")
+	if after := ref(); after != before {
+		t.Fatalf("la sesión cambió al reconectar: %q → %q", before, after)
+	}
+	if out := sessions(); !strings.Contains(out, "worktree--fix-pty") || strings.Contains(out, "(EXITED") {
+		t.Fatalf("la sesión worktree--fix-pty debe seguir viva: %q", out)
+	}
+
+	// Borrar el worktree termina su sesión; la del workspace sigue viva.
+	runYoby("worktree", "delete", wsName, "fix-pty", "--yes")
+	if out, err := exec.Command("docker", "exec", "-u", "yoby", cid, "test", "-e", stateFile).CombinedOutput(); err == nil {
+		t.Fatalf("quedó la referencia de la sesión del worktree: %s", out)
+	}
+	out, err = exec.Command("docker", "exec", "-u", "yoby", cid, "sh", "-c", cwdScript).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("quedaron procesos de la sesión del worktree: %v %q", err, out)
+	}
+	ws, err := exec.Command("docker", "exec", "-u", "yoby", cid, "zellij", "list-sessions", "--no-formatting").CombinedOutput()
+	if err != nil || !strings.Contains(string(ws), wsName) || strings.Contains(string(ws), "(EXITED") {
+		t.Fatalf("la sesión del workspace debía seguir viva: %v %q", err, ws)
 	}
 }

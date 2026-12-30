@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/sys/remote"
+	"github.com/yohanyflores/yoby/internal/terminal"
 )
 
 // Transferencias de archivos entre el host y el workspace (ADR-0028). En un
@@ -377,7 +379,7 @@ func readRequest(r io.Reader, v any) error {
 
 // SendFiles envía los archivos por un `ssh` propio a `__target-send`.
 func (t *remoteTarget) SendFiles(ctx context.Context, req sendRequest, sources []io.Reader) (sendResult, error) {
-	tr, err := remote.StartTransfer(ctx, t.transferRunner(), t.alias, t.copyPath, TargetSendHiddenSubcommand)
+	tr, err := remote.StartTransfer(ctx, t.transferRunner(), t.alias, t.copyPath, TargetSendHiddenSubcommand, local.PromptsDisabled(ctx))
 	if err != nil {
 		return sendResult{}, t.sshFailed(err)
 	}
@@ -445,7 +447,7 @@ func (s *sourceReader) Read(p []byte) (int, error) {
 
 // ReceiveFile recibe un archivo por un `ssh` propio desde `__target-receive`.
 func (t *remoteTarget) ReceiveFile(ctx context.Context, req receiveRequest, begin func(size int64) (io.Writer, error)) error {
-	tr, err := remote.StartTransfer(ctx, t.transferRunner(), t.alias, t.copyPath, TargetReceiveHiddenSubcommand)
+	tr, err := remote.StartTransfer(ctx, t.transferRunner(), t.alias, t.copyPath, TargetReceiveHiddenSubcommand, local.PromptsDisabled(ctx))
 	if err != nil {
 		return t.sshFailed(err)
 	}
@@ -594,8 +596,12 @@ func (t localTarget) ReceiveFile(ctx context.Context, req receiveRequest, begin 
 // --- Bordes del host por defecto de send y receive ---
 
 func defaultSendDeps() sendDeps {
+	open := defaultOpenDeps()
 	return sendDeps{
-		open:   defaultOpenDeps(),
+		worktreeTab: func(ctx context.Context, ws string) bool {
+			return focusedWorktreeTab(ctx, ws, os.Getenv, os.Getppid(), open.detectTerminals, local.KittyActiveTabVars)
+		},
+		open:   open,
 		getenv: os.Getenv,
 		now:    time.Now,
 		openClipboard: func() (sendClipboard, error) {
@@ -631,4 +637,33 @@ func defaultSendDeps() sendDeps {
 		desktopShowFolder:  desktop.ShowFolder,
 		notifyChoose:       clipboard.NotifyChoose,
 	}
+}
+
+// focusedWorktreeTab dice si el proceso lo lanzó un atajo de la ventana de
+// kitty de ws con el tab de un worktree enfocado. El atajo es un hijo directo
+// del kitty de la ventana, así que su socket es `<ws>-<ppid>.sock` en la
+// carpeta de los sockets. Sin ese socket, no viene de un atajo. Si el socket
+// está pero no se puede leer el tab, cuenta como el de un worktree: nunca se
+// escribe en la sesión principal por error (ADR-0046).
+func focusedWorktreeTab(ctx context.Context, ws string, getenv func(string) string, ppid int,
+	detect func() local.InstalledTerminals, tabVars func(ctx context.Context, binary, socket string) (map[string]string, error)) bool {
+	dir := terminal.KittySocketDir(getenv("XDG_RUNTIME_DIR"))
+	if dir == "" {
+		return false
+	}
+	socket := filepath.Join(dir, fmt.Sprintf("%s-%d.sock", ws, ppid))
+	if info, err := os.Lstat(socket); err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	kitty := detect().KittyPath
+	if kitty == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	vars, err := tabVars(ctx, kitty, socket)
+	if err != nil {
+		return true
+	}
+	return vars[terminal.WorktreeTabVar] != ""
 }

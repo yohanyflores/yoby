@@ -1,0 +1,31 @@
+# yoby workspace repos sin Docker (ADR-0046): la ayuda, los errores de uso y
+# que necesita el target. El PATH de la prueba no tiene docker; los repos con
+# Git real se prueban en internal/commands y en la integración.
+exec yoby init
+exec yoby identity add cliente
+exec yoby project create api --identity cliente
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+cp ws.toml $XDG_CONFIG_HOME/yoby/catalog/workspaces/api-fix.toml
+exec git -C $XDG_CONFIG_HOME/yoby/catalog add .
+exec git -C $XDG_CONFIG_HOME/yoby/catalog commit -m 'api-fix'
+
+exec yoby workspace --help
+stdout 'repos'
+exec yoby workspace repos --help
+stdout 'worktrees/'
+stdout 'No modifica nada'
+
+# Sin Docker no se puede correr Git: falla sin dar nada por limpio.
+exitcode 1 yoby workspace repos api-fix --json
+stdout '"code":"docker.unavailable"'
+exitcode 1 yoby workspace repos nada --json
+stdout '"code":"workspace.not_found"'
+
+# El nombre es un argumento.
+exitcode 2 yoby workspace repos --json
+stdout '"code":"cli.usage"'
+
+-- ws.toml --
+project = "api"
+target = "laptop"
+identity = "cliente"

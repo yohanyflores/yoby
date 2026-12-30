@@ -31,6 +31,8 @@ type CheckoutReview struct {
 	Hidden int
 	// Ignored son las entradas ignoradas; una carpeta ignorada entera es una.
 	Ignored int
+	// Branch es la rama actual (nombre corto); vacía con HEAD separado.
+	Branch string
 	// Detached dice que HEAD no está en una rama, y DetachedUnpushed cuántos
 	// commits suyos no están en ninguna rama remota conocida.
 	Detached         bool
@@ -125,7 +127,7 @@ func ReviewCheckout(ctx context.Context, dir string) (CheckoutReview, error) {
 	}
 	res.Changes, res.Hidden, res.Ignored = len(st.DirtyFiles), len(st.IndexFlagFiles), len(st.IgnoredFiles)
 
-	if res.Detached, res.DetachedUnpushed, err = reviewDetachedHead(ctx, dir); err != nil {
+	if res.Branch, res.Detached, res.DetachedUnpushed, err = reviewHead(ctx, dir); err != nil {
 		return res, err
 	}
 	if err := checkInProgress(ctx, paths, st.InProgressOps); err != nil {
@@ -190,22 +192,24 @@ func checkFilters(ctx context.Context, dir string, tracked []TrackedEntry) error
 	return nil
 }
 
-func reviewDetachedHead(ctx context.Context, dir string) (detached bool, unpushed int, err error) {
+// reviewHead lee la rama actual de dir o, con HEAD separado, cuántos de sus
+// commits no están en ninguna rama remota conocida.
+func reviewHead(ctx context.Context, dir string) (branch string, detached bool, unpushed int, err error) {
 	ref, err := runGitSafe(ctx, dir, "--no-optional-locks", "symbolic-ref", "-q", "HEAD")
 	if err != nil {
 		if notSymbolic, ferr := isAllowedExit(ctx, err, "git symbolic-ref", 1); !notSymbolic {
-			return false, 0, ferr
+			return "", false, 0, ferr
 		}
 	}
-	if strings.HasPrefix(strings.TrimSpace(ref), "refs/heads/") {
-		return false, 0, nil
+	if b, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/"); ok {
+		return b, false, 0, nil
 	}
 	oid, err := ResolveCommit(ctx, dir, "HEAD")
 	if err != nil {
-		return true, 0, err
+		return "", true, 0, err
 	}
 	n, err := CountUnpushed(ctx, dir, oid)
-	return true, n, err
+	return "", true, n, err
 }
 
 // checkSubmodules falla si el checkout tiene un submódulo con contenido o el
@@ -329,6 +333,22 @@ func checkRefsReadable(ctx context.Context, dir string) error {
 // conocida, sin conectarse a los remotos.
 func CountUnpushed(ctx context.Context, dir, oid string) (int, error) {
 	out, err := runGitSafe(ctx, dir, "--no-optional-locks", "rev-list", "--count", oid, "--not", "--remotes", "--")
+	if err != nil {
+		return 0, classifyGitError("git rev-list", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return 0, fmt.Errorf("git rev-list: salida inesperada %q", out)
+	}
+	return n, nil
+}
+
+// CountOnlyOnBranch cuenta los commits de la rama local branch que no están
+// en ninguna rama remota ni en otra rama local: los que se pierden al
+// borrarla (ADR-0046).
+func CountOnlyOnBranch(ctx context.Context, dir, branch string) (int, error) {
+	// Con --branches, --exclude compara el nombre sin refs/heads/.
+	out, err := runGitSafe(ctx, dir, "--no-optional-locks", "rev-list", "--count", "refs/heads/"+branch, "--not", "--remotes", "--exclude="+branch, "--branches", "--")
 	if err != nil {
 		return 0, classifyGitError("git rev-list", err)
 	}

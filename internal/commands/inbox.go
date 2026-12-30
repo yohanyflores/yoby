@@ -12,6 +12,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/interaction"
 	"github.com/yohanyflores/yoby/internal/sys/clipboard"
+	"github.com/yohanyflores/yoby/internal/sys/svg"
 	"github.com/yohanyflores/yoby/internal/target"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
@@ -64,9 +65,18 @@ type InboxFile struct {
 	dev, ino uint64
 }
 
+// ID identifica el archivo que se listó: otro con el mismo nombre, tamaño y
+// fecha da otro.
+func (f InboxFile) ID() string {
+	return fmt.Sprintf("%d-%d-%d-%d-%s", f.dev, f.ino, f.Size, f.ModTime.UnixNano(), f.Name)
+}
+
 // InboxDisplayName muestra el nombre de un archivo de inbox/ en una línea, con
 // los caracteres de control escapados.
 func InboxDisplayName(name string) string { return interaction.DisplayPath(name) }
+
+// InboxContainerPath es la ruta en el contenedor de un archivo de inbox/.
+func InboxContainerPath(name string) string { return interaction.InboxPath(name) }
 
 // DisplayText es un texto ajeno (de un repositorio, por ejemplo) listo para
 // mostrar: entre comillas y escapado si tiene caracteres de control.
@@ -139,6 +149,8 @@ type inboxDeps struct {
 	now             func() time.Time
 	interactive     func() bool
 	terminalConfirm func(prompt string) (bool, error)
+	// drawSVG dibuja un SVG ajeno como PNG (svg.UntrustedToPNG).
+	drawSVG func(ctx context.Context, data []byte, size int) ([]byte, error)
 }
 
 func defaultInboxDeps() inboxDeps {
@@ -151,6 +163,7 @@ func defaultInboxDeps() inboxDeps {
 		terminalConfirm: func(prompt string) (bool, error) {
 			return clipboard.TerminalConfirm(os.Stdin, os.Stderr, prompt)
 		},
+		drawSVG: svg.UntrustedToPNG,
 	}
 }
 

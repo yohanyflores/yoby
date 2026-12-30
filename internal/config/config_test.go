@@ -368,6 +368,7 @@ downloads_root = "~/bajadas"
 [interaction.keys]
 view = "ctrl+alt+e"
 view_tab = ""
+control = "ctrl+alt+k"
 
 [interaction.workspaces.api-fix]
 open_in = "tab"
@@ -388,6 +389,9 @@ downloads = "~/proyectos/api/descargas"
 	}
 	if got := i.Key(KeyDownloadOpen); got != "ctrl+alt+d" {
 		t.Errorf("atajo por defecto: %q", got)
+	}
+	if got := i.Key(KeyControl); got != "ctrl+alt+k" {
+		t.Errorf("atajo del control cambiado: %q", got)
 	}
 	if in, o := i.OpenInFor("api-fix"); in != OpenTab || o != OriginWorkspace {
 		t.Errorf("lugar del workspace: %q %q", in, o)
@@ -415,6 +419,13 @@ downloads = "~/proyectos/api/descargas"
 			t.Errorf("sin atajo por defecto para %s", a)
 		}
 	}
+	if got := empty.Key(KeyControl); got != "ctrl+alt+y" {
+		t.Errorf("atajo del control por defecto: %q", got)
+	}
+	off, err := ParseLocal("local.toml", []byte("[interaction.keys]\ncontrol = \"\"\n"))
+	if err != nil || off.Interaction.Key(KeyControl) != "" {
+		t.Errorf("atajo del control desactivado: %q, %v", off.Interaction.Key(KeyControl), err)
+	}
 }
 
 func TestParseLocalInteractionInvalid(t *testing.T) {
@@ -428,6 +439,7 @@ func TestParseLocalInteractionInvalid(t *testing.T) {
 		{"atajo con mayúsculas", "[interaction.keys]\ndownload_copy = \"Ctrl+c\"\n", "interaction.keys.download_copy"},
 		{"campo desconocido", "[interaction]\nabrir_en = \"tab\"\n", "interaction.abrir_en"},
 		{"atajo desconocido", "[interaction.keys]\nborrar = \"ctrl+x\"\n", "interaction.keys.borrar"},
+		{"atajo del control con espacio", "[interaction.keys]\ncontrol = \"ctrl+alt+y launch x\"\n", "interaction.keys.control"},
 		{"carpeta relativa", "[interaction]\ndownloads_root = \"bajadas\"\n", "interaction.downloads_root"},
 		{"carpeta relativa del workspace", "[interaction.workspaces.api]\ndownloads = \"bajadas\"\n", "interaction.workspaces.api.downloads"},
 	}

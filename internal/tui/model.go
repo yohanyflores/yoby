@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -34,6 +35,13 @@ type Commands struct {
 	InboxList   func(ctx context.Context, opts commands.InboxOptions) (commands.InboxListResult, error)
 	InboxClean  func(ctx context.Context, opts commands.InboxOptions) (commands.InboxCleanResult, error)
 	Settings    func(ctx context.Context, opts commands.WorkspaceSettingsOptions) (commands.WorkspaceSettingsResult, error)
+	// Los de la vista previa y las acciones del inbox (ADR-0048).
+	InboxPreview  func(ctx context.Context, workspace string, file commands.InboxFile) (commands.InboxPreviewResult, error)
+	InboxCopyPath func(ctx context.Context, opts commands.InboxCopyOptions) (commands.InboxCopyResult, error)
+	HostClipboard func(ctx context.Context) (commands.HostClipboardResult, error)
+	HostFile      func(ctx context.Context, path string) (commands.ClipboardFile, error)
+	Send          func(ctx context.Context, opts commands.SendOptions) (commands.SendResult, error)
+	Receive       func(ctx context.Context, opts commands.ReceiveOptions) (commands.ReceiveResult, error)
 	// Los del selector de carpetas.
 	HostFolder     func(ctx context.Context, dir string) (commands.HostFolderResult, error)
 	MakeHostFolder func(ctx context.Context, dir, name string) (string, error)
@@ -78,6 +86,21 @@ type Commands struct {
 	ForwardOpen      func(ctx context.Context, opts commands.ForwardTargetOptions) (commands.ForwardOpenResult, error)
 	WorkspacePort    func(ctx context.Context, opts commands.WorkspacePortOptions) (commands.WorkspacePortResult, error)
 	ProjectEditPorts func(ctx context.Context, project string) (commands.PortsEditResult, error)
+
+	// El control del workspace (ADR-0045).
+	TaskList       func(ctx context.Context, opts commands.TaskListOptions) (commands.TaskListResult, error)
+	TaskRun        func(ctx context.Context, opts commands.TaskRunOptions) (commands.TaskRunResult, error)
+	WorktreeList   func(ctx context.Context, opts commands.WorktreeListOptions) (commands.WorktreeListResult, error)
+	WorktreeCreate func(ctx context.Context, opts commands.WorktreeCreateOptions) (commands.WorktreeCreateResult, error)
+	WorktreeOpen   func(ctx context.Context, opts commands.WorktreeOpenOptions) (commands.WorktreeOpenResult, error)
+	WorktreeDelete func(ctx context.Context, opts commands.WorktreeDeleteOptions) (commands.WorktreeDeleteResult, error)
+	Repos          func(ctx context.Context, opts commands.WorkspaceReposOptions) (commands.WorkspaceReposResult, error)
+	// ControlRunning dice si el workspace tiene un control vivo en este
+	// host; nil, que no.
+	ControlRunning func(ws string) bool
+	// Notify muestra una notificación del escritorio desde el control de
+	// ws; nil, ninguna.
+	Notify func(ctx context.Context, ws, body string, critical bool) error
 }
 
 // DefaultCommands son los casos de uso de internal/commands.
@@ -100,6 +123,12 @@ func DefaultCommands() Commands {
 		InboxList:      commands.InboxList,
 		InboxClean:     commands.InboxClean,
 		Settings:       commands.WorkspaceSettings,
+		InboxPreview:   commands.InboxPreview,
+		InboxCopyPath:  commands.InboxCopyPath,
+		HostClipboard:  commands.HostClipboard,
+		HostFile:       commands.HostFile,
+		Send:           commands.Send,
+		Receive:        commands.Receive,
 		HostFolder:     commands.HostFolder,
 		MakeHostFolder: commands.MakeHostFolder,
 		HostPath:       commands.HostPath,
@@ -148,6 +177,16 @@ func DefaultCommands() Commands {
 		ProjectImportMise: commands.ProjectImportMise,
 		ProjectEditMise:   commands.ProjectEditMise,
 		ProfileEditMise:   commands.ProfileEditMise,
+
+		TaskList:       commands.TaskList,
+		TaskRun:        commands.TaskRun,
+		WorktreeList:   commands.WorktreeList,
+		WorktreeCreate: commands.WorktreeCreate,
+		WorktreeOpen:   commands.WorktreeOpen,
+		WorktreeDelete: commands.WorktreeDelete,
+		Repos:          commands.WorkspaceRepos,
+		ControlRunning: commands.ControlAlive,
+		Notify:         commands.ControlNotify,
 	}
 }
 
@@ -276,6 +315,12 @@ type model struct {
 	// numera las visitas: una respuesta de otra visita no se muestra.
 	ficha  *ficha
 	visits uint64
+	// pre es la vista previa del archivo elegido del inbox; previewWait,
+	// cuánto se espera para pedirla. away dice que el control muestra otra
+	// cosa que la pestaña de la ficha.
+	pre         previewState
+	previewWait time.Duration
+	away        bool
 	// picker es el selector de carpetas abierto; nil, ninguno. pickSeq
 	// numera sus lecturas y creaciones, también entre aperturas.
 	picker  *picker
@@ -332,6 +377,10 @@ type model struct {
 	// checkLater es el servidor recién creado que se prueba si no se sale:
 	// se guardó mientras se preguntaba si salir.
 	checkLater string
+	// control dice que el modelo es el motor de la ficha dentro del control
+	// del workspace (ADR-0045): red se consulta y aplica «al aparecer»
+	// aunque muestre otra sección.
+	control bool
 }
 
 func newModel(ctx context.Context, cmds Commands) *model {
@@ -341,7 +390,8 @@ func newModel(ctx context.Context, cmds Commands) *model {
 		projects: map[string]*project{}, entries: map[string]*entry{}, targets: map[string]*targetState{},
 		icons: map[string]*iconState{}, marked: map[string]bool{}, every: refreshEvery, netEvery: netEvery,
 		waits: map[string]*loginWait{}, deleted: map[string]uint64{}, checks: map[string]*targetCheck{},
-		agentQ: map[string]*agentQuery{}, agentOps: map[string]*agentOp{}, miseOps: map[string]*miseOp{},
+		previewWait: previewDelay,
+		agentQ:      map[string]*agentQuery{}, agentOps: map[string]*agentOp{}, miseOps: map[string]*miseOp{},
 	}
 }
 
@@ -427,6 +477,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.selected != m.previewOf {
 		m.previewOf, m.previewTop = m.selected, 0
 	}
+	cmd = tea.Batch(cmd, m.syncPreview())
 	if m.quitting && !m.busy() {
 		return m, tea.Quit
 	}
@@ -501,6 +552,10 @@ func (m *model) update(msg tea.Msg) tea.Cmd {
 		}
 	case fichaDoneMsg:
 		return m.fichaDone(msg)
+	case previewTickMsg:
+		return m.previewTick(msg)
+	case previewMsg:
+		m.previewRead(msg)
 	case signedOutMsg:
 		if w := m.waits[msg.ws]; w == msg.wait {
 			w.signedOut, w.previous, w.also = true, msg.res.Previous, msg.res.AlsoAffected
@@ -992,10 +1047,17 @@ func (m *model) stopped(msg stoppedMsg) {
 	e.changed = m.seq
 	if msg.err != nil {
 		e.failure = newFailure(actionStop, msg.err, msg.canceled, msg.act)
-	} else if msg.res.Previous == commands.WorkspaceNotCreated {
-		e.state = commands.WorkspaceNotCreated
 	} else {
 		e.state = commands.WorkspaceStopped
+		if msg.res.Previous == commands.WorkspaceNotCreated {
+			e.state = commands.WorkspaceNotCreated
+		}
+		// Apagar cerró sus ventanas en este host (ADR-0045); lo que no pudo
+		// cerrar queda en los avisos, y la marca, hasta la próxima consulta.
+		e.warnings = msg.res.Warnings
+		if len(msg.res.Warnings) == 0 {
+			e.window = false
+		}
 	}
 	m.fixSelection()
 }
@@ -1017,6 +1079,28 @@ func newFailure(kind string, err error, canceled bool, act *action) *failure {
 	}
 	f.cancelled = canceled || errors.Is(err, context.Canceled)
 	return f
+}
+
+// plainFailure es err listo para mostrar dentro de un texto: lo que la
+// terminal interpretaría va escapado, porque puede nombrar algo que puso el
+// contenedor o el servidor.
+func plainFailure(err error) *failure {
+	f := newFailure("", err, false, nil)
+	f.message = noControls(f.message)
+	return f
+}
+
+// noControls escapa los caracteres de control de s, salvo los saltos de línea.
+func noControls(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\n' {
+			fmt.Fprintf(&b, `\x%02x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // catalogError dice si el detalle de e viene del catálogo o de local.toml,
@@ -1061,8 +1145,11 @@ func (m *model) retryInTerminal(e *entry) tea.Cmd {
 }
 
 func (m *model) canOpen(e *entry) bool { return e != nil && e.action == nil && e.pending == nil }
+
+// canStop: en marcha, o apagado con su ventana abierta en este host, que
+// apagar cierra (ADR-0045).
 func (m *model) canStop(e *entry) bool {
-	return e != nil && e.action == nil && e.pending == nil && e.state == commands.WorkspaceRunning
+	return e != nil && e.action == nil && e.pending == nil && (e.state == commands.WorkspaceRunning || e.window)
 }
 
 // canFilter: con labels en el catálogo, o con un filtro que quitar.

@@ -691,6 +691,33 @@ func TestExperienceCompatibilityWithRelativeWorktrees(t *testing.T) {
 		}
 	})
 
+	// ADR-0046: un worktree deja los repositorios en el formato relativo, así
+	// que volver a una imagen sin esa capacidad falla igual.
+	t.Run("rollback a imagen antigua con un worktree", func(t *testing.T) {
+		f := newWorktreeFixture(t, false)
+		if _, err := f.create("fix-login"); err != nil {
+			t.Fatal(err)
+		}
+		record := (experience.Record{}).Upgrade(oldImg).Upgrade(newImg)
+		putExperienceRecord(t, f.wsDir, record)
+		if err := os.Chmod(f.root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f.docker.containers[0].ImageID = newImg.ID()
+		f.deps.open.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+			if id == newImg.ID() {
+				return newInfo, nil
+			}
+			return oldInfo, nil
+		}
+		_, err := experienceChangeAt(context.Background(), f.fx.catalogDir, f.fx.localFile,
+			ExperienceOptions{Workspaces: []string{"api-fix"}, Yes: true}, true, f.deps.open)
+		cmdErr := requireCode(t, err, "experience.image_incompatible", CategoryGeneral)
+		if !strings.Contains(cmdErr.Message, "api") || testExperienceRecord(t, f.wsDir) != record {
+			t.Errorf("mensaje = %q; registro cambiado: %v", cmdErr.Message, testExperienceRecord(t, f.wsDir) != record)
+		}
+	})
+
 	t.Run("rollback --yes comparte el candado del workspace", func(t *testing.T) {
 		fx := readyFixture(t)
 		record := (experience.Record{}).Upgrade(oldImg).Upgrade(newImg)
@@ -1166,5 +1193,34 @@ func TestExperienceResultDescriptionForManager(t *testing.T) {
 		`"conflicts":{"tools":["node"]},"container":{"id":"c1","running":true}}],"deleted_images":[],"warnings":[]}`
 	if string(data) != wantJSON {
 		t.Fatalf("JSON =\n%s\nquiero\n%s", data, wantJSON)
+	}
+}
+
+// SourceOnly da la experiencia actual del workspace sin resolver ni
+// descargar la de destino: la consulta del encabezado del control
+// (ADR-0045).
+func TestExperienceSourceOnlyDoesNotPull(t *testing.T) {
+	fx := readyFixture(t)
+	app := &openRecordingApplier{}
+	deps := makeTestDeps(fx, app, app)
+	own := projectContainer("cid-origen", true, "healthy")
+	own.ImageID = testOtherExperienceID
+	own.ImageRef = experience.LocalImageRef
+	deps.dockerFindContainers = findSequence(fx.wsDir, []local.ContainerInfo{own})
+	inspected := []string{}
+	deps.dockerImageDetails = func(_ context.Context, id string) (local.ImageInfo, error) {
+		inspected = append(inspected, id)
+		if id == testOtherExperienceID {
+			return local.ImageInfo{Labels: map[string]string{experience.ContractLabel: "1"}}, nil
+		}
+		return local.ImageInfo{}, local.ErrDockerImageMissing
+	}
+	result, err := experienceChangeAt(context.Background(), fx.catalogDir, fx.localFile,
+		ExperienceOptions{Workspaces: []string{"api-fix"}, SourceOnly: true}, false, deps)
+	if err != nil || len(result.Workspaces) != 1 || result.Workspaces[0].Source.ID() != testOtherExperienceID || result.Workspaces[0].Destination != nil {
+		t.Fatalf("resultado = %+v, %v", result, err)
+	}
+	if len(app.plans) != 0 || slices.ContainsFunc(inspected, func(id string) bool { return id != testOtherExperienceID }) {
+		t.Fatalf("buscó o descargó el destino: planes %+v, inspeccionó %v", app.plans, inspected)
 	}
 }

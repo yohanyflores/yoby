@@ -1,6 +1,6 @@
 # ADR-0021: Git del workspace en un contenedor desechable
 
-- **Estado:** Aceptado · Reemplazado en parte por [ADR-0033](./0033-apagar-y-borrar-workspaces.md)
+- **Estado:** Aceptado · Reemplazado en parte por [ADR-0033](./0033-apagar-y-borrar-workspaces.md) y [ADR-0046](./0046-worktrees-del-workspace.md)
 - **Fecha:** 2026-12-13
 
 ## Contexto

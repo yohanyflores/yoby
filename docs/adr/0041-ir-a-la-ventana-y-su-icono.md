@@ -1,6 +1,6 @@
 # ADR-0041: Ir a la ventana abierta y su ícono
 
-- **Estado:** Reemplazado en parte por [ADR-0042](./0042-icono-de-cada-workspace.md)
+- **Estado:** Reemplazado en parte por [ADR-0042](./0042-icono-de-cada-workspace.md) y [ADR-0045](./0045-control-del-workspace.md)
 - **Fecha:** 2026-12-23
 
 ## Contexto

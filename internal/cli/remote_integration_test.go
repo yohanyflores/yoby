@@ -70,7 +70,7 @@ func TestRemoteSSH(t *testing.T) {
 	fwdBefore := sshMust(fmt.Sprintf("ls -1 %q 2>/dev/null; true", fwdDir))
 	// El nombre de la copia del binario de la prueba, que se conoce al
 	// compilarlo; la limpieza borra solo esa, si no estaba al empezar.
-	var copyName string
+	var copyName, toolCopy string
 
 	t.Cleanup(func() {
 		script := fmt.Sprintf(`docker compose -p %[1]s down --remove-orphans --timeout 1 >/dev/null 2>&1
@@ -82,8 +82,10 @@ true`, project, ws, rootAbs, originDir, marker)
 		if out, err := sshOut(script); err != nil {
 			t.Errorf("limpiar el servidor: %v\n%s", err, out)
 		}
-		if copyName != "" && !slices.Contains(strings.Fields(binsBefore), copyName) {
-			_, _ = sshOut("rm -f ~/.cache/yoby/bin/'" + copyName + "'")
+		for _, name := range []string{copyName, toolCopy} {
+			if name != "" && !slices.Contains(strings.Fields(binsBefore), name) {
+				_, _ = sshOut("rm -f ~/.cache/yoby/bin/'" + name + "'")
+			}
 		}
 		left, _ := sshOut(fmt.Sprintf("ls -d %q %q 2>/dev/null; grep -c ' %s$' ~/.ssh/authorized_keys ~/.ssh/known_hosts 2>/dev/null | grep -v ':0$'; docker ps -aq --filter label=yoby.workspace=%s; true", rootAbs, originDir, marker, ws))
 		if left != "" {
@@ -167,6 +169,14 @@ true`, project, ws, rootAbs, originDir, marker)
 			t.Fatalf("yoby %v: %v\n%s", args, err, out)
 		}
 		return string(out)
+	}
+
+	// Lo que la TUI hace con el inbox; su copia en el servidor es otra.
+	tool, toolBin := inboxTool(t, env)
+	if fp, err := remote.FileFingerprint(toolBin); err != nil {
+		t.Fatal(err)
+	} else {
+		toolCopy = "yoby-" + fp
 	}
 
 	// Llave del perfil, autorizada en el servidor solo para esta prueba.
@@ -372,6 +382,30 @@ s=socket.socket(socket.AF_UNIX); s.connect(os.environ["SSH_AUTH_SOCK"]); time.sl
 			t.Fatalf("inbox/ en el servidor después de limpiar: %q", got)
 		}
 	})
+	t.Run("subir al inbox desde la TUI", func(t *testing.T) {
+		// ADR-0048: por la copia de yoby del servidor, sin escribir la ruta en
+		// la sesión conectada; la ruta local trae el archivo.
+		downloads := t.TempDir()
+		yoby("workspace", "settings", ws, "--downloads", downloads)
+		sshMust(fmt.Sprintf(`printf '\033[31mrojo\nfin\n' > %q/workspaces/%s/inbox/log.txt`, rootAbs, ws))
+		captura := writeTestPNG(t, "captura.png", 30, 20)
+		runPTYWhileAttached(t, binPath, []string{"attach", ws}, env, readyMarker, func(*os.File) {
+			checkInboxUpload(t, tool, ws, captura)
+			time.Sleep(time.Second)
+			screen := sshMust("docker exec -u yoby " + cid(t) + " sh -c 'zellij --session " + ws + " action dump-screen --path /tmp/s.txt && cat /tmp/s.txt'")
+			if strings.Contains(screen, "captura.png") {
+				t.Fatalf("subir escribió en la sesión:\n%s", screen)
+			}
+		})
+		v, ok := tool("host-path", ws, "captura.png")
+		if path, _ := v["Path"].(string); !ok || path != filepath.Join(downloads, "captura.png") || v["Received"] != true {
+			t.Fatalf("ruta local: %v", v)
+		}
+		want, _ := os.ReadFile(captura)
+		if got, err := os.ReadFile(filepath.Join(downloads, "captura.png")); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("lo que se trajo: %d bytes, %v", len(got), err)
+		}
+	})
 	t.Run("ver y descargar rutas señaladas", func(t *testing.T) {
 		// ADR-0031: con la ventana conectada, view abre nvim en un panel de
 		// la sesión del servidor, y receive --from-pane resuelve la ruta en
@@ -418,7 +452,7 @@ cd /tmp/fb && setsid python3 -m http.server --bind 127.0.0.1 15173 </dev/null >/
 for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp && grep -q "0100007F:3B45 00000000:0000 0A" /proc/net/tcp && exit 0; sleep 0.1; done; exit 1'`)
 
 		out := yoby("forward", "--list", "--workspace", ws, "--json")
-		if !strings.Contains(out, `{"port":18080,"scope":"all","reachable":true}`) || !strings.Contains(out, `{"port":15173,"scope":"localhost","reachable":true}`) {
+		if !strings.Contains(out, `{"port":18080,"scope":"all","listening":true,"reachable":true`) || !strings.Contains(out, `{"port":15173,"scope":"localhost","listening":true,"reachable":true`) {
 			t.Fatalf("forward --list: %s", out)
 		}
 
@@ -526,9 +560,81 @@ for i in $(seq 100); do grep -q "00000000:46A0 00000000:0000 0A" /proc/net/tcp &
 			t.Fatalf("workspace stop: %s", out)
 		}
 		state("stopped")
+		checkInboxPreviewStopped(t, tool, ws, "captura.png", "log.txt")
 		runPTYDetachExpecting(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
 		if cid(t) != before {
 			t.Fatal("open debía arrancar el mismo contenedor")
+		}
+	})
+	t.Run("worktrees en el servidor", func(t *testing.T) {
+		// ADR-0046: el mismo ciclo que en local, con Git en el servidor por
+		// el relevo y la sesión propia en el contenedor remoto.
+		wsRemote := rootAbs + "/workspaces/" + ws
+		wt := wsRemote + "/worktrees/fix-r/api"
+		if out := yoby("worktree", "create", ws, "fix-r", "--json"); !strings.Contains(out, `"worktree":"fix-r"`) {
+			t.Fatalf("worktree create: %s", out)
+		}
+		if got := sshMust(fmt.Sprintf("git -C %q branch --show-current; git -C %q/repositories/api config branch.fix-r.yobyWorktree", wt, wsRemote)); got != "fix-r\nfix-r" {
+			t.Fatalf("el worktree en el servidor: %q", got)
+		}
+		runPTYDetachExpecting(t, binPath, []string{"attach", ws, "--worktree", "fix-r"}, env, "fix-r")
+		const stateFile = "/home/yoby/.local/state/yoby/worktrees/fix-r.sockdir"
+		listSessions := fmt.Sprintf(`docker exec -u yoby %s sh -c 'ZELLIJ_SOCKET_DIR="$(cat %s)" zellij list-sessions --no-formatting'`, cid(t), stateFile)
+		if out := sshMust(listSessions); !strings.Contains(out, "worktree--fix-r") || strings.Contains(out, "(EXITED") {
+			t.Fatalf("la sesión del worktree debía seguir viva: %q", out)
+		}
+		if out := yoby("worktree", "list", ws, "--json"); !strings.Contains(out, `"name":"fix-r","complete":true`) || !strings.Contains(out, `"session":"alive"`) {
+			t.Fatalf("worktree list: %s", out)
+		}
+		// mise ignora la configuración del repositorio dentro del worktree.
+		sshMust(fmt.Sprintf(`printf '[tasks.intrusa]\nrun = "echo NO"\n' > %q/mise.toml`, wt))
+		if out := sshMust(fmt.Sprintf("docker exec -u yoby -w /workspace/worktrees/fix-r/api %s mise tasks ls", cid(t))); strings.Contains(out, "intrusa") {
+			t.Fatalf("mise leyó la configuración del worktree: %s", out)
+		}
+		if out := yoby("workspace", "repos", ws, "--json"); !strings.Contains(out, `"worktree":"fix-r","path":"worktrees/fix-r/api","branch":"fix-r","changes":1`) {
+			t.Fatalf("workspace repos: %s", out)
+		}
+		cmd := exec.Command(binPath, "worktree", "delete", ws, "fix-r", "--yes", "--json")
+		cmd.Env = env
+		raw, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(raw), `"code":"worktree.unsaved_work"`) {
+			t.Fatalf("--yes con trabajo en riesgo: %v\n%s", err, raw)
+		}
+		if out := yoby("worktree", "delete", ws, "fix-r", "--yes", "--discard-work", "fix-r", "--json"); !strings.Contains(out, `"deleted":true`) {
+			t.Fatalf("worktree delete: %s", out)
+		}
+		left := sshMust(fmt.Sprintf(`ls -d %[1]q/worktrees/fix-r 2>/dev/null; git -C %[1]q/repositories/api branch --list fix-r
+docker exec -u yoby %[2]s sh -c 'test -e %[3]s && echo referencia'; true`, wsRemote, cid(t), stateFile))
+		if left != "" {
+			t.Fatalf("quedaron restos del worktree en el servidor:\n%s", left)
+		}
+		session(t, "tras borrar el worktree")
+	})
+	t.Run("tareas en el servidor", func(t *testing.T) {
+		// ADR-0047: las acciones de zellij y el registro van por el puerto
+		// del target. La tarea se importa al catálogo y open publica la capa.
+		repo := rootAbs + "/workspaces/" + ws + "/repositories/api"
+		sshMust(fmt.Sprintf(`printf '[tasks.saludo]\nrun = "echo hola; exit 4"\n' > %q/mise.toml`, repo))
+		yoby("project", "import-mise", "api", "--from", ws, "--yes", "--json")
+		runPTYDetachExpecting(t, binPath, []string{"open", ws, "--here"}, env, readyMarker)
+		c := cid(t)
+		// Un cliente de zellij en el contenedor del servidor, sin ventanas.
+		sshMust("docker exec -u yoby " + c + ` sh -c 'TERM=xterm-256color setsid script -qfc "stty cols 120 rows 40; zellij attach --create ` + ws + `" /dev/null </dev/null >/dev/null 2>&1 & echo $! > /tmp/yoby-cliente.pid
+for i in $(seq 100); do [ "$(zellij --session ` + ws + ` action list-clients 2>/dev/null | wc -l)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1'`)
+		defer sshMust("docker exec -u yoby " + c + ` sh -c 'kill $(cat /tmp/yoby-cliente.pid) 2>/dev/null; true'`)
+		if out := yoby("task", "list", ws, "--json"); !strings.Contains(out, `{"name":"saludo","description":"","last":null}`) {
+			t.Fatalf("task list: %s", out)
+		}
+		if out := yoby("task", "run", ws, "saludo", "--json"); !strings.Contains(out, `"action":"open","tab":"tarea saludo"`) {
+			t.Fatalf("task run: %s", out)
+		}
+		sshMust("docker exec -u yoby " + c + ` sh -c 'for i in $(seq 200); do grep -q "^end .* 4$" /home/yoby/.local/state/yoby/tasks/c2FsdWRv 2>/dev/null && exit 0; sleep 0.1; done; exit 1'`)
+		if out := yoby("task", "list", ws, "--json"); !strings.Contains(out, `"name":"saludo","description":"","last":{"state":"finished"`) || !strings.Contains(out, `"code":4`) {
+			t.Fatalf("task list después de correr: %s", out)
+		}
+		if out := sshMust("docker exec -u yoby " + c + " zellij --session " + ws + " action list-tabs --json"); !strings.Contains(out, `"tarea saludo"`) {
+			t.Fatalf("la sesión del servidor no tiene el tab de la tarea: %s", out)
 		}
 	})
 	t.Run("borrar", func(t *testing.T) {

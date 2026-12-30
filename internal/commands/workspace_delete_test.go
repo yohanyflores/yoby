@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/clipboard"
 	"github.com/yohanyflores/yoby/internal/sys/local"
+	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -420,6 +422,35 @@ func TestWorkspaceDeleteWithoutAsking(t *testing.T) {
 			t.Fatalf("--discard-work = %+v, %v", res, err)
 		}
 		f.requireDeleted(t)
+	})
+}
+
+// Borrado el workspace, sus ventanas en este host se cierran, solo después de
+// confirmar (ADR-0045).
+func TestWorkspaceDeleteClosesWindows(t *testing.T) {
+	bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+		real := f.deps.open.hostApplier
+		rec := &openRecordingApplier{fn: func(ctx context.Context, p plan.Plan) error {
+			if len(p.Steps) > 0 && p.Steps[0].Kind() == plan.KindWindowsClose {
+				return nil
+			}
+			return real.Apply(ctx, p)
+		}}
+		f.deps.open.hostApplier = rec
+		f.deps.open.windows = func(context.Context) ([]terminal.Window, error) {
+			return []terminal.Window{{Address: "0x2", Class: "dev.yoby.ws-" + f.ws, PID: 77}}, nil
+		}
+		f.deps.interactive = func() bool { return false }
+		if res, err := f.delete(WorkspaceDeleteOptions{}); err != nil || res.Deleted || len(closeSteps(rec)) != 0 {
+			t.Fatalf("sin confirmar = %+v, %v, %+v", res, err, rec.plans)
+		}
+		res, err := f.delete(WorkspaceDeleteOptions{Yes: true})
+		if err != nil || !res.Deleted {
+			t.Fatalf("borrar = %+v, %v", res, err)
+		}
+		if steps := closeSteps(rec); len(steps) != 1 || fmt.Sprint(steps[0]) != fmt.Sprint(plan.WindowsCloseStep{Binary: "/fake/kitty", Class: "dev.yoby.ws-" + f.ws, Workspace: f.ws, PIDs: []int{77}}) {
+			t.Fatalf("cierre = %+v", steps)
+		}
 	})
 }
 
@@ -868,5 +899,38 @@ func TestWorkspaceDeleteAndEditShareTheCard(t *testing.T) {
 				t.Error("la edición debía quedar")
 			}
 		})
+	})
+}
+
+// La revisión lista cada worktree de worktrees/ con sus repositorios, también
+// el vacío; el trabajo de un worktree está en riesgo con su nombre, y borrar
+// el workspace lo borra con la carpeta (ADR-0046).
+func TestWorkspaceDeleteWorktrees(t *testing.T) {
+	bothDeleteFixtures(t, func(t *testing.T, f *deleteFixture) {
+		arreglo := filepath.Join(f.wsDir, "worktrees", "arreglo", "api")
+		reviewRepo(t, arreglo)
+		if err := os.MkdirAll(filepath.Join(f.wsDir, "worktrees", "vacio"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		res, err := f.delete(WorkspaceDeleteOptions{})
+		if err != nil || res.AtRisk {
+			t.Fatalf("revisión = %+v, %v", res, err)
+		}
+		if !slices.Equal(res.Worktrees, []string{"arreglo", "vacio"}) || !strings.Contains(res.Text(), "Repositorios: api\n") || !strings.Contains(res.Text(), "Worktrees: arreglo (api), vacio\n") {
+			t.Fatalf("worktrees = %v, texto:\n%s", res.Worktrees, res.Text())
+		}
+
+		writeFixture(t, filepath.Join(arreglo, "suelto.txt"), "x", 0o600)
+		_, err = f.delete(WorkspaceDeleteOptions{Yes: true})
+		if !isCode(err, "workspace.unsaved_work") || !strings.Contains(err.Error(), "api (worktree arreglo): 1 archivo sin commitear") {
+			t.Fatalf("con trabajo en el worktree = %v", err)
+		}
+		f.requireUntouched(t, true)
+
+		res, err = f.delete(WorkspaceDeleteOptions{Yes: true, Discard: true, DiscardWork: f.ws})
+		if err != nil || !res.Deleted {
+			t.Fatalf("--discard-work = %+v, %v", res, err)
+		}
+		f.requireDeleted(t)
 	})
 }

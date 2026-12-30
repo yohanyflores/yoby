@@ -26,7 +26,8 @@ const GitRelayHiddenSubcommand = docker.RelayHiddenSubcommand
 type GitRelayIdentity = gitrelay.Identity
 
 // GitRelaySessionOptions configura una sesión del relevo Git en contenedor
-// desechable. Qué carpetas montar (`MountRepositories`, `MountLanes`) lo decide
+// desechable. Qué carpetas montar (`MountRepositories`, `MountLanes`,
+// `MountWorktrees`) lo decide
 // `internal/commands` con el observador anclado: `sys/local` no importa
 // `internal/workspace` (ADR-0009).
 type GitRelaySessionOptions struct {
@@ -38,7 +39,9 @@ type GitRelaySessionOptions struct {
 	MountRepositories bool
 	LanesDir          string
 	MountLanes        bool
-	// ReadOnly monta las dos carpetas en solo lectura: la revisión de
+	WorktreesDir      string
+	MountWorktrees    bool
+	// ReadOnly monta las carpetas en solo lectura: la revisión de
 	// `workspace delete` no puede escribir en ellas, ni siquiera por un
 	// programa que configure el repositorio (ADR-0033). Las lanes no lo usan.
 	ReadOnly bool
@@ -90,9 +93,11 @@ func ServeGitRelay(ctx context.Context, in io.Reader, out io.Writer) error {
 // DialGitRelay abre una GitRelaySession sobre tuberías in/out ya conectadas a
 // un servidor de relevo (`ServeGitRelay`).
 //
-// Solo para tests: se exporta para que los tests de `internal/commands` corran
-// el relevo en el proceso. Ningún código de producción la usa; en producción el
-// relevo siempre se abre con OpenGitRelaySession, en un contenedor (ADR-0021).
+// En producción, las tuberías son el `ssh` de un relevo remoto, cuyo
+// contenedor arrancó BridgeGitRelay en el target (ADR-0046). Los tests de
+// `internal/commands` la usan además para correr el relevo en el proceso. En
+// local, el relevo siempre se abre con OpenGitRelaySession, en un contenedor
+// (ADR-0021).
 func DialGitRelay(ctx context.Context, in io.Reader, out io.WriteCloser, identity GitRelayIdentity, mountPaths []string, extraClose func() error) (*GitRelaySession, error) {
 	client, err := gitrelay.Dial(ctx, in, out, gitrelay.HelloConfig{
 		Identity:   identity,
@@ -198,45 +203,114 @@ func CleanupOrphanGitRelays(ctx context.Context, rootDir, workspace string) erro
 }
 
 func openGitRelaySessionWithRuntime(ctx context.Context, opts GitRelaySessionOptions, rt relayRuntime) (*GitRelaySession, error) {
+	proc, mountPaths, err := startGitRelay(ctx, opts, rt)
+	if err != nil {
+		return nil, err
+	}
+	client, err := gitrelay.Dial(ctx, proc.Stdout(), proc.Stdin(), gitrelay.HelloConfig{
+		Identity:   opts.Identity,
+		MountPaths: mountPaths,
+	}, func() error {
+		return proc.Stop(5 * time.Second)
+	})
+	if err != nil {
+		classified := proc.ClassifyFailure(ctx, err)
+		if errors.Is(classified, ErrDockerUnavailable) || ctx.Err() != nil {
+			return nil, classified
+		}
+		if !errors.Is(classified, ErrGitRelay) {
+			return nil, fmt.Errorf("%w: %w", ErrGitRelay, classified)
+		}
+		return nil, classified
+	}
+
+	return &GitRelaySession{
+		client:      client,
+		proc:        proc,
+		probeDaemon: rt.probeDaemon,
+	}, nil
+}
+
+// BridgeGitRelay arranca el contenedor del relevo como OpenGitRelaySession,
+// pero sin hablar con él: le pasa ready las rutas montadas y después copia in
+// a su entrada y su salida a out, hasta que se cierran. Es el lado del target
+// de un relevo remoto: el host habla el protocolo por SSH (ADR-0046).
+// Cerrar in detiene el relevo.
+func BridgeGitRelay(ctx context.Context, opts GitRelaySessionOptions, in io.Reader, out io.Writer, ready func(mountPaths []string) error) error {
+	return bridgeGitRelayWithRuntime(ctx, opts, in, out, ready, defaultRelayRuntime())
+}
+
+func bridgeGitRelayWithRuntime(ctx context.Context, opts GitRelaySessionOptions, in io.Reader, out io.Writer, ready func(mountPaths []string) error, rt relayRuntime) error {
+	proc, mountPaths, err := startGitRelay(ctx, opts, rt)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = proc.Stop(5 * time.Second) }()
+	if err := ready(mountPaths); err != nil {
+		return err
+	}
+	// La entrada se cierra al terminar la del host: el relevo mata a sus
+	// hijos y termina, y su salida llega al final.
+	go func() {
+		_, _ = io.Copy(proc.Stdin(), in)
+		_ = proc.Stdin().Close()
+	}()
+	_, err = io.Copy(out, proc.Stdout())
+	return err
+}
+
+// startGitRelay valida las rutas, limpia los relevos huérfanos y arranca el
+// contenedor del relevo. Devuelve el proceso y las rutas montadas, en el
+// orden del saludo.
+func startGitRelay(ctx context.Context, opts GitRelaySessionOptions, rt relayRuntime) (relayProcessHandle, []string, error) {
 	if strings.TrimSpace(opts.Image) == "" {
-		return nil, fmt.Errorf("%w: la imagen del relevo es obligatoria", ErrGitRelay)
+		return nil, nil, fmt.Errorf("%w: la imagen del relevo es obligatoria", ErrGitRelay)
 	}
 	if strings.TrimSpace(opts.Workspace) == "" {
-		return nil, fmt.Errorf("%w: el workspace del relevo es obligatorio", ErrGitRelay)
+		return nil, nil, fmt.Errorf("%w: el workspace del relevo es obligatorio", ErrGitRelay)
 	}
 	if strings.TrimSpace(opts.RootDir) == "" {
-		return nil, fmt.Errorf("%w: la raíz de yoby es obligatoria", ErrGitRelay)
+		return nil, nil, fmt.Errorf("%w: la raíz de yoby es obligatoria", ErrGitRelay)
 	}
 	if err := docker.ValidateRelayWorkspacePath(opts.WorkspaceDir); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
 	}
 	cleanWsDir := filepath.Clean(opts.WorkspaceDir)
 	if opts.MountRepositories {
 		if err := docker.ValidateRelayWorkspacePath(opts.RepositoriesDir); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
+			return nil, nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
 		}
 		wantRepos := filepath.Join(cleanWsDir, "repositories")
 		if filepath.Clean(opts.RepositoriesDir) != wantRepos {
-			return nil, fmt.Errorf("%w: RepositoriesDir %q no coincide con %q", ErrGitRelay, opts.RepositoriesDir, wantRepos)
+			return nil, nil, fmt.Errorf("%w: RepositoriesDir %q no coincide con %q", ErrGitRelay, opts.RepositoriesDir, wantRepos)
 		}
 	}
 	if opts.MountLanes {
 		if err := docker.ValidateRelayWorkspacePath(opts.LanesDir); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
+			return nil, nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
 		}
 		wantLanes := filepath.Join(cleanWsDir, "lanes")
 		if filepath.Clean(opts.LanesDir) != wantLanes {
-			return nil, fmt.Errorf("%w: LanesDir %q no coincide con %q", ErrGitRelay, opts.LanesDir, wantLanes)
+			return nil, nil, fmt.Errorf("%w: LanesDir %q no coincide con %q", ErrGitRelay, opts.LanesDir, wantLanes)
+		}
+	}
+	if opts.MountWorktrees {
+		if err := docker.ValidateRelayWorkspacePath(opts.WorktreesDir); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrGitRelay, err)
+		}
+		wantWorktrees := filepath.Join(cleanWsDir, "worktrees")
+		if filepath.Clean(opts.WorktreesDir) != wantWorktrees {
+			return nil, nil, fmt.Errorf("%w: WorktreesDir %q no coincide con %q", ErrGitRelay, opts.WorktreesDir, wantWorktrees)
 		}
 	}
 
 	rawExe, err := rt.executable()
 	if err != nil {
-		return nil, fmt.Errorf("%w: localizar binario de yoby: %w", ErrGitRelay, err)
+		return nil, nil, fmt.Errorf("%w: localizar binario de yoby: %w", ErrGitRelay, err)
 	}
 	binPath, err := filepath.EvalSymlinks(rawExe)
 	if err != nil {
-		return nil, fmt.Errorf("%w: resolver enlaces del binario %s: %w", ErrGitRelay, rawExe, err)
+		return nil, nil, fmt.Errorf("%w: resolver enlaces del binario %s: %w", ErrGitRelay, rawExe, err)
 	}
 	binPath = filepath.Clean(binPath)
 
@@ -246,18 +320,18 @@ func openGitRelaySessionWithRuntime(ctx context.Context, opts GitRelaySessionOpt
 	pid := rt.getpid()
 	pidStart, err := rt.readPIDStart(pid)
 	if err != nil {
-		return nil, fmt.Errorf("%w: leer arranque del proceso %d: %w", ErrGitRelay, pid, err)
+		return nil, nil, fmt.Errorf("%w: leer arranque del proceso %d: %w", ErrGitRelay, pid, err)
 	}
 	pidNS, err := rt.readPIDNS()
 	if err != nil {
-		return nil, fmt.Errorf("%w: leer espacio de PID: %w", ErrGitRelay, err)
+		return nil, nil, fmt.Errorf("%w: leer espacio de PID: %w", ErrGitRelay, err)
 	}
 
 	if err := cleanupOrphanRelays(ctx, rootHash, opts.Workspace, pidNS, rt); err != nil {
 		if errors.Is(err, ErrDockerUnavailable) || ctx.Err() != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, fmt.Errorf("%w: limpiar relevos huérfanos: %w", ErrGitRelay, err)
+		return nil, nil, fmt.Errorf("%w: limpiar relevos huérfanos: %w", ErrGitRelay, err)
 	}
 
 	runOpts := docker.RelayRunOptions{
@@ -284,37 +358,20 @@ func openGitRelaySessionWithRuntime(ctx context.Context, opts GitRelaySessionOpt
 		runOpts.LanesDir = cleanLanes
 		mountPaths = append(mountPaths, cleanLanes)
 	}
+	if opts.MountWorktrees {
+		cleanWorktrees := filepath.Clean(opts.WorktreesDir)
+		runOpts.WorktreesDir = cleanWorktrees
+		mountPaths = append(mountPaths, cleanWorktrees)
+	}
 
 	proc, err := rt.startRelay(ctx, runOpts)
 	if err != nil {
 		if errors.Is(err, ErrDockerUnavailable) || ctx.Err() != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, fmt.Errorf("%w: iniciar contenedor del relevo: %w", ErrGitRelay, err)
+		return nil, nil, fmt.Errorf("%w: iniciar contenedor del relevo: %w", ErrGitRelay, err)
 	}
-
-	client, err := gitrelay.Dial(ctx, proc.Stdout(), proc.Stdin(), gitrelay.HelloConfig{
-		Identity:   opts.Identity,
-		MountPaths: mountPaths,
-	}, func() error {
-		return proc.Stop(5 * time.Second)
-	})
-	if err != nil {
-		classified := proc.ClassifyFailure(ctx, err)
-		if errors.Is(classified, ErrDockerUnavailable) || ctx.Err() != nil {
-			return nil, classified
-		}
-		if !errors.Is(classified, ErrGitRelay) {
-			return nil, fmt.Errorf("%w: %w", ErrGitRelay, classified)
-		}
-		return nil, classified
-	}
-
-	return &GitRelaySession{
-		client:      client,
-		proc:        proc,
-		probeDaemon: rt.probeDaemon,
-	}, nil
+	return proc, mountPaths, nil
 }
 
 func cleanupOrphanRelays(ctx context.Context, rootHash, workspace, pidNS string, rt relayRuntime) error {

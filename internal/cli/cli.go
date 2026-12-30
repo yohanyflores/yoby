@@ -39,6 +39,9 @@ type App struct {
 	// una terminal (ADR-0038); la arma cmd/yoby. Sin ella, `yoby` muestra la
 	// ayuda.
 	manager func(ctx context.Context) error
+	// control es el control de un workspace (`yoby control <ws>`, ADR-0045);
+	// lo arma cmd/yoby, como el manager.
+	control func(ctx context.Context, ws string) error
 	// interactive dice si la entrada y la salida son una terminal.
 	interactive func() bool
 }
@@ -91,6 +94,9 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newForwardCmd(defaultForwardHandlers()),
 		app.newInboxCmd(),
 		app.newLaneCmd(defaultLaneHandlers()),
+		app.newWorktreeCmd(),
+		app.newTaskCmd(),
+		app.newControlCmd(),
 		app.newAgentCmd(),
 		app.newExperienceCmd(commands.ExperienceUpgrade, commands.ExperienceRollback),
 		app.newGitRelayCmd(),
@@ -98,6 +104,7 @@ func NewApp(stdout, stderr io.Writer, version string) *App {
 		app.newTargetAttachCmd(),
 		app.newTargetTransferCmd(commands.TargetSendHiddenSubcommand, commands.TargetSend),
 		app.newTargetTransferCmd(commands.TargetReceiveHiddenSubcommand, commands.TargetReceive),
+		app.newTargetTransferCmd(commands.TargetRelayHiddenSubcommand, commands.TargetRelay),
 	)
 	return app
 }
@@ -173,6 +180,13 @@ func RunContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 func RunWithManager(ctx context.Context, args []string, stdout, stderr io.Writer, version string, manager func(context.Context) error) int {
 	app := NewApp(stdout, stderr, version)
 	app.manager = manager
+	return app.ExecuteContext(ctx, args)
+}
+
+// RunWithDrivers es RunWithManager con el control de un workspace.
+func RunWithDrivers(ctx context.Context, args []string, stdout, stderr io.Writer, version string, manager func(context.Context) error, control func(context.Context, string) error) int {
+	app := NewApp(stdout, stderr, version)
+	app.manager, app.control = manager, control
 	return app.ExecuteContext(ctx, args)
 }
 

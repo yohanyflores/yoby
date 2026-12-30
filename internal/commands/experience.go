@@ -25,6 +25,10 @@ type ExperienceOptions struct {
 	Target   string
 	Yes      bool
 	Progress io.Writer
+	// SourceOnly devuelve solo la experiencia actual de cada workspace, sin
+	// resolver ni descargar la de destino: la consulta del control (ADR-0045).
+	// No va con Yes ni con la vuelta atrás.
+	SourceOnly bool
 }
 
 // ExperienceWorkspaceResult describe las imágenes y el contenedor de un
@@ -337,6 +341,9 @@ func experienceChangeAt(ctx context.Context, catalogDir, localFile string, opts 
 	if rollback && changes[0].output.Error != nil {
 		result := experienceOutput(changes)
 		return result, experienceReviewError(changes[0].output.Error, result)
+	}
+	if opts.SourceOnly && !rollback && !opts.Yes {
+		return experienceOutput(changes), nil
 	}
 	var destination experienceImage
 	if rollback {

@@ -21,6 +21,7 @@ import (
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/experience"
+	"github.com/yohanyflores/yoby/internal/interaction"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
@@ -52,6 +53,9 @@ type localTarget struct {
 	// openGitRelay abre el contenedor de Git de ReviewWork; nil es
 	// local.OpenGitRelaySession.
 	openGitRelay func(ctx context.Context, opts local.GitRelaySessionOptions) (*local.GitRelaySession, error)
+	// readGitIdentity lee la identidad global de Git del relevo; nil es
+	// local.ReadGlobalGitIdentity.
+	readGitIdentity func(ctx context.Context) (local.GitRelayIdentity, error)
 	// gitCheck comprueba git en la máquina; nil es local.GitCheckAvailable.
 	gitCheck          func(ctx context.Context) error
 	workspaceLockBase string
@@ -115,6 +119,32 @@ func (t localTarget) ListInbox(rootDir string, wsID catalog.ID) ([]inboxEntry, e
 	return out, nil
 }
 
+func (t localTarget) ReadInbox(ctx context.Context, rootDir string, wsID catalog.ID, entry inboxEntry, limit int) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	changed := func(cause error) error {
+		return WrapError(CategoryGeneral, "inbox.changed", interaction.DisplayPath(entry.Name)+" cambió desde que se listó inbox/", cause)
+	}
+	in, err := openWorkspaceInbox(rootDir, wsID)
+	if err != nil {
+		return nil, err
+	}
+	if in == nil {
+		return nil, changed(local.ErrInboxChanged)
+	}
+	defer in.Close()
+	data, err := in.Read(local.InboxEntry{Name: entry.Name, Size: entry.Size, ModTime: entry.ModTime,
+		ID: local.InboxEntryID{Dev: entry.Dev, Ino: entry.Ino}}, int64(limit))
+	switch {
+	case errors.Is(err, local.ErrInboxChanged):
+		return nil, changed(err)
+	case err != nil:
+		return nil, WrapError(CategoryGeneral, "inbox.failed", fmt.Sprintf("no se pudo leer %s de inbox/ de %s: %v", interaction.DisplayPath(entry.Name), wsID, err), err)
+	}
+	return data, nil
+}
+
 func (t localTarget) RemoveInbox(rootDir string, wsID catalog.ID, entries []inboxEntry) ([]removeOutcome, error) {
 	in, err := openWorkspaceInbox(rootDir, wsID)
 	if err != nil {
@@ -172,6 +202,7 @@ func (d openDeps) localTarget() localTarget {
 		dockerExec:          d.dockerExec,
 		dockerExecStream:    d.dockerExecStream,
 		openGitRelay:        d.openGitRelay,
+		readGitIdentity:     d.readGlobalGitIdentity,
 		workspaceLockBase:   d.workspaceLockBase,
 	}
 }
@@ -255,7 +286,12 @@ func defaultOpenDeps() openDeps {
 		sessionPollInterval: 50 * time.Millisecond,
 		hostState:           defaultHostState(),
 		windows:             hyprlandWindows,
-		dataDir:             config.DefaultDataDir,
+		controlRunning: func(ws string) (bool, error) {
+			return local.ControlRunning(local.DefaultControlBase(os.Getuid()), os.Getuid(), ws)
+		},
+		liveSocket: local.LiveSocket,
+		kittyTabs:  kittyTabsOf,
+		dataDir:    config.DefaultDataDir,
 	}
 }
 
@@ -267,7 +303,7 @@ func hyprlandWindows(ctx context.Context) ([]terminal.Window, error) {
 	}
 	out := make([]terminal.Window, 0, len(found))
 	for _, w := range found {
-		out = append(out, terminal.Window{Address: w.Address, Class: w.Class, Title: w.Title, FocusHistoryID: w.FocusHistoryID})
+		out = append(out, terminal.Window{Address: w.Address, Class: w.Class, Title: w.Title, FocusHistoryID: w.FocusHistoryID, PID: w.PID})
 	}
 	return out, nil
 }
@@ -821,4 +857,17 @@ func acquireFlock(lockPath, name string, wait bool) (*os.File, error) {
 			fmt.Sprintf("no se pudo tomar el lock %s: %v", lockPath, err), err)
 	}
 	return f, nil
+}
+
+// kittyTabsOf lee los tabs de una ventana de kitty por su socket (ADR-0045).
+func kittyTabsOf(ctx context.Context, binary, socket string) ([]terminal.KittyTabInfo, error) {
+	tabs, err := local.KittyTabs(ctx, binary, socket)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]terminal.KittyTabInfo, len(tabs))
+	for i, t := range tabs {
+		out[i] = terminal.KittyTabInfo{Active: t.Active, Vars: t.Vars}
+	}
+	return out, nil
 }

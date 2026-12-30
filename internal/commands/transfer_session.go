@@ -162,6 +162,12 @@ func connectTransferSession(ctx context.Context, deps openDeps, cat catalog.Cata
 // prepare toma la exclusión del workspace y elige el contenedor listo. Si
 // falla, quien llama cierra la sesión, que puede tener ya la exclusión.
 func (s *transferSession) prepare(ctx context.Context, deps openDeps, checkInbox bool) error {
+	return s.prepareWith(ctx, deps, checkInbox, true)
+}
+
+// prepareWith es prepare; sin lock no toma la exclusión (un comando que solo
+// lee, como `task list`).
+func (s *transferSession) prepareWith(ctx context.Context, deps openDeps, checkInbox, lock bool) error {
 	port, wsID := s.port, s.wsID
 	deps.target = port
 
@@ -169,11 +175,13 @@ func (s *transferSession) prepare(ctx context.Context, deps openDeps, checkInbox
 		return mapContainerLookupError(err)
 	}
 	project := workspace.ComposeProjectName(port.Info().UID, wsID)
-	release, err := port.LockWorkspace(project)
-	if err != nil {
-		return err
+	if lock {
+		release, err := port.LockWorkspace(project)
+		if err != nil {
+			return err
+		}
+		s.release = release
 	}
-	s.release = release
 
 	containers, err := observeWorkspaceContainers(ctx, deps, project, s.wsDir, wsID)
 	if err != nil {

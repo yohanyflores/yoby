@@ -73,10 +73,10 @@ func (m *model) scheduleNet(seq uint64) tea.Cmd {
 // sigue mirando: cuando enciende, consulta sola.
 func (m *model) netTick(msg netTickMsg) tea.Cmd {
 	f := m.ficha
-	if f == nil || f.ws != msg.ws || f.visit != msg.visit || f.tab != tabNetwork {
+	if f == nil || f.ws != msg.ws || f.visit != msg.visit || (f.tab != tabNetwork && !m.control) {
 		return nil
 	}
-	st := f.cur()
+	st := f.state(tabNetwork)
 	if st.seq != msg.seq || st.loading {
 		return nil
 	}
@@ -90,8 +90,10 @@ func (m *model) netTick(msg netTickMsg) tea.Cmd {
 		}
 		return m.scheduleNet(st.seq)
 	}
-	// Con una acción o una ventana abierta: a la próxima vuelta.
-	if st.acting || f.dlg != nil {
+	// Con una acción o una ventana abierta: a la próxima vuelta. En el
+	// control, solo una ventana de la red: la del inbox o los ajustes no
+	// frena la vigilancia de los puertos (ADR-0045).
+	if st.acting || (f.dlg != nil && (!m.control || f.tab == tabNetwork)) {
 		return m.scheduleNet(st.seq)
 	}
 	return m.readTab(tabNetwork, false)
@@ -111,7 +113,7 @@ func (m *model) networkRead(st *tabState) tea.Cmd {
 	prev, first := st.listening, st.listening == nil
 	st.listening = listening
 	// Una respuesta que llega con otra pestaña a la vista no dispara nada.
-	if f := m.ficha; first || f.tab != tabNetwork || f.tabs[tabNetwork] != st {
+	if f := m.ficha; first || (f.tab != tabNetwork && !m.control) || f.tabs[tabNetwork] != st {
 		return next
 	}
 	if st.fresh == nil {
@@ -122,6 +124,17 @@ func (m *model) networkRead(st *tabState) tea.Cmd {
 	}
 	var appeared []string
 	var forward, open, openLive []uint16
+	// Con un control vivo del workspace en este host, forward y open los
+	// aplica él: la ficha solo marca el puerto como nuevo (ADR-0045). Se
+	// pregunta una sola vez, y solo si apareció uno de esos.
+	ws, asked, alive := m.ficha.ws, false, false
+	controlAlive := func() bool {
+		if !asked {
+			asked = true
+			alive = !m.control && m.cmds.ControlRunning != nil && m.cmds.ControlRunning(ws)
+		}
+		return alive
+	}
 	ready := func(p commands.ListenedPort) bool {
 		return p.Forward != nil && p.Forward.State == "ready" && p.Listening && p.Reachable
 	}
@@ -150,6 +163,10 @@ func (m *model) networkRead(st *tabState) tea.Cmd {
 			st.fresh[p.Port] = true
 			appeared = append(appeared, name)
 		case "forward", "open":
+			if controlAlive() {
+				st.fresh[p.Port] = true
+				continue
+			}
 			switch {
 			case p.Forward != nil && p.Config.OnAppear == "open" && ready(p):
 				// Ya reenviado, esperando la aplicación: solo falta abrirlo.
@@ -178,8 +195,31 @@ func (m *model) networkRead(st *tabState) tea.Cmd {
 	}
 	if notes != nil {
 		st.notice = notes
+		return tea.Batch(next, m.background(func() tea.Msg {
+			m.desktop(m.ctx, notes)
+			return nil
+		}))
 	}
 	return next
+}
+
+// desktop dice en una notificación del escritorio lo que hizo el control con
+// los puertos que aparecieron: el usuario puede estar en otro tab. Fuera del
+// control, nada: la ficha está a la vista.
+func (m *model) desktop(ctx context.Context, notes []note) {
+	if !m.control || m.cmds.Notify == nil || len(notes) == 0 {
+		return
+	}
+	var lines []string
+	critical := false
+	for _, n := range notes {
+		text := n.text
+		if n.fail != nil {
+			critical, text = true, n.fail.message
+		}
+		lines = append(lines, text)
+	}
+	_ = m.cmds.Notify(ctx, m.ficha.ws, strings.Join(lines, "\n"), critical)
 }
 
 // forwardAppeared reenvía, de a uno, los puertos que aparecieron con
@@ -203,7 +243,7 @@ func (m *model) forwardAppeared(appeared []note, forward, open, openLive []uint1
 				notes = append(notes, errNote(err))
 				return
 			}
-			notes = append(notes, forwardNote(port, res, "Apareció y "))
+			notes = append(notes, appearedNote(port, res, browser))
 		}
 		for _, p := range forward {
 			run(p, false)
@@ -211,32 +251,43 @@ func (m *model) forwardAppeared(appeared []note, forward, open, openLive []uint1
 		for _, p := range open {
 			run(p, true)
 		}
+		m.desktop(ctx, notes)
 		return notes
 	})
 }
 
-// forwardNote dice dónde quedó el reenvío de port.
-func forwardNote(port uint16, res commands.ForwardWindowResult, prefix string) note {
+// appearedNote dice qué se hizo con port al aparecer: dónde quedó su
+// reenvío y, con browser, que el reenvío abre el navegador al quedar listo.
+func appearedNote(port uint16, res commands.ForwardWindowResult, browser bool) note {
 	if len(res.Live) > 0 {
-		head := prefix + "el"
-		if prefix == "" {
-			head = "El"
-		}
-		return note{st: sOK, text: fmt.Sprintf("%s %d ya se reenvía en 127.0.0.1:%d.", head, port, res.Live[0].Local)}
+		return note{st: sOK, text: fmt.Sprintf("Apareció el %d: ya se reenvía en 127.0.0.1:%d.", port, res.Live[0].Local)}
 	}
-	where := "en una pestaña de la ventana del workspace"
+	where := "en un panel de la pestaña de reenvíos"
 	if res.Place == commands.ForwardInWindow {
 		where = "en una ventana aparte de " + res.Terminal
 	}
-	verb := "El reenvío del"
-	if prefix != "" {
-		verb = prefix + "se reenvía el"
+	text := fmt.Sprintf("Apareció el %d: se reenvía %s", port, where)
+	if browser {
+		text += ", que abre el navegador al quedar listo"
 	}
-	return note{st: sOK, text: fmt.Sprintf("%s %d quedó %s; se vuelve a levantar si se cae.", verb, port, where)}
+	return note{st: sOK, text: text + "."}
 }
 
-// forwardPort reenvía port como `yoby forward --window`: en una pestaña de la
-// ventana del workspace, o en una ventana aparte con ghostty (ADR-0043). spec
+// forwardNote dice dónde quedó el reenvío de port.
+func forwardNote(port uint16, res commands.ForwardWindowResult) note {
+	if len(res.Live) > 0 {
+		return note{st: sOK, text: fmt.Sprintf("El %d ya se reenvía en 127.0.0.1:%d.", port, res.Live[0].Local)}
+	}
+	where := "en un panel de la pestaña de reenvíos de la ventana del workspace"
+	if res.Place == commands.ForwardInWindow {
+		where = "en una ventana aparte de " + res.Terminal
+	}
+	return note{st: sOK, text: fmt.Sprintf("El reenvío del %d quedó %s; se vuelve a levantar si se cae.", port, where)}
+}
+
+// forwardPort reenvía port como `yoby forward --window`: en un panel de la
+// pestaña de reenvíos de la ventana del workspace, o en una ventana aparte con
+// ghostty (ADR-0043, ADR-0045). spec
 // es `<puerto>` o `<puerto>:<local>`. El manager no lo sostiene.
 func (m *model) forwardPort(port uint16, spec string) tea.Cmd {
 	ws, cmds := m.ficha.ws, m.cmds
@@ -245,7 +296,7 @@ func (m *model) forwardPort(port uint16, spec string) tea.Cmd {
 		if err != nil {
 			return []note{errNote(err)}
 		}
-		return []note{forwardNote(port, res, "")}
+		return []note{forwardNote(port, res)}
 	})
 }
 
@@ -366,7 +417,8 @@ func (m *model) openForward(port uint16) tea.Cmd {
 	})
 }
 
-// stopForward termina el reenvío vivo de port, y su pestaña.
+// stopForward termina el reenvío vivo de port; su panel o su ventana se
+// cierran con él.
 func (m *model) stopForward(port uint16) tea.Cmd {
 	ws, cmds := m.ficha.ws, m.cmds
 	return m.act(tabNetwork, func(ctx context.Context) []note {
@@ -374,7 +426,7 @@ func (m *model) stopForward(port uint16) tea.Cmd {
 		if err != nil {
 			return []note{errNote(err)}
 		}
-		return []note{{st: sOK, text: fmt.Sprintf("Reenvío del %d (127.0.0.1:%d) terminado, con su pestaña.", res.Port, res.Local)}}
+		return []note{{st: sOK, text: fmt.Sprintf("Reenvío del %d (127.0.0.1:%d) terminado.", res.Port, res.Local)}}
 	})
 }
 
@@ -421,31 +473,64 @@ func (m *model) submitPort(d *dialog, text string) tea.Cmd {
 	return nil
 }
 
-// portStatus es el color y el texto del estado de un puerto (ADR-0044).
+// sourceDot es el punto del origen de un puerto, en el contenedor: verde si
+// escucha donde forward llega, amarillo si escucha en otra dirección, gris
+// si no escucha. La forma también cambia, por si no se distingue el color.
+func sourceDot(p commands.ListenedPort) seg {
+	switch {
+	case p.Listening && p.Reachable && scopeNames[p.Scope] != "":
+		return seg{"● ", sOK}
+	case p.Listening:
+		return seg{"◐ ", sWarn}
+	}
+	return seg{"○ ", sMuted}
+}
+
+// forwardDot es el punto del reenvío de un puerto en este host: verde
+// listo; amarillo reintentando o sin aplicación detrás; rojo si no llega a
+// donde escucha, o si está definido y sin reenviar; gris sin reenviar.
+func forwardDot(p commands.ListenedPort) seg {
+	switch p.Status() {
+	case commands.PortStatusOK:
+		return seg{"● ", sOK}
+	case commands.PortStatusRetrying, commands.PortStatusNoApp:
+		return seg{"◐ ", sWarn}
+	case commands.PortStatusBroken, commands.PortStatusDown:
+		return seg{"✕ ", sDanger}
+	}
+	return seg{"○ ", sMuted}
+}
+
+// originText es dónde escucha un puerto en el contenedor, antes de la flecha.
+func originText(p commands.ListenedPort) string {
+	switch {
+	case !p.Listening:
+		return "no escucha"
+	case p.Reachable && scopeNames[p.Scope] != "":
+		return scopeNames[p.Scope]
+	}
+	return "otra dirección"
+}
+
+// portStatus es el color y el texto del reenvío de un puerto (ADR-0044),
+// después de la flecha y de su punto.
 func portStatus(p commands.ListenedPort) (lipgloss.Style, string) {
 	switch p.Status() {
 	case commands.PortStatusOK:
-		return sOK, fmt.Sprintf("reenviado → 127.0.0.1:%d", p.Forward.Local)
+		return sOK, fmt.Sprintf("127.0.0.1:%d", p.Forward.Local)
 	case commands.PortStatusRetrying:
-		return sWarn, fmt.Sprintf("reintentando → 127.0.0.1:%d", p.Forward.Local)
+		return sWarn, fmt.Sprintf("127.0.0.1:%d, reintentando", p.Forward.Local)
 	case commands.PortStatusNoApp:
-		return sWarn, fmt.Sprintf("reenviado → 127.0.0.1:%d, sin aplicación detrás", p.Forward.Local)
+		return sWarn, fmt.Sprintf("127.0.0.1:%d, sin aplicación detrás", p.Forward.Local)
 	case commands.PortStatusBroken:
-		return sDanger, fmt.Sprintf("reenviado → 127.0.0.1:%d, pero forward no llega a donde escucha", p.Forward.Local)
+		return sDanger, fmt.Sprintf("127.0.0.1:%d, pero forward no llega a donde escucha", p.Forward.Local)
 	case commands.PortStatusDown:
-		if p.Listening {
-			return sDanger, "definido, escucha y sin reenviar"
-		}
-		return sDanger, "definido, no escucha y sin reenviar"
+		return sDanger, "sin reenviar (definido)"
 	}
-	if !p.Listening {
-		return sMuted, "no escucha"
+	if p.Listening && originText(p) == "otra dirección" {
+		return sSub, "forward no llega a esa dirección"
 	}
-	if scope := scopeNames[p.Scope]; scope != "" && p.Reachable {
-		return sSub, scope
-	}
-	// Sin color: no está definido ni reenviado; el texto explica.
-	return sSub, "otra dirección: forward no llega a ella"
+	return sSub, "sin reenviar"
 }
 
 // networkLines son los puertos del workspace, con su estado en color, y el
@@ -464,32 +549,49 @@ func (m *model) networkLines(w int) []bline {
 		out = append(out, wrapped(sSub, "No escucha ningún puerto TCP en el contenedor, y el workspace no define ninguno.", w)...)
 		out = append(out, plain(sText, ""), bline{row: -1, segs: []seg{{"espacio: agregar un puerto.", sMuted}}})
 	}
+	if len(rows) > 0 {
+		out = append(out, bline{row: -1, segs: []seg{{"contenedor → este host", sMuted}}})
+	}
+	// Cada fila: el punto del origen, el puerto y dónde escucha; la flecha, y
+	// el punto del reenvío con su dirección local.
+	heads := make([][]seg, len(rows))
 	for i, r := range rows {
 		p := r.port
-		color, status := portStatus(*p)
-		dot := "○ "
-		if p.Forward != nil {
-			dot = "● "
-		}
-		head := []seg{{dot, color}, {fmt.Sprintf("%-6d", p.Port), sText}}
+		head := []seg{sourceDot(*p), {fmt.Sprintf("%-6d", p.Port), sText}}
 		if p.Config.Label != "" {
 			head = append(head, seg{p.Config.Label + "  ", sInfo})
 		}
 		if st.fresh[p.Port] {
 			head = append(head, seg{"nuevo  ", sInfo})
 		}
-		width := 0
-		for _, s := range head {
-			width += lipgloss.Width(s.t)
-		}
-		if width+lipgloss.Width(status) <= w {
-			out = append(out, bline{row: i, head: true, segs: append(head, seg{status, color})})
+		heads[i] = append(head, seg{originText(*p), sSub})
+	}
+	for i, r := range rows {
+		p := r.port
+		color, status := portStatus(*p)
+		head := heads[i]
+		tail := []seg{{" → ", sMuted}, forwardDot(*p), {status, color}}
+		if segsWidth(head)+segsWidth(tail) <= w {
+			out = append(out, bline{row: i, head: true, segs: append(head, tail...)})
 			continue
 		}
-		// Si no entra junto al puerto, el estado va debajo, partido.
-		out = append(out, bline{row: i, head: true, segs: head})
-		for _, l := range wrap(status, max(1, w-4)) {
-			out = append(out, bline{row: i, segs: []seg{{"    " + l, color}}})
+		// Si no entra junto al puerto, el reenvío va debajo, partido; y si
+		// tampoco entra dónde escucha, también va debajo.
+		if segsWidth(heads[i]) <= w {
+			out = append(out, bline{row: i, head: true, segs: heads[i]})
+		} else {
+			last := len(heads[i]) - 1
+			out = append(out, bline{row: i, head: true, segs: heads[i][:last]})
+			for _, l := range wrap(originText(*p), max(1, w-4)) {
+				out = append(out, bline{row: i, segs: []seg{{"    " + l, sSub}}})
+			}
+		}
+		for k, l := range wrap(status, max(1, w-8)) {
+			lead := []seg{{"    → ", sMuted}, forwardDot(*p)}
+			if k > 0 {
+				lead = []seg{{"        ", sMuted}}
+			}
+			out = append(out, bline{row: i, segs: append(lead, seg{l, color})})
 		}
 	}
 	if hidden > 0 {

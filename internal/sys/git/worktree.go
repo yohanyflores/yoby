@@ -354,6 +354,62 @@ func WorktreeRemove(ctx context.Context, repoDir, worktreeDir string) error {
 	return nil
 }
 
+// WorktreeRemoveLocked retira worktreeDir aunque esté bloqueado, descartando
+// sus cambios (`git worktree remove --force --force`): el registro de un
+// `git worktree add` que no terminó, en un solo comando.
+func WorktreeRemoveLocked(ctx context.Context, repoDir, worktreeDir string) error {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(worktreeDir) == "" {
+		return errors.New("git worktree remove: repo_dir y worktree_dir son obligatorios")
+	}
+	if _, err := runGitSafe(ctx, repoDir, "worktree", "remove", "--force", "--force", "--", worktreeDir); err != nil {
+		return classifyGitError("git worktree remove --force --force", err)
+	}
+	return nil
+}
+
+// WorktreeRemoveForce retira worktreeDir descartando sus cambios
+// (`git worktree remove --force`). Un worktree bloqueado no se fuerza.
+func WorktreeRemoveForce(ctx context.Context, repoDir, worktreeDir string) error {
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(worktreeDir) == "" {
+		return errors.New("git worktree remove: repo_dir y worktree_dir son obligatorios")
+	}
+	if _, err := runGitSafe(ctx, repoDir, "worktree", "remove", "--force", "--", worktreeDir); err != nil {
+		return classifyGitError("git worktree remove --force", err)
+	}
+	return nil
+}
+
+// InProgressOps devuelve las operaciones de Git a medias del checkout de dir
+// (merge, rebase, bisect, cherry-pick, revert), leídas en el ejecutor.
+func InProgressOps(ctx context.Context, dir string) ([]string, error) {
+	gitDirOut, err := runGitSafe(ctx, dir, "--no-optional-locks", "rev-parse", "--git-dir")
+	if err != nil {
+		return nil, classifyGitError("git rev-parse --git-dir", err)
+	}
+	gitDir := strings.TrimSpace(gitDirOut)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	fr, err := repoFileRunner(ctx)
+	if err != nil {
+		return nil, classifyGitError("detectar operaciones en curso", err)
+	}
+	ops, err := fr.DetectInProgressOps(ctx, filepath.Clean(gitDir))
+	if err != nil {
+		return nil, classifyGitError("detectar operaciones en curso", err)
+	}
+	return ops, nil
+}
+
+// DirHasEntries dice, leyendo en el ejecutor, si la carpeta path tiene algo.
+func DirHasEntries(ctx context.Context, path string) (bool, error) {
+	fr, err := repoFileRunner(ctx)
+	if err != nil {
+		return false, err
+	}
+	return fr.DirHasEntries(ctx, path)
+}
+
 // DeleteBranchIfAtOID borra `refs/heads/<branch>` solo si sigue apuntando a
 // expectedOID mediante `git update-ref -d`.
 func DeleteBranchIfAtOID(ctx context.Context, repoDir, branch, expectedOID string) error {

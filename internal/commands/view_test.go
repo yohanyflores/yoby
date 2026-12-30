@@ -177,6 +177,15 @@ func TestViewErrores(t *testing.T) {
 			t.Fatalf("se conectó: %q", vf.execs)
 		}
 	})
+	t.Run("tab de un worktree", func(t *testing.T) {
+		vf := newViewFixture(t, false)
+		vf.deps.worktreeTab = func(context.Context, string) bool { return true }
+		_, err := vf.view(ViewOptions{Path: "internal/x.go"})
+		requireCode(t, err, "view.lane_unsupported", CategoryGeneral)
+		if len(vf.execs) != 0 {
+			t.Fatalf("se conectó: %q", vf.execs)
+		}
+	})
 	t.Run("binario", func(t *testing.T) {
 		vf := newViewFixture(t, false)
 		vf.files["/workspace/repositories/api/out/diagrama.png"] = "\x89PNG\r\n\x1a\n\x00\x00"

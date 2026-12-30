@@ -205,8 +205,8 @@ func addUserDirs(p *plan.Plan, tgt target.Resolved, identityID catalog.ID) {
 
 // addWorkspaceStructure agrega la estructura de carpetas del workspace, con la
 // raíz con 0700 primero, y la carpeta de cada carpeta persistente en su nivel,
-// seguida de un punto de control. `lanes/` se crea anclada a la raíz del
-// target (ADR-0017).
+// seguida de un punto de control. `lanes/` y `worktrees/` se crean ancladas
+// a la raíz del target (ADR-0017, ADR-0046).
 func addWorkspaceStructure(p *plan.Plan, tgt target.Resolved, identityID, wsID catalog.ID, persist []catalog.PersistDir) {
 	rootDir := tgt.RootDir
 	wsDir := tgt.WorkspaceDir(wsID)
@@ -216,10 +216,10 @@ func addWorkspaceStructure(p *plan.Plan, tgt target.Resolved, identityID, wsID c
 		plan.MkdirStep{Path: wsDir, Perm: 0o755},
 	)
 	for _, sub := range WorkspaceSubdirs {
-		if sub == "lanes" {
+		if anchoredSubdir(sub) {
 			p.Add(plan.AnchoredMkdirStep{
 				Root: rootDir,
-				Rel:  path.Join("workspaces", wsID.String(), "lanes"),
+				Rel:  path.Join("workspaces", wsID.String(), sub),
 				Perm: 0o755,
 			})
 			continue

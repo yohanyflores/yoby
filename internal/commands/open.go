@@ -41,6 +41,9 @@ const (
 	WindowOpened = "opened"
 	// WindowFocused: fue a la ventana que ya estaba abierta.
 	WindowFocused = "focused"
+	// WindowTabOpened: la ventana abierta había quedado solo con el control;
+	// se enfocó y se le abrió el tab del workspace (ADR-0045).
+	WindowTabOpened = "tab_opened"
 )
 
 // OpenContainerResult resume el contenedor resultante de `yoby open`.
@@ -114,6 +117,9 @@ func (r OpenResult) Text() string {
 		stateDesc = "en marcha"
 	}
 	fmt.Fprintf(&b, "Workspace %s abierto en el target %s", r.Workspace, r.Target)
+	if r.Window == WindowTabOpened {
+		b.WriteString(", en un tab nuevo de su ventana")
+	}
 	if container.ID != "" {
 		shortID := container.ID
 		if len(shortID) > 12 {
@@ -137,6 +143,8 @@ func (r OpenResult) Text() string {
 type AttachOptions struct {
 	Workspace string
 	Lane      string
+	// Worktree conecta a la sesión propia de ese worktree (ADR-0046).
+	Worktree string
 	// AgentHandoff es la marca del `yoby open` que lanzó esta ventana: al
 	// tomar su referencia al agente SSH, la ventana se la confirma (ADR-0035).
 	AgentHandoff string
@@ -199,6 +207,22 @@ type openDeps struct {
 	// dataDir es la carpeta de datos del usuario en este host, donde va la
 	// entrada de escritorio de la ventana (ADR-0041).
 	dataDir func() (string, error)
+	// runtimeDir es XDG_RUNTIME_DIR, donde viven los sockets de las ventanas
+	// de kitty (ADR-0043).
+	runtimeDir func() string
+	// controlRunning dice si el workspace tiene un control vivo en este host
+	// (ADR-0045). nil equivale a que no lo tiene.
+	controlRunning func(ws string) (bool, error)
+	// liveSocket dice si un socket Unix acepta conexiones; kittyTabs lee los
+	// tabs de una ventana de kitty por su socket.
+	liveSocket func(path string) bool
+	// kittySockets lista los sockets vivos de las ventanas de kitty de un
+	// workspace, para cerrarlas al apagarlo (ADR-0045); nil, los de verdad.
+	kittySockets func(dir, ws string) []string
+	// kittyClassWindows lee las ventanas de una instancia de kitty en una
+	// ventana del SO de una clase; nil, las de verdad.
+	kittyClassWindows func(ctx context.Context, binary, socket, class string) ([]int, error)
+	kittyTabs         func(ctx context.Context, binary, socket string) ([]terminal.KittyTabInfo, error)
 }
 
 // Open prepara el workspace, levanta su contenedor y abre su terminal (o se conecta con --here).
@@ -265,10 +289,22 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	// target, no toma la exclusión ni consulta Docker (ADR-0041).
 	var windowWarnings []string
 	entryTried := false
+	// recoverSocket es el socket de la ventana abierta a la que le falta el tab
+	// del workspace (ADR-0045): se sigue con el arranque normal y, al final,
+	// se le abre ese tab en vez de otra ventana.
+	var (
+		recoverSocket string
+		recoverChoice terminal.Choice
+		recoverWindow terminal.Window
+	)
 	if !opts.NewWindow && !opts.Here && !opts.Recreate {
 		w, found, searchWarnings := findOpenWindow(ctx, deps, wsID)
+		recoverWindow = w
 		windowWarnings = append(windowWarnings, searchWarnings...)
 		if found {
+			recoverSocket, recoverChoice = windowMissingWorkspaceTab(ctx, deps, localCfg, wsID, w)
+		}
+		if found && recoverSocket == "" {
 			windowWarnings = append(windowWarnings, applyDesktopEntry(ctx, deps, wsID, ws.Icon(proj), "")...)
 			entryTried = true
 			if err := deps.hostApplier.Apply(ctx, terminal.PlanFocus(w)); err != nil {
@@ -299,6 +335,9 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 			return OpenResult{}, err
 		}
 		termChoice = choice
+		if recoverSocket != "" {
+			termChoice = recoverChoice
+		}
 	}
 
 	// El puerto del target, después de las comprobaciones que no lo necesitan.
@@ -450,7 +489,7 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if err != nil {
 		return OpenResult{}, err
 	}
-	if err := checkOpenLanesCompatibility(ctx, deps, wsID, wsDir, repoFormat, image, existing, opts.Recreate); err != nil {
+	if err := checkOpenLanesCompatibility(ctx, deps, resolvedTarget.RootDir, wsID, wsDir, repoFormat, image, existing, opts.Recreate); err != nil {
 		return OpenResult{}, err
 	}
 
@@ -803,12 +842,31 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	if agentReady {
 		handoff = randomSuffix()
 	}
-	// En kitty, con el socket de control remoto donde se abren las pestañas
-	// de los reenvíos (ADR-0043).
-	hostPlan := terminal.PlanLaunchWithSocket(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction), handoff,
-		terminal.KittySocketDir(os.Getenv("XDG_RUNTIME_DIR")))
+	window := WindowOpened
+	var hostPlan plan.Plan
+	if recoverSocket != "" {
+		// La ventana abierta quedó solo con el control: se le abre el tab
+		// del workspace y se la enfoca (ADR-0045).
+		window = WindowTabOpened
+		hostPlan = terminal.PlanWorkspaceTab(termChoice, recoverSocket, wsID, yobyExec, handoff)
+	} else {
+		// En kitty, con el socket de control remoto donde se abren las
+		// pestañas de los reenvíos (ADR-0043) y, si el workspace no tiene un
+		// control vivo en este host, con el tab del control (ADR-0045).
+		hostPlan = terminal.PlanWorkspaceWindow(termChoice, wsID, yobyExec, pathKeys(localCfg.Interaction), terminal.WindowOptions{
+			AgentHandoff: handoff,
+			SocketDir:    terminal.KittySocketDir(runtimeDirOf(deps)),
+			Control:      !controlAlive(deps, wsID),
+		})
+	}
 	if err := deps.hostApplier.Apply(ctx, hostPlan); err != nil {
 		return OpenResult{}, WrapError(CategoryGeneral, "terminal.launch_failed", formatWorkspaceApplyError(err), err)
+	}
+	if recoverSocket != "" {
+		if err := deps.hostApplier.Apply(ctx, terminal.PlanFocus(recoverWindow)); err != nil {
+			warnings = append(warnings, fmt.Sprintf("se abrió el tab de %s en su ventana, pero no se pudo enfocarla (%s)",
+				wsID, formatWorkspaceApplyError(err)))
+		}
 	}
 	warnings = append(warnings, recordOpenedWarning(deps.hostState, wsID)...)
 	// Sostener el agente hasta que la ventana tome su referencia, ya sin la
@@ -828,12 +886,54 @@ func openAt(ctx context.Context, catalogDir, localFile string, opts OpenOptions,
 	return OpenResult{
 		Workspace:   wsID.String(),
 		Target:      ws.Target().String(),
-		Window:      WindowOpened,
+		Window:      window,
 		Container:   &OpenContainerResult{ID: ready.ID, State: containerState},
 		ClonedRepos: clonedNames,
 		Terminal:    string(termChoice.Name),
 		Warnings:    warnings,
 	}, nil
+}
+
+// runtimeDirOf es XDG_RUNTIME_DIR, o lo que dé deps.runtimeDir.
+func runtimeDirOf(deps openDeps) string {
+	if deps.runtimeDir != nil {
+		return deps.runtimeDir()
+	}
+	return os.Getenv("XDG_RUNTIME_DIR")
+}
+
+// controlAlive dice si wsID tiene un control vivo en este host (ADR-0045).
+// Si no se puede saber, cuenta como vivo: una ventana sin el tab del control
+// se arregla con el atajo, y dos controles no pueden convivir.
+func controlAlive(deps openDeps, wsID catalog.ID) bool {
+	if deps.controlRunning == nil {
+		return false
+	}
+	running, err := deps.controlRunning(wsID.String())
+	return running || err != nil
+}
+
+// windowMissingWorkspaceTab dice si a la ventana principal w de wsID le falta
+// el tab del workspace (ADR-0045): es de kitty, su socket responde y tiene el
+// tab `control` sin el del workspace. Devuelve su socket y la terminal con
+// que se le habla, o "" si no le falta o no se puede saber (solo se enfoca).
+func windowMissingWorkspaceTab(ctx context.Context, deps openDeps, localCfg config.LocalConfig, wsID catalog.ID, w terminal.Window) (string, terminal.Choice) {
+	if deps.liveSocket == nil || deps.kittyTabs == nil || deps.detectTerminals == nil {
+		return "", terminal.Choice{}
+	}
+	socket := terminal.KittyWindowSocket(terminal.KittySocketDir(runtimeDirOf(deps)), wsID, w.PID)
+	if socket == "" || !deps.liveSocket(socket) {
+		return "", terminal.Choice{}
+	}
+	kitty := deps.detectTerminals().KittyPath
+	if kitty == "" {
+		return "", terminal.Choice{}
+	}
+	tabs, err := deps.kittyTabs(ctx, kitty, socket)
+	if err != nil || !terminal.NeedsWorkspaceTab(tabs) {
+		return "", terminal.Choice{}
+	}
+	return socket, terminal.Choice{Name: config.TerminalKitty, BinaryPath: kitty}
 }
 
 // findOpenWindow busca la ventana principal de wsID. Sin Hyprland no hay
@@ -913,6 +1013,9 @@ func applyDesktopEntry(ctx context.Context, deps openDeps, wsID catalog.ID, ic c
 
 func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOptions, deps openDeps) (_ AttachResult, err error) {
 	defer func() { err = preferTransport(err) }()
+	if opts.Lane != "" && opts.Worktree != "" {
+		return AttachResult{}, NewError(CategoryUsage, "cli.usage", "--lane y --worktree no se pueden usar juntos")
+	}
 	if opts.Lane != "" {
 		return attachLaneAt(ctx, catalogDir, localFile, opts, deps)
 	}
@@ -1005,6 +1108,15 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 	if err := checkAttachLanesCompatibility(ctx, deps, resolvedTarget.RootDir, wsDir, wsID, readyInfo); err != nil {
 		return AttachResult{}, err
 	}
+	hostPlan := workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())
+	if opts.Worktree != "" {
+		if hostPlan, err = prepareWorktreeSession(ctx, port, worktreeSessionTarget{
+			root: resolvedTarget.RootDir, wsDir: wsDir, wsID: wsID, project: project, proj: proj,
+			container: readyInfo, ownZellij: cat.Profile().DeploysZellijConfig(),
+		}, opts.Worktree); err != nil {
+			return AttachResult{}, err
+		}
+	}
 
 	// El agente, antes de conectar la terminal: después, la pantalla es de la
 	// sesión.
@@ -1014,7 +1126,7 @@ func attachAt(ctx context.Context, catalogDir, localFile string, opts AttachOpti
 		}
 	}
 
-	if err := attachWorkspace(ctx, deps, port, workspace.PlanAttach(ready.ID, wsID, proj, cat.Profile().DeploysZellijConfig(), deps.hostTerminalEnv())); err != nil {
+	if err := attachWorkspace(ctx, deps, port, hostPlan); err != nil {
 		return AttachResult{}, err
 	}
 	return AttachResult{}, nil

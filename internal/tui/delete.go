@@ -221,6 +221,9 @@ func (m *model) deletedDone(msg deletedMsg) {
 		m.empty = len(m.entries) == 0
 		if inFilter(m.projects[e.project], m.filter) {
 			m.notice = msg.ws + " borrado"
+			if len(msg.res.Warnings) > 0 {
+				m.notice += ". Aviso: " + strings.Join(msg.res.Warnings, "; ")
+			}
 		}
 		m.fixSelection()
 		return

@@ -35,6 +35,9 @@ type AnchoredDirEntry struct {
 type AnchoredObserver struct {
 	ReposDir string
 	LanesDir string
+	// WorktreesDir es la ruta resuelta de `worktrees/` (ADR-0046); vacía si
+	// el comando no la observa.
+	WorktreesDir string
 }
 
 // NewAnchoredObserver crea un observador anclado para las rutas resueltas de
@@ -118,6 +121,15 @@ func (o AnchoredObserver) ReposDirExists() (bool, error) {
 // LanesDirExists informa si `lanes/` existe como directorio real.
 func (o AnchoredObserver) LanesDirExists() (bool, error) {
 	return structureDirExists(o.LanesDir)
+}
+
+// WorktreesDirExists informa si `worktrees/` existe como directorio real;
+// false si el observador no la conoce.
+func (o AnchoredObserver) WorktreesDirExists() (bool, error) {
+	if o.WorktreesDir == "" {
+		return false, nil
+	}
+	return structureDirExists(o.WorktreesDir)
 }
 
 func structureDirExists(dir string) (bool, error) {
@@ -236,10 +248,53 @@ func (o AnchoredObserver) StatLane(laneName string) (AnchoredEntry, error) {
 // ListLaneEntries observa `lanes/<laneName>` sin seguir enlaces y, si es un
 // directorio real, lista sus entradas sobre el descriptor abierto.
 func (o AnchoredObserver) ListLaneEntries(laneName string) (exists, isDir bool, entries []LaneDirEntry, err error) {
+	return listGroupEntries(o.LanesDir, laneName)
+}
+
+// ListWorktrees lista las entradas directas de `worktrees/`, como ListRepos
+// (ADR-0046).
+func (o AnchoredObserver) ListWorktrees() ([]AnchoredDirEntry, error) {
+	if o.WorktreesDir == "" {
+		return nil, nil
+	}
+	return listStructureDir(o.WorktreesDir)
+}
+
+// ListWorktreeEntries observa `worktrees/<name>` como ListLaneEntries.
+func (o AnchoredObserver) ListWorktreeEntries(name string) (exists, isDir bool, entries []LaneDirEntry, err error) {
+	if o.WorktreesDir == "" {
+		return false, false, nil, validateSingleName(name)
+	}
+	return listGroupEntries(o.WorktreesDir, name)
+}
+
+// StatWorktree observa `worktrees/<name>` sin seguir enlaces.
+func (o AnchoredObserver) StatWorktree(name string) (AnchoredEntry, error) {
+	if err := validateSingleName(name); err != nil {
+		return AnchoredEntry{}, err
+	}
+	if o.WorktreesDir == "" {
+		return AnchoredEntry{}, nil
+	}
+	fd, err := openStructureDir(o.WorktreesDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+			return AnchoredEntry{}, nil
+		}
+		return AnchoredEntry{}, err
+	}
+	defer syscall.Close(fd)
+	return statAtNoFollow(fd, name)
+}
+
+// listGroupEntries observa `<base>/<name>` (una lane o un worktree) sin
+// seguir enlaces y, si es un directorio real, lista sus entradas sobre el
+// descriptor abierto.
+func listGroupEntries(base, laneName string) (exists, isDir bool, entries []LaneDirEntry, err error) {
 	if err := validateSingleName(laneName); err != nil {
 		return false, false, nil, err
 	}
-	lanesFD, err := openStructureDir(o.LanesDir)
+	lanesFD, err := openStructureDir(base)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
 			return false, false, nil, nil
@@ -271,7 +326,7 @@ func (o AnchoredObserver) ListLaneEntries(laneName string) (exists, isDir bool, 
 	}
 	defer syscall.Close(laneFD)
 
-	lanePath := filepath.Join(o.LanesDir, laneName)
+	lanePath := filepath.Join(base, laneName)
 	raw, err := readAnchoredDirEntries(laneFD, lanePath)
 	if err != nil {
 		return true, true, nil, err

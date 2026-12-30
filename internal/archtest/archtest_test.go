@@ -46,7 +46,7 @@ var allowedInternalImports = map[string][]string{
 	"internal/sys/clipboard": {},
 	// Abrir archivos y carpetas en el escritorio del host (ADR-0031).
 	"internal/sys/desktop": {},
-	// De SVG a PNG con rsvg-convert (ADR-0039).
+	// De SVG a PNG con rsvg-convert (ADR-0039 y ADR-0048).
 	"internal/sys/svg": {},
 	// Transporte hacia el target remoto (ADR-0023): mensajes con nombre y
 	// JSON, sin tipos de dominio ni ejecución de planes.

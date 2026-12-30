@@ -200,6 +200,10 @@ func remoteReceiveFixture(t *testing.T, rf *receiveFixture, runner *transferRunn
 	writeCatalog(t, rf.fx, map[string]string{"targets/remoto.toml": "id = \"remoto\"\nssh = \"srv-remoto\"\nroot = \"~/yoby\"\n"})
 	home := t.TempDir()
 	srvWs := filepath.Join(home, "yoby", "workspaces", "api-remoto")
+	rf.inbox = filepath.Join(srvWs, "inbox")
+	if err := os.MkdirAll(rf.inbox, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	c := inboxContainer(srvWs)
 	c.Labels[workspace.LabelComposeProject] = "yoby-1000-api-remoto"
 	rf.deps.open.dockerFindContainers = func(context.Context, map[string]string) ([]local.ContainerInfo, error) {
@@ -590,13 +594,24 @@ func TestReceiveBotones(t *testing.T) {
 	if !slices.Equal(of.desktop, []string{"text " + final, "folder " + of.downloads()}) {
 		t.Fatalf("escritorio: %q", of.desktop)
 	}
+	// Quien lo pide (la TUI) sabe dónde quedó antes de esperar los botones.
+	var kept []string
+	of.choose = ""
+	if _, err = of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Open: true, Kept: func(p string) {
+		if len(of.choices) != 2 {
+			t.Errorf("avisó después de preguntar: %d", len(of.choices))
+		}
+		kept = append(kept, p)
+	}}); err != nil || !slices.Equal(kept, []string{filepath.Join(of.downloads(), "herramienta-2")}) {
+		t.Fatalf("aviso = %q, err = %v", kept, err)
+	}
 	// Un demonio sin botones: solo se avisa.
 	of.choose, of.chooseEr = "", clipboard.ErrNoConfirmation
 	of.notified = nil
 	if _, err := of.receive(ReceiveOptions{Path: "herramienta", Downloads: true, Open: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(of.notified) != 2 || !strings.HasPrefix(of.notified[1], "Descargado sin abrir · api-fix|herramienta-2 quedó en ~/Descargas/yoby/api-fix.") {
+	if len(of.notified) != 2 || !strings.HasPrefix(of.notified[1], "Descargado sin abrir · api-fix|herramienta-3 quedó en ~/Descargas/yoby/api-fix.") {
 		t.Fatalf("aviso: %q", of.notified)
 	}
 }
@@ -737,6 +752,54 @@ func TestReceiveDesdeElPanelConLane(t *testing.T) {
 			t.Fatalf("preguntó por la sesión: %q", e)
 		}
 	}
+}
+
+// ADR-0046, «Rutas señaladas»: desde el tab de un worktree una relativa
+// falla con path.ambiguous sin buscarla, y una absoluta se trae.
+func TestReceiveDesdeElTabDeUnWorktree(t *testing.T) {
+	setup := func(t *testing.T) *hostOpenFixture {
+		of := newHostOpenFixture(t, false)
+		of.deps.worktreeTab = func(_ context.Context, ws string) bool { return ws == "api-fix" }
+		of.files["/workspace/worktrees/fix-login/api/informe.pdf"] = "wt"
+		of.files["/workspace/repositories/api/informe.pdf"] = "main"
+		return of
+	}
+	t.Run("relativa del panel", func(t *testing.T) {
+		of := setup(t)
+		_, err := of.receive(ReceiveOptions{Path: "informe.pdf", FromPane: true, Downloads: true})
+		requireCode(t, err, "path.ambiguous", CategoryGeneral)
+		if len(of.execs) != 0 {
+			t.Fatalf("se conectó: %q", of.execs)
+		}
+		if entries, _ := os.ReadDir(of.downloads()); len(entries) != 0 {
+			t.Fatalf("trajo algo: %v", entries)
+		}
+	})
+	t.Run("relativa del portapapeles", func(t *testing.T) {
+		of := setup(t)
+		of.cb.types = []string{"text/plain;charset=utf-8"}
+		of.cb.data = map[string][]byte{"text/plain;charset=utf-8": []byte("informe.pdf\n")}
+		_, err := of.receive(ReceiveOptions{FromClipboard: true, Downloads: true})
+		requireCode(t, err, "path.ambiguous", CategoryGeneral)
+	})
+	t.Run("absoluta del portapapeles", func(t *testing.T) {
+		of := setup(t)
+		of.cb.types = []string{"text/plain;charset=utf-8"}
+		of.cb.data = map[string][]byte{"text/plain;charset=utf-8": []byte("/workspace/worktrees/fix-login/api/informe.pdf\n")}
+		res, err := of.receive(ReceiveOptions{FromClipboard: true, Downloads: true})
+		if err != nil || res.Path != filepath.Join(of.downloads(), "informe.pdf") {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		if data, _ := os.ReadFile(res.Path); string(data) != "wt" {
+			t.Errorf("trajo %q", data)
+		}
+	})
+	t.Run("sin señalar, como siempre", func(t *testing.T) {
+		of := setup(t)
+		if _, err := of.receive(ReceiveOptions{Path: "/workspace/repositories/api/informe.pdf", Downloads: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestReceiveDesdeElPortapapeles(t *testing.T) {

@@ -116,6 +116,7 @@ RUN set -eux; \
     mkdir -p \
         /workspace/repositories \
         /workspace/lanes \
+        /workspace/worktrees \
         /workspace/inbox \
         /workspace/sandbox \
         /workspace/.mise \
@@ -204,8 +205,8 @@ ENV PATH=/home/yoby/.local/share/yoby/agents/bin:/usr/local/sbin:/usr/local/bin:
 # Entorno de mise (ADR-0014), parte del contrato. Debe coincidir con
 # experience.MiseEnv. Las rutas se separan con `:`; mise no lee
 # ignored_config_paths desde /etc/mise/config.toml.
-ENV MISE_IGNORED_CONFIG_PATHS=/workspace/repositories:/workspace/lanes
-ENV MISE_TASK_DISABLE_PATHS=/workspace/repositories:/workspace/lanes
+ENV MISE_IGNORED_CONFIG_PATHS=/workspace/repositories:/workspace/lanes:/workspace/worktrees
+ENV MISE_TASK_DISABLE_PATHS=/workspace/repositories:/workspace/lanes:/workspace/worktrees
 ENV MISE_TRUSTED_CONFIG_PATHS=/workspace/.mise
 ENV MISE_AUTO_INSTALL=false
 ENV MISE_EXEC_AUTO_INSTALL=false

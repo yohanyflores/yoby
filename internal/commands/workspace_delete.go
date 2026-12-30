@@ -66,13 +66,16 @@ func (r WorkspaceDeleteResult) review() string {
 	fmt.Fprintf(&b, "Workspace %s (proyecto %s) en %s\n", r.Workspace, r.Project, r.Target)
 	fmt.Fprintf(&b, "  Contenedor: %s\n", stateText[r.Container])
 	var repos, ignored, risks []string
-	laneRepos := map[string][]string{}
+	laneRepos, worktreeRepos := map[string][]string{}, map[string][]string{}
 	for _, c := range r.Checkouts {
 		label := interaction.DisplayPath(c.Label())
-		if c.Lane == "" {
-			repos = append(repos, label)
-		} else {
+		switch {
+		case c.Lane != "":
 			laneRepos[c.Lane] = append(laneRepos[c.Lane], interaction.DisplayPath(c.Repository))
+		case c.Worktree != "":
+			worktreeRepos[c.Worktree] = append(worktreeRepos[c.Worktree], interaction.DisplayPath(c.Repository))
+		default:
+			repos = append(repos, label)
 		}
 		if c.Ignored > 0 {
 			ignored = append(ignored, fmt.Sprintf("%s: %d", label, c.Ignored))
@@ -96,6 +99,15 @@ func (r WorkspaceDeleteResult) review() string {
 		lanes = append(lanes, text)
 	}
 	line("Lanes", lanes)
+	var worktrees []string
+	for _, w := range r.Worktrees {
+		text := interaction.DisplayPath(w)
+		if in := worktreeRepos[w]; len(in) > 0 {
+			text += " (" + strings.Join(in, ", ") + ")"
+		}
+		worktrees = append(worktrees, text)
+	}
+	line("Worktrees", worktrees)
 	line("Entradas ignoradas por Git", ignored)
 	var folders []string
 	if r.Inbox > 0 {
@@ -268,6 +280,10 @@ func workspaceDeleteAt(ctx context.Context, catalogDir, localFile string, opts W
 	}
 	// La entrada de escritorio de su ventana, también de este host (ADR-0041).
 	res.Warnings = append(res.Warnings, removeDesktopEntry(ctx, deps.open, c.id)...)
+	// Y sus ventanas en este host, que ya no tienen workspace (ADR-0045).
+	if _, warning := closeWorkspaceWindows(ctx, deps.open, c.id); warning != "" {
+		res.Warnings = append(res.Warnings, warning)
+	}
 	return res, nil
 }
 

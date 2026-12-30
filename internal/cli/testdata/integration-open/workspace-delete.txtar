@@ -68,9 +68,20 @@ exec yoby lane open $IT_WS_DEL fix-login --json
 cp cambio.txt $WS/lanes/fix-login/api/nuevo.txt
 exitcode 1 yoby workspace delete $IT_WS_DEL --yes --json
 stdout '"code":"workspace.unsaved_work"'
-stdout '"repository":"api","lane":"fix-login","path":"lanes/fix-login/api","changes":1'
+stdout '"repository":"api","lane":"fix-login","path":"lanes/fix-login/api","branch":"lane/fix-login","changes":1'
 exists $WS/lanes/fix-login/api/nuevo.txt
 checkcid $IT_WS_DEL cid.txt
+
+# Escenarios: Worktree que se borraría y Trabajo en un worktree (ADR-0046).
+exec yoby worktree create $IT_WS_DEL arreglo --json
+exec yoby workspace delete $IT_WS_DEL
+stdout 'Worktrees: arreglo \(api, web\)'
+cp cambio.txt $WS/worktrees/arreglo/api/suelto.txt
+exitcode 1 yoby workspace delete $IT_WS_DEL --yes --json
+stdout '"code":"workspace.unsaved_work"'
+stdout '"repository":"api","worktree":"arreglo","path":"worktrees/arreglo/api","branch":"arreglo","changes":1'
+stdout '"worktrees":\["arreglo"\]'
+exists $WS/worktrees/arreglo/api/suelto.txt
 
 # Escenario: Descartar repitiendo el nombre. No quedan el contenedor, la red, la
 # carpeta ni el registro.

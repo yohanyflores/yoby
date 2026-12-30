@@ -38,11 +38,13 @@ type picker struct {
 	// un repositorio de origen local (design.md, decisión 6). Si no, en la
 	// forma de un ajuste.
 	absolute bool
-	// files dice que se elige un archivo, no una carpeta: una llave SSH.
-	// Muestra las carpetas para recorrer y los archivos, sin los `.pub`
-	// (yoby quiere la llave privada), y no tiene «usar esta carpeta» ni
-	// crear carpetas.
+	// files dice que se elige un archivo, no una carpeta. Muestra las
+	// carpetas para recorrer y los archivos, y no tiene «usar esta carpeta»
+	// ni crear carpetas.
 	files bool
+	// keys dice que el archivo es una llave SSH: sin los `.pub`, porque yoby
+	// quiere la privada.
+	keys bool
 }
 
 // pickRow es una fila del selector: «usar esta carpeta», una carpeta o, al
@@ -154,7 +156,7 @@ func (p *picker) fill(name string) {
 	}
 	if p.files {
 		for _, e := range p.dir.Entries {
-			if !e.Dir && shown(e.Name) && !strings.HasSuffix(e.Name, ".pub") {
+			if !e.Dir && shown(e.Name) && !(p.keys && strings.HasSuffix(e.Name, ".pub")) {
 				p.rows = append(p.rows, pickRow{file: true, name: e.Name})
 			}
 		}

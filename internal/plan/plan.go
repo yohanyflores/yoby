@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"path"
 	"strings"
 )
 
@@ -60,6 +61,10 @@ const (
 	// Operaciones de worktrees y limpieza anclada para lanes (ADR-0017).
 	KindGitWorktreeAdd    StepKind = "git_worktree_add"
 	KindGitWorktreeRemove StepKind = "git_worktree_remove"
+	// Marca de la rama de un worktree y borrado de ramas (ADR-0046).
+	KindGitWorktreeMark   StepKind = "git_worktree_mark"
+	KindGitWorktreeUnmark StepKind = "git_worktree_unmark"
+	KindGitBranchDelete   StepKind = "git_branch_delete"
 	KindAnchoredRmdir     StepKind = "anchored_rmdir"
 
 	// Integración de lanes en la copia principal (ADR-0020).
@@ -78,6 +83,8 @@ const (
 
 	// Ir a la ventana abierta de un workspace (ADR-0041).
 	KindWindowFocus StepKind = "window_focus"
+	// Cerrar las ventanas de un workspace en este host al apagarlo (ADR-0045).
+	KindWindowsClose StepKind = "windows_close"
 )
 
 // Step representa una operación atómica declarada por el núcleo puro.
@@ -322,8 +329,20 @@ type KittyTabStep struct {
 	// Mark es el valor de la variable yoby_forward con que se reconoce la
 	// pestaña, aunque un programa le cambie el título.
 	Mark string `json:"mark,omitempty"`
+	// MarkVar es la variable de la marca; vacía, yoby_forward (la de un
+	// reenvío). La pestaña de un worktree usa yoby_worktree (ADR-0046).
+	MarkVar string `json:"mark_var,omitempty"`
 	// FocusOnly solo enfoca: no abre una pestaña si no la encuentra.
 	FocusOnly bool `json:"focus_only,omitempty"`
+	// FocusPrevious enfoca la pestaña que tuvo el foco antes de la actual
+	// (ADR-0045); no usa Title, Mark ni Args.
+	FocusPrevious bool `json:"focus_previous,omitempty"`
+	// Group, si no está vacío, abre un panel dentro de la pestaña que los
+	// agrupa (yoby_tab=Group), o en una nueva titulada GroupTitle, en vez de
+	// una pestaña propia: la de los reenvíos (ADR-0045). Title es entonces el
+	// del panel.
+	Group      string `json:"group,omitempty"`
+	GroupTitle string `json:"group_title,omitempty"`
 }
 
 func (s KittyTabStep) Kind() StepKind { return KindKittyTab }
@@ -341,6 +360,27 @@ type WindowFocusStep struct {
 func (s WindowFocusStep) Kind() StepKind   { return KindWindowFocus }
 func (s WindowFocusStep) Describe() string { return fmt.Sprintf("window_focus %s", s.Address) }
 func (s WindowFocusStep) isStep()          {}
+
+// WindowsCloseStep cierra las ventanas de un workspace en este host
+// (ADR-0045): en cada socket de Sockets, las ventanas de esa instancia de
+// kitty (Binary) que están en una ventana del SO de clase Class, y termina con
+// SIGTERM cada proceso de PIDs, cuya única ventana es del workspace, si lo
+// lanzó yoby para Workspace (su entorno tiene YOBY_WORKSPACE=Workspace) y no
+// es un ancestro del propio comando. Un proceso que ya no existe no es un
+// error. No tiene deshacer.
+type WindowsCloseStep struct {
+	Binary    string   `json:"binary,omitempty"`
+	Class     string   `json:"class,omitempty"`
+	Workspace string   `json:"workspace,omitempty"`
+	Sockets   []string `json:"sockets,omitempty"`
+	PIDs      []int    `json:"pids,omitempty"`
+}
+
+func (s WindowsCloseStep) Kind() StepKind { return KindWindowsClose }
+func (s WindowsCloseStep) Describe() string {
+	return fmt.Sprintf("windows_close kitty=%v pids=%v", s.Sockets, s.PIDs)
+}
+func (s WindowsCloseStep) isStep() {}
 
 // ComposeUpStep levanta el proyecto de compose del workspace con
 // `docker compose up -d --wait`: crea el contenedor si falta, arranca uno
@@ -545,10 +585,16 @@ func (s GitWorktreeAddStep) Describe() string {
 }
 func (s GitWorktreeAddStep) isStep() {}
 
-// GitWorktreeRemoveStep retira WorktreeDir de RepoDir sin forzar. No tiene deshacer.
+// GitWorktreeRemoveStep retira WorktreeDir de RepoDir; sin Force, Git se
+// niega si hay cambios sin commitear. No tiene deshacer.
 type GitWorktreeRemoveStep struct {
 	RepoDir     string `json:"repo_dir"`
 	WorktreeDir string `json:"worktree_dir"`
+	// Force descarta los cambios (`--force`): solo cuando se confirmó perderlos.
+	Force bool `json:"force,omitempty"`
+	// Locked fuerza dos veces: así Git retira también el registro bloqueado
+	// de un `git worktree add` que no terminó, en un solo paso.
+	Locked bool `json:"locked,omitempty"`
 }
 
 func (s GitWorktreeRemoveStep) Kind() StepKind { return KindGitWorktreeRemove }
@@ -556,6 +602,49 @@ func (s GitWorktreeRemoveStep) Describe() string {
 	return fmt.Sprintf("git_worktree_remove %s", s.WorktreeDir)
 }
 func (s GitWorktreeRemoveStep) isStep() {}
+
+// GitWorktreeMarkStep escribe en RepoDir la marca
+// `branch.<Branch>.yobyWorktree = <Worktree>` antes de crear la rama, para
+// que una rama de yoby nunca quede sin marca (ADR-0046). Al deshacer la quita
+// si no estaba.
+type GitWorktreeMarkStep struct {
+	RepoDir  string `json:"repo_dir"`
+	Branch   string `json:"branch"`
+	Worktree string `json:"worktree"`
+}
+
+func (s GitWorktreeMarkStep) Kind() StepKind { return KindGitWorktreeMark }
+func (s GitWorktreeMarkStep) Describe() string {
+	return fmt.Sprintf("git_worktree_mark %s (%s)", s.RepoDir, s.Branch)
+}
+func (s GitWorktreeMarkStep) isStep() {}
+
+// GitWorktreeUnmarkStep quita de RepoDir la marca de la rama Branch, si
+// está. No tiene deshacer.
+type GitWorktreeUnmarkStep struct {
+	RepoDir string `json:"repo_dir"`
+	Branch  string `json:"branch"`
+}
+
+func (s GitWorktreeUnmarkStep) Kind() StepKind { return KindGitWorktreeUnmark }
+func (s GitWorktreeUnmarkStep) Describe() string {
+	return fmt.Sprintf("git_worktree_unmark %s (%s)", s.RepoDir, s.Branch)
+}
+func (s GitWorktreeUnmarkStep) isStep() {}
+
+// GitBranchDeleteStep borra la rama Branch de RepoDir solo si sigue en
+// ExpectedCommit; si ya no está, no hace nada. No tiene deshacer.
+type GitBranchDeleteStep struct {
+	RepoDir        string `json:"repo_dir"`
+	Branch         string `json:"branch"`
+	ExpectedCommit string `json:"expected_commit"`
+}
+
+func (s GitBranchDeleteStep) Kind() StepKind { return KindGitBranchDelete }
+func (s GitBranchDeleteStep) Describe() string {
+	return fmt.Sprintf("git_branch_delete %s (%s)", s.RepoDir, s.Branch)
+}
+func (s GitBranchDeleteStep) isStep() {}
 
 // GitLaneIntegrateStep crea un commit de integración en RepoDir sobre
 // TargetBranch a partir de TreeOID y ExpectedCommit, con Message, revalidando
@@ -625,15 +714,23 @@ func (s NetworkRemoveStep) isStep()          {}
 // enlaces: primero la aparta como Aside, en la misma Root, y después borra lo
 // apartado, junto con lo que haya dejado ahí un borrado cortado (ADR-0033). Que
 // no exista no es un error. No tiene deshacer.
+//
+// Con Rel, la carpeta que contiene a Name es Root/Rel, a la que se llega por
+// el recorrido anclado desde Root, sin seguir enlaces: así se borra dentro de
+// una carpeta que el contenedor puede escribir (ADR-0046). Que falte Root/Rel
+// tampoco es un error.
 type DiscardDirStep struct {
 	Root  string `json:"root"`
+	Rel   string `json:"rel,omitempty"`
 	Name  string `json:"name"`
 	Aside string `json:"target"`
 }
 
-func (s DiscardDirStep) Kind() StepKind   { return KindDiscardDir }
-func (s DiscardDirStep) Describe() string { return fmt.Sprintf("discard_dir %s/%s", s.Root, s.Name) }
-func (s DiscardDirStep) isStep()          {}
+func (s DiscardDirStep) Kind() StepKind { return KindDiscardDir }
+func (s DiscardDirStep) Describe() string {
+	return fmt.Sprintf("discard_dir %s", path.Join(s.Root, s.Rel, s.Name))
+}
+func (s DiscardDirStep) isStep() {}
 
 // ImageRemoveStep elimina por ID una imagen retirada, sin forzar ni podar.
 type ImageRemoveStep struct {
@@ -791,10 +888,18 @@ type stepEnvelope struct {
 	Env                    map[string]string `json:"env,omitempty"`
 	Branch                 string            `json:"branch,omitempty"`
 	Files                  []string          `json:"files,omitempty"`
+	Sockets                []string          `json:"sockets,omitempty"`
+	Class                  string            `json:"class,omitempty"`
+	Workspace              string            `json:"workspace,omitempty"`
+	PIDs                   []int             `json:"pids,omitempty"`
 	Message                string            `json:"message,omitempty"`
 	Label                  string            `json:"label,omitempty"`
 	Mark                   string            `json:"mark,omitempty"`
 	FocusOnly              bool              `json:"focus_only,omitempty"`
+	FocusPrevious          bool              `json:"focus_previous,omitempty"`
+	Group                  string            `json:"group,omitempty"`
+	GroupTitle             string            `json:"group_title,omitempty"`
+	MarkVar                string            `json:"mark_var,omitempty"`
 	Recreate               bool              `json:"recreate,omitempty"`
 	SessionName            string            `json:"session_name,omitempty"`
 	Binary                 string            `json:"binary,omitempty"`
@@ -812,6 +917,8 @@ type stepEnvelope struct {
 	PassEnv                []string          `json:"pass_env,omitempty"`
 	Data                   []byte            `json:"data,omitempty"`
 	Replace                bool              `json:"replace,omitempty"`
+	Force                  bool              `json:"force,omitempty"`
+	Locked                 bool              `json:"locked,omitempty"`
 	MountAt                string            `json:"mount_at,omitempty"`
 	ReadOnly               []Mount           `json:"read_only,omitempty"`
 	Script                 string            `json:"script,omitempty"`
@@ -970,7 +1077,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case CheckpointStep:
 		return stepEnvelope{Kind: KindCheckpoint, Label: s.Label}, nil
 	case KittyTabStep:
-		return stepEnvelope{Kind: KindKittyTab, Binary: s.Binary, Address: s.Socket, Label: s.Title, Args: s.Args, Env: s.Env, Mark: s.Mark, FocusOnly: s.FocusOnly}, nil
+		return stepEnvelope{Kind: KindKittyTab, Binary: s.Binary, Address: s.Socket, Label: s.Title, Args: s.Args, Env: s.Env, Mark: s.Mark, MarkVar: s.MarkVar, FocusOnly: s.FocusOnly, FocusPrevious: s.FocusPrevious, Group: s.Group, GroupTitle: s.GroupTitle}, nil
 	case TerminalLaunchStep:
 		return stepEnvelope{
 			Kind:   KindTerminalLaunch,
@@ -981,6 +1088,8 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 		}, nil
 	case WindowFocusStep:
 		return stepEnvelope{Kind: KindWindowFocus, Address: s.Address}, nil
+	case WindowsCloseStep:
+		return stepEnvelope{Kind: KindWindowsClose, Binary: s.Binary, Class: s.Class, Workspace: s.Workspace, Sockets: s.Sockets, PIDs: s.PIDs}, nil
 	case ComposeUpStep:
 		return stepEnvelope{
 			Kind:       KindComposeUp,
@@ -1044,7 +1153,13 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 			RecordBase:   s.RecordBase,
 		}, nil
 	case GitWorktreeRemoveStep:
-		return stepEnvelope{Kind: KindGitWorktreeRemove, RepoDir: s.RepoDir, WorktreeDir: s.WorktreeDir}, nil
+		return stepEnvelope{Kind: KindGitWorktreeRemove, RepoDir: s.RepoDir, WorktreeDir: s.WorktreeDir, Force: s.Force, Locked: s.Locked}, nil
+	case GitWorktreeMarkStep:
+		return stepEnvelope{Kind: KindGitWorktreeMark, RepoDir: s.RepoDir, Branch: s.Branch, Mark: s.Worktree}, nil
+	case GitWorktreeUnmarkStep:
+		return stepEnvelope{Kind: KindGitWorktreeUnmark, RepoDir: s.RepoDir, Branch: s.Branch}, nil
+	case GitBranchDeleteStep:
+		return stepEnvelope{Kind: KindGitBranchDelete, RepoDir: s.RepoDir, Branch: s.Branch, ExpectedCommit: s.ExpectedCommit}, nil
 	case GitLaneIntegrateStep:
 		return stepEnvelope{
 			Kind:                   KindGitLaneIntegrate,
@@ -1066,7 +1181,7 @@ func toEnvelope(step Step) (stepEnvelope, error) {
 	case NetworkRemoveStep:
 		return stepEnvelope{Kind: KindNetworkRemove, Project: s.Project}, nil
 	case DiscardDirStep:
-		return stepEnvelope{Kind: KindDiscardDir, Root: s.Root, Name: s.Name, Target: s.Aside}, nil
+		return stepEnvelope{Kind: KindDiscardDir, Root: s.Root, Rel: s.Rel, Name: s.Name, Target: s.Aside}, nil
 	case ImageRemoveStep:
 		return stepEnvelope{Kind: KindImageRemove, Image: s.Image}, nil
 	case AgentInstallStep:
@@ -1136,7 +1251,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindCheckpoint:
 		return CheckpointStep{Label: env.Label}, nil
 	case KindKittyTab:
-		return KittyTabStep{Binary: env.Binary, Socket: env.Address, Title: env.Label, Args: env.Args, Env: env.Env, Mark: env.Mark, FocusOnly: env.FocusOnly}, nil
+		return KittyTabStep{Binary: env.Binary, Socket: env.Address, Title: env.Label, Args: env.Args, Env: env.Env, Mark: env.Mark, MarkVar: env.MarkVar, FocusOnly: env.FocusOnly, FocusPrevious: env.FocusPrevious, Group: env.Group, GroupTitle: env.GroupTitle}, nil
 	case KindTerminalLaunch:
 		return TerminalLaunchStep{
 			Binary: env.Binary,
@@ -1146,6 +1261,8 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 		}, nil
 	case KindWindowFocus:
 		return WindowFocusStep{Address: env.Address}, nil
+	case KindWindowsClose:
+		return WindowsCloseStep{Binary: env.Binary, Class: env.Class, Workspace: env.Workspace, Sockets: env.Sockets, PIDs: env.PIDs}, nil
 	case KindComposeUp:
 		return ComposeUpStep{
 			Project:    env.Project,
@@ -1214,7 +1331,13 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 			RecordBase:   env.RecordBase,
 		}, nil
 	case KindGitWorktreeRemove:
-		return GitWorktreeRemoveStep{RepoDir: env.RepoDir, WorktreeDir: env.WorktreeDir}, nil
+		return GitWorktreeRemoveStep{RepoDir: env.RepoDir, WorktreeDir: env.WorktreeDir, Force: env.Force, Locked: env.Locked}, nil
+	case KindGitWorktreeMark:
+		return GitWorktreeMarkStep{RepoDir: env.RepoDir, Branch: env.Branch, Worktree: env.Mark}, nil
+	case KindGitWorktreeUnmark:
+		return GitWorktreeUnmarkStep{RepoDir: env.RepoDir, Branch: env.Branch}, nil
+	case KindGitBranchDelete:
+		return GitBranchDeleteStep{RepoDir: env.RepoDir, Branch: env.Branch, ExpectedCommit: env.ExpectedCommit}, nil
 	case KindGitLaneIntegrate:
 		return GitLaneIntegrateStep{
 			RepoDir:                env.RepoDir,
@@ -1235,7 +1358,7 @@ func fromEnvelope(env stepEnvelope) (Step, error) {
 	case KindNetworkRemove:
 		return NetworkRemoveStep{Project: env.Project}, nil
 	case KindDiscardDir:
-		return DiscardDirStep{Root: env.Root, Name: env.Name, Aside: env.Target}, nil
+		return DiscardDirStep{Root: env.Root, Rel: env.Rel, Name: env.Name, Aside: env.Target}, nil
 	case KindImageRemove:
 		return ImageRemoveStep{Image: env.Image}, nil
 	case KindAgentInstall, KindAgentVersion:

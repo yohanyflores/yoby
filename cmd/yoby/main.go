@@ -26,6 +26,7 @@ func newSignalContext(parent context.Context) (context.Context, context.CancelFu
 func main() {
 	ctx, stop := newSignalContext(context.Background())
 	defer stop()
-	// Los dos drivers: el CLI, y el manager que abre `yoby` sin argumentos.
-	os.Exit(cli.RunWithManager(ctx, os.Args[1:], os.Stdout, os.Stderr, version, tui.Run))
+	// Los drivers: el CLI, el manager que abre `yoby` sin argumentos y el
+	// control de un workspace (`yoby control <ws>`).
+	os.Exit(cli.RunWithDrivers(ctx, os.Args[1:], os.Stdout, os.Stderr, version, tui.Run, tui.RunControl))
 }

@@ -58,7 +58,8 @@ type RelayRunOptions struct {
 	GID             int
 	RepositoriesDir string // vacío si repositories/ no existe y no debe montarse
 	LanesDir        string // vacío si lanes/ no existe y no debe montarse
-	ReadOnly        bool   // monta repositories/ y lanes/ en solo lectura (ADR-0033)
+	WorktreesDir    string // vacío si worktrees/ no existe y no debe montarse (ADR-0046)
+	ReadOnly        bool   // monta repositories/, lanes/ y worktrees/ en solo lectura (ADR-0033)
 	BinaryPath      string
 	PID             int
 	PIDStart        string
@@ -244,6 +245,11 @@ func RelayRunArgs(opts RelayRunOptions) ([]string, error) {
 			return nil, err
 		}
 	}
+	if opts.WorktreesDir != "" {
+		if err := ValidateRelayWorkspacePath(opts.WorktreesDir); err != nil {
+			return nil, err
+		}
+	}
 
 	name := opts.ContainerName
 	if strings.TrimSpace(name) == "" {
@@ -281,6 +287,14 @@ func RelayRunArgs(opts RelayRunOptions) ([]string, error) {
 		spec, err := FormatBindMount(cleanLanes, cleanLanes, opts.ReadOnly)
 		if err != nil {
 			return nil, fmt.Errorf("docker relay: montar lanes: %w", err)
+		}
+		args = append(args, "--mount", spec)
+	}
+	if opts.WorktreesDir != "" {
+		cleanWorktrees := filepath.Clean(opts.WorktreesDir)
+		spec, err := FormatBindMount(cleanWorktrees, cleanWorktrees, opts.ReadOnly)
+		if err != nil {
+			return nil, fmt.Errorf("docker relay: montar worktrees: %w", err)
 		}
 		args = append(args, "--mount", spec)
 	}

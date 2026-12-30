@@ -29,6 +29,7 @@ type LaneMark = git.LaneMark
 type MergeConflict = git.MergeConflict
 type GitCheckoutReview = git.CheckoutReview
 type GitRefsReview = git.RefsReview
+type GitUnpushedBranch = git.UnpushedBranch
 type MergeTreeResult = git.MergeTreeResult
 type FileChange = git.FileChange
 
@@ -145,4 +146,38 @@ func GitCheckTargetCollisions(ctx context.Context, repoDir, targetOID, treeOID s
 
 func GitWorktreeCheckoutMissing(ctx context.Context, repoDir, worktreeDir string) (bool, error) {
 	return git.WorktreeCheckoutMissing(ctx, repoDir, worktreeDir)
+}
+
+// Worktrees del workspace (ADR-0046), por el relevo.
+
+func GitReadWorktreeMark(ctx context.Context, repoDir, branch string) (string, bool, error) {
+	return git.ReadWorktreeMark(ctx, repoDir, branch)
+}
+
+func GitListWorktreeMarks(ctx context.Context, repoDir, name string) ([]string, error) {
+	return git.ListWorktreeMarks(ctx, repoDir, name)
+}
+
+func GitHeadCommit(ctx context.Context, repoDir string) (string, bool, error) {
+	return git.HeadCommit(ctx, repoDir)
+}
+
+func GitFirstBranchUnder(ctx context.Context, repoDir, prefix string) (string, error) {
+	return git.FirstBranchUnder(ctx, repoDir, prefix)
+}
+
+func GitListAllWorktreeMarks(ctx context.Context, repoDir string) (map[string]string, error) {
+	return git.ListAllWorktreeMarks(ctx, repoDir)
+}
+
+func GitInProgressOps(ctx context.Context, dir string) ([]string, error) {
+	return git.InProgressOps(ctx, dir)
+}
+
+func GitDirHasEntries(ctx context.Context, path string) (bool, error) {
+	return git.DirHasEntries(ctx, path)
+}
+
+func GitCountOnlyOnBranch(ctx context.Context, dir, branch string) (int, error) {
+	return git.CountOnlyOnBranch(ctx, dir, branch)
 }

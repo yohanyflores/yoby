@@ -65,6 +65,9 @@ func (m *model) pickerLines(bw, h int) (title string, lines []string, marks []ma
 		ask := "Nombre de la carpeta nueva, dentro de esta (vacío cancela):"
 		if in.path {
 			ask = "Ruta de la carpeta, absoluta o con ~/ (vacía cancela):"
+			if p.files {
+				ask = "Ruta del archivo, absoluta o con ~/ (vacía cancela):"
+			}
 		}
 		lines = append(lines, "")
 		for _, l := range wrap(ask, w) {

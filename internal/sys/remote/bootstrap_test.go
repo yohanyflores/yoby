@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -523,5 +524,60 @@ func TestRemoteCommandRejectsNonLiterals(t *testing.T) {
 		if !literalInShells(script) {
 			t.Errorf("un script fijo no es literal: %q", script)
 		}
+	}
+}
+
+// La huella se calcula una vez, también con conexiones a la vez, y de nuevo
+// solo si el binario se reemplaza.
+func TestFingerprintCache(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "yoby")
+	write := func(content string) {
+		t.Helper()
+		// Como un instalador: otro archivo toma el nombre.
+		if err := os.WriteFile(file+".new", []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(file+".new", file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("uno")
+	var hashed atomic.Int32
+	c := fingerprintCache{hash: func(f string) (string, error) { hashed.Add(1); return FileFingerprint(f) }}
+	check := func(times int32) {
+		t.Helper()
+		want, err := FileFingerprint(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if got, err := c.of(file); err != nil || got != want {
+					t.Errorf("huella = %s, %v; quiero %s", got, err, want)
+				}
+			})
+		}
+		wg.Wait()
+		if n := hashed.Load(); n != times {
+			t.Fatalf("se calculó %d veces, quiero %d", n, times)
+		}
+	}
+	check(1)
+	check(1)
+	old, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("dos")
+	if err := os.Chtimes(file, old.ModTime(), old.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.of(file); err == nil {
+		t.Fatal("dio la huella de un binario que ya no está")
 	}
 }

@@ -432,3 +432,27 @@ func TestPlanLaneClose(t *testing.T) {
 		}
 	})
 }
+
+// La sesión de las lanes sale de PrivateSession sin cambiar sus comandos
+// (ADR-0017): la carpeta de la referencia y el script de lectura son los de
+// siempre.
+func TestLaneSessionIsPrivateSession(t *testing.T) {
+	lane, _ := catalog.ParseID("fix-login")
+	s := LaneSession(catalog.Project{}, lane)
+	if s.Name != "lane--fix-login" || s.StateFile != LaneSessionStateDir+"/fix-login.sockdir" {
+		t.Fatalf("sesión = %+v", s)
+	}
+	if !strings.HasPrefix(s.ReadStateScript(), "for d in /home /home/yoby /home/yoby/.local /home/yoby/.local/state /home/yoby/.local/state/yoby /home/yoby/.local/state/yoby/lanes; do\n") {
+		t.Errorf("script = %s", s.ReadStateScript())
+	}
+	prep := PlanLanePrepareSession("c", catalog.Project{}, lane, "/tmp/yl/abc", false)
+	args := prep.Steps[0].(plan.ExecStep).Args
+	want := `set -e; umask 077; mkdir -p /tmp/yl "$1" /home/yoby/.local/state/yoby/lanes; chmod 0700 /tmp/yl "$1" /home/yoby/.local/state/yoby/lanes; tmp="$2.tmp.$$"; printf '%s\n' "$1" > "$tmp"; mv -f "$tmp" "$2"`
+	if args[2] != want {
+		t.Errorf("script de preparación = %q", args[2])
+	}
+	wt := WorktreeSession(catalog.Project{}, lane)
+	if wt.Name != "worktree--fix-login" || wt.StateFile != WorktreeSessionStateDir+"/fix-login.sockdir" || wt.WorkDir != "/workspace/worktrees/fix-login" {
+		t.Errorf("sesión del worktree = %+v", wt)
+	}
+}

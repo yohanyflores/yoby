@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -108,10 +110,19 @@ type KittyTabSpec struct {
 	Binary, Socket, Title string
 	// Mark es el valor de la variable yoby_forward de la pestaña: la
 	// reconoce aunque un programa le cambie el título.
-	Mark      string
+	Mark string
+	// MarkVar es la variable de la marca; vacía, yoby_forward. Las variables
+	// por puerto son solo de los reenvíos.
+	MarkVar   string
 	Args      []string
 	Env       map[string]string
 	FocusOnly bool
+	// FocusPrevious enfoca la pestaña que tuvo el foco antes de la actual.
+	FocusPrevious bool
+	// Group, si no está vacío, abre un panel en vez de una pestaña: dentro
+	// de la pestaña marcada con yoby_tab=Group, o en una nueva titulada
+	// GroupTitle. Title es entonces el del panel, y las marcas son de él.
+	Group, GroupTitle string
 }
 
 // KittyTab enfoca, en la ventana de kitty que escucha en spec.Socket, la
@@ -125,8 +136,23 @@ type KittyTabSpec struct {
 func KittyTab(ctx context.Context, spec KittyTabSpec) error {
 	to := "unix:" + spec.Socket
 	mark := regexp.QuoteMeta(spec.Mark)
+	if spec.Group != "" && !spec.FocusPrevious {
+		return kittyPanel(ctx, spec, to, mark)
+	}
+	if spec.FocusPrevious {
+		if out, err := exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", "recent:1").CombinedOutput(); err != nil {
+			if msg := strings.TrimSpace(string(out)); msg != "" {
+				return fmt.Errorf("kitty no volvió a la pestaña anterior: %s", msg)
+			}
+			return fmt.Errorf("kitty no volvió a la pestaña anterior: %w", err)
+		}
+		return nil
+	}
 	if spec.FocusOnly {
-		match := "var:yoby_forward_" + spec.Mark + "=^1$"
+		match := varMatch("yoby_forward_"+spec.Mark, "1")
+		if spec.MarkVar != "" {
+			match = varMatch(spec.MarkVar, spec.Mark)
+		}
 		if out, err := exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", match).CombinedOutput(); err != nil {
 			if msg := strings.TrimSpace(string(out)); msg != "" {
 				return fmt.Errorf("kitty no enfocó la pestaña del %s: %s", spec.Mark, msg)
@@ -135,12 +161,18 @@ func KittyTab(ctx context.Context, spec KittyTabSpec) error {
 		}
 		return nil
 	}
-	if exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", "var:yoby_forward=^"+mark+"$").Run() == nil {
+	markVar := spec.MarkVar
+	if markVar == "" {
+		markVar = "yoby_forward"
+	}
+	if exec.CommandContext(ctx, spec.Binary, "@", "--to", to, "focus-tab", "--match", varMatch(markVar, spec.Mark)).Run() == nil {
 		return nil
 	}
-	launch := []string{"@", "--to", to, "launch", "--type=tab", "--tab-title", spec.Title, "--var", "yoby_forward=" + spec.Mark}
-	for _, port := range strings.Split(spec.Mark, "-") {
-		launch = append(launch, "--var", "yoby_forward_"+port+"=1")
+	launch := []string{"@", "--to", to, "launch", "--type=tab", "--tab-title", spec.Title, "--var", markVar + "=" + spec.Mark}
+	if spec.MarkVar == "" {
+		for _, port := range strings.Split(spec.Mark, "-") {
+			launch = append(launch, "--var", "yoby_forward_"+port+"=1")
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
 		launch = append(launch, "--env", k+"="+spec.Env[k])
@@ -159,9 +191,20 @@ func KittyTab(ctx context.Context, spec KittyTabSpec) error {
 // workspace ws en dir (`<ws>-<pid>.sock`): el más reciente que acepta
 // conexiones. Borra los que ya no las aceptan, de ventanas cerradas.
 func FindKittySocket(dir, ws string) (string, bool) {
+	live := KittySockets(dir, ws)
+	if len(live) == 0 {
+		return "", false
+	}
+	return live[0], true
+}
+
+// KittySockets devuelve los sockets vivos de las ventanas de kitty del
+// workspace ws en dir (`<ws>-<pid>.sock`), del más reciente al más viejo.
+// Borra los que ya no aceptan conexiones, de ventanas cerradas.
+func KittySockets(dir, ws string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", false
+		return nil
 	}
 	re := regexp.MustCompile(`^` + regexp.QuoteMeta(ws) + `-[0-9]+\.sock$`)
 	type cand struct {
@@ -180,21 +223,218 @@ func FindKittySocket(dir, ws string) (string, bool) {
 		cands = append(cands, cand{filepath.Join(dir, e.Name()), info.ModTime()})
 	}
 	slices.SortFunc(cands, func(a, b cand) int { return b.mod.Compare(a.mod) })
-	// El vivo más reciente; los muertos se borran todos, también los que
-	// quedan después de él.
-	found := ""
+	// Los vivos; los muertos se borran todos.
+	var live []string
 	for _, c := range cands {
 		conn, err := net.DialTimeout("unix", c.path, time.Second)
 		if err == nil {
 			_ = conn.Close()
-			if found == "" {
-				found = c.path
-			}
+			live = append(live, c.path)
 			continue
 		}
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			_ = os.Remove(c.path)
 		}
 	}
-	return found, found != ""
+	return live
+}
+
+// kittyWait es el plazo de cada llamada a una instancia de kitty al cerrar
+// ventanas: una que no responde no cuelga el apagado.
+var kittyWait = 5 * time.Second
+
+// KittyClassWindows devuelve los ids de las ventanas de la instancia de kitty
+// que escucha en socket que están en una ventana del SO de clase class.
+func KittyClassWindows(ctx context.Context, binary, socket, class string) ([]int, error) {
+	ctx, cancel := context.WithTimeout(ctx, kittyWait)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, binary, "@", "--to", "unix:"+socket, "ls").Output()
+	if err != nil {
+		return nil, fmt.Errorf("kitty @ ls: %w", err)
+	}
+	var ls []struct {
+		WMClass string `json:"wm_class"`
+		Tabs    []struct {
+			Windows []struct {
+				ID int `json:"id"`
+			} `json:"windows"`
+		} `json:"tabs"`
+	}
+	if err := json.Unmarshal(raw, &ls); err != nil {
+		return nil, fmt.Errorf("kitty @ ls: salida inesperada: %w", err)
+	}
+	var ids []int
+	for _, osw := range ls {
+		if osw.WMClass != class {
+			continue
+		}
+		for _, tab := range osw.Tabs {
+			for _, w := range tab.Windows {
+				ids = append(ids, w.ID)
+			}
+		}
+	}
+	return ids, nil
+}
+
+// KittyCloseClass cierra, sin preguntar, las ventanas de la instancia de
+// kitty que escucha en socket que están en una ventana del SO de clase class.
+// Una ventana del SO que el usuario abrió desde esa instancia tiene otra
+// clase (ADR-0041) y queda abierta.
+func KittyCloseClass(ctx context.Context, binary, socket, class string) error {
+	ids, err := KittyClassWindows(ctx, binary, socket, class)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	match := make([]string, len(ids))
+	for i, id := range ids {
+		match[i] = "id:" + strconv.Itoa(id)
+	}
+	ctx, cancel := context.WithTimeout(ctx, kittyWait)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, binary, "@", "--to", "unix:"+socket, "close-window", "--match", strings.Join(match, " or "), "--ignore-no-match").CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("kitty no cerró sus ventanas: %s", msg)
+		}
+		return fmt.Errorf("kitty no cerró sus ventanas: %w", err)
+	}
+	return nil
+}
+
+// LiveSocket dice si en path hay un socket Unix que acepta conexiones.
+func LiveSocket(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&fs.ModeSocket == 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// kittyLS es lo que se lee de `kitty @ ls`: por ventana del SO, sus pestañas
+// y, por pestaña, sus ventanas con sus variables.
+type kittyLS []struct {
+	Tabs []struct {
+		IsActive bool `json:"is_active"`
+		Windows  []struct {
+			UserVars map[string]string `json:"user_vars"`
+		} `json:"windows"`
+	} `json:"tabs"`
+}
+
+// KittyTabState es un tab de una ventana de kitty, de `kitty @ ls`: si es el
+// activo y las variables de sus ventanas.
+type KittyTabState struct {
+	Active bool
+	Vars   map[string]string
+}
+
+// KittyTabs devuelve los tabs de la ventana de kitty que escucha en socket,
+// con las variables de sus ventanas (ADR-0045).
+func KittyTabs(ctx context.Context, binary, socket string) ([]KittyTabState, error) {
+	out, err := exec.CommandContext(ctx, binary, "@", "--to", "unix:"+socket, "ls").Output()
+	if err != nil {
+		return nil, fmt.Errorf("kitty @ ls: %w", err)
+	}
+	var ls kittyLS
+	if err := json.Unmarshal(out, &ls); err != nil {
+		return nil, fmt.Errorf("kitty @ ls: salida inesperada: %w", err)
+	}
+	var tabs []KittyTabState
+	for _, osw := range ls {
+		for _, tab := range osw.Tabs {
+			t := KittyTabState{Active: tab.IsActive, Vars: map[string]string{}}
+			for _, w := range tab.Windows {
+				maps.Copy(t.Vars, w.UserVars)
+			}
+			tabs = append(tabs, t)
+		}
+	}
+	return tabs, nil
+}
+
+// KittyActiveTabVars devuelve las variables de las ventanas de la pestaña
+// activa de la ventana de kitty que escucha en socket (`kitty @ ls`). Cada
+// ventana de yoby es un proceso de kitty con una sola ventana del SO.
+func KittyActiveTabVars(ctx context.Context, binary, socket string) (map[string]string, error) {
+	out, err := exec.CommandContext(ctx, binary, "@", "--to", "unix:"+socket, "ls").Output()
+	if err != nil {
+		return nil, fmt.Errorf("kitty @ ls: %w", err)
+	}
+	var ls kittyLS
+	if err := json.Unmarshal(out, &ls); err != nil {
+		return nil, fmt.Errorf("kitty @ ls: salida inesperada: %w", err)
+	}
+	vars := map[string]string{}
+	for _, osw := range ls {
+		for _, tab := range osw.Tabs {
+			if !tab.IsActive {
+				continue
+			}
+			for _, w := range tab.Windows {
+				maps.Copy(vars, w.UserVars)
+			}
+		}
+	}
+	return vars, nil
+}
+
+// varMatch es la búsqueda de kitty de las ventanas con la variable key igual
+// a value. kitty busca las dos como expresiones regulares en cualquier parte
+// (yoby_forward_800 encontraría yoby_forward_8000): se anclan las dos.
+func varMatch(key, value string) string {
+	return "var:^" + regexp.QuoteMeta(key) + "$=^" + regexp.QuoteMeta(value) + "$"
+}
+
+// kittyPanel es KittyTab con spec.Group: el reenvío es un panel de la
+// pestaña que los agrupa (yoby_tab=Group), y no una pestaña propia. Enfoca el
+// panel con la marca, o lo abre en esa pestaña, o en una nueva si no está.
+// Cada panel lleva también yoby_tab=Group, así la pestaña se reconoce
+// mientras le quede uno.
+func kittyPanel(ctx context.Context, spec KittyTabSpec, to, mark string) error {
+	kitty := func(args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, spec.Binary, append([]string{"@", "--to", to}, args...)...).CombinedOutput()
+	}
+	failed := func(what string, out []byte, err error) error {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("kitty no %s: %s", what, msg)
+		}
+		return fmt.Errorf("kitty no %s: %w", what, err)
+	}
+	if spec.FocusOnly {
+		if out, err := kitty("focus-window", "--match", varMatch("yoby_forward_"+spec.Mark, "1")); err != nil {
+			return failed("enfocó el panel del "+spec.Mark, out, err)
+		}
+		return nil
+	}
+	markVar := spec.MarkVar
+	if markVar == "" {
+		markVar = "yoby_forward"
+	}
+	if _, err := kitty("focus-window", "--match", varMatch(markVar, spec.Mark)); err == nil {
+		return nil
+	}
+	group := varMatch("yoby_tab", spec.Group)
+	vars := []string{"--title", spec.Title, "--var", "yoby_tab=" + spec.Group, "--var", markVar + "=" + spec.Mark}
+	if spec.MarkVar == "" {
+		for _, port := range strings.Split(spec.Mark, "-") {
+			vars = append(vars, "--var", "yoby_forward_"+port+"=1")
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+		vars = append(vars, "--env", k+"="+spec.Env[k])
+	}
+	launch := []string{"launch", "--type=tab", "--tab-title", spec.GroupTitle}
+	if _, err := kitty("focus-tab", "--match", group); err == nil {
+		launch = []string{"launch", "--type=window", "--match", group}
+	}
+	if out, err := kitty(append(append(launch, vars...), spec.Args...)...); err != nil {
+		return failed(fmt.Sprintf("abrió el panel %q", spec.Title), out, err)
+	}
+	return nil
 }

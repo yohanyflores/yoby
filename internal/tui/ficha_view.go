@@ -109,23 +109,13 @@ func (m *model) fichaBox(w, h, x0 int) (string, []tea.Image) {
 	}
 	lines = append(lines, paint(inner-1, nil, tabs...), sMuted.Render(strings.Repeat("─", max(0, inner-2))))
 
-	body := m.tabBody(inner - 3)
-	room := max(1, h-2-fichaHead)
-	from, to, more := m.fichaWindow(body, room)
-	for i, bl := range body[from:to] {
-		row := y + 2 + i
-		var bg color.Color
-		mark := seg{" ", sText}
-		if bl.row >= 0 {
-			m.addHit(x0+1, x0+w-1, row, row, "frow", strconv.Itoa(bl.row))
-			if bl.row == f.row && bl.head {
-				mark, bg = seg{"▌", sBrand}, cSel
-			}
-		}
-		lines = append(lines, paint(inner-1, bg, append([]seg{mark}, bl.segs...)...))
-	}
-	if more != "" {
-		lines = append(lines, sMuted.Render(more))
+	// El cuerpo, debajo de las pestañas y su raya. Las imágenes van en filas
+	// del cuerpo de la pantalla, sin la barra de arriba.
+	pane, paneImages := m.tabPane(inner-1, max(1, h-2-fichaHead), x0+2, y+2)
+	lines = append(lines, pane...)
+	for _, img := range paneImages {
+		img.Y--
+		images = append(images, img)
 	}
 	for i, l := range lines {
 		lines[i] = " " + l
@@ -169,8 +159,9 @@ func (m *model) fichaWindow(body []bline, room int) (from, to int, more string) 
 	return f.top, f.top + n, more
 }
 
-// tabBody son las filas de la pestaña a la vista, de w celdas.
-func (m *model) tabBody(w int) []bline {
+// tabNotices es lo que se dice arriba de la pestaña a la vista: lo que dejó
+// la última acción, la espera de un inicio de sesión y lo que está en curso.
+func (m *model) tabNotices(w int) []bline {
 	f := m.ficha
 	st := f.cur()
 	var out []bline
@@ -180,12 +171,24 @@ func (m *model) tabBody(w int) []bline {
 	if f.tab == tabAccounts {
 		out = append(out, m.waitLines(w)...)
 	}
+	if m.canRepeat() && !m.canRetryTab() {
+		out = append(out, bline{segs: []seg{{" t ", keyStyle()}, {" conecta en la terminal y repite", sSub}}, row: -1})
+	}
 	if st.acting {
 		out = append(out, plain(sMuted, "en curso…"))
 	}
 	if len(out) > 0 {
 		out = append(out, plain(sText, ""))
 	}
+	return out
+}
+
+// tabBody son las filas de la pestaña a la vista, de w celdas, debajo de sus
+// avisos.
+func (m *model) tabBody(w int) []bline {
+	f := m.ficha
+	st := f.cur()
+	var out []bline
 	switch {
 	case st.off:
 		return append(out, wrapped(sSub, f.ws+" está apagado: no hay puertos que ver. r consulta igual.", w)...)
@@ -370,6 +373,10 @@ func (m *model) settingLines(w int) []bline {
 func (m *model) dialogLines(bw, h int) (title string, lines []string, marks map[int]string) {
 	d := m.ficha.dlg
 	marks = map[int]string{}
+	if d.purpose == "upload" {
+		lines, _ = m.uploadLines(d, bw, h)
+		return d.title, lines, marks
+	}
 	for _, l := range d.intro {
 		for _, p := range wrap(l, bw-4) {
 			lines = append(lines, sSub.Render(p))
@@ -442,6 +449,9 @@ var fichaHelpKeys = [][2]string{
 	{"⏎", "lo que dice la barra para la fila"},
 	{"", "  en experiencia: actualizar o volver, con confirmación"},
 	{"", "  en red: reenviar o abrir; espacio configura"},
+	{"", "  en inbox: abrir el archivo en este host"},
+	{"y  Y", "en inbox: copiar la ruta interna o la local"},
+	{"u  p", "en inbox: subir un archivo o el portapapeles"},
 	{"s", "guardar una sesión sin guardar"},
 	{"+", "agregar otra cuenta del agente elegido"},
 	{"esc", "volver a la lista, o dejar de esperar"},

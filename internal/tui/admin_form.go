@@ -339,6 +339,6 @@ func (m *model) pickKey(f *form) tea.Cmd {
 		}
 		return nil
 	})
-	m.picker.files = true
+	m.picker.files, m.picker.keys = true, true
 	return cmd
 }

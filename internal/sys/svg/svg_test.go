@@ -3,7 +3,9 @@ package svg
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"image"
 	"image/png"
 	"os"
 	"os/exec"
@@ -46,6 +48,61 @@ func TestToPNG(t *testing.T) {
 	}
 	if _, err := ToPNG(context.Background(), []byte("<svg"), 48); err == nil {
 		t.Error("un SVG roto debía fallar")
+	}
+}
+
+// Un SVG ajeno no lee archivos del host ni agota la memoria.
+func TestUntrustedToPNG(t *testing.T) {
+	if _, err := exec.LookPath("rsvg-convert"); err != nil {
+		t.Skip("rsvg-convert no está instalado")
+	}
+	draw := func(body string) (image.Image, error) {
+		data, err := UntrustedToPNG(context.Background(), []byte(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="20">`+body+`</svg>`), 100)
+		if err != nil {
+			return nil, err
+		}
+		return png.Decode(bytes.NewReader(data))
+	}
+	encode := func(img image.Image) []byte {
+		var buf bytes.Buffer
+		if err := (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	white := func(img image.Image) bool {
+		r, g, b, a := img.At(50, 25).RGBA()
+		return r == 0xffff && g == 0xffff && b == 0xffff && a == 0xffff
+	}
+
+	img, err := draw("")
+	if err != nil || img.Bounds().Size() != image.Pt(100, 50) || !white(img) {
+		t.Fatalf("vacío: %v, %v", img, err)
+	}
+	black := encode(image.NewGray(image.Rect(0, 0, 40, 20)))
+	inline := "data:image/png;base64," + base64.StdEncoding.EncodeToString(black)
+	if img, err := draw(`<image width="40" height="20" xlink:href="` + inline + `"/>`); err != nil || white(img) {
+		t.Fatalf("una imagen adentro no se ve: %v", err)
+	}
+
+	file := filepath.Join(t.TempDir(), "secreto.png")
+	if err := os.WriteFile(file, black, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, href := range []string{"file://" + file, file} {
+		if img, err := draw(`<image width="40" height="20" xlink:href="` + href + `"/>`); err == nil && !white(img) {
+			t.Fatalf("leyó %s", href)
+		}
+	}
+
+	// 20000×20000 píxeles: en gris y comprimidos caben en unos KB, y
+	// decodificados pasan el tope. Con un plazo largo, para que lo corte el
+	// tope de memoria y no el plazo.
+	timeout = time.Minute
+	t.Cleanup(func() { timeout = Timeout })
+	bomb := "data:image/png;base64," + base64.StdEncoding.EncodeToString(encode(image.NewGray(image.Rect(0, 0, 20_000, 20_000))))
+	if img, err := draw(`<image width="40" height="20" xlink:href="` + bomb + `"/>`); err == nil && !white(img) {
+		t.Fatal("dibujó una imagen que pasa el tope de memoria")
 	}
 }
 

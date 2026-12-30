@@ -8,12 +8,26 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 )
 
 // ErrInboxFull indica que se agotaron los nombres candidatos de un archivo.
 var ErrInboxFull = errors.New("no quedan nombres libres en inbox/")
+
+// shownName es name como va en un mensaje: los nombres de inbox/ los pone el
+// contenedor, y uno con caracteres de control va entre comillas y escapado.
+func shownName(name string) string {
+	if q := strconv.Quote(name); q != `"`+name+`"` {
+		return q
+	}
+	return name
+}
+
+// ErrInboxChanged indica que en ese nombre de inbox/ ya no está el archivo
+// que se listó: no está, no es un archivo regular o es otro.
+var ErrInboxChanged = errors.New("el archivo cambió desde que se listó")
 
 // Inbox es la carpeta inbox/ de un workspace, abierta sin seguir enlaces
 // (ADR-0028). El contenedor la escribe: yoby crea archivos nuevos en ella,
@@ -72,18 +86,18 @@ func (in *Inbox) Create(candidate func(n int) string, max int) (*InboxFile, erro
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("no se pudo crear %s en %s: %w", name, in.display, err)
+			return nil, fmt.Errorf("no se pudo crear %s en %s: %w", shownName(name), in.display, err)
 		}
 		var st syscall.Stat_t
 		if err := syscall.Fstat(fd, &st); err != nil {
 			syscall.Close(fd)
-			return nil, fmt.Errorf("no se pudo leer %s en %s: %w", name, in.display, err)
+			return nil, fmt.Errorf("no se pudo leer %s en %s: %w", shownName(name), in.display, err)
 		}
 		f := &InboxFile{File: os.NewFile(uintptr(fd), path.Join(in.display, name)), Name: name, inbox: in,
 			id: entryID{exists: true, dev: uint64(st.Dev), ino: uint64(st.Ino)}}
 		if err := syscall.Fchmod(fd, 0o644); err != nil {
 			_ = f.Abort()
-			return nil, fmt.Errorf("no se pudo dar permisos a %s en %s: %w", name, in.display, err)
+			return nil, fmt.Errorf("no se pudo dar permisos a %s en %s: %w", shownName(name), in.display, err)
 		}
 		return f, nil
 	}
@@ -155,7 +169,7 @@ func (in *Inbox) observeSame(name string, want InboxEntryID) (bool, error) {
 func (in *Inbox) removeIfSame(name string, want InboxEntryID) (bool, error) {
 	same, err := in.observeSame(name, want)
 	if err != nil {
-		return false, fmt.Errorf("no se pudo comprobar %s en %s: %w", name, in.display, err)
+		return false, fmt.Errorf("no se pudo comprobar %s en %s: %w", shownName(name), in.display, err)
 	}
 	if !same {
 		return false, nil
@@ -164,7 +178,7 @@ func (in *Inbox) removeIfSame(name string, want InboxEntryID) (bool, error) {
 		if errors.Is(err, syscall.ENOENT) {
 			return false, nil
 		}
-		return false, fmt.Errorf("no se pudo borrar %s en %s: %w", name, in.display, err)
+		return false, fmt.Errorf("no se pudo borrar %s en %s: %w", shownName(name), in.display, err)
 	}
 	return true, nil
 }
@@ -210,7 +224,7 @@ func (in *Inbox) Entries() ([]InboxEntry, error) {
 	for _, name := range names {
 		exists, st, err := identityAt(dirfd, name)
 		if err != nil {
-			return nil, fmt.Errorf("no se pudo leer %s en %s: %w", name, in.display, err)
+			return nil, fmt.Errorf("no se pudo leer %s en %s: %w", shownName(name), in.display, err)
 		}
 		if !exists || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			continue
@@ -223,6 +237,54 @@ func (in *Inbox) Entries() ([]InboxEntry, error) {
 		})
 	}
 	return out, nil
+}
+
+// Read lee como mucho limit bytes del comienzo del archivo e, sin seguir
+// enlaces y solo si sigue siendo el que devolvió Entries: el mismo `dev:ino`,
+// tamaño y fecha, comprobados sobre su descriptor antes y después de leer.
+// Si no, da ErrInboxChanged.
+func (in *Inbox) Read(e InboxEntry, limit int64) ([]byte, error) {
+	if err := singleComponent("el nombre del archivo", e.Name); err != nil {
+		return nil, err
+	}
+	fail := func(err error) error {
+		return fmt.Errorf("no se pudo leer %s en %s: %w", shownName(e.Name), in.display, err)
+	}
+	// O_NONBLOCK: abrir un FIFO sin escritor no espera.
+	fd, err := syscall.Openat(in.fd, e.Name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENXIO):
+		// Ya no está, o en su lugar hay un enlace o un socket.
+		return nil, fail(ErrInboxChanged)
+	case err != nil:
+		return nil, fail(err)
+	}
+	// Con el nombre de la carpeta: el del archivo iría sin escapar en sus errores.
+	f := os.NewFile(uintptr(fd), in.display)
+	defer f.Close()
+	same := func() error {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return err
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG ||
+			(InboxEntryID{Dev: uint64(st.Dev), Ino: uint64(st.Ino)}) != e.ID ||
+			st.Size != e.Size || !time.Unix(st.Mtim.Sec, st.Mtim.Nsec).Equal(e.ModTime) {
+			return ErrInboxChanged
+		}
+		return nil
+	}
+	if err := same(); err != nil {
+		return nil, fail(err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, fail(err)
+	}
+	if err := same(); err != nil {
+		return nil, fail(err)
+	}
+	return data, nil
 }
 
 // FindSame busca en inbox/ un archivo regular de primer nivel con tamaño

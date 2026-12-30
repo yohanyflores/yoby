@@ -373,11 +373,14 @@ func TestReviewWork(t *testing.T) {
 			t.Fatalf("checkouts = %+v", res.Checkouts)
 		}
 		main := byPath(t, res, "repositories/api")
-		if main.Changes != 0 || main.Ignored != 1 || main.Unreviewed != "" ||
-			!slices.Equal(main.Unpushed, []workspace.UnpushedWork{{Branch: "lane/fix-login", Commits: 1}, {Commits: 1}}) {
+		// El HEAD del worktree que ya no está es del repositorio; la rama de
+		// la lane, del checkout que la tiene activa.
+		if main.Changes != 0 || main.Ignored != 1 || main.Unreviewed != "" || main.Branch != "main" ||
+			!slices.Equal(main.Unpushed, []workspace.UnpushedWork{{Commits: 1, OtherBranch: true}}) {
 			t.Errorf("api = %+v", main)
 		}
-		if c := byPath(t, res, "lanes/fix-login/api"); c.Lane != "fix-login" || c.Repository != "api" || c.Changes != 1 || len(c.Unpushed) != 0 {
+		if c := byPath(t, res, "lanes/fix-login/api"); c.Lane != "fix-login" || c.Repository != "api" || c.Changes != 1 ||
+			c.Branch != "lane/fix-login" || !slices.Equal(c.Unpushed, []workspace.UnpushedWork{{Branch: "lane/fix-login", Commits: 1}}) {
 			t.Errorf("lane = %+v", c)
 		}
 		if c := byPath(t, res, "repositories/api/.wt/agente"); !slices.Equal(c.Unpushed, []workspace.UnpushedWork{{Commits: 1}}) {
@@ -388,6 +391,45 @@ func TestReviewWork(t *testing.T) {
 		}
 		if c := byPath(t, res, "repositories/notas"); !strings.Contains(c.Unreviewed, "no es un repositorio de Git") {
 			t.Errorf("carpeta suelta = %+v", c)
+		}
+	})
+
+	// Cada checkout lleva los commits de su rama o de su HEAD; las otras
+	// ramas y el stash quedan en el repositorio (ADR-0046).
+	t.Run("commits por checkout, otra rama y un stash", func(t *testing.T) {
+		root, wsDir := reviewFixture(t)
+		api := filepath.Join(wsDir, "repositories", "api")
+		reviewGit(t, api, "commit", "-q", "--allow-empty", "-m", "propio")
+		wt1 := filepath.Join(wsDir, "worktrees", "fix-login", "api")
+		wt2 := filepath.Join(wsDir, "worktrees", "suelto", "api")
+		reviewGit(t, api, "worktree", "add", "-q", "--relative-paths", "-b", "fix-login", wt1)
+		reviewGit(t, wt1, "commit", "-q", "--allow-empty", "-m", "uno")
+		reviewGit(t, wt1, "commit", "-q", "--allow-empty", "-m", "dos")
+		reviewGit(t, api, "worktree", "add", "-q", "--relative-paths", "--detach", wt2)
+		reviewGit(t, wt2, "commit", "-q", "--allow-empty", "-m", "separado")
+		reviewGit(t, api, "branch", "vieja")
+		reviewGit(t, api, "switch", "-q", "vieja")
+		reviewGit(t, api, "commit", "-q", "--allow-empty", "-m", "en vieja")
+		reviewGit(t, api, "switch", "-q", "main")
+		writeFixture(t, filepath.Join(api, "README.md"), "cambio\n", 0o644)
+		reviewGit(t, api, "stash", "-q")
+
+		res := review(t, root, "exp")
+		if len(res.Checkouts) != 3 {
+			t.Fatalf("checkouts = %+v", res.Checkouts)
+		}
+		main := byPath(t, res, "repositories/api")
+		if main.Branch != "main" || main.Stashes != 1 ||
+			!slices.Equal(main.Unpushed, []workspace.UnpushedWork{{Branch: "main", Commits: 1}, {Branch: "vieja", Commits: 2, OtherBranch: true}}) {
+			t.Errorf("api = %+v", main)
+		}
+		if c := byPath(t, res, "worktrees/fix-login/api"); c.Worktree != "fix-login" || c.Branch != "fix-login" || c.Stashes != 0 ||
+			!slices.Equal(c.Unpushed, []workspace.UnpushedWork{{Branch: "fix-login", Commits: 3}}) || c.Label() != "api (worktree fix-login)" {
+			t.Errorf("fix-login = %+v", c)
+		}
+		if c := byPath(t, res, "worktrees/suelto/api"); !c.Detached || c.Branch != "" ||
+			!slices.Equal(c.Unpushed, []workspace.UnpushedWork{{Commits: 2}}) {
+			t.Errorf("suelto = %+v", c)
 		}
 	})
 

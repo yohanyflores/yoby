@@ -1,0 +1,108 @@
+# Tareas de mise en tabs de zellij con Docker real (ADR-0047): listar, correr
+# una tarea que falla, ver su resultado, repetirla desde su tab, reemplazar su
+# tab terminado, enfocar una que corre, cerrar su tab mientras corre y verla
+# interrumpida, y la sesión sin clientes. El cliente de zellij es un `script`
+# dentro del contenedor, sin abrir ventanas.
+trackws $IT_WS_TASK
+env REC=/home/yoby/.local/state/yoby/tasks
+
+exec mkdir -p $WORK/repos/api
+cp api-mise.toml $WORK/repos/api/mise.toml
+exec git -C $WORK/repos/api init
+exec git -C $WORK/repos/api add .
+exec git -C $WORK/repos/api commit -m 'inicial'
+exec ssh-keygen -t ed25519 -N '' -f $WORK/cliente_key
+
+exec yoby init
+exec yoby identity add cliente --key $WORK/cliente_key
+exec yoby project create $IT_PROJ --identity cliente --repo $WORK/repos/api
+exec yoby target add laptop --this-machine --root $YOBY_TEST_ROOT
+exec yoby workspace create $IT_WS_TASK --project $IT_PROJ
+exec yoby project import-mise $IT_PROJ --from $IT_WS_TASK --yes
+
+# Contenedor apagado.
+exitcode 1 yoby task list $IT_WS_TASK --json
+stdout '"code":"workspace.not_running"'
+
+faketerm kitty $WORK/kitty.log
+exec yoby open $IT_WS_TASK --json
+
+# Escenario: Listar las tareas (las importadas, sin resultado).
+exec yoby task list $IT_WS_TASK --json
+stdout '\{"name":"falla","description":"Falla a propósito","last":null\}'
+stdout '"name":"larga"'
+stdout '"name":"db:migrar"'
+
+# Escenario: Ventana cerrada. Sin clientes, no abre nada.
+exitcode 1 yoby task run $IT_WS_TASK falla --json
+stdout '"code":"task.no_session"'
+
+# Un cliente de zellij conectado a la sesión del workspace.
+dexec $IT_WS_TASK sh -c 'TERM=xterm-256color setsid script -qfc "stty cols 120 rows 40; zellij attach --create $1" /dev/null </dev/null >/dev/null 2>&1 & echo $! > /tmp/yoby-cliente.pid; for i in $(seq 100); do [ "$(zellij --session $1 action list-clients 2>/dev/null | wc -l)" -ge 2 ] && exit 0; sleep 0.1; done; exit 1' sh $IT_WS_TASK
+
+# Escenario: Tarea desconocida.
+exitcode 1 yoby task run $IT_WS_TASK desplegar --json
+stdout '"code":"task.not_found"'
+
+# Escenario: Correr una tarea que falla y ver su resultado.
+exec yoby task run $IT_WS_TASK falla --json
+stdout '"action":"open","tab":"tarea falla"'
+dexec $IT_WS_TASK sh -c 'for i in $(seq 200); do grep -q "^end " "$1" 2>/dev/null && exit 0; sleep 0.1; done; exit 1' sh $REC/ZmFsbGE
+exec yoby task list $IT_WS_TASK --json
+stdout '"name":"falla","description":"Falla a propósito","last":\{"state":"finished","start":"[^"]*","code":3,"seconds":[0-9]+\}'
+dexec $IT_WS_TASK sh -c 'zellij --session $1 action list-panes -a -j' sh $IT_WS_TASK
+stdout '"tab_name": *"tarea falla"'
+
+# Escenario: Repetir desde el tab. ⏎ vuelve a correrla y queda anotada con
+# otra ejecución.
+dexec $IT_WS_TASK sh -c 'f=$1; old=$(sed -n "s/^start \([^ ]*\) .*/\1/p" "$f"); zellij --session $2 action go-to-tab-name "tarea falla" && zellij --session $2 action send-keys Enter || exit 2; for i in $(seq 200); do new=$(sed -n "s/^start \([^ ]*\) .*/\1/p" "$f"); [ -n "$new" ] && [ "$new" != "$old" ] && grep -q "^end $new [0-9]* 3$" "$f" && exit 0; sleep 0.1; done; cat "$f"; exit 1' sh $REC/ZmFsbGE $IT_WS_TASK
+
+# Escenario: Ya terminó. Reemplaza el tab: queda uno solo.
+exec yoby task run $IT_WS_TASK falla --json
+stdout '"action":"replace"'
+dexec $IT_WS_TASK sh -c 'zellij --session $1 action list-tabs --json | grep -c "\"name\": *\"tarea falla\""' sh $IT_WS_TASK
+stdout '^1$'
+
+# Una tarea con `:` en el nombre.
+exec yoby task run $IT_WS_TASK db:migrar --json
+dexec $IT_WS_TASK sh -c 'for i in $(seq 200); do grep -q "^end .* 0$" "$1" 2>/dev/null && exit 0; sleep 0.1; done; exit 1' sh $REC/ZGI6bWlncmFy
+exec yoby task list $IT_WS_TASK --json
+stdout '"name":"db:migrar","description":"","last":\{"state":"finished","start":"[^"]*","code":0'
+
+# Escenario: Ya corre. Enfoca su tab, sin abrir otro.
+exec yoby task run $IT_WS_TASK larga --json
+stdout '"action":"open"'
+dexec $IT_WS_TASK sh -c 'for i in $(seq 200); do [ -s "$1" ] && exit 0; sleep 0.1; done; exit 1' sh $REC/bGFyZ2E
+exec yoby task list $IT_WS_TASK --json
+stdout '"name":"larga","description":"","last":\{"state":"running"'
+# Corre en el repositorio principal.
+dexec $IT_WS_TASK sh -c 'zellij --session $1 action list-panes -a -j' sh $IT_WS_TASK
+stdout '"pane_cwd": *"/workspace/repositories/api"'
+exec yoby task run $IT_WS_TASK larga --json
+stdout '"action":"focus"'
+dexec $IT_WS_TASK sh -c 'zellij --session $1 action list-tabs --json | grep -c "\"name\": *\"tarea larga\""' sh $IT_WS_TASK
+stdout '^1$'
+
+# Escenario: Tab cerrado mientras corre. Queda interrumpida.
+dexec $IT_WS_TASK sh -c 'zellij --session $1 action go-to-tab-name "tarea larga" && zellij --session $1 action close-tab' sh $IT_WS_TASK
+dexec $IT_WS_TASK sh -c 'pid=$(sed -n "s/^start [^ ]* [^ ]* \([0-9]*\) .*/\1/p" "$1"); for i in $(seq 100); do [ -e /proc/$pid ] || exit 0; sleep 0.1; done; exit 1' sh $REC/bGFyZ2E
+exec yoby task list $IT_WS_TASK --json
+stdout '"name":"larga","description":"","last":\{"state":"interrupted"'
+exec yoby task list $IT_WS_TASK
+stdout 'larga · interrumpida'
+
+# Cerrar el cliente: otra vez sin sesión con clientes.
+dexec $IT_WS_TASK sh -c 'kill $(cat /tmp/yoby-cliente.pid); for i in $(seq 100); do [ "$(zellij --session $1 action list-clients 2>/dev/null | wc -l)" -le 1 ] && exit 0; sleep 0.1; done; exit 1' sh $IT_WS_TASK
+exitcode 1 yoby task run $IT_WS_TASK falla --json
+stdout '"code":"task.no_session"'
+
+-- api-mise.toml --
+[tasks.falla]
+description = "Falla a propósito"
+run = "echo salida-de-falla; exit 3"
+
+[tasks.larga]
+run = "sleep 120"
+
+[tasks."db:migrar"]
+run = "true"

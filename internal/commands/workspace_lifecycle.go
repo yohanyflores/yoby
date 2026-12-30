@@ -2,15 +2,19 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/yohanyflores/yoby/internal/catalog"
 	"github.com/yohanyflores/yoby/internal/config"
 	"github.com/yohanyflores/yoby/internal/plan"
 	"github.com/yohanyflores/yoby/internal/sys/clipboard"
+	"github.com/yohanyflores/yoby/internal/sys/desktop"
 	"github.com/yohanyflores/yoby/internal/sys/local"
 	"github.com/yohanyflores/yoby/internal/target"
+	"github.com/yohanyflores/yoby/internal/terminal"
 	"github.com/yohanyflores/yoby/internal/workspace"
 )
 
@@ -50,6 +54,17 @@ type lifecycleDeps struct {
 	// ask pregunta y devuelve la línea tal cual; el fin de la entrada es un
 	// error, aunque haya llegado parte de la respuesta.
 	ask func(prompt string) (string, error)
+	// git aplica, con el contexto del relevo, el Git de los worktrees; nil,
+	// el ejecutor local (ADR-0046).
+	git planApplier
+}
+
+// gitApplier es el ejecutor del Git de los worktrees.
+func (d lifecycleDeps) gitApplier() planApplier {
+	if d.git != nil {
+		return d.git
+	}
+	return local.NewExecutor()
 }
 
 func defaultLifecycleDeps() lifecycleDeps {
@@ -152,17 +167,86 @@ type WorkspaceStopResult struct {
 	Previous string `json:"previous"`
 	// Stopped dice si este comando lo apagó.
 	Stopped bool `json:"stopped"`
+	// WindowsClosed dice que se cerraron ventanas del workspace en este host:
+	// la principal con su control y sus reenvíos, y las demás (ADR-0045).
+	WindowsClosed bool `json:"windows_closed,omitempty"`
+	// Warnings son los avisos de lo que no se pudo cerrar.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (r WorkspaceStopResult) Text() string {
+	var text string
 	switch r.Previous {
 	case WorkspaceNotCreated:
-		return fmt.Sprintf("El workspace %s no tiene contenedor en %s: no había nada que apagar.", r.Workspace, r.Target)
+		text = fmt.Sprintf("El workspace %s no tiene contenedor en %s: no había nada que apagar.", r.Workspace, r.Target)
 	case WorkspaceStopped:
-		return fmt.Sprintf("El workspace %s ya estaba apagado en %s.", r.Workspace, r.Target)
+		text = fmt.Sprintf("El workspace %s ya estaba apagado en %s.", r.Workspace, r.Target)
+	default:
+		text = fmt.Sprintf("Workspace %s apagado en %s. Se cerraron sus sesiones y los procesos que tenía.", r.Workspace, r.Target)
 	}
-	return fmt.Sprintf("Workspace %s apagado en %s. Se cerraron sus sesiones y los procesos que tenía.\n`yoby open %s` lo vuelve a arrancar.",
-		r.Workspace, r.Target, r.Workspace)
+	if r.WindowsClosed {
+		text += " Se cerraron sus ventanas en este host."
+	}
+	for _, w := range r.Warnings {
+		text += "\nAviso: " + w
+	}
+	if r.Previous == WorkspaceRunning {
+		text += fmt.Sprintf("\n`yoby open %s` lo vuelve a arrancar.", r.Workspace)
+	}
+	return text
+}
+
+// closeWorkspaceWindows cierra las ventanas de wsID en este host al apagarlo
+// (ADR-0045): las de kitty por su socket, y con Hyprland, las demás de su
+// clase. closed dice que había alguna; warning, lo que no se pudo cerrar.
+func closeWorkspaceWindows(ctx context.Context, deps openDeps, wsID catalog.ID) (closed bool, warning string) {
+	var kitty string
+	if deps.detectTerminals != nil {
+		kitty = deps.detectTerminals().KittyPath
+	}
+	var sockets []string
+	if dir := terminal.KittySocketDir(runtimeDirOf(deps)); kitty != "" && dir != "" {
+		list := local.KittySockets
+		if deps.kittySockets != nil {
+			list = deps.kittySockets
+		}
+		classWindows := local.KittyClassWindows
+		if deps.kittyClassWindows != nil {
+			classWindows = deps.kittyClassWindows
+		}
+		// Solo las instancias que conservan una ventana del workspace: si el
+		// usuario la cerró y quedó otra suya, no hay nada que cerrar ahí.
+		for _, s := range list(dir, wsID.String()) {
+			if ids, err := classWindows(ctx, kitty, s, terminal.WindowClass(wsID)); err == nil && len(ids) > 0 {
+				sockets = append(sockets, s)
+			}
+		}
+	}
+	var windows []terminal.Window
+	var warnings []string
+	if deps.windows != nil {
+		// Sin Hyprland no hay ventanas que listar: solo las de kitty.
+		found, err := deps.windows(ctx)
+		if err != nil && !errors.Is(err, desktop.ErrUnavailable) {
+			warnings = append(warnings, fmt.Sprintf("no se pudieron listar las ventanas del escritorio: %v", err))
+		}
+		windows = found
+	}
+	p, shared := terminal.PlanCloseWindows(wsID, kitty, sockets, windows)
+	if shared > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d terminal(es) con ventanas de %s y otras quedaron abiertas: ciérralas a mano", shared, wsID))
+	}
+	if len(p.Steps) > 0 {
+		if err := deps.hostApplier.Apply(ctx, p); err != nil {
+			warnings = append(warnings, fmt.Sprintf("no se pudieron cerrar todas las ventanas: %v", err))
+		} else {
+			closed = true
+		}
+	}
+	if len(warnings) > 0 {
+		warning = fmt.Sprintf("ventanas de %s en este host: %s", wsID, strings.Join(warnings, "; "))
+	}
+	return closed, warning
 }
 
 // WorkspaceStop detiene el contenedor del workspace sin eliminarlo ni tocar sus
@@ -189,13 +273,20 @@ func workspaceStopAt(ctx context.Context, catalogDir, localFile string, opts Wor
 		return WorkspaceStopResult{}, err
 	}
 	res := WorkspaceStopResult{Workspace: wsID.String(), Target: cat.Workspaces()[wsID].Target().String(), Previous: containerState(containers)}
-	if res.Previous != WorkspaceRunning {
-		return res, nil
+	if res.Previous == WorkspaceRunning {
+		if err := c.port.Apply(ctx, stopPlan(containers)); err != nil {
+			return WorkspaceStopResult{}, WrapError(CategoryGeneral, "workspace.stop_failed",
+				fmt.Sprintf("no se pudo apagar el workspace %s: %s", wsID, formatWorkspaceApplyError(err)), err)
+		}
+		res.Stopped = true
 	}
-	if err := c.port.Apply(ctx, stopPlan(containers)); err != nil {
-		return WorkspaceStopResult{}, WrapError(CategoryGeneral, "workspace.stop_failed",
-			fmt.Sprintf("no se pudo apagar el workspace %s: %s", wsID, formatWorkspaceApplyError(err)), err)
+	// Apagado, sus ventanas en este host se cierran: el control y los
+	// reenvíos no tienen nada que hacer (ADR-0045). También si ya estaba
+	// apagado, por las que quedaron abiertas.
+	closed, warning := closeWorkspaceWindows(ctx, deps.open, wsID)
+	res.WindowsClosed = closed
+	if warning != "" {
+		res.Warnings = append(res.Warnings, warning)
 	}
-	res.Stopped = true
 	return res, nil
 }
